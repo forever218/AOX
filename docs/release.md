@@ -1,7 +1,7 @@
 # Release Engineering
 
-Date: 2026-11-28. Status: local packaging and tag workflow implemented; the
-GitHub workflow has not been executed in this environment.
+Date: 2026-11-29. Status: local packaging and tag workflow implemented and
+executed for `v0.1.0`.
 
 ## Artifact
 
@@ -37,6 +37,22 @@ format. SBOM and notices are also copied beside the ZIP for release assets.
 
 `ci.yml` continues to run format, clippy, tests, docs, cargo-deny, the Windows
 helper test matrix, and the package smoke.
+
+## Published release
+
+`v0.1.0` was published from commit `2eae1e2` by
+[run 46163626890](https://github.com/forever218/AOX/actions/runs/46163626890):
+<https://github.com/forever218/AOX/releases/tag/v0.1.0>. Assets:
+
+| Asset | Size | SHA-256 |
+|---|---|---|
+| `aox-0.1.0-x86_64-pc-windows-msvc.zip` | 19,814,505 B | `cedebea05aa4bb466e0a12109dc9a8d130d3cfd4094f4384b9c1d1ba309ed74f` |
+| `...zip.sha256` | 104 B | `61dc9324...` |
+| `...sbom.cdx.json` | 149,441 B | `1b4a0298...` |
+| `...THIRD-PARTY-NOTICES.txt` | 30,645 B | `69d5dbb8...` |
+
+The run's `Attest release provenance` step succeeded, so the ZIP has a GitHub
+build-provenance attestation in addition to the checksum.
 
 ## Reproducibility and limits
 

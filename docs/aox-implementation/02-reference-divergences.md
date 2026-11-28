@@ -2095,17 +2095,17 @@ leaving environment-dependent real-world checks to F6-07.
 - `.github/workflows/release.yml` runs on `v*` tags, builds with the GitHub SHA,
   verifies the packaged version/SBOM/notices, attests build provenance, and
   publishes ZIP/checksum/SBOM/notices.
-- Local artifact: `aox-0.1.0-x86_64-pc-windows-msvc.zip`, 19,128,296 bytes,
-  SHA-256 `4466edb6b82686ae5fdc611815ae4bb7b7e8b12b52a65b5c26a20a038f2c1554`.
-  The GitHub CI package job passed in https://github.com/forever218/AOX/actions/runs/46147230566; tag-release attestation is still
-  unrun.
-  Commit is `unknown` locally because this checkout has no `.git`; CI supplies
-  the tag commit.
+- Released artifact: `aox-0.1.0-x86_64-pc-windows-msvc.zip`, 19,814,505 bytes,
+  SHA-256 `cedebea05aa4bb466e0a12109dc9a8d130d3cfd4094f4384b9c1d1ba309ed74f`,
+  published at https://github.com/forever218/AOX/releases/tag/v0.1.0 by run
+  46163626890 at commit `2eae1e2`. The job verified BUILD-INFO/version/SBOM/notices,
+  attested build provenance, and uploaded the ZIP, `.sha256`, SBOM, and notices.
+  The GitHub CI package job passed earlier in
+  https://github.com/forever218/AOX/actions/runs/46147230566.
 
-- Divergences: no Authenticode signing (optional and documented), no
+- Divergences: no Authenticode signing (optional and documented), and no
   bit-for-bit reproducible ZIP guarantee (`Compress-Archive` timestamps and the
-  build time vary), and the tag workflow has not run because there is no git
-  remote here.
+  build time vary).
 
 Reason: provenance and a machine-readable dependency inventory make an
 artifact traceable without claiming byte-identical rebuilds.

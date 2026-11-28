@@ -1,6 +1,8 @@
 # Real-World Verification
 
-Date: 2026-11-28. Status: protocol defined; not executed in this checkout.
+Date: 2026-11-29. Status: live provider, third-party MCP, CI, and release
+evidence collected; external-author plugin and external human security audit
+remain open.
 
 F6-07 requires evidence that cannot be produced by unit, wiremock, fixture, or
 packaging tests. This document is the checklist to close it. None of these
@@ -88,14 +90,22 @@ Deliverable: findings list with severity, reproduction, disposition
 Status 2026-11-29: the repository is connected to
 `https://github.com/forever218/AOX`. The full CI matrix passed in
 [run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566) at commit `a5adc0d`: gates, coverage, fuzz,
-third-party MCP, and every Windows job. A tagged release workflow (provenance
-attestation and GitHub release publication) is being run after this commit.
+third-party MCP, and every Windows job. Tag `v0.1.0` at commit `2eae1e2` then
+passed [release run 46163626890](https://github.com/forever218/AOX/actions/runs/46163626890):
+locked build/package, artifact verification, build-provenance attestation, and
+publication of [the GitHub release](https://github.com/forever218/AOX/releases/tag/v0.1.0).
+The ZIP is 19,814,505 B with SHA-256
+`cedebea05aa4bb466e0a12109dc9a8d130d3cfd4094f4384b9c1d1ba309ed74f`.
 
 ## Current blockers
 
-- No provider credential or permission to spend tokens was supplied.
-- No external MCP/plugin package or independent auditor is available here.
-- Executing an external package (`npx @modelcontextprotocol/server-filesystem`)
-  was denied by the local permission classifier; the user must explicitly
-  allow that class of command before a third-party MCP smoke can run.
-- The workspace is not a git repository, so GitHub Actions cannot be run.
+- No external-author plugin package is available, and the local permission
+  classifier still denies `npx`; the third-party MCP evidence therefore comes
+  from the CI job.
+- No independent external human security auditor has reviewed the code; the
+  internal review in
+  [security-review-2026-11-28.md](security-review-2026-11-28.md) does not
+  satisfy F6-07.
+- The live provider smoke used a local Anthropic-compatible endpoint, not a
+  hosted public provider. The path is the same, but a hosted-provider run is
+  still worth recording.

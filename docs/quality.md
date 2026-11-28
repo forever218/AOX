@@ -1,7 +1,7 @@
 # Quality Gates
 
-Date: 2026-11-28. Status: configured locally and in GitHub Actions; the CI
-workflow has not been executed in this environment.
+Date: 2026-11-29. Status: local gates pass and the full GitHub Actions matrix
+and tag release have executed successfully.
 
 ## Required local gates
 
@@ -33,8 +33,9 @@ ratatui is documented as an ignore with no safe upgrade.
 
 `windows-checks-passed` depends on the Windows jobs. The full matrix passed on
 2026-11-28 in [CI run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566) at commit `a5adc0d`: gates, coverage,
-fuzz, third-party MCP, and all Windows jobs. The tag release workflow is
-described in [release.md](release.md).
+fuzz, third-party MCP, and all Windows jobs. Tag `v0.1.0` then passed the
+release workflow in [run 46163626890](https://github.com/forever218/AOX/actions/runs/46163626890);
+see [release.md](release.md).
 
 ## Benchmarks, memory, and size
 
@@ -66,8 +67,6 @@ described in [release.md](release.md).
 
 ## Limits
 
-- The GitHub jobs are configuration only until pushed; this checkout has no
-  remote and has not run them.
 - Coverage is line coverage on Linux; Windows-only branches are exercised by
   the Windows test job, not the coverage threshold.
 - The console smoke starts a real native Windows console, but does not drive
