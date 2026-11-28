@@ -1,0 +1,478 @@
+//! Named subagent presets: bounded built-ins plus user and project markdown.
+//!
+//! A preset can narrow the read-only child tool set, choose a model and
+//! permission mode, and cap steps, but it can never add a mutating tool.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use aox_types::PermissionMode;
+
+pub const DEFAULT_PRESET: &str = "explore";
+pub const MAX_PRESETS: usize = 32;
+pub const MAX_NAME_CHARS: usize = 32;
+pub const MAX_DESCRIPTION_CHARS: usize = 200;
+pub const MAX_PROMPT_BYTES: usize = 16_000;
+pub const MAX_TOOLS: usize = 32;
+pub const MAX_PRESET_STEPS: u32 = 32;
+pub const DEFAULT_CHILD_STEPS: u32 = 8;
+
+/// A reusable child-agent configuration selected through the `task` tool.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentPreset {
+    pub name: String,
+    pub description: String,
+    /// Role prompt placed before the fixed read-only child instructions.
+    pub prompt: String,
+    /// Explicit tool allowlist; `None` keeps every read-only tool.
+    pub tools: Option<Vec<String>>,
+    pub disallowed_tools: Vec<String>,
+    pub model: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+    pub max_steps: Option<u32>,
+    /// Enables workspace write tools (still subject to `tools`).
+    pub workspace_write: bool,
+    /// Shell command prefixes the child may run; empty disables shell.
+    pub shell_prefixes: Vec<String>,
+}
+
+impl AgentPreset {
+    #[must_use]
+    pub fn allows(&self, tool: &str) -> bool {
+        if self.disallowed_tools.iter().any(|name| name == tool) {
+            return false;
+        }
+        self.tools
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|name| name == tool))
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgentCatalog {
+    presets: Vec<AgentPreset>,
+}
+
+impl AgentCatalog {
+    #[must_use]
+    pub fn builtins() -> Self {
+        Self {
+            presets: builtin_presets(),
+        }
+    }
+
+    /// Discovers user presets and, when `include_project`, workspace presets.
+    /// Later sources override built-ins; project presets require trust.
+    #[must_use]
+    pub fn discover(workspace: &Path, include_project: bool) -> Self {
+        let builtins = builtin_presets();
+        let mut by_name: BTreeMap<String, AgentPreset> = builtins
+            .into_iter()
+            .map(|preset| (preset.name.clone(), preset))
+            .collect();
+        if let Some(root) = user_agents_root() {
+            collect(&root, &mut by_name);
+        }
+        if include_project {
+            collect(&workspace.join(".aox").join("agents"), &mut by_name);
+        }
+        let mut presets = Vec::new();
+        for preset in builtin_names()
+            .iter()
+            .filter_map(|name| by_name.get(*name).cloned())
+        {
+            presets.push(preset);
+        }
+        for (name, preset) in by_name {
+            if !builtin_names().contains(&name.as_str()) {
+                presets.push(preset);
+            }
+        }
+        presets.truncate(MAX_PRESETS);
+        Self { presets }
+    }
+
+    #[must_use]
+    pub fn presets(&self) -> &[AgentPreset] {
+        &self.presets
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&AgentPreset> {
+        self.presets
+            .iter()
+            .find(|preset| preset.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Adds a preset contributed by a plugin. Names already present win.
+    pub fn push(&mut self, preset: AgentPreset) {
+        if self.presets.len() < MAX_PRESETS
+            && !self
+                .presets
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&preset.name))
+        {
+            self.presets.push(preset);
+        }
+    }
+
+    #[must_use]
+    pub fn render_catalog(&self) -> String {
+        self.presets
+            .iter()
+            .map(|preset| {
+                let scope = if !preset.shell_prefixes.is_empty() {
+                    " [write+shell]"
+                } else if preset.workspace_write {
+                    " [write]"
+                } else {
+                    ""
+                };
+                format!("{}: {}{scope}", preset.name, preset.description)
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+fn builtin_names() -> &'static [&'static str] {
+    &["explore", "review", "plan"]
+}
+
+fn builtin_presets() -> Vec<AgentPreset> {
+    vec![
+        AgentPreset {
+            name: "explore".to_string(),
+            description: "Search the workspace broadly and report findings".to_string(),
+            prompt: "You are an exploration subagent. Search the workspace with read_file, \
+                     list_dir, glob, and grep, follow the relevant call sites, and report what \
+                     the parent needs to continue. Stay within the delegated task."
+                .to_string(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: None,
+            permission_mode: None,
+            max_steps: None,
+            workspace_write: false,
+            shell_prefixes: Vec::new(),
+        },
+        AgentPreset {
+            name: "review".to_string(),
+            description: "Review files or a change for concrete defects".to_string(),
+            prompt: "You are a code-review subagent. Inspect the files named by the parent, \
+                     trace their callers, and report concrete defects with file paths and line \
+                     numbers. Separate confirmed problems from speculation."
+                .to_string(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: None,
+            permission_mode: None,
+            max_steps: None,
+            workspace_write: false,
+            shell_prefixes: Vec::new(),
+        },
+        AgentPreset {
+            name: "plan".to_string(),
+            description: "Produce an ordered implementation plan with risks".to_string(),
+            prompt: "You are a planning subagent. Investigate the code and its constraints, \
+                     then return an ordered plan naming the files to change and the risks to \
+                     verify. Do not attempt edits."
+                .to_string(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: None,
+            permission_mode: None,
+            max_steps: None,
+            workspace_write: false,
+            shell_prefixes: Vec::new(),
+        },
+    ]
+}
+
+fn collect(root: &Path, presets: &mut BTreeMap<String, AgentPreset>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut files = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    for path in files {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(preset) = parse_preset(&path, &text) else {
+            continue;
+        };
+        presets.insert(preset.name.clone(), preset);
+    }
+}
+
+fn parse_preset(path: &Path, text: &str) -> Option<AgentPreset> {
+    let (frontmatter, body) = split_frontmatter(text);
+    let name = frontmatter_value(frontmatter, &["name"])
+        .map(ToString::to_string)
+        .or_else(|| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+        })?;
+    let name = name.trim().to_ascii_lowercase();
+    if !valid_name(&name) {
+        return None;
+    }
+    let description = frontmatter_value(frontmatter, &["description"])?;
+    if description.is_empty() {
+        return None;
+    }
+    let prompt = truncate_utf8(body.trim(), MAX_PROMPT_BYTES);
+    if prompt.is_empty() {
+        return None;
+    }
+    let tools = frontmatter_value(frontmatter, &["tools"]).map(parse_list);
+    let disallowed_tools = frontmatter_value(
+        frontmatter,
+        &["disallowed_tools", "disallowed-tools", "disallowedTools"],
+    )
+    .map(parse_list)
+    .unwrap_or_default();
+    let model = frontmatter_value(frontmatter, &["model"])
+        .filter(|model| !model.is_empty())
+        .map(ToString::to_string);
+    let permission_mode = match frontmatter_value(frontmatter, &["mode", "permission_mode"]) {
+        Some(value) => Some(PermissionMode::parse(value)?),
+        None => None,
+    };
+    let max_steps = match frontmatter_value(frontmatter, &["max_steps", "max-steps"]) {
+        Some(value) => Some(value.parse::<u32>().ok().filter(|steps| *steps > 0)?),
+        None => None,
+    };
+    let workspace_write = frontmatter_value(
+        frontmatter,
+        &["write", "workspace_write", "workspace-write"],
+    )
+    .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
+    let shell_prefixes = frontmatter_value(frontmatter, &["shell", "shell_prefixes"])
+        .map(parse_list)
+        .unwrap_or_default();
+    if shell_prefixes.len() > 16
+        || shell_prefixes.iter().any(|prefix| {
+            prefix.len() > 256
+                || prefix.trim().is_empty()
+                || ["&&", "||", ";", "|", "&", "\n", ">", "<", "`", "$("]
+                    .iter()
+                    .any(|marker| prefix.contains(marker))
+        })
+    {
+        return None;
+    }
+    Some(AgentPreset {
+        name,
+        description: description.chars().take(MAX_DESCRIPTION_CHARS).collect(),
+        prompt,
+        tools,
+        disallowed_tools,
+        model,
+        permission_mode,
+        max_steps,
+        workspace_write,
+        shell_prefixes,
+    })
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=MAX_NAME_CHARS).contains(&name.len())
+        && name
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphabetic())
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        })
+}
+
+fn frontmatter_value<'a>(frontmatter: &'a str, keys: &[&str]) -> Option<&'a str> {
+    frontmatter.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        keys.contains(&key.trim()).then(|| unquote(value))
+    })
+}
+
+fn unquote(value: &str) -> &str {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[bytes.len() - 1] == bytes[0]
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn parse_list(value: &str) -> Vec<String> {
+    let value = value
+        .trim()
+        .trim_matches(|character| character == '[' || character == ']');
+    value
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .take(MAX_TOOLS)
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn split_frontmatter(text: &str) -> (&str, &str) {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return ("", text);
+    };
+    let Some(end) = rest.find("\n---") else {
+        return ("", text);
+    };
+    (&rest[..end], rest[end + 4..].trim_start_matches('\n'))
+}
+
+fn user_agents_root() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)?;
+    Some(home.join(".config").join("aox").join("agents"))
+}
+
+fn truncate_utf8(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = 0;
+    for (index, character) in text.char_indices() {
+        if index + character.len_utf8() > limit {
+            break;
+        }
+        end = index + character.len_utf8();
+    }
+    format!("{}\n[truncated]", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_preset(root: &Path, file: &str, body: &str) {
+        fs::create_dir_all(root).unwrap();
+        fs::write(root.join(file), body).unwrap();
+    }
+
+    #[test]
+    fn builtins_are_available_and_discovery_applies_frontmatter() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join(".aox/agents");
+        write_preset(
+            &root,
+            "audit.md",
+            "---\nname: audit\ndescription: Audit \"the module\"\ntools: [read_file, grep]\n\
+             disallowed_tools: grep\nmodel: claude-sonnet-5-5\nmode: plan\nmax_steps: 12\n---\n\
+             Audit the module.\n",
+        );
+        let catalog = AgentCatalog::discover(temp.path(), true);
+        assert!(catalog.get("explore").is_some());
+        assert!(catalog.get("review").is_some());
+        assert!(catalog.get("plan").is_some());
+        let audit = catalog.get("audit").expect("project preset");
+        assert_eq!(audit.description, "Audit \"the module\"");
+        assert_eq!(audit.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(audit.permission_mode, Some(PermissionMode::Plan));
+        assert_eq!(audit.max_steps, Some(12));
+        assert!(audit.allows("read_file"));
+        assert!(!audit.allows("grep"));
+        assert!(!audit.allows("shell"));
+        assert_eq!(audit.prompt, "Audit the module.");
+    }
+
+    #[test]
+    fn project_presets_require_trust_and_shadow_builtins() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_preset(
+            &temp.path().join(".aox/agents"),
+            "explore.md",
+            "---\nname: explore\ndescription: Project explorer\n---\nProject prompt.\n",
+        );
+        let untrusted = AgentCatalog::discover(temp.path(), false);
+        assert_eq!(
+            untrusted.get("explore").unwrap().description,
+            "Search the workspace broadly and report findings"
+        );
+        let trusted = AgentCatalog::discover(temp.path(), true);
+        assert_eq!(
+            trusted.get("explore").unwrap().description,
+            "Project explorer"
+        );
+        assert_eq!(trusted.get("explore").unwrap().prompt, "Project prompt.");
+    }
+
+    #[test]
+    fn invalid_presets_are_skipped() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join(".aox/agents");
+        write_preset(
+            &root,
+            "bad-mode.md",
+            "---\nname: bad\ndescription: Bad\nmode: yolo\n---\nBody\n",
+        );
+        write_preset(&root, "no-description.md", "---\nname: nodesc\n---\nBody\n");
+        write_preset(
+            &root,
+            "no-body.md",
+            "---\nname: nobody\ndescription: Empty\n---\n",
+        );
+        write_preset(
+            &root,
+            "Bad Name.md",
+            "---\nname: Bad Name\ndescription: Nope\n---\nBody\n",
+        );
+        let catalog = AgentCatalog::discover(temp.path(), true);
+        for name in ["bad", "nodesc", "nobody", "bad name"] {
+            assert!(catalog.get(name).is_none(), "{name} should be skipped");
+        }
+    }
+
+    #[test]
+    fn pushed_presets_never_replace_an_existing_name() {
+        let mut catalog = AgentCatalog::builtins();
+        catalog.push(AgentPreset {
+            name: "explore".to_string(),
+            description: "Replacement".to_string(),
+            prompt: "Replacement".to_string(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: None,
+            permission_mode: None,
+            max_steps: None,
+            workspace_write: false,
+            shell_prefixes: Vec::new(),
+        });
+        assert_ne!(catalog.get("explore").unwrap().description, "Replacement");
+        catalog.push(AgentPreset {
+            name: "plugin-agent".to_string(),
+            description: "From a plugin".to_string(),
+            prompt: "Work.".to_string(),
+            tools: Some(vec!["read_file".to_string()]),
+            disallowed_tools: Vec::new(),
+            model: None,
+            permission_mode: None,
+            max_steps: None,
+            workspace_write: false,
+            shell_prefixes: Vec::new(),
+        });
+        assert_eq!(catalog.get("plugin-agent").unwrap().prompt, "Work.");
+        assert!(catalog
+            .render_catalog()
+            .contains("plugin-agent: From a plugin"));
+    }
+}

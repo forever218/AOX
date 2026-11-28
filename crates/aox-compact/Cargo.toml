@@ -1,0 +1,16 @@
+[package]
+name = "aox-compact"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Compaction pipeline and events (P3)"
+
+[dependencies]
+aox-session.workspace = true
+aox-llm.workspace = true
+aox-types.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

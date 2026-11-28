@@ -1,0 +1,1766 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use aox_api::{
+    AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
+    DiagnosticsView, Message, MessageRole, Notice, PluginView, ProjectionSnapshot, PrunePreview,
+    QueueEntry, QueueView, RecoveryReport, SessionId, SessionSummary, StreamDelta,
+    SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCardView, TurnEndReason,
+};
+use aox_i18n::I18n;
+use ratatui::text::Line;
+use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::broadcast::Receiver;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::commands::{Builtin, CommandRegistry, ParsedCommand};
+use crate::keymap::Action;
+use crate::theme::Theme;
+
+pub(crate) struct TranscriptCache {
+    pub width: u16,
+    pub lines: Vec<Line<'static>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PaletteState {
+    pub selected: usize,
+    pub filter: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionPicker {
+    pub selected: usize,
+    pub prune: Option<PrunePreview>,
+    pub confirming_prune: bool,
+}
+
+pub struct App {
+    pub messages: std::sync::Arc<Vec<Message>>,
+    pub input: String,
+    pub cursor: usize,
+    pub history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: String,
+    pub status: AgentStatus,
+    pub error: Option<Notice>,
+    error_from_event: bool,
+    pub last_turn_end: Option<TurnEndReason>,
+    pub queued_inputs: usize,
+    pub usage: TokenUsage,
+    pub tool_cards: std::sync::Arc<Vec<ToolCardView>>,
+    pub projections: Option<ProjectionSnapshot>,
+    pub todos: Vec<aox_api::TodoItem>,
+    pub commands: CommandRegistry,
+    pub recovery: RecoveryReport,
+    pub recovery_banner: bool,
+    pub pending_approval: Option<ApprovalView>,
+    pub approval_choice: usize,
+    pub follow_tail: bool,
+    pub scroll_top: usize,
+    pub transcript_max_scroll: usize,
+    pub stream_text: String,
+    pub stream_reasoning: String,
+    pub tool_activity: Option<String>,
+    pub help_open: bool,
+    pub should_quit: bool,
+    pub dirty: bool,
+    pub session_root: Option<PathBuf>,
+    pub retention_days: u32,
+    pub sessions: Vec<SessionSummary>,
+    pub picker: Option<SessionPicker>,
+    pub picker_filter: String,
+    pub switch_to: Option<Option<SessionId>>,
+    pub diagnostics: DiagnosticsView,
+    pub palette: Option<PaletteState>,
+    pub settings_open: bool,
+    pub settings_selected: usize,
+    pub settings_edit: Option<String>,
+    pub settings_notice: Option<String>,
+    pub diagnostics_open: bool,
+    pub tasks_open: bool,
+    pub queue_open: bool,
+    pub queue: QueueView,
+    pub queue_selected: usize,
+    pub queue_edit: Option<String>,
+    pub queue_edit_id: Option<aox_api::MessageId>,
+    pub queue_notice: Option<String>,
+    pub plugins_open: bool,
+    pub plugins: Vec<PluginView>,
+    pub plugin_selected: usize,
+    pub plugin_input: Option<String>,
+    pub plugin_error: Option<String>,
+    pub plugin_notice: Option<String>,
+    notification_mode: aox_config::NotificationMode,
+    notifications: Vec<String>,
+    notified_plugin_messages: HashSet<aox_api::MessageId>,
+    notifications_primed: bool,
+    pub error_details: bool,
+    pub tasks: Vec<SubagentTaskView>,
+    pub task_selected: usize,
+    pub i18n: I18n,
+    pub(crate) transcript_cache: Option<TranscriptCache>,
+    pub(crate) transcript_dirty: bool,
+    pub metrics: aox_api::MetricsView,
+    pub diagnostics_notice: Option<String>,
+    pub theme: Theme,
+    pub diff_expanded: bool,
+    core: Option<CoreHandle>,
+    events: Option<Receiver<CoreEvent>>,
+}
+
+impl App {
+    #[must_use]
+    pub fn new(i18n: I18n) -> Self {
+        Self {
+            messages: std::sync::Arc::new(Vec::new()),
+            input: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            status: AgentStatus::Idle,
+            error: None,
+            error_from_event: false,
+            last_turn_end: None,
+            queued_inputs: 0,
+            usage: TokenUsage::default(),
+            tool_cards: std::sync::Arc::new(Vec::new()),
+            projections: None,
+            todos: Vec::new(),
+            commands: CommandRegistry::builtins(),
+            recovery: RecoveryReport::default(),
+            recovery_banner: false,
+            pending_approval: None,
+            approval_choice: 0,
+            follow_tail: true,
+            scroll_top: 0,
+            transcript_max_scroll: 0,
+            stream_text: String::new(),
+            stream_reasoning: String::new(),
+            tool_activity: None,
+            help_open: false,
+            should_quit: false,
+            dirty: true,
+            session_root: None,
+            retention_days: aox_config::DEFAULT_RETENTION_DAYS,
+            sessions: Vec::new(),
+            picker: None,
+            picker_filter: String::new(),
+            switch_to: None,
+            diagnostics: DiagnosticsView::default(),
+            palette: None,
+            settings_open: false,
+            settings_selected: 0,
+            settings_edit: None,
+            settings_notice: None,
+            diagnostics_open: false,
+            tasks_open: false,
+            queue_open: false,
+            queue: QueueView::default(),
+            queue_selected: 0,
+            queue_edit: None,
+            queue_edit_id: None,
+            queue_notice: None,
+            plugins_open: false,
+            plugins: Vec::new(),
+            plugin_selected: 0,
+            plugin_input: None,
+            plugin_error: None,
+            plugin_notice: None,
+            notification_mode: aox_config::NotificationMode::Bell,
+            notifications: Vec::new(),
+            notified_plugin_messages: HashSet::new(),
+            notifications_primed: false,
+            error_details: false,
+            tasks: Vec::new(),
+            task_selected: 0,
+            i18n,
+            transcript_cache: None,
+            transcript_dirty: true,
+            metrics: aox_api::MetricsView::default(),
+            diagnostics_notice: None,
+            theme: Theme::from_env(),
+            diff_expanded: false,
+            core: None,
+            events: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_session_root(mut self, root: PathBuf) -> Self {
+        self.session_root = Some(root);
+        self
+    }
+
+    pub fn with_retention_days(mut self, days: u32) -> Self {
+        self.retention_days = days;
+        self
+    }
+
+    #[must_use]
+    pub fn has_core(&self) -> bool {
+        self.core.is_some()
+    }
+
+    #[must_use]
+    pub fn session_id(&self) -> Option<aox_api::SessionId> {
+        self.core.as_ref().map(CoreHandle::session_id)
+    }
+
+    #[must_use]
+    pub fn with_notifications(mut self, mode: aox_config::NotificationMode) -> Self {
+        self.notification_mode = mode;
+        self
+    }
+
+    pub fn take_notifications(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    fn notify(&mut self, message: &str) {
+        if let Some(sequence) =
+            crate::notifications::escape_sequence(self.notification_mode, message)
+        {
+            self.notifications.push(sequence);
+        }
+    }
+
+    fn observe_notifications(&mut self, had_approval: bool) {
+        let fresh = self
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    &message.source,
+                    aox_api::MessageSource::Plugin { name } if name == "aox.subagent"
+                ) && !self.notified_plugin_messages.contains(&message.id)
+            })
+            .map(|message| message.id)
+            .collect::<Vec<_>>();
+        if !self.notifications_primed {
+            for id in fresh {
+                self.notified_plugin_messages.insert(id);
+            }
+            self.notifications_primed = true;
+        } else {
+            for id in fresh {
+                self.notified_plugin_messages.insert(id);
+                self.notify("AOX: subagent finished");
+            }
+        }
+        if !had_approval && self.pending_approval.is_some() {
+            self.notify("AOX: approval required");
+        }
+    }
+
+    pub fn with_core(mut self, core: CoreHandle) -> Self {
+        self.messages = core.initial_messages();
+        self.usage = core.initial_usage();
+        self.last_turn_end = core.initial_turn_end();
+        self.tool_cards = core.initial_tool_cards();
+        self.recovery = core.initial_recovery();
+        self.recovery_banner = self.recovery.recovered();
+        self.diagnostics = core.diagnostics();
+        self.commands = CommandRegistry::discover(
+            std::path::Path::new(&self.diagnostics.workspace),
+            self.diagnostics.workspace_trusted,
+        );
+        self.tasks = core.tasks();
+        self.metrics = core.metrics();
+        self.projections = Some(core.projections());
+        self.queued_inputs = core.queue().map_or(0, |queue| queue.len());
+        self.transcript_dirty = true;
+        self.events = Some(core.subscribe());
+        self.core = Some(core);
+        self
+    }
+
+    pub fn handle_action(&mut self, action: Action) {
+        self.dirty = true;
+        if self.error_details {
+            match action {
+                Action::Escape | Action::CloseHelp | Action::ErrorDetails => {
+                    self.error_details = false;
+                }
+                Action::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return;
+        }
+        if self.pending_approval.is_none() && self.picker.is_some() {
+            self.handle_picker_action(action);
+            return;
+        }
+        if self.pending_approval.is_none() && self.picker.is_none() && self.tasks_open {
+            self.handle_tasks_action(action);
+            return;
+        }
+        if self.pending_approval.is_none() && self.picker.is_none() {
+            if self.palette.is_some() {
+                self.handle_palette_action(action);
+                return;
+            }
+            if self.queue_open {
+                self.handle_queue_action(action);
+                return;
+            }
+            if self.plugins_open {
+                self.handle_plugins_action(action);
+                return;
+            }
+            if self.settings_open {
+                self.handle_settings_action(action);
+                return;
+            }
+            if self.diagnostics_open {
+                self.handle_info_action(action);
+                return;
+            }
+        }
+        match action {
+            Action::Quit => self.should_quit = true,
+            Action::ToggleHelp => self.help_open = !self.help_open,
+            Action::CloseHelp => self.help_open = false,
+            Action::Submit => self.submit(),
+            Action::Cancel => self.cancel_turn(),
+            Action::Backspace => self.backspace(),
+            Action::Delete => self.delete(),
+            Action::CursorLeft => self.move_left(),
+            Action::CursorRight => self.move_right(),
+            Action::CursorHome => self.cursor_home(),
+            Action::CursorEnd => self.cursor_end(),
+            Action::HistoryPrev => self.history_prev(),
+            Action::HistoryNext => self.history_next(),
+            Action::Newline => self.insert_text("\n"),
+            Action::Paste(text) => self.insert_text(&text),
+            Action::Char(character) => {
+                let mut buffer = [0u8; 4];
+                self.insert_text(character.encode_utf8(&mut buffer));
+            }
+            Action::ApprovalPrev => {
+                self.approval_choice = self.approval_choice.saturating_sub(1);
+            }
+            Action::ApprovalNext => {
+                self.approval_choice = (self.approval_choice + 1).min(2);
+            }
+            Action::ApprovalConfirm => {
+                let outcome = match self.approval_choice {
+                    1 => ApprovalOutcome::AllowedOnce,
+                    2 => ApprovalOutcome::AllowedAlways,
+                    _ => ApprovalOutcome::Rejected,
+                };
+                self.respond_approval(outcome);
+            }
+            Action::ApprovalDeny => self.respond_approval(ApprovalOutcome::Rejected),
+            Action::ApprovalAllowOnce => self.respond_approval(ApprovalOutcome::AllowedOnce),
+            Action::ApprovalAllowAlways => self.respond_approval(ApprovalOutcome::AllowedAlways),
+            Action::OpenSessions => {
+                self.help_open = false;
+                self.open_sessions();
+            }
+            Action::PaletteOpen => {
+                self.help_open = false;
+                self.palette = Some(PaletteState::default());
+            }
+            Action::SettingsOpen => {
+                self.help_open = false;
+                self.settings_open = true;
+                self.settings_selected = 0;
+                self.settings_edit = None;
+                self.settings_notice = None;
+                self.diagnostics_open = false;
+            }
+            Action::DiagnosticsOpen => {
+                self.help_open = false;
+                self.diagnostics_open = true;
+                self.settings_open = false;
+                self.tasks_open = false;
+                self.diagnostics_notice = None;
+            }
+            Action::QueueOpen => self.open_queue(),
+            Action::TasksOpen => {
+                self.help_open = false;
+                self.tasks_open = true;
+                self.settings_open = false;
+                self.diagnostics_open = false;
+                self.task_selected = 0;
+                self.tasks = self.core.as_ref().map_or_else(Vec::new, CoreHandle::tasks);
+            }
+            Action::ErrorDetails => {
+                self.error_details = self.error.is_some();
+            }
+            Action::ToggleDiff => {
+                self.diff_expanded = !self.diff_expanded;
+                self.transcript_dirty = true;
+            }
+            Action::CompactSession => {
+                self.help_open = false;
+                match &self.core {
+                    Some(core) => {
+                        if let Err(error) = core.compact() {
+                            self.error = Some(error.notice());
+                        }
+                    }
+                    None => {
+                        self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+                    }
+                }
+            }
+            Action::Escape => {
+                self.help_open = false;
+            }
+            Action::SessionNew | Action::SessionFork | Action::SessionPrune => {}
+            Action::RunCommand(name) => self.run_command(&name),
+            Action::Up => {
+                if self.follow_tail {
+                    self.follow_tail = false;
+                    self.scroll_top = self.transcript_max_scroll.saturating_sub(3);
+                } else {
+                    self.scroll_top = self.scroll_top.saturating_sub(3);
+                }
+            }
+            Action::Down => {
+                if !self.follow_tail {
+                    self.scroll_top = self
+                        .scroll_top
+                        .saturating_add(3)
+                        .min(self.transcript_max_scroll);
+                    if self.scroll_top >= self.transcript_max_scroll {
+                        self.follow_tail = true;
+                    }
+                }
+            }
+            Action::None => {}
+        }
+    }
+
+    pub fn submit(&mut self) {
+        let input = self.input.trim().to_string();
+        if input.is_empty() {
+            return;
+        }
+        self.error = None;
+        self.error_from_event = false;
+        let mut message_text = input.clone();
+        match self.commands.parse(&input) {
+            ParsedCommand::Builtin(builtin) => {
+                self.remember_input(&input);
+                self.clear_composer();
+                self.run_builtin(builtin);
+                return;
+            }
+            ParsedCommand::Prompt(text) => message_text = text,
+            ParsedCommand::Unknown(name) => {
+                self.error = Some(Notice::new(
+                    aox_api::ErrorCode::InvalidInput,
+                    format!("unknown command: /{name}"),
+                ));
+                return;
+            }
+            ParsedCommand::None => {}
+        }
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        self.follow_tail = true;
+        self.scroll_top = 0;
+        let workspace = if self.diagnostics.workspace.is_empty() {
+            std::env::current_dir().unwrap_or_default()
+        } else {
+            std::path::PathBuf::from(&self.diagnostics.workspace)
+        };
+        let message = match crate::attachments::user_message(&message_text, &workspace) {
+            Ok(message) => message,
+            Err(error) => {
+                self.error = Some(Notice::new(aox_api::ErrorCode::InvalidInput, error));
+                return;
+            }
+        };
+        if let Err(error) = core.submit_message(message) {
+            self.error = Some(error.notice());
+            return;
+        }
+        self.transcript_dirty |= self.recovery_banner;
+        self.recovery_banner = false;
+        self.remember_input(&input);
+        self.clear_composer();
+    }
+
+    fn remember_input(&mut self, input: &str) {
+        self.history.push(input.to_string());
+        if self.history.len() > 200 {
+            self.history.remove(0);
+        }
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+
+    fn clear_composer(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        let text = sanitize_text(text);
+        if text.is_empty() {
+            return;
+        }
+        self.input.insert_str(self.cursor, &text);
+        self.cursor += text.len();
+        self.history_index = None;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let previous = self.input[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        self.input.drain(previous..self.cursor);
+        self.cursor = previous;
+        self.history_index = None;
+    }
+
+    fn delete(&mut self) {
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        let next = self.input[self.cursor..]
+            .grapheme_indices(true)
+            .nth(1)
+            .map_or(self.input.len(), |(index, _)| self.cursor + index);
+        self.input.drain(self.cursor..next);
+        self.history_index = None;
+    }
+
+    fn move_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.cursor = self.input[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index);
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        self.cursor = self.input[self.cursor..]
+            .grapheme_indices(true)
+            .nth(1)
+            .map_or(self.input.len(), |(index, _)| self.cursor + index);
+    }
+
+    fn cursor_home(&mut self) {
+        self.cursor = self.input[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+    }
+
+    fn cursor_end(&mut self) {
+        self.cursor = self.input[self.cursor..]
+            .find('\n')
+            .map_or(self.input.len(), |index| self.cursor + index);
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let index = match self.history_index {
+            None => {
+                self.history_draft = self.input.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(index) => index - 1,
+        };
+        self.history_index = Some(index);
+        self.set_input(self.history[index].clone());
+    }
+
+    fn history_next(&mut self) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        if index + 1 < self.history.len() {
+            self.history_index = Some(index + 1);
+            self.set_input(self.history[index + 1].clone());
+        } else {
+            self.history_index = None;
+            let draft = self.history_draft.clone();
+            self.set_input(draft);
+        }
+    }
+
+    fn set_input(&mut self, input: String) {
+        self.input = input;
+        self.cursor = self.input.len();
+    }
+
+    pub fn drain_events(&mut self) -> bool {
+        let mut drained = Vec::new();
+        let mut lagged = false;
+        if let Some(events) = &mut self.events {
+            loop {
+                match events.try_recv() {
+                    Ok(event) => drained.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Lagged(dropped)) => {
+                        lagged = true;
+                        self.error_from_event = true;
+                        self.error = Some(Notice::new(
+                            aox_api::ErrorCode::EventLag,
+                            format!("dropped {dropped}"),
+                        ));
+                    }
+                    Err(TryRecvError::Closed) => {
+                        self.error_from_event = true;
+                        self.error = Some(Notice::plain(aox_api::ErrorCode::CoreClosed));
+                        break;
+                    }
+                }
+            }
+        }
+        let had_events = !drained.is_empty();
+        for event in drained {
+            self.apply_event(event);
+        }
+        if lagged {
+            if let Some(core) = &self.core {
+                self.status = core.status();
+                self.queued_inputs = core
+                    .queue()
+                    .map_or(self.queued_inputs, |queue| queue.next_turn.len());
+            }
+        }
+        if let Some(core) = &self.core {
+            let tasks = core.tasks();
+            if self.tasks != tasks {
+                self.tasks = tasks;
+                self.task_selected = self.task_selected.min(self.tasks.len().saturating_sub(1));
+                self.dirty = true;
+            }
+            let metrics = core.metrics();
+            if self.metrics != metrics {
+                self.metrics = metrics;
+                self.dirty = true;
+            }
+        }
+        had_events
+    }
+
+    pub fn apply_event(&mut self, event: CoreEvent) {
+        self.dirty = true;
+        match event {
+            CoreEvent::Conversation(view) => {
+                let had_approval = self.pending_approval.is_some();
+                self.messages = view.messages;
+                self.status = view.status;
+                // An event notice (session memory, lag) has no conversation
+                // snapshot of its own; keep it until the next user action.
+                if view.last_error.is_some() {
+                    self.error = view.last_error;
+                    self.error_from_event = false;
+                } else if !self.error_from_event {
+                    self.error = None;
+                    self.error_details = false;
+                }
+                self.queued_inputs = view.queued_inputs;
+                self.last_turn_end = view.last_turn_end;
+                self.usage = view.usage;
+                self.tool_cards = view.tool_cards;
+                self.pending_approval = view.pending_approval;
+                if !had_approval && self.pending_approval.is_some() {
+                    self.approval_choice = 0;
+                    self.error_details = false;
+                }
+                self.observe_notifications(had_approval);
+                self.stream_text.clear();
+                self.stream_reasoning.clear();
+                self.tool_activity = pending_tool(&self.messages);
+                self.transcript_dirty = true;
+            }
+            CoreEvent::Projections(snapshot) => {
+                self.todos = snapshot
+                    .values
+                    .get("todos")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .unwrap_or_default();
+                self.projections = Some(snapshot);
+            }
+            CoreEvent::Session(_) => {}
+            CoreEvent::Status(status) => {
+                self.status = status;
+                if status == AgentStatus::Idle {
+                    self.clear_stream();
+                }
+            }
+            CoreEvent::Error(notice) => {
+                self.error = Some(notice);
+                self.error_from_event = true;
+                self.clear_stream();
+            }
+            CoreEvent::QueueChanged(count) => {
+                self.queued_inputs = count;
+                if self.queue_open {
+                    self.refresh_queue();
+                }
+            }
+            CoreEvent::Stream(delta) => match delta {
+                StreamDelta::Text(text) => self.stream_text.push_str(&text),
+                StreamDelta::Reasoning(text) => self.stream_reasoning.push_str(&text),
+                StreamDelta::ToolCall(name) => self.tool_activity = Some(name),
+            },
+        }
+    }
+
+    fn palette_items(&self) -> Vec<(String, Action)> {
+        self.commands
+            .commands()
+            .iter()
+            .map(|command| {
+                (
+                    format!("/{}", command.name),
+                    Action::RunCommand(command.name.clone()),
+                )
+            })
+            .collect()
+    }
+
+    pub fn filtered_palette(&self) -> Vec<(String, Action)> {
+        let Some(palette) = &self.palette else {
+            return Vec::new();
+        };
+        let filter = palette.filter.trim().to_lowercase();
+        self.palette_items()
+            .into_iter()
+            .filter(|(label, _)| filter.is_empty() || label.to_lowercase().contains(&filter))
+            .collect()
+    }
+
+    fn run_command(&mut self, name: &str) {
+        match self.commands.parse(&format!("/{name}")) {
+            ParsedCommand::Builtin(builtin) => self.run_builtin(builtin),
+            ParsedCommand::Prompt(text) => {
+                self.set_input(text);
+                self.submit();
+            }
+            ParsedCommand::Unknown(name) => {
+                self.error = Some(Notice::new(
+                    aox_api::ErrorCode::InvalidInput,
+                    format!("unknown command: /{name}"),
+                ));
+            }
+            ParsedCommand::None => {}
+        }
+    }
+
+    fn run_builtin(&mut self, builtin: Builtin) {
+        match builtin {
+            Builtin::New => self.switch_to = Some(None),
+            Builtin::Sessions => {
+                self.help_open = false;
+                self.open_sessions();
+            }
+            Builtin::Settings | Builtin::Model | Builtin::Permissions => {
+                self.help_open = false;
+                self.settings_open = true;
+            }
+            Builtin::Diagnostics => {
+                self.help_open = false;
+                self.diagnostics_open = true;
+                self.diagnostics_notice = None;
+            }
+            Builtin::Plugin => self.open_plugins(),
+            Builtin::Compact => self.handle_action(Action::CompactSession),
+            Builtin::Help => self.help_open = !self.help_open,
+            Builtin::Cancel => self.cancel_turn(),
+            Builtin::Quit => self.should_quit = true,
+        }
+    }
+
+    fn handle_palette_action(&mut self, action: Action) {
+        match action {
+            Action::Up => {
+                if let Some(palette) = &mut self.palette {
+                    palette.selected = palette.selected.saturating_sub(1);
+                }
+            }
+            Action::Down => {
+                let count = self.filtered_palette().len();
+                if let Some(palette) = &mut self.palette {
+                    palette.selected = (palette.selected + 1).min(count.saturating_sub(1));
+                }
+            }
+            Action::Submit => {
+                let selected = self.palette.as_ref().map_or(0, |palette| palette.selected);
+                let items = self.filtered_palette();
+                if let Some((_, action)) = items.get(selected).cloned() {
+                    self.palette = None;
+                    self.handle_action(action);
+                }
+            }
+            Action::Char(character) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.filter.push(character);
+                    palette.selected = 0;
+                }
+            }
+            Action::Paste(text) => {
+                let text = sanitize_filter(&text);
+                if let Some(palette) = &mut self.palette {
+                    palette.filter.push_str(&text);
+                    palette.selected = 0;
+                }
+            }
+            Action::Backspace => {
+                if let Some(palette) = &mut self.palette {
+                    palette.filter.pop();
+                    palette.selected = 0;
+                }
+            }
+            Action::Escape | Action::CloseHelp => self.palette = None,
+            Action::Cancel => {
+                self.cancel_turn();
+                self.palette = None;
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn handle_settings_action(&mut self, action: Action) {
+        if let Some(input) = &mut self.settings_edit {
+            match action {
+                Action::Char(character) => input.push(character),
+                Action::Paste(text) => input.push_str(&sanitize_filter(&text)),
+                Action::Backspace => {
+                    input.pop();
+                }
+                Action::Submit => self.apply_settings_edit(),
+                Action::Escape | Action::CloseHelp => self.settings_edit = None,
+                Action::Quit => self.should_quit = true,
+                Action::Cancel => {
+                    self.settings_edit = None;
+                    self.cancel_turn();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match action {
+            Action::Up => self.settings_selected = self.settings_selected.saturating_sub(1),
+            Action::Down => self.settings_selected = (self.settings_selected + 1).min(3),
+            Action::Submit => {
+                self.settings_edit = Some(match self.settings_selected {
+                    0 => self.diagnostics.provider.clone(),
+                    1 => self.diagnostics.model.clone(),
+                    2 => self.diagnostics.api_key_env.clone().unwrap_or_default(),
+                    _ => self.diagnostics.permission_mode.clone(),
+                });
+            }
+            Action::Char('l') | Action::Char('L') => self.toggle_locale_and_save(),
+            Action::Char('r') | Action::Char('R') => self.revoke_workspace_trust(),
+            Action::Escape | Action::CloseHelp => self.settings_open = false,
+            Action::Cancel => {
+                self.cancel_turn();
+                self.settings_open = false;
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn apply_settings_edit(&mut self) {
+        let Some(value) = self.settings_edit.clone() else {
+            return;
+        };
+        let value = value.trim().to_string();
+        let mut patch = aox_config::UserSettingsPatch::default();
+        match self.settings_selected {
+            0 => patch.provider = Some(value.clone()),
+            1 => patch.model = Some(value.clone()),
+            2 => patch.api_key_env = Some(value.clone()),
+            _ => match aox_api::PermissionMode::parse(&value) {
+                Some(mode) => patch.permission_mode = Some(mode),
+                None => {
+                    self.error = Some(Notice::new(
+                        aox_api::ErrorCode::InvalidInput,
+                        "unknown permission mode",
+                    ));
+                    return;
+                }
+            },
+        }
+        let Some(path) = aox_config::default_user_config_path() else {
+            self.error = Some(Notice::new(
+                aox_api::ErrorCode::CoreConfig,
+                "no home directory for the user config",
+            ));
+            return;
+        };
+        match aox_config::update_user_config(&path, &patch) {
+            Ok(()) => {
+                self.settings_edit = None;
+                match self.settings_selected {
+                    0 => self.diagnostics.provider = value,
+                    1 => self.diagnostics.model = value,
+                    2 => {
+                        self.diagnostics.api_key_env = (!value.is_empty()).then_some(value);
+                    }
+                    _ => {
+                        if let Some(mode) = patch.permission_mode {
+                            self.diagnostics.permission_mode = mode.as_str().to_string();
+                            if let Some(core) = &self.core {
+                                core.set_permission_mode(mode);
+                            }
+                        }
+                    }
+                }
+                self.settings_notice = Some(self.i18n.text("settings-saved"));
+            }
+            Err(error) => {
+                self.error = Some(Notice::new(
+                    aox_api::ErrorCode::CoreConfig,
+                    error.to_string(),
+                ));
+            }
+        }
+    }
+
+    fn toggle_locale_and_save(&mut self) {
+        let next = match self.i18n.locale() {
+            aox_i18n::Locale::EnUs => aox_i18n::Locale::ZhCn,
+            aox_i18n::Locale::ZhCn => aox_i18n::Locale::EnUs,
+        };
+        match self.i18n.set_locale(next) {
+            Ok(()) => {
+                self.transcript_dirty = true;
+                let patch = aox_config::UserSettingsPatch {
+                    locale: Some(next.as_str().to_string()),
+                    ..aox_config::UserSettingsPatch::default()
+                };
+                if let Some(path) = aox_config::default_user_config_path() {
+                    if let Err(error) = aox_config::update_user_config(&path, &patch) {
+                        self.error = Some(Notice::new(
+                            aox_api::ErrorCode::CoreConfig,
+                            error.to_string(),
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                self.error = Some(Notice::new(aox_api::ErrorCode::Locale, error.to_string()));
+            }
+        }
+    }
+
+    fn revoke_workspace_trust(&mut self) {
+        if !self.diagnostics.workspace_trusted {
+            self.settings_notice = Some(self.i18n.text("settings-no-trust"));
+            return;
+        }
+        let workspace = std::path::PathBuf::from(&self.diagnostics.workspace);
+        match aox_api::trust::default_trust_store() {
+            Some(store) => match store.revoke(&workspace) {
+                Ok(()) => {
+                    self.diagnostics.workspace_trusted = false;
+                    self.settings_notice = Some(self.i18n.text("settings-trust-revoked"));
+                }
+                Err(error) => {
+                    self.error = Some(error.notice());
+                }
+            },
+            None => {
+                self.error = Some(Notice::new(
+                    aox_api::ErrorCode::CoreConfig,
+                    "no home directory for the trust store",
+                ));
+            }
+        }
+    }
+
+    fn handle_info_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp => {
+                self.settings_open = false;
+                self.diagnostics_open = false;
+            }
+            Action::Char('l') | Action::Char('L') if self.settings_open => {
+                let next = match self.i18n.locale() {
+                    aox_i18n::Locale::EnUs => aox_i18n::Locale::ZhCn,
+                    aox_i18n::Locale::ZhCn => aox_i18n::Locale::EnUs,
+                };
+                match self.i18n.set_locale(next) {
+                    Ok(()) => self.transcript_dirty = true,
+                    Err(error) => {
+                        self.error =
+                            Some(Notice::new(aox_api::ErrorCode::Locale, error.to_string()));
+                    }
+                }
+            }
+            Action::Char('r') | Action::Char('R') if self.diagnostics_open => {
+                self.reload_policy();
+            }
+            Action::Char('x') | Action::Char('X') if self.diagnostics_open => {
+                self.export_diagnostics();
+            }
+            Action::Quit => self.should_quit = true,
+            Action::Cancel => {
+                self.cancel_turn();
+                self.settings_open = false;
+                self.diagnostics_open = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn export_diagnostics(&mut self) {
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        let root = &self.diagnostics.session_root;
+        if root.is_empty() {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::SessionRoot));
+            return;
+        }
+        let path = std::path::Path::new(root).join("diagnostics-export.json");
+        match std::fs::write(&path, core.export_diagnostics()) {
+            Ok(()) => {
+                self.diagnostics_notice = Some(path.display().to_string());
+            }
+            Err(error) => {
+                self.error = Some(Notice::new(
+                    aox_api::ErrorCode::TerminalIo,
+                    error.to_string(),
+                ));
+            }
+        }
+    }
+
+    fn reload_policy(&mut self) {
+        let Some(core) = &mut self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        match core.reload_managed_policy() {
+            Ok(()) => self.diagnostics = core.diagnostics(),
+            Err(error) => self.error = Some(error.notice()),
+        }
+    }
+
+    fn handle_tasks_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp | Action::TasksOpen => {
+                self.tasks_open = false;
+            }
+            Action::Up => {
+                self.task_selected = self.task_selected.saturating_sub(1);
+            }
+            Action::Down => {
+                if !self.tasks.is_empty() {
+                    self.task_selected = (self.task_selected + 1).min(self.tasks.len() - 1);
+                }
+            }
+            Action::Char('s') => {
+                if let (Some(core), Some(task)) = (&self.core, self.tasks.get(self.task_selected)) {
+                    if task.status == SubagentTaskStatus::Running {
+                        core.stop_task(task.id);
+                        self.tasks = core.tasks();
+                    }
+                }
+            }
+            Action::Quit => self.should_quit = true,
+            Action::Cancel => {
+                self.cancel_turn();
+                self.tasks_open = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn open_plugins(&mut self) {
+        self.help_open = false;
+        self.settings_open = false;
+        self.diagnostics_open = false;
+        self.tasks_open = false;
+        self.plugins_open = true;
+        self.plugin_input = None;
+        self.plugin_error = None;
+        self.plugin_notice = None;
+        self.refresh_plugins();
+    }
+
+    fn refresh_plugins(&mut self) {
+        match aox_api::plugin_views() {
+            Ok(plugins) => {
+                self.plugins = plugins;
+                self.plugin_selected = if self.plugins.is_empty() {
+                    0
+                } else {
+                    self.plugin_selected.min(self.plugins.len() - 1)
+                };
+            }
+            Err(error) => {
+                self.plugins.clear();
+                self.plugin_selected = 0;
+                self.plugin_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn open_queue(&mut self) {
+        self.help_open = false;
+        self.plugins_open = false;
+        self.settings_open = false;
+        self.diagnostics_open = false;
+        self.tasks_open = false;
+        self.queue_open = true;
+        self.queue_edit = None;
+        self.queue_edit_id = None;
+        self.queue_notice = None;
+        self.refresh_queue();
+    }
+
+    fn refresh_queue(&mut self) {
+        match &self.core {
+            Some(core) => match core.queue() {
+                Ok(queue) => {
+                    self.queue = queue;
+                    let count = self.queue.next_turn.len() + self.queue.next_step.len();
+                    self.queue_selected = if count == 0 {
+                        0
+                    } else {
+                        self.queue_selected.min(count - 1)
+                    };
+                }
+                Err(error) => self.error = Some(error.notice()),
+            },
+            None => {
+                self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            }
+        }
+    }
+
+    fn queue_entries(&self) -> Vec<QueueEntry> {
+        self.queue
+            .next_turn
+            .iter()
+            .chain(self.queue.next_step.iter())
+            .cloned()
+            .collect()
+    }
+
+    fn handle_queue_action(&mut self, action: Action) {
+        if let Some(input) = &mut self.queue_edit {
+            match action {
+                Action::Char(character) => input.push(character),
+                Action::Paste(text) => input.push_str(&sanitize_filter(&text)),
+                Action::Backspace => {
+                    input.pop();
+                }
+                Action::Submit => {
+                    if let (Some(core), Some(id), Some(text)) =
+                        (&self.core, self.queue_edit_id, self.queue_edit.clone())
+                    {
+                        if let Err(error) = core.edit_queued(id, text) {
+                            self.error = Some(error.notice());
+                        }
+                    }
+                    self.queue_edit = None;
+                    self.queue_edit_id = None;
+                    self.refresh_queue();
+                }
+                Action::Escape | Action::CloseHelp => {
+                    self.queue_edit = None;
+                    self.queue_edit_id = None;
+                }
+                Action::Cancel => {
+                    self.queue_edit = None;
+                    self.queue_edit_id = None;
+                    self.cancel_turn();
+                }
+                Action::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return;
+        }
+        let entries = self.queue_entries();
+        match action {
+            Action::Up => self.queue_selected = self.queue_selected.saturating_sub(1),
+            Action::Down => {
+                if !entries.is_empty() {
+                    self.queue_selected = (self.queue_selected + 1).min(entries.len() - 1);
+                }
+            }
+            Action::Char('e') | Action::Char('E') => {
+                if let Some(entry) = entries.get(self.queue_selected) {
+                    self.queue_edit = Some(entry.text.clone());
+                    self.queue_edit_id = Some(entry.id);
+                }
+            }
+            Action::Char('d') | Action::Char('D') => {
+                if let Some(entry) = entries.get(self.queue_selected) {
+                    let id = entry.id;
+                    if let Some(core) = &self.core {
+                        if let Err(error) = core.remove_queued(id) {
+                            self.error = Some(error.notice());
+                        } else {
+                            self.queue_notice = Some(self.i18n.text("queue-removed"));
+                        }
+                    }
+                    self.refresh_queue();
+                }
+            }
+            Action::Char('s') | Action::Char('S') => {
+                if let Some(entry) = entries.get(self.queue_selected) {
+                    if let Some(core) = &self.core {
+                        let text = entry.text.clone();
+                        let id = entry.id;
+                        if let Err(error) = core.remove_queued(id) {
+                            self.error = Some(error.notice());
+                        } else if let Err(error) = core.steer(text) {
+                            self.error = Some(error.notice());
+                        } else {
+                            self.queue_notice = Some(self.i18n.text("queue-steered"));
+                        }
+                    }
+                    self.refresh_queue();
+                }
+            }
+            Action::Escape | Action::CloseHelp => self.queue_open = false,
+            Action::Cancel => {
+                self.cancel_turn();
+                self.queue_open = false;
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn handle_plugins_action(&mut self, action: Action) {
+        if self.plugin_input.is_some() {
+            match action {
+                Action::Char(character) => {
+                    if let Some(input) = &mut self.plugin_input {
+                        input.push(character);
+                    }
+                }
+                Action::Paste(text) => {
+                    if let Some(input) = &mut self.plugin_input {
+                        input.push_str(&sanitize_filter(&text));
+                    }
+                }
+                Action::Backspace => {
+                    if let Some(input) = &mut self.plugin_input {
+                        input.pop();
+                    }
+                }
+                Action::Submit => self.install_plugin_from_input(),
+                Action::Escape | Action::CloseHelp => self.plugin_input = None,
+                Action::Cancel => {
+                    self.plugin_input = None;
+                    self.cancel_turn();
+                }
+                Action::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return;
+        }
+        match action {
+            Action::Escape | Action::CloseHelp => self.plugins_open = false,
+            Action::Up => self.plugin_selected = self.plugin_selected.saturating_sub(1),
+            Action::Down => {
+                if !self.plugins.is_empty() {
+                    self.plugin_selected = (self.plugin_selected + 1).min(self.plugins.len() - 1);
+                }
+            }
+            Action::Char('e') | Action::Char('E') => {
+                self.run_plugin_action(|id| aox_api::enable_plugin(id).map(|_| ()));
+            }
+            Action::Char('d') | Action::Char('D') => {
+                self.run_plugin_action(aox_api::disable_plugin);
+            }
+            Action::Char('u') | Action::Char('U') => {
+                self.run_plugin_action(aox_api::uninstall_plugin);
+            }
+            Action::Char('i') | Action::Char('I') => {
+                self.plugin_error = None;
+                self.plugin_notice = None;
+                self.plugin_input = Some(String::new());
+            }
+            Action::Char('a') | Action::Char('A') => self.approve_pending_mcp(),
+            Action::Char('r') | Action::Char('R') => {
+                self.plugin_error = None;
+                self.refresh_plugins();
+            }
+            Action::Cancel => {
+                self.cancel_turn();
+                self.plugins_open = false;
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn run_plugin_action(&mut self, action: impl FnOnce(&str) -> Result<(), aox_api::CoreError>) {
+        let Some(id) = self
+            .plugins
+            .get(self.plugin_selected)
+            .map(|plugin| plugin.id.clone())
+        else {
+            return;
+        };
+        self.plugin_error = None;
+        match action(&id) {
+            Ok(()) => self.refresh_plugins(),
+            Err(error) => self.plugin_error = Some(error.to_string()),
+        }
+    }
+
+    fn approve_pending_mcp(&mut self) {
+        let Some(pending) = self.diagnostics.pending_mcp.first().cloned() else {
+            self.plugin_notice = Some(self.i18n.text("plugins-no-pending"));
+            return;
+        };
+        let workspace = if self.diagnostics.workspace.is_empty() {
+            std::env::current_dir().unwrap_or_default()
+        } else {
+            std::path::PathBuf::from(&self.diagnostics.workspace)
+        };
+        self.plugin_error = None;
+        match aox_api::approve_mcp_server(&workspace, &pending) {
+            Ok(()) => {
+                self.diagnostics
+                    .pending_mcp
+                    .retain(|server| server.name != pending.name);
+                self.plugin_notice = Some(
+                    self.i18n
+                        .text_args("plugins-approved", &[("name", &pending.name)]),
+                );
+            }
+            Err(error) => self.plugin_error = Some(error.to_string()),
+        }
+    }
+
+    fn install_plugin_from_input(&mut self) {
+        let Some(raw) = self.plugin_input.clone() else {
+            return;
+        };
+        let path = raw.trim();
+        if path.is_empty() {
+            self.plugin_error = Some("plugin manifest path is required".to_string());
+            return;
+        }
+        self.plugin_error = None;
+        match aox_api::install_plugin(std::path::Path::new(path)) {
+            Ok(plugin) => {
+                self.plugin_input = None;
+                self.refresh_plugins();
+                if let Some(index) = self.plugins.iter().position(|view| view.id == plugin.id) {
+                    self.plugin_selected = index;
+                }
+            }
+            Err(error) => {
+                self.plugin_error = Some(error.to_string());
+                self.plugin_input = Some(raw);
+            }
+        }
+    }
+
+    fn cancel_turn(&mut self) {
+        if let Some(core) = &self.core {
+            let _ = core.cancel(AbortReason::UserCancel, false);
+        }
+    }
+
+    fn handle_picker_action(&mut self, action: Action) {
+        let confirming = self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.confirming_prune);
+        if confirming {
+            match action {
+                Action::Char('y') | Action::Char('Y') | Action::Submit => self.confirm_prune(),
+                Action::Char('n') | Action::Char('N') | Action::Escape => self.cancel_prune(),
+                Action::Cancel => {
+                    self.cancel_prune();
+                    self.cancel_turn();
+                }
+                Action::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return;
+        }
+        match action {
+            Action::Up => self.picker_move(-1),
+            Action::Down => self.picker_move(1),
+            Action::Submit => self.picker_choose(),
+            Action::Escape => {
+                self.picker = None;
+                if self.core.is_none() {
+                    self.switch_to = Some(None);
+                }
+            }
+            Action::Cancel => {
+                self.cancel_turn();
+                self.picker = None;
+            }
+            Action::Char(character) => {
+                self.picker_filter.push(character);
+                self.reset_picker_selection();
+            }
+            Action::Backspace => {
+                self.picker_filter.pop();
+                self.reset_picker_selection();
+            }
+            Action::Paste(text) => {
+                self.picker_filter.push_str(&sanitize_filter(&text));
+                self.reset_picker_selection();
+            }
+            Action::SessionFork => self.picker_fork(),
+            Action::SessionPrune => self.start_prune_preview(),
+            Action::SessionNew => {
+                if !self.read_only_refusal() {
+                    self.switch_to = Some(None);
+                }
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    #[must_use]
+    pub fn core_session_id(&self) -> Option<SessionId> {
+        self.core.as_ref().map(|core| core.session_id())
+    }
+
+    pub fn open_sessions(&mut self) {
+        if !self.reload_sessions() {
+            return;
+        }
+        self.picker = Some(SessionPicker::default());
+        self.picker_filter.clear();
+    }
+
+    fn reload_sessions(&mut self) -> bool {
+        let Some(root) = &self.session_root else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::SessionRoot));
+            return false;
+        };
+        match aox_api::list_sessions(root) {
+            Ok(sessions) => {
+                self.sessions = sessions;
+                let count = self.filtered_sessions().len();
+                if let Some(picker) = &mut self.picker {
+                    picker.selected = picker.selected.min(count.saturating_sub(1));
+                }
+                true
+            }
+            Err(error) => {
+                self.error = Some(error.notice());
+                false
+            }
+        }
+    }
+
+    pub fn filtered_sessions(&self) -> Vec<&SessionSummary> {
+        let filter = self.picker_filter.trim().to_lowercase();
+        self.sessions
+            .iter()
+            .filter(|session| session.origin != aox_api::SessionOrigin::Subagent)
+            .filter(|session| session.delegation_depth == 0)
+            .filter(|session| {
+                filter.is_empty()
+                    || session
+                        .title
+                        .as_deref()
+                        .is_some_and(|title| title.to_lowercase().contains(&filter))
+                    || session.cwd.to_lowercase().contains(&filter)
+                    || session.id.to_string().contains(&filter)
+            })
+            .collect()
+    }
+
+    fn selected_session(&self) -> Option<SessionId> {
+        let picker = self.picker.as_ref()?;
+        self.filtered_sessions()
+            .get(picker.selected)
+            .map(|session| session.id)
+    }
+
+    fn picker_move(&mut self, delta: i32) {
+        let count = self.filtered_sessions().len();
+        if count == 0 {
+            return;
+        }
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let current = picker.selected as i32 + delta;
+        picker.selected = current.clamp(0, count as i32 - 1) as usize;
+    }
+
+    fn reset_picker_selection(&mut self) {
+        if let Some(picker) = &mut self.picker {
+            picker.selected = 0;
+        }
+    }
+
+    fn picker_choose(&mut self) {
+        if let Some(id) = self.selected_session() {
+            if Some(id) == self.core_session_id() {
+                self.picker = None;
+                return;
+            }
+            if let Some(root) = &self.session_root {
+                if let Err(error) = aox_api::check_session(root, id) {
+                    self.error = Some(error.notice());
+                    return;
+                }
+            }
+            self.switch_to = Some(Some(id));
+        }
+    }
+
+    fn picker_fork(&mut self) {
+        if self.read_only_refusal() {
+            return;
+        }
+        let Some(id) = self.selected_session() else {
+            return;
+        };
+        let Some(root) = &self.session_root else {
+            return;
+        };
+        match aox_api::fork_session(root, id) {
+            Ok(forked) => self.switch_to = Some(Some(forked)),
+            Err(error) => {
+                self.error = Some(error.notice());
+            }
+        }
+    }
+
+    fn start_prune_preview(&mut self) {
+        if self.read_only_refusal() {
+            return;
+        }
+        let Some(root) = &self.session_root else {
+            return;
+        };
+        let keep = self.core.as_ref().map(|core| core.session_id());
+        match aox_api::prune_sessions(root, keep, self.retention_days, true) {
+            Ok(preview) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.prune = Some(preview);
+                    picker.confirming_prune = true;
+                }
+            }
+            Err(error) => {
+                self.error = Some(error.notice());
+            }
+        }
+    }
+
+    fn read_only_refusal(&mut self) -> bool {
+        if !self.diagnostics.read_only {
+            return false;
+        }
+        self.error = Some(Notice::new(
+            aox_api::ErrorCode::InvalidInput,
+            "session is read-only".to_string(),
+        ));
+        true
+    }
+
+    fn confirm_prune(&mut self) {
+        if self.read_only_refusal() {
+            return;
+        }
+        let Some(root) = &self.session_root else {
+            return;
+        };
+        let ids = self
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.prune.as_ref())
+            .map(|preview| {
+                preview
+                    .sessions
+                    .iter()
+                    .map(|session| session.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let keep = self.core.as_ref().map(|core| core.session_id());
+        match aox_api::prune_selected(root, &ids, keep, self.retention_days) {
+            Ok(()) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.confirming_prune = false;
+                    picker.prune = None;
+                }
+                let _ = self.reload_sessions();
+            }
+            Err(error) => {
+                self.error = Some(error.notice());
+                self.cancel_prune();
+                let _ = self.reload_sessions();
+            }
+        }
+    }
+
+    fn cancel_prune(&mut self) {
+        if let Some(picker) = &mut self.picker {
+            picker.confirming_prune = false;
+            picker.prune = None;
+        }
+    }
+
+    fn respond_approval(&mut self, outcome: ApprovalOutcome) {
+        let Some(approval) = self.pending_approval.clone() else {
+            return;
+        };
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        match core.respond_permission(approval.id, outcome) {
+            Ok(()) => {
+                self.pending_approval = None;
+                self.approval_choice = 0;
+            }
+            Err(error) => {
+                self.error = Some(error.notice());
+            }
+        }
+    }
+
+    fn clear_stream(&mut self) {
+        self.stream_text.clear();
+        self.stream_reasoning.clear();
+        self.tool_activity = None;
+    }
+
+    #[must_use]
+    pub fn usage_text(&self) -> Option<String> {
+        (self.usage.total_tokens() > 0).then(|| {
+            self.i18n.text_args(
+                "usage-summary",
+                &[
+                    ("label", &self.i18n.text("token-label")),
+                    ("input", &self.usage.context_tokens().to_string()),
+                    ("output", &self.usage.output_tokens.to_string()),
+                ],
+            )
+        })
+    }
+
+    #[must_use]
+    pub fn notice_text(&self, notice: &Notice) -> String {
+        let id = notice.message_key().as_str();
+        let text = self.i18n.text(id);
+        if text == id {
+            notice.message_key().english().to_string()
+        } else {
+            text
+        }
+    }
+
+    #[must_use]
+    pub fn turn_status_text(&self, reason: &TurnEndReason) -> String {
+        let key = match reason {
+            TurnEndReason::Completed => "turn-status-completed",
+            TurnEndReason::Forked => "turn-status-forked",
+            TurnEndReason::Interrupted => "turn-status-interrupted",
+            TurnEndReason::Aborted { .. } => "turn-status-aborted",
+            TurnEndReason::Blocked { .. } => "turn-status-blocked",
+            TurnEndReason::Error { .. } => "turn-status-error",
+            TurnEndReason::MaxTokens => "turn-status-max-tokens",
+            TurnEndReason::MaxSteps => "turn-status-max-steps",
+            TurnEndReason::MaxTurns => "turn-status-max-turns",
+        };
+        self.i18n.text(key)
+    }
+
+    #[must_use]
+    pub fn status_text(&self) -> String {
+        match self.status {
+            AgentStatus::Idle => self.i18n.text("status-idle"),
+            AgentStatus::Running => self.i18n.text("status-running"),
+            AgentStatus::Maintenance => self.i18n.text("status-maintenance"),
+            AgentStatus::Disposed => self.i18n.text("status-disposed"),
+        }
+    }
+
+    #[must_use]
+    pub fn turn_end_text(&self) -> Option<String> {
+        if self.status != AgentStatus::Idle {
+            return None;
+        }
+        let reason = self.last_turn_end.as_ref()?;
+        let text = match reason {
+            TurnEndReason::Completed | TurnEndReason::Forked => return None,
+            TurnEndReason::Interrupted => self.i18n.text("turn-interrupted"),
+            TurnEndReason::Aborted { .. } => self.i18n.text("turn-aborted"),
+            TurnEndReason::Blocked { reason } => {
+                format!("{}: {reason}", self.i18n.text("turn-blocked"))
+            }
+            TurnEndReason::Error { code, message } => {
+                let label = aox_api::ErrorCode::parse(code).map_or_else(
+                    || self.i18n.text("turn-error"),
+                    |code| self.i18n.text(code.message_key().as_str()),
+                );
+                format!("{label} ({code}): {message}")
+            }
+            TurnEndReason::MaxTokens => self.i18n.text("turn-max-tokens"),
+            TurnEndReason::MaxSteps => self.i18n.text("turn-max-steps"),
+            TurnEndReason::MaxTurns => self.i18n.text("turn-max-turns"),
+        };
+        Some(text)
+    }
+}
+
+fn sanitize_text(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut output = String::with_capacity(normalized.len());
+    for character in normalized.chars() {
+        match character {
+            '\n' => output.push('\n'),
+            '\t' => output.push_str("    "),
+            control if control.is_control() => {}
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+fn sanitize_filter(text: &str) -> String {
+    sanitize_text(text).replace('\n', " ")
+}
+
+fn pending_tool(messages: &[Message]) -> Option<String> {
+    let message = messages.last()?;
+    if message.role != MessageRole::Assistant {
+        return None;
+    }
+    message.content.iter().find_map(|block| match block {
+        ContentBlock::ToolCall { name, .. } => Some(name.clone()),
+        _ => None,
+    })
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(core) = &self.core {
+            let _ = core.shutdown();
+        }
+    }
+}

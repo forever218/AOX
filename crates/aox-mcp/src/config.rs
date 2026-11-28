@@ -1,0 +1,356 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use aox_sandbox::SandboxMode;
+use thiserror::Error;
+
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_MAX_INSTRUCTION_BYTES: usize = 32_768;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    pub name: String,
+    /// Stdio executable. Empty for a Streamable HTTP server.
+    pub command: String,
+    /// Streamable HTTP endpoint. Mutually exclusive with `command`.
+    pub url: Option<String>,
+    /// Extra HTTP headers. Values are never logged.
+    pub headers: BTreeMap<String, String>,
+    /// Environment variable holding a bearer token for HTTP.
+    pub auth_token_env: Option<String>,
+    pub max_retries: u32,
+    pub retry_backoff: Duration,
+    /// Configured servers must be digest-approved before they start. Plugin
+    /// servers are already bound by their install digest.
+    pub requires_approval: bool,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<PathBuf>,
+    pub tool_timeout: Duration,
+    pub startup_timeout: Duration,
+    pub fail_on_startup: bool,
+    pub max_instruction_bytes: usize,
+    pub sandbox: Option<SandboxMode>,
+    pub enable_tools: bool,
+    pub enable_resources: bool,
+    pub enable_prompts: bool,
+    pub enable_instructions: bool,
+}
+
+impl ServerConfig {
+    #[must_use]
+    pub fn new(name: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            command: command.into(),
+            url: None,
+            headers: BTreeMap::new(),
+            auth_token_env: None,
+            max_retries: 2,
+            retry_backoff: Duration::from_millis(250),
+            requires_approval: false,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            tool_timeout: DEFAULT_TOOL_TIMEOUT,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            fail_on_startup: false,
+            max_instruction_bytes: DEFAULT_MAX_INSTRUCTION_BYTES,
+            sandbox: None,
+            enable_tools: true,
+            enable_resources: true,
+            enable_prompts: true,
+            enable_instructions: true,
+        }
+    }
+
+    #[must_use]
+    pub fn with_url(mut self, url: impl Into<String>) -> Self {
+        self.command.clear();
+        self.url = Some(url.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_auth_token_env(mut self, variable: impl Into<String>) -> Self {
+        self.auth_token_env = Some(variable.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_retries(mut self, retries: u32, backoff: Duration) -> Self {
+        self.max_retries = retries;
+        self.retry_backoff = backoff;
+        self
+    }
+
+    #[must_use]
+    pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
+        self.tool_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_fail_on_startup(mut self, fail: bool) -> Self {
+        self.fail_on_startup = fail;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_instruction_bytes(mut self, bytes: usize) -> Self {
+        self.max_instruction_bytes = bytes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox(mut self, mode: SandboxMode) -> Self {
+        self.sandbox = Some(mode);
+        self
+    }
+
+    fn validate_http(&self) -> Result<(), ConfigError> {
+        let name = &self.name;
+        let Some(url) = self.url.as_deref() else {
+            return Ok(());
+        };
+        if url.len() > 2_048 || url.chars().any(char::is_whitespace) {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: invalid HTTP URL"
+            )));
+        }
+        let parsed = reqwest::Url::parse(url).map_err(|error| {
+            ConfigError::Invalid(format!("MCP server {name}: invalid HTTP URL: {error}"))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: remote URL must use http, https, ws, or wss"
+            )));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: HTTP URL must not contain credentials"
+            )));
+        }
+        if !self.args.is_empty() || !self.env.is_empty() || self.cwd.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: args, env, and cwd apply only to stdio servers"
+            )));
+        }
+        if self.sandbox.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: sandbox applies only to stdio servers"
+            )));
+        }
+        if self.headers.len() > 32 {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: too many HTTP headers"
+            )));
+        }
+        for (key, value) in &self.headers {
+            if key.is_empty()
+                || key.len() > 128
+                || key
+                    .chars()
+                    .any(|character| character.is_control() || matches!(character, ':' | ' '))
+                || value.len() > 8_192
+                || value.chars().any(|character| character.is_control())
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: invalid HTTP header {key:?}"
+                )));
+            }
+        }
+        if let Some(variable) = &self.auth_token_env {
+            if variable.is_empty()
+                || variable.len() > 128
+                || variable.contains('=')
+                || variable.chars().any(char::is_control)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: invalid auth token variable"
+                )));
+            }
+        }
+        if self.max_retries > 5 {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: at most 5 retries are allowed"
+            )));
+        }
+        if self.retry_backoff > Duration::from_secs(30) {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: retry backoff is too large"
+            )));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn with_tool_surface(mut self, enabled: bool) -> Self {
+        self.enable_tools = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_resource_surface(mut self, enabled: bool) -> Self {
+        self.enable_resources = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_prompt_surface(mut self, enabled: bool) -> Self {
+        self.enable_prompts = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_instruction_surface(mut self, enabled: bool) -> Self {
+        self.enable_instructions = enabled;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let name = &self.name;
+        if name.is_empty() || name.len() > 32 {
+            return Err(ConfigError::InvalidName(name.clone()));
+        }
+        if !name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+            || name.contains("__")
+            || name.starts_with('_')
+            || name.ends_with('_')
+        {
+            return Err(ConfigError::InvalidName(name.clone()));
+        }
+        let has_url = self
+            .url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty());
+        let has_command = !self.command.trim().is_empty();
+        if has_url == has_command {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: set exactly one of command or url"
+            )));
+        }
+        if !has_url && self.command.contains('\0') {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: command contains NUL"
+            )));
+        }
+        if has_url {
+            self.validate_http()?;
+        } else if !self.headers.is_empty() || self.auth_token_env.is_some() || self.max_retries != 2
+        {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: HTTP options require a url"
+            )));
+        }
+        for arg in &self.args {
+            if arg.contains('\0') {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: argument contains NUL"
+                )));
+            }
+        }
+        for (key, value) in &self.env {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: invalid environment name {key:?}"
+                )));
+            }
+            if value.contains('\0') {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: environment value for {key} contains NUL"
+                )));
+            }
+        }
+        if self.tool_timeout.is_zero() {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: tool timeout must be positive"
+            )));
+        }
+        if self.startup_timeout.is_zero() {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: startup timeout must be positive"
+            )));
+        }
+        if self.max_instruction_bytes == 0 {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: instruction byte limit must be positive"
+            )));
+        }
+        if self.sandbox == Some(SandboxMode::DangerFullAccess) {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: danger-full-access is not allowed for MCP sandboxing"
+            )));
+        }
+        if let Some(cwd) = &self.cwd {
+            if cwd.as_os_str().is_empty() || cwd.to_string_lossy().contains('\0') {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: invalid working directory"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServerConfig")
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("url", &self.url)
+            .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
+            .field("auth_token_env", &self.auth_token_env)
+            .field("max_retries", &self.max_retries)
+            .field("retry_backoff", &self.retry_backoff)
+            .field("requires_approval", &self.requires_approval)
+            .field("tool_timeout", &self.tool_timeout)
+            .field("startup_timeout", &self.startup_timeout)
+            .field("fail_on_startup", &self.fail_on_startup)
+            .field("sandbox", &self.sandbox)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
+pub enum ConfigError {
+    #[error("invalid MCP server name: {0}")]
+    InvalidName(String),
+    #[error("{0}")]
+    Invalid(String),
+}

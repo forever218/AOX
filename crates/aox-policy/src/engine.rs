@@ -1,0 +1,630 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use aox_types::{redact_secrets, PermissionBehavior, PermissionDecision, PermissionMode};
+use serde_json::Value;
+
+use crate::path::PathPolicy;
+use crate::rules::{content_matches, PermissionRule, RuleSet};
+use crate::shell::ShellPolicy;
+use crate::{Policy, PolicyRequest, SafetyVerdict};
+
+#[derive(Clone, Debug)]
+pub struct PolicyEngine {
+    mode: PermissionMode,
+    rules: Arc<RwLock<RuleSet>>,
+    path: PathPolicy,
+    shell: ShellPolicy,
+}
+
+impl Default for PolicyEngine {
+    fn default() -> Self {
+        Self::new(PermissionMode::Default, RuleSet::default(), ".")
+    }
+}
+
+impl PolicyEngine {
+    #[must_use]
+    pub fn new(mode: PermissionMode, rules: RuleSet, workspace: impl Into<PathBuf>) -> Self {
+        Self {
+            mode,
+            rules: Arc::new(RwLock::new(rules)),
+            path: PathPolicy::new(workspace),
+            shell: ShellPolicy,
+        }
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> RuleSet {
+        self.rules
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn add_rule(&self, rule: PermissionRule) {
+        let mut rules = self
+            .rules
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if rule.behavior == PermissionBehavior::Allow {
+            rules.remove_asks_covered_by(
+                rule.source.priority(),
+                &rule.tool,
+                rule.content.as_deref(),
+            );
+        }
+        rules.add(rule);
+    }
+
+    fn safety_for(&self, request: &PolicyRequest) -> SafetyVerdict {
+        if let Some(safety) = &request.safety {
+            return safety.clone();
+        }
+        let cwd = Path::new(&request.cwd);
+        match request.tool_name.as_str() {
+            "shell" => {
+                let command = request.content.as_deref().unwrap_or_default();
+                self.shell.check(command, cwd, self.path.workspace())
+            }
+            "read_file" | "list_dir" => {
+                let Some(path) = path_argument(&request.input) else {
+                    return SafetyVerdict::Deny("read tool requires a path".to_string());
+                };
+                self.path.check_read(Path::new(path), cwd)
+            }
+            "glob" | "grep" => {
+                let path = path_argument(&request.input).unwrap_or(".");
+                self.path.check_read(Path::new(path), cwd)
+            }
+            "write_file" | "edit_file" => {
+                let Some(path) = path_argument(&request.input) else {
+                    return SafetyVerdict::Deny("write tool requires a path".to_string());
+                };
+                self.path.check_write(Path::new(path), cwd)
+            }
+            _ => SafetyVerdict::Allow,
+        }
+    }
+
+    fn matching_rules<'a>(
+        &self,
+        rules: &'a RuleSet,
+        request: &PolicyRequest,
+    ) -> Vec<&'a PermissionRule> {
+        if is_path_tool(&request.tool_name) {
+            if let Some(content) = request.content.as_deref() {
+                let workspace = absolute_workspace(self.path.workspace(), &request.cwd);
+                let values = path_values(&request.cwd, &workspace, content);
+                return rules
+                    .rules()
+                    .iter()
+                    .filter(|rule| {
+                        if rule.tool != request.tool_name {
+                            return false;
+                        }
+                        match rule.content.as_deref() {
+                            None => true,
+                            Some(pattern) => {
+                                let patterns = path_values(&request.cwd, &workspace, pattern);
+                                patterns.iter().any(|pattern| {
+                                    values.iter().any(|value| content_matches(pattern, value))
+                                })
+                            }
+                        }
+                    })
+                    .collect();
+            }
+        }
+        rules.matching(&request.tool_name, request.content.as_deref())
+    }
+
+    fn restricted_shell_rules<'a>(
+        &self,
+        rules: &'a RuleSet,
+        command: &str,
+    ) -> Vec<&'a PermissionRule> {
+        let candidates = shell_rule_candidates(command);
+        rules
+            .rules()
+            .iter()
+            .filter(|rule| {
+                rule.tool == "shell"
+                    && matches!(
+                        rule.behavior,
+                        PermissionBehavior::Deny | PermissionBehavior::Ask
+                    )
+                    && match rule.content.as_deref() {
+                        None => true,
+                        Some(pattern) => candidates
+                            .iter()
+                            .any(|value| shell_content_matches(pattern, value)),
+                    }
+            })
+            .collect()
+    }
+
+    fn finalize(&self, decision: PermissionDecision) -> PermissionDecision {
+        if self.mode == PermissionMode::DontAsk {
+            if let PermissionDecision::Ask { reason } = decision {
+                return PermissionDecision::deny(reason);
+            }
+        }
+        decision
+    }
+}
+
+impl Policy for PolicyEngine {
+    fn check(&self, request: &PolicyRequest) -> PermissionDecision {
+        let content = request.content.as_deref();
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matching = self.matching_rules(&rules, request);
+        let restricted = if request.tool_name == "shell" {
+            self.restricted_shell_rules(&rules, content.unwrap_or_default())
+        } else {
+            Vec::new()
+        };
+
+        if matching
+            .iter()
+            .chain(restricted.iter())
+            .any(|rule| rule.behavior == PermissionBehavior::Deny)
+        {
+            return PermissionDecision::deny("denied by rule");
+        }
+
+        let write_tool = matches!(request.tool_name.as_str(), "write_file" | "edit_file");
+        if self.mode == PermissionMode::Plan
+            && (write_tool
+                || request.tool_name == "memory_write"
+                || request.tool_name == "shell"
+                || request.capabilities.destructive
+                || request.capabilities.open_world)
+        {
+            return PermissionDecision::deny("plan mode blocks mutations");
+        }
+
+        let tool_ask = matching
+            .iter()
+            .chain(restricted.iter())
+            .any(|rule| rule.behavior == PermissionBehavior::Ask && rule.content.is_none());
+        if tool_ask && self.mode != PermissionMode::BypassPermissions {
+            return self.finalize(PermissionDecision::ask("tool requires approval"));
+        }
+
+        match &request.self_check {
+            PermissionDecision::Deny { reason } => {
+                return PermissionDecision::deny(reason.clone());
+            }
+            PermissionDecision::Ask { reason } => {
+                return self.finalize(PermissionDecision::ask(reason.clone()));
+            }
+            PermissionDecision::Allow { .. } | PermissionDecision::Passthrough => {}
+        }
+
+        if request.requires_interaction {
+            return self.finalize(PermissionDecision::ask("tool requires interaction"));
+        }
+
+        let content_ask = matching
+            .iter()
+            .chain(restricted.iter())
+            .any(|rule| rule.behavior == PermissionBehavior::Ask && rule.content.is_some());
+        if content_ask {
+            return self.finalize(PermissionDecision::ask("content requires approval"));
+        }
+
+        let safety = self.safety_for(request);
+        match &safety {
+            SafetyVerdict::Deny(reason) => return PermissionDecision::deny(reason.clone()),
+            SafetyVerdict::AskProtected(reason) => {
+                return self.finalize(PermissionDecision::ask(reason.clone()));
+            }
+            SafetyVerdict::Ask(reason) => {
+                if self.mode != PermissionMode::BypassPermissions {
+                    return self.finalize(PermissionDecision::ask(reason.clone()));
+                }
+            }
+            SafetyVerdict::Allow => {}
+        }
+        if request.tool_name == "shell" && matches!(safety, SafetyVerdict::Allow) {
+            return PermissionDecision::allow();
+        }
+
+        if request.tool_name == "memory_write" || is_memory_write(request, self.path.workspace()) {
+            if memory_write_contains_secret(request) {
+                return PermissionDecision::deny("memory content contains a secret");
+            }
+            return PermissionDecision::allow();
+        }
+
+        if self.mode == PermissionMode::BypassPermissions {
+            return PermissionDecision::allow();
+        }
+        if self.mode == PermissionMode::AcceptEdits && write_tool {
+            return PermissionDecision::allow();
+        }
+
+        if matching
+            .iter()
+            .any(|rule| rule.behavior == PermissionBehavior::Allow)
+        {
+            return PermissionDecision::allow();
+        }
+
+        self.finalize(PermissionDecision::ask("no rule allows this tool"))
+    }
+
+    fn add_rule(&self, rule: PermissionRule) {
+        PolicyEngine::add_rule(self, rule);
+    }
+
+    fn replace_policy_rules(&self, rules: Vec<PermissionRule>) {
+        self.rules
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace_source(crate::PermissionRuleSource::Policy, rules);
+    }
+}
+
+fn is_memory_write(request: &PolicyRequest, workspace: &Path) -> bool {
+    if !matches!(request.tool_name.as_str(), "write_file" | "edit_file") {
+        return false;
+    }
+    let Some(path) = path_argument(&request.input) else {
+        return false;
+    };
+    if !path.to_ascii_lowercase().ends_with(".md") {
+        return false;
+    }
+    let workspace = absolute_workspace(workspace, &request.cwd);
+    let root = lexically_normalize(&workspace.join(".aox").join("memory"));
+    let Ok(canonical_workspace) = workspace.canonicalize() else {
+        return false;
+    };
+    let Ok(canonical_root) = root.canonicalize() else {
+        return false;
+    };
+    if !canonical_root.starts_with(&canonical_workspace) {
+        return false;
+    }
+    let absolute = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        Path::new(&request.cwd).join(path)
+    };
+    let absolute = lexically_normalize(&absolute);
+    if !absolute.starts_with(&root) {
+        return false;
+    }
+    let canonical_target = if absolute.exists() {
+        absolute.canonicalize().ok()
+    } else {
+        absolute.parent().and_then(|parent| {
+            let parent = parent.canonicalize().ok()?;
+            absolute.file_name().map(|name| parent.join(name))
+        })
+    };
+    canonical_target.is_some_and(|target| target.starts_with(&canonical_root))
+}
+
+fn memory_write_contains_secret(request: &PolicyRequest) -> bool {
+    let content = request
+        .input
+        .get("content")
+        .or_else(|| request.input.get("new_string"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let description = request
+        .input
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    redact_secrets(content) != content || redact_secrets(description) != description
+}
+
+fn is_path_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "glob" | "grep"
+    )
+}
+
+fn absolute_workspace(workspace: &Path, cwd: &str) -> PathBuf {
+    let workspace = if workspace.is_absolute() {
+        workspace.to_path_buf()
+    } else {
+        Path::new(cwd).join(workspace)
+    };
+    lexically_normalize(&workspace)
+}
+
+fn path_values(cwd: &str, workspace: &Path, value: &str) -> Vec<String> {
+    let mut values = vec![value.to_string()];
+    let path = Path::new(value);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(cwd).join(path)
+    };
+    let absolute = lexically_normalize(&absolute);
+    values.push(absolute.to_string_lossy().into_owned());
+    if let Ok(relative) = absolute.strip_prefix(workspace) {
+        values.push(relative.to_string_lossy().into_owned());
+    }
+    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
+        let text = canonical.to_string_lossy().into_owned();
+        values.push(text);
+        if let Ok(relative) = canonical.strip_prefix(workspace) {
+            values.push(relative.to_string_lossy().into_owned());
+        }
+    }
+    if cfg!(windows) {
+        let lower = values
+            .iter()
+            .map(|value| value.to_lowercase())
+            .collect::<Vec<_>>();
+        values.extend(lower);
+    }
+    values.sort();
+    values.dedup();
+    values
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut output = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !output.pop() {
+                    output.push(component.as_os_str());
+                }
+            }
+            other => output.push(other.as_os_str()),
+        }
+    }
+    output
+}
+
+fn shell_content_matches(pattern: &str, value: &str) -> bool {
+    if cfg!(windows) {
+        content_matches(&pattern.to_ascii_lowercase(), &value.to_ascii_lowercase())
+    } else {
+        content_matches(pattern, value)
+    }
+}
+
+fn shell_rule_candidates(command: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    collect_shell_candidates(command, 0, &mut candidates);
+    for segment in shell_segments(command) {
+        collect_shell_candidates(&segment, 0, &mut candidates);
+    }
+    let full = collapse_shell(command);
+    if !full.is_empty() {
+        collect_shell_candidates(&full, 0, &mut candidates);
+    }
+    candidates.sort();
+    candidates.dedup();
+    candidates
+}
+
+fn collect_shell_candidates(command: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 6 || command.trim().is_empty() {
+        return;
+    }
+    let trimmed = command.trim();
+    let collapsed = collapse_shell(trimmed);
+    if !collapsed.is_empty() {
+        out.push(collapsed);
+    }
+    for payload in command_substitutions(trimmed) {
+        collect_shell_candidates(&payload, depth + 1, out);
+    }
+    let Some(tokens) = crate::shell::split_words(trimmed) else {
+        return;
+    };
+    let mut rest = tokens.as_slice();
+    while !rest.is_empty() {
+        out.push(rest.join(" "));
+        let program = rest[0].to_ascii_lowercase();
+        let next = match program.as_str() {
+            "env" => strip_env_tokens(&rest[1..]),
+            "command" | "builtin" | "nohup" | "time" => strip_leading_flags(&rest[1..]),
+            "exec" => strip_exec_tokens(&rest[1..]),
+            "xargs" => strip_xargs_tokens(&rest[1..]),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => {
+                if rest.get(1).is_some_and(|arg| arg == "-c") && rest.len() > 2 {
+                    collect_shell_candidates(&rest[2..].join(" "), depth + 1, out);
+                }
+                break;
+            }
+            "cmd" | "cmd.exe" => {
+                if let Some(index) = rest.iter().position(|arg| {
+                    arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k")
+                }) {
+                    collect_shell_candidates(&rest[index + 1..].join(" "), depth + 1, out);
+                }
+                break;
+            }
+            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => {
+                if let Some(index) = rest.iter().position(|arg| {
+                    arg.eq_ignore_ascii_case("-command") || arg.eq_ignore_ascii_case("-c")
+                }) {
+                    collect_shell_candidates(&rest[index + 1..].join(" "), depth + 1, out);
+                }
+                break;
+            }
+            "eval" => {
+                collect_shell_candidates(&rest[1..].join(" "), depth + 1, out);
+                break;
+            }
+            _ => break,
+        };
+        if next.len() >= rest.len() {
+            break;
+        }
+        rest = next;
+    }
+}
+
+fn strip_leading_flags(args: &[String]) -> &[String] {
+    let mut index = 0;
+    while index < args.len() && args[index].starts_with('-') {
+        index += 1;
+    }
+    &args[index..]
+}
+
+fn strip_exec_tokens(args: &[String]) -> &[String] {
+    let mut index = 0;
+    while index < args.len() && args[index].starts_with('-') {
+        index = (index + if args[index] == "-a" { 2 } else { 1 }).min(args.len());
+    }
+    &args[index..]
+}
+
+fn strip_env_tokens(args: &[String]) -> &[String] {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            index += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+        ) {
+            index = (index + 2).min(args.len());
+            continue;
+        }
+        if arg.starts_with('-') || is_env_assignment_token(arg) {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    &args[index..]
+}
+
+fn strip_xargs_tokens(args: &[String]) -> &[String] {
+    let mut index = 0;
+    while index < args.len() && args[index].starts_with('-') {
+        let consumes = matches!(
+            args[index].as_str(),
+            "-I" | "-n" | "-P" | "-L" | "-s" | "-d" | "-E" | "-a" | "-e"
+        );
+        index = (index + if consumes { 2 } else { 1 }).min(args.len());
+    }
+    &args[index..]
+}
+
+fn is_env_assignment_token(token: &str) -> bool {
+    let Some((name, _value)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn command_substitutions(command: &str) -> Vec<String> {
+    let mut payloads = Vec::new();
+    let characters = command.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    while index + 1 < characters.len() {
+        if characters[index] == '$' && characters[index + 1] == '(' {
+            let start = index + 2;
+            let mut cursor = start;
+            let mut depth = 1;
+            while cursor < characters.len() {
+                match characters[cursor] {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    '\\' => cursor += 1,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if cursor < characters.len() {
+                payloads.push(characters[start..cursor].iter().collect());
+                index = cursor;
+            }
+        }
+        index += 1;
+    }
+    let mut parts = command.split('`');
+    parts.next();
+    while let Some(payload) = parts.next() {
+        payloads.push(payload.to_string());
+        if parts.next().is_none() {
+            break;
+        }
+    }
+    payloads
+}
+
+fn shell_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut characters = command.chars().peekable();
+    while let Some(character) = characters.next() {
+        let split = matches!(character, ';' | '|' | '&' | '\n');
+        if split {
+            while characters
+                .peek()
+                .is_some_and(|next| matches!(*next, '|' | '&'))
+            {
+                characters.next();
+            }
+            let normalized = collapse_shell(&current);
+            if !normalized.is_empty() {
+                segments.push(normalized);
+            }
+            current.clear();
+        } else {
+            current.push(character);
+        }
+    }
+    let normalized = collapse_shell(&current);
+    if !normalized.is_empty() {
+        segments.push(normalized);
+    }
+    segments
+}
+
+fn collapse_shell(command: &str) -> String {
+    let mut rest = command.trim().to_string();
+    loop {
+        let stripped = ShellPolicy::content_for_rules(&rest);
+        if let Some(after) = stripped.strip_prefix("env ") {
+            rest = after.trim_start().to_string();
+            continue;
+        }
+        return stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+}
+
+fn path_argument(input: &Value) -> Option<&str> {
+    input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)
+}

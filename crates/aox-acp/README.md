@@ -1,0 +1,63 @@
+# aox-acp
+
+ACP v1 automation server for AOX, exposed as the separate `aox-acp` binary. It
+speaks newline-delimited JSON-RPC 2.0 over stdio and drives the same
+`aox-api` core as the TUI. It is not a subcommand of `aox`; a controller starts
+it directly.
+
+## Supported surface
+
+- `initialize`, `authenticate`
+- `session/new` with an absolute `cwd` and optional stdio `mcpServers`
+- `session/list`, `session/resume`, `session/close`
+- `session/prompt` with text and resource-link prompt blocks
+- `session/cancel` and `$/cancel_request`
+- `session/update` notifications: committed assistant messages and reasoning,
+  generic tool call lifecycle
+- `session/request_permission` with allow-once, always-allow, and reject
+  options
+
+Each session permits one prompt in flight. Updates are serialized per session;
+the pump sends committed messages and tool-card transitions, not raw provider
+deltas. `session/new` returns the AOX session id and starts the core with the
+workspace and configuration loaded for the requested directory.
+
+## Errors
+
+An application failure returns a JSON-RPC error whose `data` carries
+`{"code": "<ErrorCode>", "messageKey": "<fluent-id>", "detail": "<redacted>"}`;
+route on `data.code`, never on `error.message`. Malformed protocol frames keep
+the numeric JSON-RPC code and raw text without `data`. The closed code set and
+its message keys are listed in `docs/errors.md`.
+
+## Trust and limits
+
+- The ACP controller is trusted and local. There is no authentication; never
+  expose this server on a network.
+- `--config` and user configuration are trusted. Project `.aox/config.toml` is
+  loaded only when the requested directory is trusted, either from the persisted
+  trust store or because `--trust-project` names the process directory.
+- ACP-supplied MCP servers must use an absolute command. They are validated and
+  started as trusted processes; HTTP/SSE MCP transports are rejected. The
+  optional `sandbox` field defaults to `read-only` and accepts `off`,
+  `read-only`, or `workspace-write`; sandboxed servers require an absolute
+  native `.exe` and the `aox-sandbox-win` helper. There is no unsandboxed
+  fallback.
+- Prompt images are rejected. Text and resource links are admitted; an
+  unsupported block fails the prompt request.
+- `session/set_config_option` is not implemented. The provider/model route is
+  the AOX configuration for the session; initialize parameters do not switch it.
+- stdout carries only JSON-RPC frames. Diagnostics go to stderr.
+
+## Build and run
+
+```sh
+cargo build --workspace --release
+target/release/aox-acp.exe --config E:/work/aox.toml
+```
+
+The ACP client sends `initialize` first, then `session/new`/`session/resume`,
+`session/prompt`, and `session/close`. Tests in `tests/acp.rs` spawn the binary
+with a mock provider and cover prompt/update delivery, session listing, resume,
+close, unknown sessions, unsupported image prompts, and relative MCP command
+rejection.

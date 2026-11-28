@@ -1,0 +1,1220 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aox_adapter::{
+    notification, parse_line, request, result, Incoming, Loader, RpcError, METHOD_NOT_FOUND,
+};
+use aox_api::{
+    provider_adapter, AgentStatus, ApprovalId, ApprovalOutcome, CoreError, CoreEvent, CoreHandle,
+    CoreSettings, ErrorCode, Message, MessageId, MessageRole, MessageSource, Notice,
+    PermissionMode, SessionEventData, SessionId, SubagentTaskStatus,
+};
+use aox_session_jsonl::JsonlSessionStore;
+use aox_types::{
+    supported_image_mime, ContentBlock, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQUEST,
+};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const QUIET_CHECK: Duration = Duration::from_millis(25);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct Options {
+    pub config: Option<PathBuf>,
+    pub trust_project: bool,
+}
+
+pub async fn run(options: Options) -> anyhow::Result<()> {
+    let process_cwd = std::env::current_dir()?;
+    let loader = Arc::new(Loader {
+        config_path: options.config,
+        trust_store: aox_api::default_trust_store(),
+        process_cwd,
+        trust_project: options.trust_project,
+    });
+    let (writer, receiver) = mpsc::channel(1_024);
+    let mut writer_task = tokio::spawn(writer_loop(receiver));
+    let shared = Arc::new(Shared {
+        writer,
+        loader,
+        factory: Mutex::new(None),
+        initializing: tokio::sync::Mutex::new(()),
+        creating: tokio::sync::Mutex::new(()),
+        sessions: Mutex::new(HashMap::new()),
+        pending: Mutex::new(HashMap::new()),
+        next_request: AtomicU64::new(1),
+        shutting_down: AtomicBool::new(false),
+        closed: CancellationToken::new(),
+    });
+    let mut requests = JoinSet::new();
+
+    let stdin = tokio::io::stdin();
+    let mut reader = BufReader::new(stdin);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        let read = tokio::select! {
+            _ = shared.closed.cancelled() => break,
+            read = reader.read_until(b'\n', &mut buffer) => read?,
+        };
+        if read == 0 {
+            break;
+        }
+        if buffer.len() > MAX_LINE_BYTES {
+            eprintln!("aox-sdk: inbound frame exceeds the size limit");
+            break;
+        }
+        if buffer.last() == Some(&b'\n') {
+            buffer.pop();
+        }
+        if buffer.last() == Some(&b'\r') {
+            buffer.pop();
+        }
+        if buffer.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buffer);
+        let incoming = match parse_line(&line) {
+            Ok(incoming) => incoming,
+            Err(parse_error) => {
+                eprintln!("aox-sdk: invalid JSON-RPC message: {parse_error:?}");
+                continue;
+            }
+        };
+        match incoming {
+            Incoming::Request { id, method, params } => {
+                let shared = shared.clone();
+                requests.spawn(async move {
+                    let response = handle_request(&shared, &method, params).await;
+                    let value = match response {
+                        Ok(value) => result(&id, value),
+                        Err(rpc_error) => aox_adapter::error(&id, &rpc_error),
+                    };
+                    let _ = shared.send(value).await;
+                    if method == "shutdown" {
+                        shared.closed.cancel();
+                    }
+                });
+            }
+            Incoming::Notification { .. } => {}
+            Incoming::Response { id, result } => {
+                let Some(id) = id.as_u64() else {
+                    continue;
+                };
+                let sender = shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(result);
+                }
+            }
+        }
+    }
+
+    shared.closed.cancel();
+    shared.fail_pending();
+    requests.shutdown().await;
+    close_all(&shared).await;
+    drop(shared);
+    if tokio::time::timeout(Duration::from_secs(5), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
+    Ok(())
+}
+
+async fn writer_loop(mut receiver: mpsc::Receiver<Value>) {
+    let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
+    while let Some(value) = receiver.recv().await {
+        let Ok(mut bytes) = serde_json::to_vec(&value) else {
+            continue;
+        };
+        bytes.push(b'\n');
+        if stdout.write_all(&bytes).await.is_err() {
+            break;
+        }
+        if stdout.flush().await.is_err() {
+            break;
+        }
+    }
+    let _ = stdout.flush().await;
+}
+
+#[derive(Clone)]
+struct Factory {
+    cwd: PathBuf,
+    session_root: PathBuf,
+    settings: CoreSettings,
+    approval_requests: bool,
+}
+
+impl Factory {
+    fn settings(&self, mode: Option<PermissionMode>) -> CoreSettings {
+        let mut settings = self.settings.clone();
+        if let Some(mode) = mode {
+            settings.permission_mode = mode;
+        }
+        settings
+    }
+}
+
+struct Shared {
+    writer: mpsc::Sender<Value>,
+    loader: Arc<Loader>,
+    factory: Mutex<Option<Factory>>,
+    initializing: tokio::sync::Mutex<()>,
+    creating: tokio::sync::Mutex<()>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>,
+    next_request: AtomicU64,
+    shutting_down: AtomicBool,
+    closed: CancellationToken,
+}
+
+impl Shared {
+    async fn send(&self, value: Value) -> Result<(), RpcError> {
+        self.writer
+            .send(value)
+            .await
+            .map_err(|_| RpcError::internal_error("SDK output is closed"))
+    }
+
+    async fn notify(&self, method: &str, params: Value) {
+        let _ = self.send(notification(method, params)).await;
+    }
+
+    async fn request_client(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, sender);
+        if self.send(request(id, method, params)).await.is_err() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&id);
+            return Err(RpcError::internal_error("SDK output is closed"));
+        }
+        let result = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => Err(RpcError::internal_error("SDK connection is closing")),
+            response = receiver => response.unwrap_or_else(|_| Err(RpcError::internal_error("SDK client disconnected"))),
+            _ = tokio::time::sleep(timeout) => Err(RpcError::internal_error("SDK client request timed out")),
+        };
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        result
+    }
+
+    fn fail_pending(&self) {
+        let pending = std::mem::take(
+            &mut *self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for (_, sender) in pending {
+            let _ = sender.send(Err(RpcError::internal_error("SDK connection closed")));
+        }
+    }
+
+    fn factory(&self) -> Result<Factory, RpcError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(RpcError::internal_error("SDK server is shutting down"));
+        }
+        self.factory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| RpcError::invalid_input("SDK server is not initialized"))
+    }
+
+    fn session(&self, id: &str) -> Option<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .cloned()
+    }
+}
+
+struct Session {
+    id: String,
+    core: CoreHandle,
+    state: Arc<Mutex<SessionState>>,
+    notify: Arc<Notify>,
+    pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    closed: CancellationToken,
+}
+
+struct SessionState {
+    status: AgentStatus,
+    queued: usize,
+    seq: u64,
+    pending_messages: HashSet<MessageId>,
+    limit_notice: Option<Notice>,
+    closed: bool,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            status: AgentStatus::Idle,
+            queued: 0,
+            seq: 0,
+            pending_messages: HashSet::new(),
+            limit_notice: None,
+            closed: false,
+        }
+    }
+}
+
+impl Session {
+    fn start(
+        shared: Arc<Shared>,
+        core: CoreHandle,
+        id: String,
+        approval_requests: bool,
+    ) -> Arc<Self> {
+        let state = Arc::new(Mutex::new(SessionState {
+            status: core.status(),
+            // A recovered next-turn entry may be claimed as soon as the pump
+            // subscribes; seed the count so `session/wait` does not return early.
+            // Only next-turn entries open a turn; a lone steer must not block
+            // `session/wait`.
+            queued: core.queue().map_or(0, |queue| queue.next_turn.len()),
+            ..SessionState::default()
+        }));
+        let notify = Arc::new(Notify::new());
+        let closed = CancellationToken::new();
+        let session = Arc::new(Self {
+            id: id.clone(),
+            core: core.clone(),
+            state: state.clone(),
+            notify: notify.clone(),
+            pump: Mutex::new(None),
+            closed: closed.clone(),
+        });
+        let events = core.subscribe();
+        let pump = tokio::spawn(pump_events(
+            shared,
+            core,
+            id,
+            approval_requests,
+            events,
+            state,
+            notify,
+            closed,
+        ));
+        *session
+            .pump
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pump);
+        session
+    }
+
+    async fn prompt(&self, message: Message) -> Result<MessageId, RpcError> {
+        let id = message.id;
+        // The lock spans admission so close() cannot interleave with it and
+        // leave a durable prompt behind a session the caller was told closed.
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return Err(RpcError::notice_internal(&Notice::plain(
+                ErrorCode::SessionClosed,
+            )));
+        }
+        state.pending_messages.insert(id);
+        state.limit_notice = None;
+        if let Err(error) = self.core.submit_message(message) {
+            state.pending_messages.remove(&id);
+            return Err(RpcError::notice_internal(&error.notice()));
+        }
+        Ok(id)
+    }
+
+    async fn wait(&self) -> Result<(), RpcError> {
+        loop {
+            let notified = self.notify.notified();
+            if let Err(error) = self.core.when_idle().await {
+                return Err(RpcError::notice_internal(&error.notice()));
+            }
+            let (queued, pending, seq, limit) = {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.closed {
+                    return Err(RpcError::notice_internal(&Notice::plain(
+                        ErrorCode::SessionClosed,
+                    )));
+                }
+                (
+                    state.queued,
+                    state.pending_messages.is_empty(),
+                    state.seq,
+                    state.limit_notice.clone(),
+                )
+            };
+            if self.core.turn_limited() {
+                let error = limit.unwrap_or_else(|| Notice::plain(ErrorCode::TurnLimit));
+                return Err(RpcError::notice_internal(&error));
+            }
+            // The core owns status and queue length; the pump's copies can be
+            // stale after a lagged event stream.
+            let status = self.core.status();
+            let queued = self
+                .core
+                .queue()
+                .map_or(queued, |queue| queue.next_turn.len());
+            if !pending && status == AgentStatus::Idle && queued == 0 {
+                // The receipt's UserMessage event can be evicted on a lagged
+                // stream; an idle core with an empty queue already admitted it.
+                self.state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pending_messages
+                    .clear();
+                continue;
+            }
+            let running = self
+                .core
+                .tasks()
+                .iter()
+                .any(|task| task.status == SubagentTaskStatus::Running);
+            if status == AgentStatus::Idle && queued == 0 && pending && !running {
+                tokio::time::sleep(QUIET_CHECK).await;
+                let stable = {
+                    let state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    !state.closed
+                        && state.pending_messages.is_empty()
+                        && state.seq == seq
+                        && self.core.status() == AgentStatus::Idle
+                        && self
+                            .core
+                            .queue()
+                            .is_ok_and(|queue| queue.next_turn.is_empty())
+                        && !self
+                            .core
+                            .tasks()
+                            .iter()
+                            .any(|task| task.status == SubagentTaskStatus::Running)
+                };
+                if stable {
+                    return Ok(());
+                }
+                continue;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
+    fn cwd(&self) -> String {
+        self.core.diagnostics().workspace
+    }
+
+    async fn close(&self) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closed = true;
+            state.pending_messages.clear();
+        }
+        self.closed.cancel();
+        self.notify.notify_waiters();
+        let pump = self
+            .pump
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pump) = pump {
+            pump.abort();
+        }
+        let core = self.core.clone();
+        let join = tokio::task::spawn_blocking(move || core.shutdown());
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, join).await.is_err() {
+            eprintln!("aox-sdk: core shutdown timed out");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_events(
+    shared: Arc<Shared>,
+    core: CoreHandle,
+    id: String,
+    approval_requests: bool,
+    mut events: broadcast::Receiver<CoreEvent>,
+    state: Arc<Mutex<SessionState>>,
+    notify: Arc<Notify>,
+    closed: CancellationToken,
+) {
+    let mut requested: HashSet<ApprovalId> = HashSet::new();
+    loop {
+        let event = tokio::select! {
+            _ = closed.cancelled() => break,
+            event = events.recv() => event,
+        };
+        match event {
+            Ok(CoreEvent::Session(event)) => {
+                let seq = event.seq.get();
+                let user_message = match &event.data {
+                    SessionEventData::UserMessage { message } => Some(message.id),
+                    _ => None,
+                };
+                shared
+                    .notify("session.event", json!({"sessionId": id, "event": event}))
+                    .await;
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.seq = seq;
+                if let Some(message_id) = user_message {
+                    state.pending_messages.remove(&message_id);
+                }
+            }
+            Ok(CoreEvent::Conversation(view)) => {
+                let queued = core
+                    .queue()
+                    .map_or(view.queued_inputs, |queue| queue.next_turn.len());
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.status = view.status;
+                state.queued = queued;
+                drop(state);
+                if let Some(approval) = &view.pending_approval {
+                    if requested.insert(approval.id) {
+                        if approval_requests {
+                            tokio::spawn(request_approval(
+                                shared.clone(),
+                                core.clone(),
+                                id.clone(),
+                                approval.clone(),
+                            ));
+                        } else {
+                            let _ = core.respond_permission(approval.id, ApprovalOutcome::Rejected);
+                        }
+                    }
+                }
+            }
+            Ok(CoreEvent::Status(status)) => {
+                // Maintenance and Disposed are core-local; the SDK wire keeps
+                // the DSH-shaped idle/running pair and emits only transitions.
+                let value = match status {
+                    AgentStatus::Idle => Some("idle"),
+                    AgentStatus::Running => Some("running"),
+                    AgentStatus::Maintenance | AgentStatus::Disposed => None,
+                };
+                let changed = {
+                    let mut state = state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let changed = state.status != status;
+                    state.status = status;
+                    if status == AgentStatus::Disposed {
+                        state.closed = true;
+                    }
+                    changed
+                };
+                if changed {
+                    if let Some(value) = value {
+                        shared
+                            .notify("session.status", json!({"sessionId": id, "status": value}))
+                            .await;
+                    }
+                }
+                if status == AgentStatus::Disposed {
+                    shared
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&id);
+                    notify.notify_waiters();
+                    break;
+                }
+            }
+            Ok(CoreEvent::Error(error)) => {
+                if error.code() == ErrorCode::TurnLimit {
+                    state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .limit_notice = Some(error);
+                }
+            }
+            Ok(CoreEvent::QueueChanged(count)) => {
+                let queued = core.queue().map_or(count, |queue| queue.next_turn.len());
+                state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .queued = queued;
+            }
+            Ok(CoreEvent::Stream(_)) => {}
+            Ok(CoreEvent::Projections(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => {
+                state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .closed = true;
+                break;
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                if core.status() == AgentStatus::Disposed {
+                    state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .closed = true;
+                    shared
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&id);
+                    notify.notify_waiters();
+                    break;
+                }
+                eprintln!("aox-sdk: session event stream lagged ({skipped})");
+                notify.notify_waiters();
+            }
+        }
+        notify.notify_waiters();
+    }
+    notify.notify_waiters();
+}
+
+async fn request_approval(
+    shared: Arc<Shared>,
+    core: CoreHandle,
+    session_id: String,
+    approval: aox_api::ApprovalView,
+) {
+    let mut params = json!({
+        "sessionId": session_id,
+        "toolName": approval.tool_name,
+    });
+    if let Some(object) = params.as_object_mut() {
+        object.insert(
+            "callId".to_string(),
+            Value::String(approval.call_id.to_string()),
+        );
+        if !approval.reason.is_empty() {
+            object.insert("reason".to_string(), Value::String(approval.reason));
+        }
+    }
+    let outcome = match shared
+        .request_client("approval/request", params, APPROVAL_TIMEOUT)
+        .await
+    {
+        Ok(value) => approval_outcome(&value),
+        Err(_) => ApprovalOutcome::Unavailable,
+    };
+    let _ = core.respond_permission(approval.id, outcome);
+}
+
+fn approval_outcome(value: &Value) -> ApprovalOutcome {
+    match value.get("outcome").and_then(Value::as_str) {
+        Some("allowed-once") => ApprovalOutcome::AllowedOnce,
+        Some("rejected") => ApprovalOutcome::Rejected,
+        Some("cancelled") => ApprovalOutcome::Cancelled,
+        _ => ApprovalOutcome::Unavailable,
+    }
+}
+
+async fn close_all(shared: &Arc<Shared>) {
+    let sessions = {
+        let mut sessions = shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions
+            .drain()
+            .map(|(_, session)| session)
+            .collect::<Vec<_>>()
+    };
+    for session in sessions {
+        session.close().await;
+    }
+}
+
+async fn handle_request(
+    shared: &Arc<Shared>,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    match method {
+        "initialize" => initialize(shared, params).await,
+        "session/prompt" => session_prompt(shared, params).await,
+        "session/resume" => session_resume(shared, params).await,
+        "session/wait" => session_wait(shared, params).await,
+        "session/working-directory/get" => working_directory(shared, params).await,
+        "session/working-directory/set" => Err(RpcError::new(
+            METHOD_NOT_FOUND,
+            "session working-directory changes are not supported",
+        )),
+        "session/query" => session_query(shared, params).await,
+        "shutdown" => {
+            shared.shutting_down.store(true, Ordering::SeqCst);
+            close_all(shared).await;
+            Ok(json!({}))
+        }
+        _ => Err(RpcError::new(
+            METHOD_NOT_FOUND,
+            format!("unknown AOX SDK method: {method}"),
+        )),
+    }
+}
+
+async fn initialize(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let _guard = shared.initializing.lock().await;
+    if shared.shutting_down.load(Ordering::SeqCst) {
+        return Err(RpcError::internal_error("SDK server is shutting down"));
+    }
+    if shared
+        .factory
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+    {
+        return Err(RpcError::invalid_input("SDK server is already initialized"));
+    }
+    let cwd = initialize_cwd(&params, &shared.loader.process_cwd)?;
+    let provider = required_string(&params, "provider")?;
+    let model = required_string(&params, "model")?;
+    let approval_requests = match params.get("approvalRequests") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(RpcError::invalid_input(
+                "approvalRequests must be a boolean",
+            ))
+        }
+    };
+    let max_tokens = match params.get("maxTokens") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let tokens = value
+                .as_u64()
+                .filter(|tokens| *tokens > 0 && *tokens <= u64::from(u32::MAX))
+                .ok_or_else(|| {
+                    RpcError::invalid_input("maxTokens must be a positive 32-bit integer")
+                })?;
+            Some(tokens as u32)
+        }
+    };
+    let reasoning_effort = match params.get("reasoningEffort") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let effort = value
+                .as_str()
+                .filter(|effort| !effort.is_empty())
+                .ok_or_else(|| {
+                    RpcError::invalid_input("reasoningEffort must be a non-empty string")
+                })?
+                .to_ascii_lowercase();
+            if !matches!(effort.as_str(), "off" | "low" | "medium" | "high" | "max") {
+                return Err(RpcError::invalid_input(
+                    "reasoningEffort must be off, low, medium, high, or max",
+                ));
+            }
+            Some(effort)
+        }
+    };
+    if let Some(value) = params.get("capabilities") {
+        if !value.is_null() && !value.is_object() {
+            return Err(RpcError::invalid_input("capabilities must be an object"));
+        }
+    }
+    let (config, trusted) = shared.loader.load(&cwd).map_err(|error| {
+        RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error.to_string()))
+    })?;
+    let mut settings = shared.loader.settings(&config, &cwd, trusted);
+    settings.provider = provider;
+    settings.model = model;
+    if let Some(max_tokens) = max_tokens {
+        settings.max_output_tokens = max_tokens;
+    }
+    if let Some(effort) = reasoning_effort {
+        settings.reasoning_effort = Some(effort);
+    }
+    provider_adapter(&settings).map_err(|error| {
+        RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error.to_string()))
+    })?;
+    let session_root = shared.loader.session_root(&config, &cwd);
+    let factory = Factory {
+        cwd,
+        session_root,
+        settings,
+        approval_requests,
+    };
+    *shared
+        .factory
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(factory);
+    Ok(json!({
+        "serverInfo": {
+            "name": "aox-sdk-runtime",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    }))
+}
+
+fn initialize_cwd(params: &Value, base: &Path) -> Result<PathBuf, RpcError> {
+    let raw = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_input("cwd is required"))?;
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    let path = path
+        .canonicalize()
+        .map_err(|error| RpcError::invalid_input(format!("cwd cannot be resolved: {error}")))?;
+    if !path.is_dir() {
+        return Err(RpcError::invalid_input("cwd must be a directory"));
+    }
+    Ok(path)
+}
+
+fn required_string(params: &Value, field: &str) -> Result<String, RpcError> {
+    params
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| RpcError::invalid_input(format!("{field} is required")))
+}
+
+async fn session_prompt(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let session_id = session_id(&params)?;
+    if let Some(value) = params.get("timeZone") {
+        if !value.is_string() {
+            return Err(RpcError::invalid_input("timeZone must be a string"));
+        }
+    }
+    let content = prompt_content(params.get("contentBlocks"))?;
+    let session = get_or_create_session(shared, &factory, &session_id).await?;
+    let message = Message::new(MessageRole::User, MessageSource::User, content);
+    let receipt = session.prompt(message).await?;
+    Ok(json!({"messageId": receipt.to_string()}))
+}
+
+async fn session_query(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let session_id = session_id(&params)?;
+    let content = prompt_content(params.get("contentBlocks"))?;
+    let session = get_or_create_session(shared, &factory, &session_id).await?;
+    let mut events = session.core.subscribe();
+    let message = Message::new(MessageRole::User, MessageSource::User, content);
+    session.prompt(message).await?;
+    session.wait().await?;
+    let mut text = String::new();
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Conversation(view) = event {
+            if let Some(last) = view
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == MessageRole::Assistant)
+            {
+                text = last.text();
+            }
+        }
+    }
+    Ok(json!({"content": [{"type": "text", "text": text}]}))
+}
+
+async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let session_id = session_id(&params)?;
+    let permission_mode = match params.get("permissionMode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(parse_permission_mode(value)?),
+        Some(_) => {
+            return Err(RpcError::invalid_input(
+                "permissionMode must be a permission mode string",
+            ))
+        }
+    };
+    let _guard = shared.creating.lock().await;
+    if shared.session(&session_id).is_some() {
+        return Err(RpcError::notice_invalid(&Notice::new(
+            ErrorCode::InvalidInput,
+            "SDK session is already open",
+        )));
+    }
+    if shared.shutting_down.load(Ordering::SeqCst) {
+        return Err(RpcError::internal_error("SDK server is shutting down"));
+    }
+    ensure_resume_workspace(&factory, &session_id).await?;
+    let core = open_core(&factory, &session_id, permission_mode, false).await?;
+    let session = Session::start(shared.clone(), core, session_id, factory.approval_requests);
+    shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(session.id.clone(), session);
+    Ok(json!({}))
+}
+
+async fn session_wait(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    shared.factory()?;
+    let session_id = session_id(&params)?;
+    let session = shared
+        .session(&session_id)
+        .ok_or_else(|| RpcError::notice_invalid(&Notice::plain(ErrorCode::SessionNotFound)))?;
+    session.wait().await?;
+    Ok(json!({}))
+}
+
+async fn working_directory(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let session_id = session_id(&params)?;
+    let session = get_or_create_session(shared, &factory, &session_id).await?;
+    Ok(json!({"cwd": session.cwd()}))
+}
+
+async fn get_or_create_session(
+    shared: &Arc<Shared>,
+    factory: &Factory,
+    sdk_id: &str,
+) -> Result<Arc<Session>, RpcError> {
+    if let Some(session) = shared.session(sdk_id) {
+        return Ok(session);
+    }
+    let _guard = shared.creating.lock().await;
+    if let Some(session) = shared.session(sdk_id) {
+        return Ok(session);
+    }
+    if shared.shutting_down.load(Ordering::SeqCst) {
+        return Err(RpcError::internal_error("SDK server is shutting down"));
+    }
+    let core = open_core(factory, sdk_id, None, true).await?;
+    let session = Session::start(
+        shared.clone(),
+        core,
+        sdk_id.to_string(),
+        factory.approval_requests,
+    );
+    shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(session.id.clone(), session.clone());
+    Ok(session)
+}
+
+async fn ensure_resume_workspace(factory: &Factory, sdk_id: &str) -> Result<(), RpcError> {
+    let session_id = local_session_id(sdk_id);
+    let root = factory.session_root.clone();
+    let cwd = factory.cwd.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = JsonlSessionStore::new(root);
+        let header = store
+            .header(session_id)
+            .map_err(|error| RpcError::core_failure(&CoreError::Store(error)))?;
+        if header.origin == aox_api::SessionOrigin::Subagent || header.delegation_depth > 0 {
+            return Err(RpcError::notice_invalid(&Notice::new(
+                ErrorCode::InvalidInput,
+                "subagent sessions cannot be resumed as SDK sessions",
+            )));
+        }
+        if !aox_api::trust::same_workspace(Path::new(&header.cwd), &cwd) {
+            return Err(RpcError::notice_invalid(&Notice::new(
+                ErrorCode::InvalidInput,
+                "resumed session belongs to a different workspace",
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| RpcError::internal_error(error.to_string()))?
+}
+
+async fn open_core(
+    factory: &Factory,
+    sdk_id: &str,
+    mode: Option<PermissionMode>,
+    create: bool,
+) -> Result<CoreHandle, RpcError> {
+    let session_id = local_session_id(sdk_id);
+    let settings = factory.settings(mode);
+    let root = factory.session_root.clone();
+    let cwd = factory.cwd.to_string_lossy().to_string();
+    tokio::task::spawn_blocking(move || {
+        if create {
+            CoreHandle::create_local(&root, session_id, cwd, &settings)
+        } else {
+            CoreHandle::open_local(&root, Some(session_id), cwd, &settings)
+        }
+    })
+    .await
+    .map_err(|error| RpcError::internal_error(error.to_string()))?
+    .map_err(core_error)
+}
+
+fn core_error(error: CoreError) -> RpcError {
+    if error.notice().code() == ErrorCode::SessionAlreadyExists {
+        return RpcError::notice_invalid(&Notice::new(
+            ErrorCode::SessionAlreadyExists,
+            "SDK session already exists; use session/resume",
+        ));
+    }
+    RpcError::core_failure(&error)
+}
+
+fn local_session_id(sdk_id: &str) -> SessionId {
+    sdk_id
+        .parse::<SessionId>()
+        .unwrap_or_else(|_| SessionId::from_seed(sdk_id))
+}
+
+fn session_id(params: &Value) -> Result<String, RpcError> {
+    let id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| RpcError::invalid_input("sessionId is required"))?;
+    if id.len() > 256 || id.chars().any(char::is_control) {
+        return Err(RpcError::invalid_input(
+            "sessionId is not a valid session name",
+        ));
+    }
+    Ok(id.to_string())
+}
+
+fn prompt_content(value: Option<&Value>) -> Result<Vec<ContentBlock>, RpcError> {
+    let blocks = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::invalid_input("contentBlocks must be an array"))?;
+    if blocks.is_empty() {
+        return Err(RpcError::invalid_input("contentBlocks must not be empty"));
+    }
+    let mut content = Vec::with_capacity(blocks.len());
+    let mut visible = false;
+    let mut attachments = 0usize;
+    for block in blocks {
+        let kind = block
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_input("content block is missing type"))?;
+        match kind {
+            "text" => {
+                let text = block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_input("text block is missing text"))?;
+                visible |= !text.trim().is_empty();
+                content.push(ContentBlock::text(text));
+            }
+            "image" => {
+                let data = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|data| !data.is_empty())
+                    .ok_or_else(|| RpcError::invalid_input("image block is missing data"))?;
+                if data.len() > MAX_IMAGE_BASE64_BYTES {
+                    return Err(RpcError::invalid_input(
+                        "image block exceeds the 5 MiB attachment limit",
+                    ));
+                }
+                let media_type = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .filter(|mime| supported_image_mime(mime))
+                    .ok_or_else(|| {
+                        RpcError::invalid_input("image block has an unsupported mimeType")
+                    })?;
+                attachments += 1;
+                content.push(ContentBlock::Image {
+                    source: data.to_string(),
+                    media_type: media_type.to_string(),
+                });
+            }
+            "file" => {
+                let path = block
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|path| {
+                        !path.is_empty()
+                            && path.len() <= 4096
+                            && !path.chars().any(char::is_control)
+                    })
+                    .ok_or_else(|| RpcError::invalid_input("file block has an invalid path"))?;
+                let media_type = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .filter(|mime| !mime.is_empty() && !mime.contains(char::is_control))
+                    .map(ToOwned::to_owned);
+                attachments += 1;
+                content.push(ContentBlock::File {
+                    path: path.to_string(),
+                    media_type,
+                });
+            }
+            other => {
+                return Err(RpcError::invalid_input(format!(
+                    "unsupported prompt block: {other}"
+                )))
+            }
+        }
+    }
+    if attachments > MAX_MEDIA_PER_REQUEST {
+        return Err(RpcError::invalid_input(format!(
+            "contentBlocks may contain at most {MAX_MEDIA_PER_REQUEST} attachments"
+        )));
+    }
+    if !visible {
+        return Err(RpcError::invalid_input(
+            "prompt requires non-empty text alongside any attachments",
+        ));
+    }
+    Ok(content)
+}
+
+fn parse_permission_mode(value: &str) -> Result<PermissionMode, RpcError> {
+    match value {
+        "default" => Ok(PermissionMode::Default),
+        "accept_edits" | "acceptEdits" | "accept-edits" => Ok(PermissionMode::AcceptEdits),
+        "plan" => Ok(PermissionMode::Plan),
+        "bypass_permissions" | "bypassPermissions" | "bypass-permissions" => {
+            Ok(PermissionMode::BypassPermissions)
+        }
+        "dont_ask" | "dontAsk" | "dont-ask" => Ok(PermissionMode::DontAsk),
+        other => Err(RpcError::invalid_input(format!(
+            "unsupported permissionMode: {other}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_outcomes_are_strict() {
+        assert_eq!(
+            approval_outcome(&json!({"outcome": "allowed-once"})),
+            ApprovalOutcome::AllowedOnce
+        );
+        assert_eq!(
+            approval_outcome(&json!({"outcome": "rejected"})),
+            ApprovalOutcome::Rejected
+        );
+        assert_eq!(
+            approval_outcome(&json!({"outcome": "cancelled"})),
+            ApprovalOutcome::Cancelled
+        );
+        assert_eq!(
+            approval_outcome(&json!({"outcome": "allowed-always"})),
+            ApprovalOutcome::Unavailable
+        );
+        assert_eq!(approval_outcome(&json!({})), ApprovalOutcome::Unavailable);
+    }
+
+    #[test]
+    fn sdk_session_names_map_to_stable_local_ids() {
+        assert_eq!(
+            local_session_id("abc").to_string(),
+            local_session_id("abc").to_string()
+        );
+        assert_ne!(local_session_id("abc"), local_session_id("abd"));
+        let uuid = "018f4e2a-7b3c-7abc-8def-0123456789ab";
+        assert_eq!(
+            local_session_id(uuid).to_string(),
+            uuid.parse::<SessionId>().unwrap().to_string()
+        );
+    }
+
+    #[test]
+    fn prompt_content_requires_visible_text() {
+        assert!(prompt_content(Some(&json!([
+            {"type": "text", "text": "hello"}
+        ])))
+        .is_ok());
+        assert!(prompt_content(Some(&json!([
+            {"type": "text", "text": " "}
+        ])))
+        .is_err());
+        assert!(prompt_content(Some(&json!([
+            {"type": "image", "data": "AA==", "mimeType": "image/png"}
+        ])))
+        .is_err());
+        assert!(prompt_content(Some(&json!([
+            {"type": "image", "data": "AA==", "mimeType": "image/png"},
+            {"type": "text", "text": "what is this?"}
+        ])))
+        .is_ok());
+        assert!(prompt_content(Some(&json!([
+            {"type": "text", "text": "look"},
+            {"type": "file", "path": "src/main.rs", "mimeType": "text/plain"}
+        ])))
+        .is_ok());
+        assert!(prompt_content(Some(&json!([
+            {"type": "text", "text": "look"},
+            {"type": "file", "path": ""}
+        ])))
+        .is_err());
+        let too_many = (0..=MAX_MEDIA_PER_REQUEST)
+            .map(|_| json!({"type": "image", "data": "AA==", "mimeType": "image/png"}))
+            .collect::<Vec<_>>();
+        let mut blocks = vec![json!({"type": "text", "text": "look"})];
+        blocks.extend(too_many);
+        assert!(prompt_content(Some(&json!(blocks))).is_err());
+    }
+
+    #[test]
+    fn permission_modes_accept_both_spellings() {
+        assert_eq!(
+            parse_permission_mode("acceptEdits").unwrap(),
+            PermissionMode::AcceptEdits
+        );
+        assert_eq!(
+            parse_permission_mode("bypass_permissions").unwrap(),
+            PermissionMode::BypassPermissions
+        );
+        assert!(parse_permission_mode("yolo").is_err());
+    }
+
+    #[test]
+    fn cwd_resolves_against_the_process_directory() {
+        let base = tempfile::TempDir::new().unwrap();
+        let resolved = initialize_cwd(&json!({"cwd": "."}), base.path()).unwrap();
+        assert_eq!(resolved, base.path().canonicalize().unwrap());
+        assert!(initialize_cwd(&json!({}), base.path()).is_err());
+    }
+}

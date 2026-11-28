@@ -1,0 +1,22 @@
+[package]
+name = "aox-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Project instructions and session memory (P5)"
+
+[dependencies]
+aox-session.workspace = true
+aox-prompt.workspace = true
+aox-types.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ignore.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

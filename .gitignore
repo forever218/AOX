@@ -1,0 +1,10 @@
+/target
+/claude-code
+/deepseek-harness
+.aox/
+*.log
+.env
+/dist
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts

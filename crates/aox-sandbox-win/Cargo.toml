@@ -1,0 +1,46 @@
+[package]
+name = "aox-sandbox-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Windows restricted-token sandbox runner for AOX"
+
+[[bin]]
+name = "aox-sandbox-win"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_JobObjects",
+  "Win32_System_Memory",
+  "Win32_System_Pipes",
+  "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+aox-sandbox.workspace = true
+aox-tools.workspace = true
+aox-tools-builtin.workspace = true
+aox-types.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "aox-sandbox-stdio-fixture"
+path = "src/bin/stdio-fixture.rs"
+test = false
+doc = false

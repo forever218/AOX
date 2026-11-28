@@ -1,0 +1,2720 @@
+//! Turn/step agent loop, inbox, cancellation, and tool orchestration.
+#![forbid(unsafe_code)]
+
+mod inbox;
+mod memory;
+mod step_inbox;
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aox_compact::{
+    checkpoint_blocks, context_tokens, estimate_message, last_usage_anchor, plan_compaction,
+    prune_candidates, static_tokens, summary_from_blocks, summary_request, CompactionPolicy,
+    ContextEstimator, MAX_CONSECUTIVE_FAILURES,
+};
+use aox_llm::{
+    collect_stream_with, CollectionFailure, FinishReason, LlmAdapter, LlmError, ModelRequest,
+    StreamChunk,
+};
+use aox_policy::{
+    session_rule, suggest_rule, ApprovalService, Policy, PolicyRequest, PolicyToolCapabilities,
+};
+use aox_prompt::{system_prompt, ContextInput, ContextRegistry, PromptFacts};
+use aox_sandbox::SandboxMode;
+use aox_session::{
+    NewSessionEvent, RequestContext, RequestHeader, RequestHeaderReason, SessionEvent,
+    SessionEventData, SessionHeader, StoreError, StreamRecord, StreamRecordKind, SurfaceCache,
+    SurfaceRow, TurnEndReason,
+};
+use aox_tools::{
+    FileState, PreToolDecision, SharedFileState, ToolCallView, ToolContext, ToolError,
+    ToolInvocation, ToolPipeline, ToolRegistry, ToolResultSpiller, ToolScheduler, ToolScopeContext,
+};
+use aox_types::{
+    redact_secrets, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest, ContentBlock,
+    ErrorCode, Message, MessageKey, MessageRole, MessageSource, PermissionDecision, StepId,
+    TodoItem, ToolCallId, ToolResult, ToolSchema, TurnId,
+};
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+pub use inbox::Inbox;
+pub use memory::MemorySession;
+pub use step_inbox::{LocalStepInbox, StepInbox};
+
+pub trait AgentSession: Send {
+    fn header(&self) -> &SessionHeader;
+    fn events(&mut self) -> Result<Vec<SessionEvent>, AgentError>;
+    fn append(&mut self, events: &[NewSessionEvent]) -> Result<Vec<SessionEvent>, AgentError>;
+    fn flush(&mut self) -> Result<(), AgentError>;
+
+    fn session_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// A thread-safe append path for queue events. It must write to the same
+    /// log as `append`, so the core can record inbox splices while a turn owns
+    /// the mutable session.
+    fn appender(&self) -> Option<Arc<dyn SessionAppender>> {
+        None
+    }
+}
+
+pub trait SessionAppender: Send + Sync {
+    fn append(&self, events: &[NewSessionEvent]) -> Result<Vec<SessionEvent>, String>;
+}
+
+pub trait TurnInput: Send {
+    fn into_message(self) -> Message;
+}
+
+impl TurnInput for Message {
+    fn into_message(self) -> Message {
+        self
+    }
+}
+
+impl TurnInput for String {
+    fn into_message(self) -> Message {
+        Message::user(self)
+    }
+}
+
+impl TurnInput for &str {
+    fn into_message(self) -> Message {
+        Message::user(self)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error("session error: {0}")]
+    Session(String),
+    #[error(transparent)]
+    Store(StoreError),
+    #[error(transparent)]
+    Llm(#[from] LlmError),
+    #[error("derive error: {0}")]
+    Derive(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+}
+
+impl AgentError {
+    #[must_use]
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Session(_) => ErrorCode::SessionError,
+            Self::Store(error) => error.error_code(),
+            Self::Llm(error) => error.code,
+            Self::Derive(_) => ErrorCode::SessionDerive,
+            Self::InvalidInput(_) => ErrorCode::InvalidInput,
+        }
+    }
+
+    #[must_use]
+    pub fn message_key(&self) -> MessageKey {
+        self.error_code().message_key()
+    }
+
+    /// The provider's own wording stays in the detail; the user-facing code
+    /// is the classified condition.
+    #[must_use]
+    pub fn detail_text(&self) -> String {
+        match self {
+            Self::Llm(error) => error.message.clone(),
+            other => other.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    pub provider: String,
+    pub model: String,
+    pub system_prompt: Option<String>,
+    /// Internal suffix used by embedded agents such as subagents; not config.
+    pub system_prompt_append: Option<String>,
+    pub max_turns: u32,
+    pub max_steps: u32,
+    pub max_retries: u32,
+    pub max_output_tokens: u32,
+    /// Whether `max_output_tokens` is an explicit user value rather than a
+    /// model-catalog default.
+    pub max_output_tokens_explicit: bool,
+    pub context_window: u64,
+    /// Whether `context_window` is an explicit user value.
+    pub context_window_explicit: bool,
+    /// Explicit reasoning effort; unset uses the catalog default per model.
+    pub reasoning_effort: Option<String>,
+    pub idle_timeout: Duration,
+    pub fallback_model: Option<String>,
+    pub fallback_provider: Option<String>,
+    pub compaction: CompactionPolicy,
+    pub sandbox_mode: SandboxMode,
+    pub hooks: Vec<aox_hooks::HookConfig>,
+    /// Absolute memory directory when memory capture is enabled.
+    pub memory: Option<String>,
+    /// Pre-rendered skill catalog injected into the system prompt.
+    pub skill_catalog: Option<String>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            provider: "mock".to_string(),
+            model: "mock-1".to_string(),
+            system_prompt: None,
+            system_prompt_append: None,
+            max_turns: 0,
+            max_steps: 8,
+            max_retries: 4,
+            max_output_tokens: aox_types::DEFAULT_MAX_OUTPUT_TOKENS,
+            max_output_tokens_explicit: true,
+            context_window: aox_types::DEFAULT_CONTEXT_WINDOW,
+            context_window_explicit: true,
+            reasoning_effort: None,
+            idle_timeout: Duration::from_secs(90),
+            fallback_model: None,
+            fallback_provider: None,
+            compaction: CompactionPolicy::default(),
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            hooks: Vec::new(),
+            memory: None,
+            skill_catalog: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnOutcome {
+    pub turn: TurnId,
+    pub reason: TurnEndReason,
+}
+
+pub type EventObserver = Arc<dyn Fn(&SessionEvent) + Send + Sync>;
+pub type AbortReasonHandle = Arc<Mutex<AbortReason>>;
+pub type ApprovalFuture<'a> = Pin<Box<dyn Future<Output = ApprovalOutcome> + Send + 'a>>;
+
+/// Supplies project context to restore after a successful compaction.
+pub trait PostCompactContext: Send + Sync {
+    /// Messages to re-append when they are missing from the current surface.
+    fn messages(&self, events: &[SessionEvent], surface: &[SurfaceRow]) -> Vec<Message>;
+}
+
+pub trait ApprovalGate: Send + Sync {
+    fn request<'a>(
+        &'a self,
+        request: &'a ApprovalRequest,
+        cancel: &'a CancellationToken,
+    ) -> ApprovalFuture<'a>;
+}
+
+struct PreparedTool {
+    call_id: ToolCallId,
+    view: ToolCallView,
+    input: Value,
+    context: ToolContext,
+    tool: Arc<dyn aox_tools::Tool>,
+}
+
+struct PrepareFailure {
+    call_id: ToolCallId,
+    code: ErrorCode,
+    message: String,
+}
+
+impl PrepareFailure {
+    fn new(call_id: &ToolCallId, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            call_id: call_id.clone(),
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn into_result(self) -> ToolResult {
+        ToolResult::error(self.call_id, self.code, self.message)
+    }
+}
+
+struct EventSink<'a> {
+    session: &'a mut dyn AgentSession,
+    observer: Option<&'a EventObserver>,
+    events: &'a mut Vec<SessionEvent>,
+}
+
+impl EventSink<'_> {
+    fn append(&mut self, batch: Vec<NewSessionEvent>) -> Result<(), AgentError> {
+        append(self.session, self.observer, self.events, batch).map(|_| ())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CompactionOutcome {
+    pruned: bool,
+    summarized: bool,
+}
+
+impl CompactionOutcome {
+    fn changed(self) -> bool {
+        self.pruned || self.summarized
+    }
+}
+
+pub struct Agent {
+    llm: Arc<dyn LlmAdapter>,
+    tools: ToolRegistry,
+    policy: Arc<dyn Policy>,
+    config: AgentConfig,
+    approval: Option<Arc<ApprovalService>>,
+    approval_gate: Option<Arc<dyn ApprovalGate>>,
+    pipeline: ToolPipeline,
+    spiller: Option<Arc<ToolResultSpiller>>,
+    inbox: Arc<Mutex<Inbox>>,
+    step_inbox: Arc<dyn StepInbox>,
+    file_state: SharedFileState,
+    compaction_failures: AtomicU32,
+    stream_observer: Option<aox_llm::ChunkObserver>,
+    context: Option<ContextRegistry>,
+    post_compact: Option<Arc<dyn PostCompactContext>>,
+    hooks: aox_hooks::HookRegistry,
+}
+
+impl Agent {
+    pub fn replace_policy_rules(&self, rules: Vec<aox_policy::PermissionRule>) {
+        self.policy.replace_policy_rules(rules);
+    }
+
+    #[must_use]
+    pub fn new(
+        llm: Arc<dyn LlmAdapter>,
+        tools: ToolRegistry,
+        policy: Arc<dyn Policy>,
+        config: AgentConfig,
+    ) -> Self {
+        let hooks = aox_hooks::HookRegistry::new(config.hooks.clone());
+        Self {
+            llm,
+            tools,
+            policy,
+            config,
+            approval: None,
+            approval_gate: None,
+            pipeline: ToolPipeline::new(),
+            spiller: None,
+            inbox: Arc::new(Mutex::new(Inbox::new())),
+            step_inbox: Arc::new(LocalStepInbox::new()),
+            file_state: Arc::new(Mutex::new(FileState::new())),
+            compaction_failures: AtomicU32::new(0),
+            stream_observer: None,
+            context: None,
+            post_compact: None,
+            hooks,
+        }
+    }
+
+    pub fn set_step_inbox(&mut self, inbox: Arc<dyn StepInbox>) {
+        self.step_inbox = inbox;
+    }
+
+    pub fn set_stream_observer(&mut self, observer: Option<aox_llm::ChunkObserver>) {
+        self.stream_observer = observer;
+    }
+
+    #[must_use]
+    pub fn with_approval(mut self, approval: Arc<ApprovalService>) -> Self {
+        self.approval = Some(approval);
+        self
+    }
+
+    #[must_use]
+    pub fn with_approval_gate(mut self, gate: Arc<dyn ApprovalGate>) -> Self {
+        self.approval_gate = Some(gate);
+        self
+    }
+
+    pub fn set_approval_gate(&mut self, gate: Arc<dyn ApprovalGate>) {
+        self.approval_gate = Some(gate);
+    }
+
+    pub fn add_session_rule(&self, rule: &str) {
+        if let Ok(rule) = session_rule(rule) {
+            self.policy.add_rule(rule);
+        }
+    }
+
+    #[must_use]
+    pub fn with_pipeline(mut self, pipeline: ToolPipeline) -> Self {
+        self.pipeline = pipeline;
+        self
+    }
+
+    #[must_use]
+    pub fn with_tool(mut self, tool: Arc<dyn aox_tools::Tool>) -> Self {
+        self.tools.register(tool);
+        self
+    }
+
+    #[must_use]
+    pub fn with_spill_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.spiller = Some(Arc::new(ToolResultSpiller::with_defaults(root)));
+        self
+    }
+
+    #[must_use]
+    pub fn with_spiller(mut self, spiller: Arc<ToolResultSpiller>) -> Self {
+        self.spiller = Some(spiller);
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
+        self.config.sandbox_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.get(name).is_some()
+    }
+
+    #[must_use]
+    pub fn inbox(&self) -> Arc<Mutex<Inbox>> {
+        self.inbox.clone()
+    }
+
+    pub fn steer(&self, input: impl Into<String>) -> Result<(), AgentError> {
+        self.steer_message(Message::user(input))
+    }
+
+    pub fn steer_message(&self, message: Message) -> Result<(), AgentError> {
+        if message.role != MessageRole::User || message.text().trim().is_empty() {
+            return Err(AgentError::InvalidInput(
+                "steer message is empty".to_string(),
+            ));
+        }
+        self.step_inbox.push(message).map_err(AgentError::Session)
+    }
+
+    #[must_use]
+    pub fn take_next_message(&self) -> Option<Message> {
+        self.inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_next_message()
+    }
+
+    #[must_use]
+    pub fn inbox_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .notifier()
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &AgentConfig {
+        &self.config
+    }
+
+    /// Replaces the runtime-context providers refreshed before each turn.
+    #[must_use]
+    pub fn with_post_compact_context(mut self, context: Arc<dyn PostCompactContext>) -> Self {
+        self.post_compact = Some(context);
+        self
+    }
+
+    #[must_use]
+    pub fn with_context_providers(mut self, registry: ContextRegistry) -> Self {
+        self.context = Some(registry);
+        self
+    }
+
+    pub async fn run_turn(
+        &self,
+        session: &mut dyn AgentSession,
+        input: impl TurnInput,
+        cancel: CancellationToken,
+        observer: Option<EventObserver>,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_with_reason(session, input, cancel, AbortReason::UserCancel, observer)
+            .await
+    }
+
+    pub async fn run_turn_with_reason(
+        &self,
+        session: &mut dyn AgentSession,
+        input: impl TurnInput,
+        cancel: CancellationToken,
+        abort_reason: AbortReason,
+        observer: Option<EventObserver>,
+    ) -> Result<TurnOutcome, AgentError> {
+        let reason = Arc::new(Mutex::new(abort_reason));
+        self.run_turn_with_abort_reason(session, input, cancel, reason, observer)
+            .await
+    }
+
+    pub async fn run_turn_with_abort_reason(
+        &self,
+        session: &mut dyn AgentSession,
+        input: impl TurnInput,
+        cancel: CancellationToken,
+        abort_reason: AbortReasonHandle,
+        observer: Option<EventObserver>,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_inner(session, input, cancel, abort_reason, observer, None)
+            .await
+    }
+
+    /// Runs a turn against events the caller already read, so the core and the
+    /// agent share one log read per turn.
+    pub async fn run_turn_with_events(
+        &self,
+        session: &mut dyn AgentSession,
+        input: impl TurnInput,
+        cancel: CancellationToken,
+        abort_reason: AbortReasonHandle,
+        observer: Option<EventObserver>,
+        events: Vec<SessionEvent>,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_inner(session, input, cancel, abort_reason, observer, Some(events))
+            .await
+    }
+
+    fn append_runtime_context(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        surface: &SurfaceCache,
+        cwd: &str,
+        todo: &str,
+    ) -> Result<(), AgentError> {
+        let Some(registry) = &self.context else {
+            return Ok(());
+        };
+        let input = ContextInput {
+            workspace: cwd.to_string(),
+            provider: self.config.provider.clone(),
+            model: self.config.model.clone(),
+            todo: todo.to_string(),
+            now: aox_prompt::unix_now(),
+        };
+        let Some(text) = registry.collect(&input).text() else {
+            return Ok(());
+        };
+        let source_name = "aox.context.runtime";
+        let unchanged = surface.rows().iter().rev().find_map(|row| {
+            matches!(
+                &row.message.source,
+                MessageSource::Plugin { name } if name == source_name
+            )
+            .then(|| row.message.text() == text)
+        });
+        if unchanged == Some(true) {
+            return Ok(());
+        }
+        let message = Message::new(
+            MessageRole::User,
+            MessageSource::Plugin {
+                name: source_name.to_string(),
+            },
+            vec![ContentBlock::text(text)],
+        );
+        append(
+            session,
+            observer,
+            events,
+            vec![NewSessionEvent::visible(SessionEventData::UserMessage {
+                message,
+            })],
+        )?;
+        Ok(())
+    }
+
+    /// Restores runtime context and project context that a compaction may
+    /// have shadowed. Runs inside the same turn so the next request keeps its
+    /// project constraints.
+    fn rebuild_context_after_compaction(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        surface: &mut SurfaceCache,
+    ) -> Result<(), AgentError> {
+        surface
+            .sync(events)
+            .map_err(|error| AgentError::Derive(error.to_string()))?;
+        let cwd = session.header().cwd.clone();
+        self.append_runtime_context(
+            session,
+            observer,
+            events,
+            surface,
+            &cwd,
+            &projection_todos(events),
+        )?;
+        let Some(rebuilder) = &self.post_compact else {
+            return Ok(());
+        };
+        surface
+            .sync(events)
+            .map_err(|error| AgentError::Derive(error.to_string()))?;
+        let missing = rebuilder
+            .messages(events, surface.rows())
+            .into_iter()
+            .filter(|message| !surface_contains(surface, message))
+            .map(|message| NewSessionEvent::visible(SessionEventData::UserMessage { message }))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        append(session, observer, events, missing)?;
+        Ok(())
+    }
+
+    async fn run_turn_inner(
+        &self,
+        session: &mut dyn AgentSession,
+        input: impl TurnInput,
+        cancel: CancellationToken,
+        abort_reason: AbortReasonHandle,
+        observer: Option<EventObserver>,
+        preloaded: Option<Vec<SessionEvent>>,
+    ) -> Result<TurnOutcome, AgentError> {
+        let message = input.into_message();
+        if message.role != MessageRole::User || message.text().trim().is_empty() {
+            return Err(AgentError::InvalidInput("message is empty".to_string()));
+        }
+        let observer = observer;
+        let mut events = match preloaded {
+            Some(events) => events,
+            None => session.events()?,
+        };
+        let mut surface = SurfaceCache::from_events(&events)
+            .map_err(|error| AgentError::Derive(error.to_string()))?;
+        let turn = next_turn(&events);
+        let cwd = session.header().cwd.clone();
+        let scope = ToolScopeContext::new(cwd.clone()).with_workspace(cwd.clone());
+        // Runtime context is refreshed before the turn; the todo projection
+        // clears on TurnStart, so capture the carried list first.
+        let carried_todos = projection_todos(&events);
+
+        append(
+            session,
+            observer.as_ref(),
+            &mut events,
+            vec![NewSessionEvent::new(SessionEventData::TurnStart { turn })],
+        )?;
+        // Pending steers are admitted before the new prompt, matching DSH's
+        // claim order. This runs after TurnStart and the input validation, so
+        // an invalid input never consumes them.
+        let prelude = self.step_inbox.claim().map_err(AgentError::Session)?;
+        for message in prelude {
+            append(
+                session,
+                observer.as_ref(),
+                &mut events,
+                vec![NewSessionEvent::visible(SessionEventData::UserMessage {
+                    message,
+                })],
+            )?;
+        }
+        self.append_runtime_context(
+            session,
+            observer.as_ref(),
+            &mut events,
+            &surface,
+            &cwd,
+            &carried_todos,
+        )?;
+        append(
+            session,
+            observer.as_ref(),
+            &mut events,
+            vec![NewSessionEvent::visible(SessionEventData::UserMessage {
+                message,
+            })],
+        )?;
+
+        let tool_specs = self.tools.specs_for(&scope);
+        let tool_names = tool_specs
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect::<Vec<_>>();
+        let prompt = system_prompt(&PromptFacts {
+            workspace: &cwd,
+            platform: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            shell: if cfg!(windows) { "PowerShell" } else { "sh" },
+            provider: &self.config.provider,
+            model: &self.config.model,
+            tool_names: &tool_names,
+            override_prompt: self.config.system_prompt.as_deref(),
+            append_prompt: self.config.system_prompt_append.as_deref(),
+            memory_dir: self.config.memory.as_deref(),
+            skill_catalog: self.config.skill_catalog.as_deref(),
+        });
+        let cache_boundary = prompt.cache_boundary;
+        let system_prompt = (!prompt.text.is_empty()).then(|| prompt.text.clone());
+        let mut step = StepId::new(1);
+        // Resume against the last persisted header so an unchanged system
+        // prompt and tool set do not log a spurious Initial header.
+        let mut last_header = events.iter().rev().find_map(|event| match &event.data {
+            SessionEventData::RequestHeader { header, .. } => Some(header.clone()),
+            _ => None,
+        });
+        let (mut last_usage, mut usage_anchor) = {
+            let start = events
+                .iter()
+                .rposition(|event| {
+                    matches!(
+                        &event.data,
+                        SessionEventData::CompactionEnd { error: None, .. }
+                    )
+                })
+                .map_or(0, |index| index.saturating_add(1));
+            last_usage_anchor(&events[start..])
+                .map_or((None, None), |(seq, usage)| (Some(usage), Some(seq)))
+        };
+        let mut compaction_succeeded = false;
+        let mut next_header_reason: Option<RequestHeaderReason> = None;
+        let mut active_model = self.config.model.clone();
+        let mut active_provider = self.config.provider.clone();
+        let mut estimator = ContextEstimator::new();
+
+        loop {
+            if cancel.is_cancelled() {
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::Aborted {
+                        reason: current_abort_reason(&abort_reason),
+                    },
+                );
+            }
+            if step.get() > self.config.max_steps {
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::MaxSteps,
+                );
+            }
+
+            append(
+                session,
+                observer.as_ref(),
+                &mut events,
+                vec![NewSessionEvent::new(SessionEventData::StepStart {
+                    turn,
+                    step,
+                })],
+            )?;
+
+            let steers = self.step_inbox.claim().map_err(AgentError::Session)?;
+            for steer in steers {
+                append(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    vec![NewSessionEvent::visible(SessionEventData::UserMessage {
+                        message: steer,
+                    })],
+                )?;
+            }
+
+            let (context_window, max_output_tokens) = self.model_limits(&active_model);
+            let effort = self.reasoning_effort(&active_model);
+            let mut header_override = next_header_reason.take();
+            let failures = self.compaction_failures.load(Ordering::Relaxed);
+            if !compaction_succeeded && failures < MAX_CONSECUTIVE_FAILURES {
+                surface
+                    .sync(&events)
+                    .map_err(|error| AgentError::Derive(error.to_string()))?;
+                let estimate = estimator.estimate(
+                    surface.rows(),
+                    last_usage,
+                    usage_anchor,
+                    system_prompt.as_deref(),
+                    &tool_specs,
+                );
+                if self.config.compaction.should_compact(
+                    estimate.tokens,
+                    context_window,
+                    u64::from(max_output_tokens),
+                ) {
+                    let base = ModelRequest {
+                        provider: active_provider.clone(),
+                        model: active_model.clone(),
+                        system: system_prompt.clone(),
+                        cache_boundary,
+                        messages: Vec::new(),
+                        tools: tool_specs.clone(),
+                        max_output_tokens,
+                        reasoning_effort: None,
+                    };
+                    let outcome = self
+                        .compact_context(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            &mut surface,
+                            turn,
+                            &base,
+                            &cancel,
+                            false,
+                        )
+                        .await?;
+                    if outcome.changed() {
+                        compaction_succeeded = true;
+                        last_usage = None;
+                        usage_anchor = None;
+                        header_override = Some(RequestHeaderReason::Compaction);
+                    } else {
+                        self.compaction_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            if cancel.is_cancelled() {
+                step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::Aborted {
+                        reason: current_abort_reason(&abort_reason),
+                    },
+                );
+            }
+
+            surface
+                .sync(&events)
+                .map_err(|error| AgentError::Derive(error.to_string()))?;
+            let estimate = estimator.estimate(
+                surface.rows(),
+                last_usage,
+                usage_anchor,
+                system_prompt.as_deref(),
+                &tool_specs,
+            );
+            if self.config.compaction.is_blocking(
+                estimate.tokens,
+                context_window,
+                u64::from(max_output_tokens),
+            ) {
+                step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::Blocked {
+                        reason: "prompt is too long; compact the session before continuing"
+                            .to_string(),
+                    },
+                );
+            }
+
+            let header = request_header(
+                &active_provider,
+                &active_model,
+                context_window,
+                max_output_tokens,
+                effort.as_deref(),
+                system_prompt.as_deref(),
+                &tool_specs,
+            );
+            let reason = header_override.or_else(|| header_reason(last_header.as_ref(), &header));
+            if let Some(reason) = reason {
+                append(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    vec![
+                        NewSessionEvent::new(SessionEventData::RequestHeader {
+                            header: header.clone(),
+                            reason,
+                        }),
+                        NewSessionEvent::new(SessionEventData::RequestContext {
+                            context: RequestContext {
+                                provider: active_provider.clone(),
+                                model: active_model.clone(),
+                                context_window: Some(context_window),
+                                max_output_tokens: Some(u64::from(max_output_tokens)),
+                            },
+                        }),
+                    ],
+                )?;
+            }
+            last_header = Some(header);
+
+            surface
+                .sync(&events)
+                .map_err(|error| AgentError::Derive(error.to_string()))?;
+            let messages = surface.messages();
+            let request = ModelRequest {
+                provider: active_provider.clone(),
+                model: active_model.clone(),
+                system: system_prompt.clone(),
+                cache_boundary,
+                messages,
+                tools: tool_specs.clone(),
+                max_output_tokens,
+                reasoning_effort: effort.clone(),
+            };
+
+            let collected = {
+                let mut sink = EventSink {
+                    session,
+                    observer: observer.as_ref(),
+                    events: &mut events,
+                };
+                self.collect_with_retry(&request, &cancel, &mut sink, turn, step)
+                    .await
+            };
+            let (collected, model_used, provider_used) = match collected {
+                Ok((collected, model, provider)) => (collected, model, provider),
+                Err(error) => {
+                    if cancel.is_cancelled() {
+                        step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                        return self.end_turn(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            turn,
+                            TurnEndReason::Aborted {
+                                reason: current_abort_reason(&abort_reason),
+                            },
+                        );
+                    }
+                    let overflow = matches!(
+                        &error,
+                        AgentError::Llm(error) if error.code == ErrorCode::ContextWindowExceeded
+                    );
+                    if self.config.compaction.enabled
+                        && overflow
+                        && !compaction_succeeded
+                        && self.compaction_failures.load(Ordering::Relaxed)
+                            < MAX_CONSECUTIVE_FAILURES
+                    {
+                        let base = ModelRequest {
+                            provider: active_provider.clone(),
+                            model: active_model.clone(),
+                            system: system_prompt.clone(),
+                            cache_boundary,
+                            messages: Vec::new(),
+                            tools: tool_specs.clone(),
+                            max_output_tokens,
+                            reasoning_effort: None,
+                        };
+                        let outcome = self
+                            .compact_context(
+                                session,
+                                observer.as_ref(),
+                                &mut events,
+                                &mut surface,
+                                turn,
+                                &base,
+                                &cancel,
+                                false,
+                            )
+                            .await?;
+                        if outcome.changed() {
+                            compaction_succeeded = true;
+                            last_usage = None;
+                            usage_anchor = None;
+                            next_header_reason = Some(RequestHeaderReason::Compaction);
+                            step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                            step = step.next();
+                            continue;
+                        }
+                        self.compaction_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if cancel.is_cancelled() {
+                        step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                        return self.end_turn(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            turn,
+                            TurnEndReason::Aborted {
+                                reason: current_abort_reason(&abort_reason),
+                            },
+                        );
+                    }
+                    step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                    let code = error.error_code().as_str().to_string();
+                    let message = redact_secrets(&error.detail_text());
+                    append(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        vec![NewSessionEvent::new(SessionEventData::TurnEnd {
+                            turn,
+                            reason: TurnEndReason::Error { code, message },
+                        })],
+                    )?;
+                    session.flush()?;
+                    return Err(error);
+                }
+            };
+
+            active_model = model_used.clone();
+            active_provider = provider_used.clone();
+            append(
+                session,
+                observer.as_ref(),
+                &mut events,
+                vec![NewSessionEvent::new(SessionEventData::AssistantAttempt {
+                    turn,
+                    step,
+                    stream: stream_records(&collected.chunks),
+                })],
+            )?;
+
+            let output = collected.output;
+            let interrupted = cancel.is_cancelled() || output.finish == FinishReason::Interrupted;
+            if let Some(message) =
+                assistant_message(&provider_used, &output, &model_used, interrupted)
+            {
+                let appended = append(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    vec![NewSessionEvent::visible(
+                        SessionEventData::AssistantMessage {
+                            turn,
+                            step,
+                            message,
+                            usage: Some(output.usage),
+                            interrupted,
+                        },
+                    )],
+                )?;
+                if let Some(seq) = appended.last().map(|event| event.seq) {
+                    last_usage = Some(output.usage);
+                    usage_anchor = Some(seq);
+                }
+            }
+            if let Some(state) = output.replay_state.clone() {
+                append(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    vec![NewSessionEvent::new(
+                        SessionEventData::AssistantReplayState { turn, step, state },
+                    )],
+                )?;
+            }
+
+            if interrupted {
+                step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::Aborted {
+                        reason: current_abort_reason(&abort_reason),
+                    },
+                );
+            }
+            if output.finish == FinishReason::Length {
+                step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                // A pending steer still deserves its step, matching the
+                // turn-end check on the no-tool-calls path.
+                if !self.step_inbox.is_empty() && step.get() < self.config.max_steps {
+                    step = step.next();
+                    continue;
+                }
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::MaxTokens,
+                );
+            }
+
+            let tool_calls = output.tool_calls();
+            if tool_calls.is_empty() {
+                step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                // A steer that arrived during the final model response keeps
+                // the turn open for one more step (DSH turn-ends check).
+                let pending_steer = !self.step_inbox.is_empty();
+                if pending_steer && step.get() < self.config.max_steps {
+                    step = step.next();
+                    continue;
+                }
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::Completed,
+                );
+            }
+
+            let mut prepared = Vec::with_capacity(tool_calls.len());
+            for call in &tool_calls {
+                if cancel.is_cancelled() {
+                    step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                    return self.end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::Aborted {
+                            reason: current_abort_reason(&abort_reason),
+                        },
+                    );
+                }
+                append(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    vec![NewSessionEvent::new(SessionEventData::ToolCall {
+                        turn,
+                        step,
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    })],
+                )?;
+                prepared.push({
+                    let mut sink = EventSink {
+                        session,
+                        observer: observer.as_ref(),
+                        events: &mut events,
+                    };
+                    self.prepare_tool(call, &cwd, &scope, &cancel, &mut sink)
+                        .await
+                });
+            }
+
+            for prepared_call in prepared.iter().filter_map(|item| item.as_ref().ok()) {
+                append(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    vec![NewSessionEvent::new(SessionEventData::ToolStarted {
+                        turn,
+                        step,
+                        call_id: prepared_call.call_id.clone(),
+                    })],
+                )?;
+            }
+            let call_names = prepared
+                .iter()
+                .map(|item| item.as_ref().ok().map(|tool| tool.view.name.clone()))
+                .collect::<Vec<_>>();
+            let results = self.execute_prepared(prepared, &cwd, &cancel).await;
+            for result in &results {
+                if let Some(todos) = result.meta.as_ref().and_then(|meta| meta.get("todos")) {
+                    if let Ok(todos) = serde_json::from_value::<Vec<TodoItem>>(todos.clone()) {
+                        append(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            vec![NewSessionEvent::new(SessionEventData::TodoWrite { todos })],
+                        )?;
+                    }
+                }
+            }
+            for (result, name) in results.into_iter().zip(call_names) {
+                let post_hook = name.map(|name| {
+                    (
+                        name,
+                        result
+                            .text_content()
+                            .chars()
+                            .take(4_000)
+                            .collect::<String>(),
+                        result.is_error,
+                    )
+                });
+                append(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    vec![NewSessionEvent::visible(SessionEventData::ToolResult {
+                        turn,
+                        step,
+                        result,
+                    })],
+                )?;
+                if let Some((name, text, is_error)) = post_hook {
+                    let report = self
+                        .run_hooks(
+                            aox_hooks::HookEvent::PostToolUse,
+                            Some(&name),
+                            json!({
+                                "tool_name": name,
+                                "tool_result": text,
+                                "is_error": is_error,
+                            }),
+                        )
+                        .await;
+                    let mut sink = EventSink {
+                        session,
+                        observer: observer.as_ref(),
+                        events: &mut events,
+                    };
+                    self.record_hook_runs(&mut sink, aox_hooks::HookEvent::PostToolUse, &report)?;
+                }
+            }
+
+            step_end(session, observer.as_ref(), &mut events, turn, step)?;
+
+            if cancel.is_cancelled() {
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::Aborted {
+                        reason: current_abort_reason(&abort_reason),
+                    },
+                );
+            }
+            if step.get() >= self.config.max_steps {
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::MaxSteps,
+                );
+            }
+            step = step.next();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Runs one compaction outside a turn, for an explicit user request.
+    /// Returns the appended events so a caller with a shared view can apply
+    /// them without another log read.
+    pub async fn compact_session(
+        &self,
+        session: &mut dyn AgentSession,
+        cancel: CancellationToken,
+    ) -> Result<(bool, Vec<SessionEvent>), AgentError> {
+        let mut events = session.events()?;
+        let start = events.len();
+        let mut surface = SurfaceCache::from_events(&events)
+            .map_err(|error| AgentError::Derive(error.to_string()))?;
+        let turn = next_turn(&events);
+        let cwd = session.header().cwd.clone();
+        let scope = ToolScopeContext::new(cwd.clone()).with_workspace(cwd.clone());
+        let tool_specs = self.tools.specs_for(&scope);
+        let tool_names = tool_specs
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect::<Vec<_>>();
+        let prompt = system_prompt(&PromptFacts {
+            workspace: &cwd,
+            platform: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            shell: if cfg!(windows) { "PowerShell" } else { "sh" },
+            provider: &self.config.provider,
+            model: &self.config.model,
+            tool_names: &tool_names,
+            override_prompt: self.config.system_prompt.as_deref(),
+            append_prompt: self.config.system_prompt_append.as_deref(),
+            memory_dir: self.config.memory.as_deref(),
+            skill_catalog: self.config.skill_catalog.as_deref(),
+        });
+        let (_, max_output_tokens) = self.model_limits(&self.config.model);
+        let base = ModelRequest {
+            provider: self.config.provider.clone(),
+            model: self.config.model.clone(),
+            system: (!prompt.text.is_empty()).then(|| prompt.text.clone()),
+            cache_boundary: prompt.cache_boundary,
+            messages: Vec::new(),
+            tools: tool_specs,
+            max_output_tokens,
+            reasoning_effort: None,
+        };
+        let outcome = self
+            .compact_context(
+                session,
+                None,
+                &mut events,
+                &mut surface,
+                turn,
+                &base,
+                &cancel,
+                true,
+            )
+            .await?;
+        Ok((outcome.changed(), events[start..].to_vec()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn compact_context(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        surface: &mut SurfaceCache,
+        turn: TurnId,
+        base: &ModelRequest,
+        cancel: &CancellationToken,
+        prefer_session_memory: bool,
+    ) -> Result<CompactionOutcome, AgentError> {
+        surface
+            .sync(events)
+            .map_err(|error| AgentError::Derive(error.to_string()))?;
+        let (context_window, max_output_tokens) = self.model_limits(&base.model);
+        let mut outcome = CompactionOutcome::default();
+        let candidates = prune_candidates(events, surface.rows());
+        if !candidates.is_empty() {
+            append(
+                session,
+                observer,
+                events,
+                vec![NewSessionEvent::new(SessionEventData::CompactionStart {
+                    turn,
+                })],
+            )?;
+            for candidate in candidates {
+                append(
+                    session,
+                    observer,
+                    events,
+                    vec![NewSessionEvent::replace(
+                        SessionEventData::ToolResultPruned {
+                            turn: candidate.turn,
+                            step: candidate.step,
+                            result: candidate.result,
+                        },
+                        candidate.seq,
+                        candidate.seq,
+                    )],
+                )?;
+            }
+            session.flush()?;
+            surface
+                .sync(events)
+                .map_err(|error| AgentError::Derive(error.to_string()))?;
+            outcome.pruned = true;
+            // Pruning is model-free; when it relieves the trigger, a summary
+            // would spend a model call for nothing.
+            let tokens = context_tokens(
+                surface.rows(),
+                None,
+                None,
+                base.system.as_deref(),
+                &base.tools,
+            )
+            .tokens;
+            if tokens
+                < self
+                    .config
+                    .compaction
+                    .trigger_tokens(context_window, u64::from(max_output_tokens))
+            {
+                append(
+                    session,
+                    observer,
+                    events,
+                    vec![NewSessionEvent::new(SessionEventData::CompactionEnd {
+                        turn,
+                        error: None,
+                        usage: None,
+                    })],
+                )?;
+                session.flush()?;
+                self.compaction_failures.store(0, Ordering::Relaxed);
+                self.rebuild_context_after_compaction(session, observer, events, surface)?;
+                return Ok(outcome);
+            }
+        }
+        let retain = self
+            .config
+            .compaction
+            .retain_tokens(context_window, u64::from(max_output_tokens));
+        let Some(plan) = plan_compaction(surface.rows(), retain) else {
+            if outcome.pruned {
+                append(
+                    session,
+                    observer,
+                    events,
+                    vec![NewSessionEvent::new(SessionEventData::CompactionEnd {
+                        turn,
+                        error: None,
+                        usage: None,
+                    })],
+                )?;
+                session.flush()?;
+                self.compaction_failures.store(0, Ordering::Relaxed);
+                self.rebuild_context_after_compaction(session, observer, events, surface)?;
+            }
+            return Ok(outcome);
+        };
+
+        if !outcome.pruned {
+            append(
+                session,
+                observer,
+                events,
+                vec![NewSessionEvent::new(SessionEventData::CompactionStart {
+                    turn,
+                })],
+            )?;
+            session.flush()?;
+        }
+
+        let mut prefix = plan.prefix.clone();
+        let mut model = surface
+            .rows()
+            .iter()
+            .rev()
+            .find_map(|row| match &row.message.source {
+                MessageSource::Model { model, .. } if !model.is_empty() => Some(model.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| base.model.clone());
+        let mut attempt = 0u32;
+        let mut fallback_used = false;
+        let mut failure = None;
+        let mut used_memory = false;
+        let mut summary_usage = None;
+        let mut summary_provider = base.provider.clone();
+        let preferred_memory = if prefer_session_memory {
+            aox_memory::current_session_memory(events)
+        } else {
+            None
+        };
+        let summary = if let Some(memory) = preferred_memory {
+            used_memory = true;
+            Some(memory)
+        } else {
+            let summary = loop {
+                if cancel.is_cancelled() {
+                    failure = Some("compaction cancelled".to_string());
+                    break None;
+                }
+                let mut request = summary_request(base, &prefix);
+                request.provider = summary_provider.clone();
+                request.model = model.clone();
+                request.max_output_tokens = self.config.compaction.max_summary_tokens.max(1);
+                let stream = self.llm.stream(&request, cancel.clone());
+                match collect_stream_with(stream, cancel, Some(self.config.idle_timeout), None)
+                    .await
+                {
+                    Ok(collected) => {
+                        if matches!(
+                            collected.output.finish,
+                            FinishReason::Length | FinishReason::Interrupted
+                        ) {
+                            failure = Some("compaction summary was truncated".to_string());
+                            break None;
+                        }
+                        match summary_from_blocks(&collected.output.content) {
+                            Some(summary) => {
+                                summary_usage = Some(collected.output.usage);
+                                break Some(summary);
+                            }
+                            None => {
+                                failure = Some("compaction produced no text summary".to_string());
+                                break None;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if cancel.is_cancelled() {
+                            failure = Some("compaction cancelled".to_string());
+                            break None;
+                        }
+                        let retry_same = error.error.class == ApiErrorClass::Retryable
+                            && attempt < self.config.max_retries;
+                        let can_truncate = error.error.class == ApiErrorClass::Fallback
+                            && error.error.code == ErrorCode::ContextWindowExceeded
+                            && attempt < 3;
+                        let fallback = self
+                            .config
+                            .fallback_model
+                            .as_ref()
+                            .filter(|candidate| !candidate.is_empty() && **candidate != model);
+                        let exhausted = attempt >= self.config.max_retries;
+                        let should_fallback = !fallback_used
+                            && fallback.is_some()
+                            && (error.error.class == ApiErrorClass::Fallback
+                                || (error.error.class == ApiErrorClass::Retryable
+                                    && exhausted
+                                    && error.error.code == ErrorCode::Overloaded));
+                        if can_truncate && truncate_summary_prefix(&mut prefix) {
+                            attempt = attempt.saturating_add(1);
+                            continue;
+                        }
+                        if should_fallback {
+                            let next_model = fallback.expect("checked fallback model").clone();
+                            let previous = model.clone();
+                            let previous_provider = summary_provider.clone();
+                            model = next_model.clone();
+                            summary_provider = self
+                                .config
+                                .fallback_provider
+                                .clone()
+                                .filter(|provider| !provider.is_empty())
+                                .unwrap_or(previous_provider.clone());
+                            fallback_used = true;
+                            attempt = 0;
+                            append(
+                                session,
+                                observer,
+                                events,
+                                vec![NewSessionEvent::new(SessionEventData::Custom {
+                                    type_name: "model_fallback".to_string(),
+                                    payload: json!({
+                                        "from": previous,
+                                        "from_provider": previous_provider,
+                                        "to": next_model,
+                                        "to_provider": summary_provider,
+                                        "code": error.error.code,
+                                        "phase": "compaction",
+                                    }),
+                                })
+                                .ignorable()],
+                            )?;
+                            continue;
+                        }
+                        if retry_same {
+                            attempt = attempt.saturating_add(1);
+                            let delay =
+                                retry_delay(attempt, error.error.retry_after_ms, retry_jitter());
+                            let wait = tokio::select! {
+                                _ = tokio::time::sleep(delay) => true,
+                                _ = cancel.cancelled() => false,
+                            };
+                            if wait {
+                                continue;
+                            }
+                        }
+                        failure = Some(error.error.message.clone());
+                        break None;
+                    }
+                }
+            };
+            if summary.is_none() && !cancel.is_cancelled() {
+                let memory = aox_memory::session_memory(events);
+                if !memory.trim().is_empty() {
+                    used_memory = true;
+                    Some(memory)
+                } else {
+                    None
+                }
+            } else {
+                summary
+            }
+        };
+        if used_memory {
+            let memory = summary.as_deref().unwrap_or_default();
+            append(
+                session,
+                observer,
+                events,
+                vec![NewSessionEvent::new(SessionEventData::Custom {
+                    type_name: "session_memory_compaction".to_string(),
+                    payload: json!({
+                        "digest": aox_memory::session_memory_digest(memory),
+                        "bytes": memory.len(),
+                        "fallback": !prefer_session_memory,
+                    }),
+                })
+                .ignorable()],
+            )?;
+            session.flush()?;
+        }
+
+        if let Some(summary) = summary {
+            let summary = checkpoint_blocks(&summary);
+            append(
+                session,
+                observer,
+                events,
+                vec![NewSessionEvent::replace(
+                    SessionEventData::CompactionSummary {
+                        summary,
+                        shadowed: plan.shadowed,
+                        tokens: plan.tokens,
+                    },
+                    plan.start,
+                    plan.end,
+                )],
+            )?;
+            append(
+                session,
+                observer,
+                events,
+                vec![NewSessionEvent::new(SessionEventData::CompactionEnd {
+                    turn,
+                    error: None,
+                    usage: summary_usage,
+                })],
+            )?;
+            session.flush()?;
+            self.compaction_failures.store(0, Ordering::Relaxed);
+            self.rebuild_context_after_compaction(session, observer, events, surface)?;
+            outcome.summarized = true;
+            Ok(outcome)
+        } else {
+            append(
+                session,
+                observer,
+                events,
+                vec![NewSessionEvent::new(SessionEventData::CompactionEnd {
+                    turn,
+                    error: Some(failure.unwrap_or_else(|| "compaction failed".to_string())),
+                    usage: None,
+                })],
+            )?;
+            session.flush()?;
+            Ok(outcome)
+        }
+    }
+
+    async fn run_hooks(
+        &self,
+        event: aox_hooks::HookEvent,
+        tool_name: Option<&str>,
+        payload: Value,
+    ) -> aox_hooks::HookReport {
+        if self.hooks.is_empty() {
+            return aox_hooks::HookReport::default();
+        }
+        let hooks = self.hooks.clone();
+        let tool_name = tool_name.map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || hooks.run(event, tool_name.as_deref(), &payload))
+            .await
+            .unwrap_or_default()
+    }
+
+    fn record_hook_runs(
+        &self,
+        sink: &mut EventSink<'_>,
+        event: aox_hooks::HookEvent,
+        report: &aox_hooks::HookReport,
+    ) -> Result<(), AgentError> {
+        for run in &report.runs {
+            sink.append(vec![NewSessionEvent::new(SessionEventData::Custom {
+                type_name: "hook_result".to_string(),
+                payload: json!({
+                    "event": event,
+                    "hook": run.hook,
+                    "decision": run.decision,
+                    "reason": run.reason,
+                    "warning": run.warning,
+                    "elapsed_ms": run.elapsed_ms,
+                }),
+            })
+            .ignorable()])?;
+        }
+        Ok(())
+    }
+
+    fn model_limits(&self, model: &str) -> (u64, u32) {
+        let context_window = if self.config.context_window_explicit {
+            self.config.context_window
+        } else {
+            aox_types::model_context_window(model)
+        };
+        let max_output_tokens = if self.config.max_output_tokens_explicit {
+            self.config.max_output_tokens
+        } else {
+            aox_types::model_max_output_tokens(model)
+        };
+        (context_window, max_output_tokens.max(1))
+    }
+
+    fn reasoning_effort(&self, model: &str) -> Option<String> {
+        if let Some(configured) = &self.config.reasoning_effort {
+            return normalize_effort(configured);
+        }
+        aox_types::model_info(model)
+            .and_then(|info| info.default_reasoning)
+            .and_then(normalize_effort)
+    }
+
+    fn fallback_pressure_ok(&self, request: &ModelRequest, model: &str) -> bool {
+        let (context_window, max_output_tokens) = self.model_limits(model);
+        request_tokens(request)
+            < self
+                .config
+                .compaction
+                .blocking_tokens(context_window, u64::from(max_output_tokens))
+    }
+
+    fn check_modalities(&self, model: &str, messages: &[Message]) -> Result<(), AgentError> {
+        let model_allows_images = aox_types::model_info(model).is_none_or(|info| info.image_input);
+        if self.llm.supports_images() && model_allows_images {
+            return Ok(());
+        }
+        let has_image = messages.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. }))
+        });
+        if has_image {
+            return Err(AgentError::Llm(
+                LlmError::new(
+                    ApiErrorClass::Fatal,
+                    "the model provider does not accept image content",
+                )
+                .with_code(ErrorCode::UnsupportedContent),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn collect_with_retry(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancellationToken,
+        sink: &mut EventSink<'_>,
+        turn: TurnId,
+        step: StepId,
+    ) -> Result<(aox_llm::Collected, String, String), AgentError> {
+        self.check_modalities(&request.model, &request.messages)?;
+        let mut request = request.clone();
+        let mut attempt = 0u32;
+        let mut fallback_used = false;
+        loop {
+            let stream = self.llm.stream(&request, cancel.clone());
+            match collect_stream_with(
+                stream,
+                cancel,
+                Some(self.config.idle_timeout),
+                self.stream_observer.as_ref(),
+            )
+            .await
+            {
+                Ok(collected) => {
+                    return Ok((collected, request.model.clone(), request.provider.clone()))
+                }
+                Err(failure) => {
+                    self.record_failed_attempt(sink, turn, step, &failure)?;
+                    if cancel.is_cancelled() {
+                        return Err(AgentError::Llm(LlmError::abort("cancelled")));
+                    }
+                    let fallback = self
+                        .config
+                        .fallback_model
+                        .as_ref()
+                        .filter(|model| !model.is_empty() && **model != request.model);
+                    let exhausted = attempt >= self.config.max_retries;
+                    let should_fallback = !fallback_used
+                        && fallback.is_some()
+                        && (failure.error.class == ApiErrorClass::Fallback
+                            || (failure.error.class == ApiErrorClass::Retryable
+                                && exhausted
+                                && failure.error.code == ErrorCode::Overloaded));
+                    if should_fallback {
+                        let fallback = fallback.expect("checked fallback model");
+                        let previous_model = request.model.clone();
+                        let previous_provider = request.provider.clone();
+                        let fallback_provider = self
+                            .config
+                            .fallback_provider
+                            .clone()
+                            .filter(|provider| !provider.is_empty())
+                            .unwrap_or_else(|| request.provider.clone());
+                        request.provider = fallback_provider.clone();
+                        request.model = fallback.clone();
+                        let (fallback_context, fallback_output) = self.model_limits(&request.model);
+                        request.max_output_tokens = fallback_output;
+                        request.reasoning_effort = self.reasoning_effort(&request.model);
+                        fallback_used = true;
+                        attempt = 0;
+                        if !self.fallback_pressure_ok(&request, &request.model) {
+                            return Err(AgentError::Llm(
+                                LlmError::new(
+                                    ApiErrorClass::Fallback,
+                                    "fallback model context is too small for this request",
+                                )
+                                .with_code(ErrorCode::ContextWindowExceeded),
+                            ));
+                        }
+                        sink.append(vec![NewSessionEvent::new(SessionEventData::Custom {
+                            type_name: "model_fallback".to_string(),
+                            payload: json!({
+                                "from": previous_model,
+                                "from_provider": previous_provider,
+                                "to": fallback,
+                                "to_provider": fallback_provider,
+                                "code": failure.error.code,
+                            }),
+                        })
+                        .ignorable()])?;
+                        sink.append(vec![NewSessionEvent::new(
+                            SessionEventData::RequestHeader {
+                                header: request_header(
+                                    &request.provider,
+                                    &request.model,
+                                    fallback_context,
+                                    fallback_output,
+                                    request.reasoning_effort.as_deref(),
+                                    request.system.as_deref(),
+                                    &request.tools,
+                                ),
+                                reason: RequestHeaderReason::Retry,
+                            },
+                        )])?;
+                        continue;
+                    }
+                    if failure.error.class != ApiErrorClass::Retryable || exhausted {
+                        return Err(AgentError::Llm(failure.error));
+                    }
+                    attempt = attempt.saturating_add(1);
+                    let delay = retry_delay(attempt, failure.error.retry_after_ms, retry_jitter());
+                    sink.append(vec![NewSessionEvent::new(SessionEventData::Custom {
+                        type_name: "llm_retry".to_string(),
+                        payload: json!({
+                            "attempt": attempt,
+                            "code": failure.error.code,
+                            "delay_ms": delay.as_millis(),
+                            "retry_after_ms": failure.error.retry_after_ms,
+                        }),
+                    })
+                    .ignorable()])?;
+                    let wait = tokio::select! {
+                        _ = tokio::time::sleep(delay) => true,
+                        _ = cancel.cancelled() => false,
+                    };
+                    if !wait {
+                        return Err(AgentError::Llm(LlmError::abort("cancelled")));
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_failed_attempt(
+        &self,
+        sink: &mut EventSink<'_>,
+        turn: TurnId,
+        step: StepId,
+        failure: &CollectionFailure,
+    ) -> Result<(), AgentError> {
+        let mut stream = stream_records(&failure.collected.chunks);
+        stream.push(StreamRecord {
+            kind: StreamRecordKind::Error,
+            data: json!({
+                "code": failure.error.code,
+                "message": failure.error.message,
+                "class": failure.error.class,
+            }),
+        });
+        sink.append(vec![NewSessionEvent::new(
+            SessionEventData::AssistantAttempt { turn, step, stream },
+        )])?;
+        Ok(())
+    }
+
+    async fn prepare_tool(
+        &self,
+        call: &aox_llm::ToolCall,
+        cwd: &str,
+        scope: &ToolScopeContext,
+        cancel: &CancellationToken,
+        sink: &mut EventSink<'_>,
+    ) -> Result<PreparedTool, PrepareFailure> {
+        let call_id = call.id.clone();
+        if cancel.is_cancelled() {
+            return Err(PrepareFailure::new(
+                &call_id,
+                ErrorCode::AbortedBeforeDispatch,
+                "Tool call was cancelled before dispatch",
+            ));
+        }
+        let input: Value = match serde_json::from_str(&call.arguments) {
+            Ok(input) => input,
+            Err(error) => {
+                return Err(PrepareFailure::new(
+                    &call_id,
+                    ErrorCode::InvalidArguments,
+                    format!("invalid tool arguments: {error}"),
+                ));
+            }
+        };
+        let Some(tool) = self.tools.get_for(&call.name, scope) else {
+            return Err(PrepareFailure::new(
+                &call_id,
+                ErrorCode::UnknownTool,
+                format!("unknown or inactive tool: {}", call.name),
+            ));
+        };
+        let spec = tool.spec();
+        if let Err(error) = ToolPipeline::validate_input(&spec, &input) {
+            return Err(PrepareFailure::new(&call_id, error.code, error.message));
+        }
+        let context = ToolContext::new(call_id.clone(), cwd)
+            .with_workspace(cwd)
+            .with_sandbox_mode(self.config.sandbox_mode)
+            .with_cancel(cancel.clone())
+            .with_file_state(self.file_state.clone());
+        let view = ToolCallView::new(call.name.clone(), input.clone(), spec.capabilities);
+        let pre = self.pipeline.pre_execute(&view);
+        match &pre {
+            PreToolDecision::Deny(reason) => {
+                return Err(PrepareFailure::new(
+                    &call_id,
+                    ErrorCode::ToolDenied,
+                    format!("denied: {reason}"),
+                ));
+            }
+            PreToolDecision::Cancel(reason) => {
+                return Err(PrepareFailure::new(
+                    &call_id,
+                    ErrorCode::AbortedBeforeDispatch,
+                    format!("cancelled: {reason}"),
+                ));
+            }
+            PreToolDecision::Allow | PreToolDecision::Ask(_) => {}
+        }
+
+        let hook_report = self
+            .run_hooks(
+                aox_hooks::HookEvent::PreToolUse,
+                Some(&call.name),
+                json!({"tool_name": &call.name, "tool_input": &input, "cwd": cwd}),
+            )
+            .await;
+        self.record_hook_runs(sink, aox_hooks::HookEvent::PreToolUse, &hook_report)
+            .map_err(|error| {
+                PrepareFailure::new(&call_id, error.error_code(), error.detail_text())
+            })?;
+        if hook_report.is_deny() {
+            return Err(PrepareFailure::new(
+                &call_id,
+                ErrorCode::PolicyDenied,
+                format!(
+                    "denied by hook: {}",
+                    hook_report.reason.as_deref().unwrap_or("pre-tool hook")
+                ),
+            ));
+        }
+
+        let self_check = merge_self_check(&pre, tool.check_permissions(&input, &context));
+        let mut request =
+            PolicyRequest::new(call.name.clone(), input.clone(), cwd).with_self_check(self_check);
+        request = request.with_tool_capabilities(PolicyToolCapabilities {
+            read_only: spec.capabilities.read_only,
+            destructive: spec.capabilities.destructive,
+            open_world: spec.capabilities.open_world,
+        });
+        if let Some(content) = policy_content(&call.name, &input) {
+            request = request.with_content(content);
+        }
+        if call.name == "ask_user" {
+            request = request.requires_interaction();
+        }
+
+        let mut decision = self.policy.check(&request);
+        if matches!(
+            decision,
+            PermissionDecision::Allow { .. } | PermissionDecision::Passthrough
+        ) && hook_report.decision == Some(aox_hooks::HookDecisionKind::Ask)
+        {
+            decision = PermissionDecision::Ask {
+                reason: format!(
+                    "hook: {}",
+                    hook_report.reason.as_deref().unwrap_or("approval required")
+                ),
+            };
+        }
+        let input = match decision {
+            PermissionDecision::Allow { .. } | PermissionDecision::Passthrough => input,
+            PermissionDecision::Deny { reason } => {
+                return Err(PrepareFailure::new(
+                    &call_id,
+                    ErrorCode::PolicyDenied,
+                    format!("denied: {reason}"),
+                ));
+            }
+            PermissionDecision::Ask { reason } => {
+                if self.approval_gate.is_none() && self.approval.is_none() {
+                    return Err(PrepareFailure::new(
+                        &call_id,
+                        ErrorCode::ApprovalUnavailable,
+                        "approval unavailable",
+                    ));
+                }
+                let approval_request =
+                    ApprovalRequest::new(call_id.clone(), call.name.clone(), reason)
+                        .with_preview(input.clone());
+                let gate_future = self
+                    .approval_gate
+                    .as_ref()
+                    .map(|gate| gate.request(&approval_request, cancel));
+                if sink
+                    .append(vec![NewSessionEvent::new(
+                        SessionEventData::ApprovalAsked {
+                            request: approval_request.clone(),
+                        },
+                    )])
+                    .is_err()
+                {
+                    return Err(PrepareFailure::new(
+                        &call_id,
+                        ErrorCode::ApprovalAuditFailed,
+                        "failed to record approval request",
+                    ));
+                }
+                let outcome = if let Some(future) = gate_future {
+                    future.await
+                } else {
+                    self.approval
+                        .as_ref()
+                        .map_or(ApprovalOutcome::Unavailable, |approval| {
+                            approval.decide(&approval_request)
+                        })
+                };
+                let mut rule = None;
+                let mut parsed_rule = None;
+                if outcome == ApprovalOutcome::AllowedAlways {
+                    let rule_text = suggest_rule(&call.name, &input);
+                    let Ok(parsed) = session_rule(&rule_text) else {
+                        let _ = sink.append(vec![NewSessionEvent::new(
+                            SessionEventData::ApprovalDecided {
+                                id: approval_request.id,
+                                outcome: ApprovalOutcome::Rejected,
+                                rule: None,
+                            },
+                        )]);
+                        return Err(PrepareFailure::new(
+                            &call_id,
+                            ErrorCode::ApprovalRuleFailed,
+                            "failed to build an always-allow rule",
+                        ));
+                    };
+                    parsed_rule = Some(parsed);
+                    rule = Some(rule_text);
+                }
+                if sink
+                    .append(vec![NewSessionEvent::new(
+                        SessionEventData::ApprovalDecided {
+                            id: approval_request.id,
+                            outcome,
+                            rule,
+                        },
+                    )])
+                    .is_err()
+                {
+                    return Err(PrepareFailure::new(
+                        &call_id,
+                        ErrorCode::ApprovalAuditFailed,
+                        "failed to record approval decision",
+                    ));
+                }
+                if let Some(parsed) = parsed_rule {
+                    self.policy.add_rule(parsed);
+                }
+                match outcome {
+                    ApprovalOutcome::AllowedOnce | ApprovalOutcome::AllowedAlways => input,
+                    ApprovalOutcome::Unavailable => {
+                        return Err(PrepareFailure::new(
+                            &call_id,
+                            ErrorCode::ApprovalUnavailable,
+                            "approval unavailable",
+                        ));
+                    }
+                    ApprovalOutcome::Cancelled => {
+                        return Err(PrepareFailure::new(
+                            &call_id,
+                            ErrorCode::AbortedBeforeDispatch,
+                            "approval cancelled",
+                        ));
+                    }
+                    ApprovalOutcome::Rejected => {
+                        return Err(PrepareFailure::new(
+                            &call_id,
+                            ErrorCode::ApprovalDenied,
+                            "approval not granted: Rejected",
+                        ));
+                    }
+                }
+            }
+        };
+
+        if let Err(error) = self.pipeline.check_guards(&view) {
+            return Err(PrepareFailure::new(&call_id, error.code, error.message));
+        }
+
+        Ok(PreparedTool {
+            call_id,
+            view,
+            input,
+            context,
+            tool,
+        })
+    }
+
+    async fn execute_prepared(
+        &self,
+        prepared: Vec<Result<PreparedTool, PrepareFailure>>,
+        cwd: &str,
+        cancel: &CancellationToken,
+    ) -> Vec<ToolResult> {
+        let spiller = self.spiller.clone().unwrap_or_else(|| {
+            Arc::new(ToolResultSpiller::with_defaults(
+                Path::new(cwd).join("artifacts").join("tool-results"),
+            ))
+        });
+        let call_ids = prepared
+            .iter()
+            .map(|item| match item {
+                Ok(tool) => tool.call_id.clone(),
+                Err(result) => result.call_id.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut slots: Vec<Option<ToolResult>> = (0..prepared.len()).map(|_| None).collect();
+        let mut ready = Vec::new();
+        let mut invocations = Vec::new();
+        for (index, item) in prepared.into_iter().enumerate() {
+            match item {
+                Ok(tool) => {
+                    invocations.push(ToolInvocation::new(
+                        tool.tool.clone(),
+                        tool.input.clone(),
+                        tool.context.clone(),
+                    ));
+                    ready.push((index, tool));
+                }
+                Err(result) => slots[index] = Some(result.into_result()),
+            }
+        }
+        if !invocations.is_empty() {
+            let results = ToolScheduler::default()
+                .run(invocations, cancel.clone())
+                .await;
+            for ((index, tool), outcome) in ready.into_iter().zip(results) {
+                slots[index] = Some(finish_tool(&self.pipeline, &spiller, &tool, outcome));
+            }
+        }
+        let mut results = slots
+            .into_iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                slot.unwrap_or_else(|| {
+                    ToolResult::error(
+                        call_ids[index].clone(),
+                        ErrorCode::ToolTaskFailed,
+                        "tool execution did not return a result",
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        spiller.govern_batch(&mut results);
+        results
+    }
+
+    fn end_turn(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        turn: TurnId,
+        reason: TurnEndReason,
+    ) -> Result<TurnOutcome, AgentError> {
+        append(
+            session,
+            observer,
+            events,
+            vec![NewSessionEvent::new(SessionEventData::TurnEnd {
+                turn,
+                reason: reason.clone(),
+            })],
+        )?;
+        session.flush()?;
+        Ok(TurnOutcome { turn, reason })
+    }
+}
+
+fn finish_tool(
+    pipeline: &ToolPipeline,
+    spiller: &ToolResultSpiller,
+    prepared: &PreparedTool,
+    outcome: Result<ToolResult, ToolError>,
+) -> ToolResult {
+    let result = match outcome {
+        Ok(result) => result,
+        Err(error) => ToolResult::error(prepared.call_id.clone(), error.code, error.message),
+    };
+    let result = match pipeline.post_execute(&prepared.view, result) {
+        Ok(result) => result,
+        Err(error) => ToolResult::error(prepared.call_id.clone(), error.code, error.message),
+    };
+    let mut result = prepared.tool.finalize_content(result);
+    spiller.govern(&mut result);
+    result
+}
+
+fn step_end(
+    session: &mut dyn AgentSession,
+    observer: Option<&EventObserver>,
+    events: &mut Vec<SessionEvent>,
+    turn: TurnId,
+    step: StepId,
+) -> Result<(), AgentError> {
+    let step_start = events
+        .iter()
+        .rposition(|event| {
+            matches!(
+                &event.data,
+                SessionEventData::StepStart {
+                    turn: event_turn,
+                    step: event_step,
+                } if *event_turn == turn && *event_step == step
+            )
+        })
+        .map_or(0, |index| index.saturating_add(1));
+    let current = &events[step_start..];
+    let started = started_tool_calls(current, turn, step);
+    for call_id in unresolved_tool_calls(current, turn, step) {
+        let result = if started.contains(&call_id) {
+            ToolResult::error(call_id, TOOL_OUTCOME_UNKNOWN, TOOL_OUTCOME_UNKNOWN_TEXT)
+        } else {
+            ToolResult::error(call_id, TOOL_NOT_STARTED, TOOL_NOT_STARTED_TEXT)
+        };
+        append(
+            session,
+            observer,
+            events,
+            vec![NewSessionEvent::visible(SessionEventData::ToolResult {
+                turn,
+                step,
+                result,
+            })],
+        )?;
+    }
+    append(
+        session,
+        observer,
+        events,
+        vec![NewSessionEvent::new(SessionEventData::StepEnd {
+            turn,
+            step,
+        })],
+    )?;
+    Ok(())
+}
+
+pub const TOOL_NOT_STARTED: ErrorCode = ErrorCode::ToolNotStarted;
+pub const TOOL_OUTCOME_UNKNOWN: ErrorCode = ErrorCode::ToolOutcomeUnknown;
+const TOOL_NOT_STARTED_TEXT: &str =
+    "The tool call was interrupted before AOX recorded it as started. Retry it if it is still needed.";
+const TOOL_OUTCOME_UNKNOWN_TEXT: &str =
+    "The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.";
+
+fn started_tool_calls(events: &[SessionEvent], turn: TurnId, step: StepId) -> Vec<ToolCallId> {
+    events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::ToolStarted {
+                turn: event_turn,
+                step: event_step,
+                call_id,
+            } if *event_turn == turn && *event_step == step => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn unresolved_tool_calls(events: &[SessionEvent], turn: TurnId, step: StepId) -> Vec<ToolCallId> {
+    let mut calls: Vec<ToolCallId> = Vec::new();
+    let mut resolved: Vec<ToolCallId> = Vec::new();
+    for event in events {
+        match &event.data {
+            SessionEventData::AssistantMessage {
+                turn: event_turn,
+                step: event_step,
+                message,
+                interrupted: false,
+                ..
+            } if *event_turn == turn && *event_step == step => {
+                for block in &message.content {
+                    if let ContentBlock::ToolCall { id, .. } = block {
+                        if !calls.contains(id) {
+                            calls.push(id.clone());
+                        }
+                    }
+                }
+            }
+            SessionEventData::ToolResult {
+                turn: event_turn,
+                step: event_step,
+                result,
+            } if *event_turn == turn && *event_step == step => {
+                resolved.push(result.call_id.clone());
+            }
+            _ => {}
+        }
+    }
+    calls
+        .into_iter()
+        .filter(|call_id| !resolved.contains(call_id))
+        .collect()
+}
+
+fn merge_self_check(pre: &PreToolDecision, tool_check: PermissionDecision) -> PermissionDecision {
+    match tool_check {
+        PermissionDecision::Deny { .. } | PermissionDecision::Ask { .. } => tool_check,
+        PermissionDecision::Allow { .. } | PermissionDecision::Passthrough => match pre {
+            PreToolDecision::Ask(reason) => PermissionDecision::ask(reason.clone()),
+            PreToolDecision::Allow | PreToolDecision::Deny(_) | PreToolDecision::Cancel(_) => {
+                tool_check
+            }
+        },
+    }
+}
+
+fn policy_content(tool_name: &str, input: &Value) -> Option<String> {
+    let fields: &[&str] = match tool_name {
+        "shell" => &["command"],
+        "read_file" | "write_file" | "edit_file" => &["file_path", "path"],
+        "list_dir" | "grep" | "glob" => &["path", "file_path"],
+        _ => return None,
+    };
+    fields
+        .iter()
+        .find_map(|field| input.get(*field).and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+}
+
+fn request_header(
+    provider: &str,
+    model: &str,
+    context_window: u64,
+    max_output_tokens: u32,
+    reasoning_effort: Option<&str>,
+    system: Option<&str>,
+    tools: &[ToolSchema],
+) -> RequestHeader {
+    RequestHeader {
+        provider: provider.to_string(),
+        model: model.to_string(),
+        tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+        params: json!({
+            "max_output_tokens": max_output_tokens,
+            "reasoning_effort": reasoning_effort,
+        }),
+        context_window: Some(context_window),
+        system_digest: system.map(aox_session::system_digest),
+        tools_digest: aox_session::tools_digest(tools),
+        tool_schemas: tools.to_vec(),
+    }
+}
+
+fn header_reason(
+    previous: Option<&RequestHeader>,
+    current: &RequestHeader,
+) -> Option<RequestHeaderReason> {
+    match previous {
+        None => Some(RequestHeaderReason::Initial),
+        Some(previous) if previous.system_digest != current.system_digest => {
+            Some(RequestHeaderReason::SystemChanged)
+        }
+        Some(previous)
+            if previous.tools_digest != current.tools_digest || previous.tools != current.tools =>
+        {
+            Some(RequestHeaderReason::ToolsChanged)
+        }
+        Some(previous)
+            if previous.params != current.params
+                || previous.provider != current.provider
+                || previous.model != current.model
+                || previous.context_window != current.context_window =>
+        {
+            Some(RequestHeaderReason::ParamsChanged)
+        }
+        Some(_) => None,
+    }
+}
+
+fn assistant_message(
+    provider: &str,
+    output: &aox_llm::AssistantOutput,
+    model: &str,
+    interrupted: bool,
+) -> Option<Message> {
+    let mut content = output.content.clone();
+    if interrupted {
+        content.retain(|block| match block {
+            ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => {
+                !text.trim().is_empty()
+            }
+            _ => false,
+        });
+    }
+    if content.is_empty() {
+        return None;
+    }
+    Some(Message::new(
+        MessageRole::Assistant,
+        MessageSource::Model {
+            provider: provider.to_string(),
+            model: model.to_string(),
+        },
+        content,
+    ))
+}
+
+fn stream_records(chunks: &[StreamChunk]) -> Vec<StreamRecord> {
+    chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::Heartbeat => None,
+            StreamChunk::BlockStart { index, block_type } => Some(StreamRecord {
+                kind: StreamRecordKind::Text,
+                data: json!({"block_start": index, "block_type": format!("{block_type:?}")}),
+            }),
+            StreamChunk::TextDelta { index, text } => Some(StreamRecord {
+                kind: StreamRecordKind::Text,
+                data: json!({"index": index, "delta": text}),
+            }),
+            StreamChunk::ReasoningDelta { index, text } => Some(StreamRecord {
+                kind: StreamRecordKind::Reasoning,
+                data: json!({"index": index, "delta": text}),
+            }),
+            StreamChunk::ReasoningSignatureDelta { index, signature } => Some(StreamRecord {
+                kind: StreamRecordKind::Reasoning,
+                data: json!({"index": index, "signature": signature}),
+            }),
+            StreamChunk::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments_delta,
+            } => Some(StreamRecord {
+                kind: StreamRecordKind::ToolCall,
+                data: json!({
+                    "index": index,
+                    "id": id,
+                    "name": name,
+                    "arguments_delta": arguments_delta,
+                }),
+            }),
+            StreamChunk::BlockEnd { index, block } => Some(StreamRecord {
+                kind: StreamRecordKind::Text,
+                data: json!({"block_end": index, "block": block}),
+            }),
+            StreamChunk::Usage(usage) => Some(StreamRecord {
+                kind: StreamRecordKind::Usage,
+                data: json!(usage),
+            }),
+            StreamChunk::Finish { reason, .. } => Some(StreamRecord {
+                kind: StreamRecordKind::Finish,
+                data: json!({"reason": reason.to_string()}),
+            }),
+        })
+        .collect()
+}
+
+fn append(
+    session: &mut dyn AgentSession,
+    observer: Option<&EventObserver>,
+    events: &mut Vec<SessionEvent>,
+    new_events: Vec<NewSessionEvent>,
+) -> Result<Vec<SessionEvent>, AgentError> {
+    let appended = session.append(&new_events)?;
+    events.extend(appended.iter().cloned());
+    if let Some(observer) = observer {
+        for event in &appended {
+            observer(event);
+        }
+    }
+    Ok(appended)
+}
+
+fn normalize_effort(value: &str) -> Option<String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low".to_string()),
+        "medium" => Some("medium".to_string()),
+        "high" => Some("high".to_string()),
+        "max" => Some("max".to_string()),
+        "off" | "none" => None,
+        _ => None,
+    }
+}
+
+fn surface_contains(surface: &SurfaceCache, message: &Message) -> bool {
+    let source = &message.source;
+    let text = message.text();
+    surface
+        .rows()
+        .iter()
+        .any(|row| &row.message.source == source && row.message.text() == text)
+}
+
+fn projection_todos(events: &[SessionEvent]) -> String {
+    use aox_session::{Projection, TodoProjection};
+    let mut projection = TodoProjection::default();
+    for event in events {
+        projection.apply(event);
+    }
+    projection
+        .todos()
+        .iter()
+        .map(|todo| {
+            let status = match todo.status {
+                aox_types::TodoStatus::Pending => "pending",
+                aox_types::TodoStatus::InProgress => "in progress",
+                aox_types::TodoStatus::Completed => "completed",
+            };
+            format!("{status}: {}", todo.content)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn next_turn(events: &[SessionEvent]) -> TurnId {
+    let max = events
+        .iter()
+        .filter_map(|event| match event.data {
+            SessionEventData::TurnStart { turn } => Some(turn.get()),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    TurnId::new(max.saturating_add(1))
+}
+
+fn current_abort_reason(handle: &AbortReasonHandle) -> AbortReason {
+    *handle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn request_tokens(request: &ModelRequest) -> u64 {
+    static_tokens(request.system.as_deref(), &request.tools).saturating_add(
+        request
+            .messages
+            .iter()
+            .map(estimate_message)
+            .fold(0u64, u64::saturating_add),
+    )
+}
+
+const RETRY_BASE_MS: u64 = 500;
+const RETRY_MAX_MS: u64 = 30_000;
+const RETRY_AFTER_MAX_MS: u64 = 300_000;
+
+/// Provider `retry-after` wins; otherwise equal-jitter exponential backoff
+/// with a 30 s cap. `jitter` is injected so tests stay deterministic.
+fn retry_delay(attempt: u32, retry_after_ms: Option<u64>, jitter: u64) -> Duration {
+    if let Some(delay) = retry_after_ms {
+        return Duration::from_millis(delay.min(RETRY_AFTER_MAX_MS));
+    }
+    let base = RETRY_BASE_MS
+        .saturating_mul(1u64 << attempt.min(6))
+        .min(RETRY_MAX_MS);
+    let half = base / 2;
+    let millis = half.saturating_add(jitter % half.max(1)).min(RETRY_MAX_MS);
+    Duration::from_millis(millis)
+}
+
+fn retry_jitter() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| u64::from(duration.subsec_nanos()))
+        ^ u64::from(std::process::id())
+}
+
+fn truncate_summary_prefix(prefix: &mut Vec<Message>) -> bool {
+    if prefix.len() <= 1 {
+        return false;
+    }
+    let drop = (prefix.len() / 4).max(1);
+    prefix.drain(..drop);
+    while prefix.first().is_some_and(|message| {
+        matches!(
+            message.role,
+            MessageRole::System | MessageRole::Developer | MessageRole::Tool
+        )
+    }) {
+        prefix.remove(0);
+    }
+    if prefix
+        .first()
+        .is_some_and(|message| message.role == MessageRole::Assistant)
+    {
+        prefix.insert(
+            0,
+            Message::user("[earlier conversation truncated for compaction retry]"),
+        );
+    }
+    !prefix.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_failures_keep_their_condition_code() {
+        let error = AgentError::Store(StoreError::Broken("disk".to_string()));
+        assert_eq!(error.error_code(), ErrorCode::SessionBroken);
+        assert!(error.detail_text().contains("disk"));
+    }
+
+    #[test]
+    fn retry_delays_honor_provider_priority_jitter_and_caps() {
+        assert_eq!(
+            retry_delay(0, Some(1_234), 999),
+            Duration::from_millis(1_234)
+        );
+        assert_eq!(
+            retry_delay(0, Some(999_999), 0),
+            Duration::from_millis(300_000)
+        );
+        for jitter in [0, 1, 249, 1_000_000] {
+            let delay = retry_delay(0, None, jitter);
+            assert!(delay >= Duration::from_millis(250), "{delay:?}");
+            assert!(delay <= Duration::from_millis(500), "{delay:?}");
+        }
+        assert_eq!(retry_delay(8, None, 0), Duration::from_millis(15_000));
+        assert!(retry_delay(20, None, 0) <= Duration::from_millis(30_000));
+    }
+
+    #[test]
+    fn fallback_pressure_rechecks_the_destination_context() {
+        let agent = Agent::new(
+            Arc::new(aox_llm::MockAdapter::echo()),
+            aox_tools::ToolRegistry::new(),
+            Arc::new(aox_policy::AllowAllPolicy),
+            AgentConfig {
+                max_output_tokens_explicit: false,
+                context_window_explicit: false,
+                ..AgentConfig::default()
+            },
+        );
+        let request = ModelRequest {
+            provider: "openai".to_string(),
+            model: "deepseek-flash".to_string(),
+            system: None,
+            cache_boundary: None,
+            messages: vec![Message::user("x".repeat(900_000))],
+            tools: Vec::new(),
+            max_output_tokens: 8_192,
+            reasoning_effort: None,
+        };
+        assert!(agent.fallback_pressure_ok(&request, "deepseek-flash"));
+        assert!(!agent.fallback_pressure_ok(&request, "claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn header_digests_track_system_tools_and_params() {
+        let config = AgentConfig::default();
+        let tool = ToolSchema::new("echo", "echo", json!({"type": "object"}));
+        let tools = vec![tool.clone()];
+        let first = request_header(
+            &config.provider,
+            "mock-1",
+            200_000,
+            8_192,
+            None,
+            Some("system"),
+            &tools,
+        );
+        assert!(first.system_digest.is_some());
+        assert!(!first.tools_digest.is_empty());
+        assert_eq!(first.tool_schemas, vec![tool.clone()]);
+        assert_eq!(
+            header_reason(None, &first),
+            Some(RequestHeaderReason::Initial)
+        );
+        assert_eq!(header_reason(Some(&first), &first), None);
+
+        let changed_system = request_header(
+            &config.provider,
+            "mock-1",
+            200_000,
+            8_192,
+            None,
+            Some("other"),
+            &tools,
+        );
+        assert_eq!(
+            header_reason(Some(&first), &changed_system),
+            Some(RequestHeaderReason::SystemChanged)
+        );
+
+        let mut changed_tool = tool.clone();
+        changed_tool.description = "changed".to_string();
+        let changed_tools = request_header(
+            &config.provider,
+            "mock-1",
+            200_000,
+            8_192,
+            None,
+            Some("system"),
+            &[changed_tool],
+        );
+        assert_eq!(
+            header_reason(Some(&first), &changed_tools),
+            Some(RequestHeaderReason::ToolsChanged)
+        );
+
+        let changed_model = request_header(
+            &config.provider,
+            "other",
+            200_000,
+            8_192,
+            None,
+            Some("system"),
+            &tools,
+        );
+        assert_eq!(
+            header_reason(Some(&first), &changed_model),
+            Some(RequestHeaderReason::ParamsChanged)
+        );
+    }
+
+    #[test]
+    fn truncation_keeps_the_summary_prefix_user_first() {
+        let mut prefix = vec![
+            Message::user("u1"),
+            Message::assistant("a1", "mock", "mock-1"),
+            Message::user("u2"),
+            Message::assistant("a2", "mock", "mock-1"),
+        ];
+        assert!(truncate_summary_prefix(&mut prefix));
+        assert_eq!(prefix.first().unwrap().role, MessageRole::User);
+        assert!(prefix.first().unwrap().text().contains("truncated"));
+    }
+
+    #[test]
+    fn truncation_drops_leading_tool_rows_before_the_user_marker() {
+        let mut prefix = vec![
+            Message::user("u1"),
+            Message::tool_result(ToolResult::error(
+                ToolCallId::new("call-1").unwrap(),
+                ErrorCode::ToolError,
+                "failed",
+            )),
+            Message::assistant("a1", "mock", "mock-1"),
+            Message::user("u2"),
+        ];
+        assert!(truncate_summary_prefix(&mut prefix));
+        assert_eq!(prefix.first().unwrap().role, MessageRole::User);
+        assert!(prefix.first().unwrap().text().contains("truncated"));
+        assert!(!prefix
+            .iter()
+            .any(|message| message.role == MessageRole::Tool));
+    }
+}

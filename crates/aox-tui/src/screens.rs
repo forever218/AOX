@@ -1,0 +1,1801 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use aox_api::{
+    ContentBlock, DiffKind, MessageRole, MessageSource, PluginSurfaceView, SubagentTaskStatus,
+    ToolCallId, ToolCardStatus, ToolCardView,
+};
+use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::Frame;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::App;
+
+pub fn render(frame: &mut Frame<'_>, app: &mut App) {
+    let area = frame.area();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        render_minimum_size(frame, app, area);
+        crate::theme::apply(app.theme, frame.buffer_mut());
+        return;
+    }
+    let composer = ComposerLayout::new(&app.input, app.cursor, composer_width(area));
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(composer.height() + 2),
+        Constraint::Length(3),
+    ])
+    .split(area);
+
+    render_header(frame, chunks[0], app);
+    if !app.todos.is_empty() && area.width >= 72 {
+        let panes =
+            Layout::horizontal([Constraint::Min(20), Constraint::Length(28)]).split(chunks[1]);
+        render_transcript(frame, panes[0], app);
+        render_plan(frame, panes[1], app);
+    } else {
+        render_transcript(frame, chunks[1], app);
+    }
+    render_composer(frame, chunks[2], app, &composer);
+    render_footer(frame, chunks[3], app);
+    if app.pending_approval.is_some() {
+        render_approval(frame, area, app);
+    } else if app.picker.is_some() {
+        render_sessions(frame, area, app);
+    } else if app.palette.is_some() {
+        render_palette(frame, area, app);
+    } else if app.queue_open {
+        render_queue(frame, area, app);
+    } else if app.plugins_open {
+        render_plugins(frame, area, app);
+    } else if app.settings_open {
+        render_settings(frame, area, app);
+    } else if app.diagnostics_open {
+        render_diagnostics(frame, area, app);
+    } else if app.tasks_open {
+        render_tasks(frame, area, app);
+    } else if app.error_details {
+        render_error_details(frame, area, app);
+    } else if app.help_open {
+        render_help(frame, area, app);
+    } else {
+        place_cursor(frame, chunks[2], &composer);
+    }
+    crate::theme::apply(app.theme, frame.buffer_mut());
+}
+
+const MIN_WIDTH: u16 = 40;
+const MIN_HEIGHT: u16 = 12;
+
+fn render_minimum_size(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let lines = vec![
+        Line::from(Span::styled(
+            app.i18n.text("terminal-too-small"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!("{}x{}", area.width, area.height)),
+        Line::from(app.i18n.text("terminal-minimum")),
+    ];
+    let message = Paragraph::new(Text::from(lines))
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true });
+    frame.render_widget(message, area);
+}
+
+fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let mut parts = vec![
+        app.i18n.text("app-name"),
+        app.i18n.locale().as_str().to_string(),
+        app.status_text(),
+    ];
+    if !app.diagnostics.provider.is_empty() {
+        parts.push(format!(
+            "{}/{}",
+            app.diagnostics.provider, app.diagnostics.model
+        ));
+    }
+    if !app.diagnostics.workspace.is_empty() {
+        parts.push(app.diagnostics.workspace.clone());
+    }
+    if app.diagnostics.read_only {
+        parts.push(app.i18n.text("read-only"));
+    }
+    if app.has_core() {
+        let session = app.diagnostics.session_id.to_string();
+        if !session.is_empty() {
+            parts.push(session.chars().take(8).collect());
+        }
+    }
+    if let Some(usage) = app.usage_text() {
+        parts.push(usage);
+    }
+    let header = Paragraph::new(format!(" {} ", parts.join(" | ")))
+        .style(Style::default().fg(Color::Cyan))
+        .alignment(Alignment::Left);
+    frame.render_widget(header, area);
+}
+
+fn render_plan(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let lines = app
+        .todos
+        .iter()
+        .map(|todo| {
+            let (marker, color) = match todo.status {
+                aox_api::TodoStatus::Pending => ("[ ]", Color::DarkGray),
+                aox_api::TodoStatus::InProgress => ("[~]", Color::Yellow),
+                aox_api::TodoStatus::Completed => ("[x]", Color::Green),
+            };
+            Line::from(vec![
+                Span::styled(format!("{marker} "), Style::default().fg(color)),
+                Span::styled(todo.content.clone(), Style::default()),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let plan = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("plan-title")))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(plan, area);
+}
+
+fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let inner_width = area.width.saturating_sub(2).max(1);
+    if app.transcript_dirty
+        || app
+            .transcript_cache
+            .as_ref()
+            .is_none_or(|cache| cache.width != inner_width)
+    {
+        let lines = wrap_lines(build_committed_lines(app), usize::from(inner_width));
+        app.transcript_cache = Some(crate::app::TranscriptCache {
+            width: inner_width,
+            lines,
+        });
+        app.transcript_dirty = false;
+    }
+    let live = wrap_lines(build_live_lines(app), usize::from(inner_width));
+    let committed = app
+        .transcript_cache
+        .as_ref()
+        .map_or(&[][..], |cache| cache.lines.as_slice());
+    let total = committed.len() + live.len();
+    let view_height = usize::from(area.height.saturating_sub(2));
+    let max_scroll = total.saturating_sub(view_height);
+    app.transcript_max_scroll = max_scroll;
+    if !app.follow_tail {
+        app.scroll_top = app.scroll_top.min(max_scroll);
+        if app.scroll_top >= max_scroll {
+            app.follow_tail = true;
+        }
+    }
+    let scroll = if app.follow_tail {
+        max_scroll
+    } else {
+        app.scroll_top
+    };
+    let visible = if total == 0 {
+        vec![Line::from(app.i18n.text("transcript-empty"))]
+    } else {
+        visible_lines(committed, &live, scroll, view_height, total)
+    };
+    let transcript = Paragraph::new(Text::from(visible)).block(Block::bordered());
+    frame.render_widget(transcript, area);
+}
+
+fn visible_lines(
+    committed: &[Line<'static>],
+    live: &[Line<'static>],
+    scroll: usize,
+    view_height: usize,
+    total: usize,
+) -> Vec<Line<'static>> {
+    let start = scroll.min(total);
+    let end = scroll.saturating_add(view_height).min(total);
+    let mut visible = Vec::with_capacity(end.saturating_sub(start));
+    if start < committed.len() {
+        let committed_end = end.min(committed.len());
+        visible.extend(committed[start..committed_end].iter().cloned());
+    }
+    if end > committed.len() {
+        let live_start = start.saturating_sub(committed.len());
+        let live_end = end - committed.len();
+        visible.extend(live[live_start..live_end].iter().cloned());
+    }
+    visible
+}
+
+fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let cards: BTreeMap<&ToolCallId, &ToolCardView> = app
+        .tool_cards
+        .iter()
+        .map(|card| (&card.call_id, card))
+        .collect();
+    let mut rendered_cards: BTreeSet<ToolCallId> = BTreeSet::new();
+    if app.recovery_banner {
+        lines.push(Line::from(Span::styled(
+            recovery_text(app),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+    for message in app.messages.iter() {
+        if message.role == MessageRole::Tool {
+            continue;
+        }
+        let plugin_source = match &message.source {
+            MessageSource::Plugin { name } if name.starts_with("aox.context.") => continue,
+            MessageSource::Plugin { name } if name == "aox.subagent" => true,
+            _ => false,
+        };
+        let role = if plugin_source {
+            app.i18n.text("role-subagent")
+        } else {
+            match message.role {
+                MessageRole::User => app.i18n.text("role-user"),
+                MessageRole::Assistant => app.i18n.text("role-assistant"),
+                MessageRole::System | MessageRole::Developer => app.i18n.text("role-system"),
+                MessageRole::Tool => app.i18n.text("role-tool"),
+            }
+        };
+        let style = if message.is_error {
+            Style::default().fg(Color::Red)
+        } else if plugin_source {
+            Style::default().fg(Color::Magenta)
+        } else {
+            match message.role {
+                MessageRole::User => Style::default().fg(Color::Green),
+                MessageRole::Assistant => Style::default().fg(Color::White),
+                MessageRole::Tool => Style::default().fg(Color::Yellow),
+                MessageRole::System | MessageRole::Developer => {
+                    Style::default().fg(Color::DarkGray)
+                }
+            }
+        };
+        let prefix = format!("{role}: ");
+        let mut rendered = false;
+        for block in &message.content {
+            match block {
+                ContentBlock::Text { text } if !text.trim().is_empty() => {
+                    if message.role == MessageRole::Assistant {
+                        push_markdown(&mut lines, &prefix, text, style);
+                    } else {
+                        push_wrapped(&mut lines, &prefix, text, style);
+                    }
+                    rendered = true;
+                }
+                ContentBlock::Reasoning {
+                    text: reasoning, ..
+                } if !reasoning.is_empty() => {
+                    let prefix = format!(
+                        "  {} ({}): ",
+                        app.i18n.text("role-assistant"),
+                        app.i18n.text("reasoning-label")
+                    );
+                    push_wrapped(
+                        &mut lines,
+                        &prefix,
+                        reasoning,
+                        Style::default().fg(Color::DarkGray),
+                    );
+                    rendered = true;
+                }
+                ContentBlock::ToolCall { id, .. } => {
+                    if rendered_cards.contains(id) {
+                        continue;
+                    }
+                    if let Some(card) = cards.get(id) {
+                        push_tool_card(&mut lines, app, card);
+                        rendered_cards.insert(id.clone());
+                        rendered = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !rendered && message.content.is_empty() {
+            lines.push(Line::from(Span::styled(
+                prefix,
+                style.add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
+    for card in app.tool_cards.iter() {
+        if !rendered_cards.contains(&card.call_id) {
+            push_tool_card(&mut lines, app, card);
+        }
+    }
+    lines
+}
+
+fn build_live_lines(app: &App) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if !app.stream_reasoning.is_empty() {
+        let prefix = format!(
+            "{} ({}): ",
+            app.i18n.text("role-assistant"),
+            app.i18n.text("reasoning-label")
+        );
+        push_wrapped(
+            &mut lines,
+            &prefix,
+            &app.stream_reasoning,
+            Style::default().fg(Color::DarkGray),
+        );
+    }
+    if !app.stream_text.is_empty() {
+        let prefix = format!("{}: ", app.i18n.text("role-assistant"));
+        push_markdown(
+            &mut lines,
+            &prefix,
+            &app.stream_text,
+            Style::default().fg(Color::White),
+        );
+    }
+    if let Some(tool) = &app.tool_activity {
+        lines.push(Line::from(Span::styled(
+            format!("{} {tool}", app.i18n.text("tool-calling")),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    lines
+}
+
+fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return lines;
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        if line.spans.is_empty() {
+            out.push(Line::from(""));
+            continue;
+        }
+        let mut current_spans: Vec<Span<'static>> = Vec::new();
+        let mut current_text = String::new();
+        let mut current_style = Style::default();
+        let mut column = 0usize;
+        for span in line.spans {
+            let style = span.style;
+            for grapheme in span.content.into_owned().graphemes(true) {
+                let glyph_width = UnicodeWidthStr::width(grapheme);
+                if column > 0 && column + glyph_width > width {
+                    if !current_text.is_empty() {
+                        current_spans.push(Span::styled(
+                            std::mem::take(&mut current_text),
+                            current_style,
+                        ));
+                    }
+                    out.push(Line::from(std::mem::take(&mut current_spans)));
+                    column = 0;
+                }
+                if current_text.is_empty() {
+                    current_style = style;
+                } else if current_style != style {
+                    current_spans.push(Span::styled(
+                        std::mem::take(&mut current_text),
+                        current_style,
+                    ));
+                    current_style = style;
+                }
+                current_text.push_str(grapheme);
+                column = column.saturating_add(glyph_width);
+            }
+        }
+        if !current_text.is_empty() {
+            current_spans.push(Span::styled(current_text, current_style));
+        }
+        if current_spans.is_empty() {
+            out.push(Line::from(""));
+        } else {
+            out.push(Line::from(current_spans));
+        }
+    }
+    out
+}
+
+fn recovery_text(app: &App) -> String {
+    let mut parts = Vec::new();
+    if app.recovery.interrupted_turn {
+        parts.push(app.i18n.text("recovery-turn"));
+    }
+    if app.recovery.closed_tool_calls > 0 {
+        parts.push(format!(
+            "{} {}",
+            app.recovery.closed_tool_calls,
+            app.i18n.text("recovery-tools")
+        ));
+    }
+    if app.recovery.closed_approvals > 0 {
+        parts.push(format!(
+            "{} {}",
+            app.recovery.closed_approvals,
+            app.i18n.text("recovery-approvals")
+        ));
+    }
+    if app.recovery.truncated_tail_bytes > 0 {
+        parts.push(format!(
+            "{} B {}",
+            app.recovery.truncated_tail_bytes,
+            app.i18n.text("recovery-bytes")
+        ));
+    }
+    format!("{}: {}", app.i18n.text("recovery-title"), parts.join(" · "))
+}
+
+fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView) {
+    let (status, color) = match card.status {
+        ToolCardStatus::Running => ("tool-status-running", Color::Yellow),
+        ToolCardStatus::Succeeded => ("tool-status-succeeded", Color::Green),
+        ToolCardStatus::Failed => ("tool-status-failed", Color::Red),
+        ToolCardStatus::Denied => ("tool-status-denied", Color::Red),
+        ToolCardStatus::Aborted => ("tool-status-aborted", Color::DarkGray),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  ⏺ {} ", card.name),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            app.i18n.text(status),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    if let Some(summary) = tool_input_summary(card) {
+        lines.push(Line::from(Span::styled(
+            format!("    {summary}"),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    if let Some(diff) = &card.diff {
+        let limit = if app.diff_expanded { usize::MAX } else { 20 };
+        let mut shown = 0;
+        for line in diff.lines.iter().take(limit) {
+            let number = line
+                .new_line
+                .or(line.old_line)
+                .map_or_else(String::new, |number| number.to_string());
+            let (prefix, color) = match line.kind {
+                DiffKind::Add => ("+ ", Color::Green),
+                DiffKind::Remove => ("- ", Color::Red),
+                DiffKind::Context => ("  ", Color::DarkGray),
+            };
+            lines.push(Line::from(Span::styled(
+                format!("    {number:>4} {prefix}{}", line.text),
+                Style::default().fg(color),
+            )));
+            shown += 1;
+        }
+        if diff.lines.len() > shown {
+            let key = if app.diff_expanded {
+                "tool-diff-truncated"
+            } else {
+                "tool-diff-expand"
+            };
+            lines.push(Line::from(Span::styled(
+                format!("    … {}", app.i18n.text(key)),
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else if diff.truncated {
+            lines.push(Line::from(Span::styled(
+                format!("    … {}", app.i18n.text("tool-diff-truncated")),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    if let Some(error) = &card.error {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "    {} ({})",
+                app.i18n.text(error.kind.message_key().as_str()),
+                error.code
+            ),
+            Style::default().fg(Color::Red),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("    {}", error.message),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    if !card.output.is_empty() && card.diff.is_none() {
+        for line in card.output.lines().take(6) {
+            lines.push(Line::from(Span::styled(
+                format!("    {line}"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        if card.output.lines().count() > 6 || card.output_truncated {
+            lines.push(Line::from(Span::styled(
+                format!("    … {}", app.i18n.text("tool-more-lines")),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+}
+
+fn tool_input_summary(card: &ToolCardView) -> Option<String> {
+    for key in ["command", "file_path", "path", "pattern", "query", "prompt"] {
+        if let Some(value) = card.input.get(key).and_then(|value| value.as_str()) {
+            if !value.is_empty() {
+                return Some(value.lines().next().unwrap_or(value).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn push_markdown(lines: &mut Vec<Line<'static>>, prefix: &str, text: &str, style: Style) {
+    let rendered = crate::markdown::lines(text, style);
+    if rendered.is_empty() {
+        lines.push(Line::from(Span::styled(
+            prefix.to_string(),
+            style.add_modifier(Modifier::BOLD),
+        )));
+        return;
+    }
+    let pad = " ".repeat(Span::raw(prefix.to_string()).width());
+    for (index, mut line) in rendered.into_iter().enumerate() {
+        if index == 0 {
+            line.spans.insert(
+                0,
+                Span::styled(prefix.to_string(), style.add_modifier(Modifier::BOLD)),
+            );
+            lines.push(line);
+        } else if line.spans.iter().all(|span| span.content.is_empty()) {
+            lines.push(Line::from(""));
+        } else {
+            line.spans.insert(0, Span::raw(pad.clone()));
+            lines.push(line);
+        }
+    }
+}
+
+fn push_wrapped(lines: &mut Vec<Line<'static>>, prefix: &str, text: &str, style: Style) {
+    let expanded = text.replace('\t', "    ");
+    let pad = " ".repeat(Span::raw(prefix.to_string()).width());
+    for (index, raw) in expanded.split('\n').enumerate() {
+        let content = raw.strip_suffix('\r').unwrap_or(raw);
+        if index == 0 {
+            lines.push(Line::from(vec![
+                Span::styled(prefix.to_string(), style.add_modifier(Modifier::BOLD)),
+                Span::styled(content.to_string(), style),
+            ]));
+        } else if content.is_empty() {
+            lines.push(Line::from(""));
+        } else {
+            lines.push(Line::from(vec![
+                Span::raw(pad.clone()),
+                Span::styled(content.to_string(), style),
+            ]));
+        }
+    }
+}
+
+const COMPOSER_MAX_ROWS: usize = 8;
+
+struct ComposerLayout {
+    rows: Vec<String>,
+    cursor_row: usize,
+    cursor_column: usize,
+}
+
+impl ComposerLayout {
+    fn new(input: &str, cursor: usize, width: usize) -> Self {
+        let width = width.max(1);
+        let mut rows = Vec::new();
+        let mut position = None;
+        let mut remaining = cursor;
+        for (index, line) in input.split('\n').enumerate() {
+            let prefix = if index == 0 { "> " } else { "  " };
+            if position.is_none() {
+                if remaining <= line.len() {
+                    let mut row = 0usize;
+                    let mut column = 0usize;
+                    for grapheme in line[..remaining].graphemes(true) {
+                        let glyph = UnicodeWidthStr::width(grapheme);
+                        if column > 0 && column + glyph > width {
+                            row += 1;
+                            column = 0;
+                        }
+                        column += glyph;
+                    }
+                    if column >= width {
+                        row += 1;
+                        column = 0;
+                    }
+                    position = Some((rows.len() + row, column));
+                } else {
+                    remaining = remaining.saturating_sub(line.len() + 1);
+                }
+            }
+            for (chunk_index, chunk) in wrap_composer_line(line, width).into_iter().enumerate() {
+                let prefix = if chunk_index == 0 { prefix } else { "  " };
+                rows.push(format!("{prefix}{chunk}"));
+            }
+        }
+        let (mut cursor_row, cursor_column) = position.unwrap_or((0, 0));
+        if cursor_row >= rows.len() {
+            rows.push("  ".to_string());
+            cursor_row = rows.len() - 1;
+        }
+        Self {
+            rows,
+            cursor_row,
+            cursor_column,
+        }
+    }
+
+    fn height(&self) -> u16 {
+        self.rows.len().clamp(1, COMPOSER_MAX_ROWS) as u16
+    }
+
+    fn scroll_for(&self, visible: usize) -> usize {
+        let visible = visible.min(self.rows.len()).max(1);
+        let scroll = self.cursor_row.saturating_sub(visible - 1);
+        scroll.min(self.rows.len().saturating_sub(visible))
+    }
+}
+
+fn composer_width(area: Rect) -> usize {
+    usize::from(area.width.saturating_sub(4)).max(1)
+}
+
+fn wrap_composer_line(line: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0usize;
+    for grapheme in line.graphemes(true) {
+        let glyph = UnicodeWidthStr::width(grapheme);
+        if used > 0 && used + glyph > width {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push_str(grapheme);
+        used += glyph;
+    }
+    rows.push(row);
+    rows
+}
+
+fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &App, layout: &ComposerLayout) {
+    let visible = usize::from(area.height.saturating_sub(2)).min(COMPOSER_MAX_ROWS);
+    if visible == 0 {
+        return;
+    }
+    let scroll = layout.scroll_for(visible);
+    let lines = layout
+        .rows
+        .iter()
+        .skip(scroll)
+        .take(visible)
+        .map(|row| Line::from(row.clone()))
+        .collect::<Vec<_>>();
+    let composer = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("composer-placeholder")));
+    frame.render_widget(composer, area);
+}
+
+fn place_cursor(frame: &mut Frame<'_>, area: Rect, layout: &ComposerLayout) {
+    let visible = usize::from(area.height.saturating_sub(2)).min(COMPOSER_MAX_ROWS);
+    if visible == 0 {
+        return;
+    }
+    let scroll = layout.scroll_for(visible);
+    let x = area
+        .x
+        .saturating_add(3)
+        .saturating_add(layout.cursor_column as u16)
+        .min(area.right().saturating_sub(2));
+    let y = area
+        .y
+        .saturating_add(1)
+        .saturating_add((layout.cursor_row - scroll) as u16)
+        .min(area.bottom().saturating_sub(2));
+    frame.set_cursor_position(Position { x, y });
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let mut lines = vec![Line::from(format!(
+        "{} | F1 {} | F2 {} | F3 {} | F4 {} | F5 {} | Ctrl+K {} | Ctrl+C {} | Ctrl+Q {}",
+        app.status_text(),
+        app.i18n.text("help-title"),
+        app.i18n.text("sessions-title"),
+        app.i18n.text("diagnostics-title"),
+        app.i18n.text("settings-title"),
+        app.i18n.text("tasks-title"),
+        app.i18n.text("palette-title"),
+        app.i18n.text("footer-cancel"),
+        app.i18n.text("footer-quit"),
+    ))];
+    if app.queued_inputs > 0 {
+        lines.push(Line::from(app.i18n.text_args(
+            "queued-label",
+            &[("count", &app.queued_inputs.to_string())],
+        )));
+    }
+    if let Some(text) = app.turn_end_text() {
+        lines.push(Line::from(text).style(Style::default().fg(Color::Yellow)));
+    }
+    if let Some(error) = &app.error {
+        lines.insert(
+            0,
+            Line::from(format!(
+                "{}: {} ({}) | F6 {}",
+                app.i18n.text("error-prefix"),
+                app.notice_text(error),
+                error.code(),
+                app.i18n.text("error-details-title")
+            ))
+            .style(Style::default().fg(Color::Red)),
+        );
+    }
+    let footer = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true });
+    frame.render_widget(footer, area);
+}
+
+fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(approval) = &app.pending_approval else {
+        return;
+    };
+    let popup = centered_rect(80, 85, area);
+    frame.render_widget(Clear, popup);
+    let width = usize::from(popup.width.saturating_sub(4)).max(8);
+    let inner_height = usize::from(popup.height.saturating_sub(2));
+    let hint_rows = if inner_height >= 12 {
+        wrap_composer_line(&app.i18n.text("approval-hint"), width)
+            .len()
+            .min(2)
+    } else {
+        0
+    };
+    let show_rule = inner_height >= 9;
+    let overhead = if show_rule { 9 } else { 6 } + hint_rows;
+    let input_budget = inner_height.saturating_sub(overhead);
+    let tool = format!("{}: {}", app.i18n.text("approval-tool"), approval.tool_name);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate_display(&tool, width),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(truncate_display(
+            &format!("{}: {}", app.i18n.text("approval-reason"), approval.reason),
+            width,
+        )),
+    ];
+    let input = approval_input(approval);
+    if !input.is_empty() && input_budget >= 2 {
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("approval-input"),
+            Style::default().fg(Color::DarkGray),
+        )));
+        let capacity = input_budget - 1;
+        let total = input.lines().count();
+        let shown = if total > capacity {
+            capacity.saturating_sub(1)
+        } else {
+            total
+        };
+        for line in input.lines().take(shown) {
+            lines.push(Line::from(Span::styled(
+                truncate_display(&format!("  {line}"), width),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        if total > shown {
+            lines.push(Line::from(Span::styled(
+                app.i18n.text_args(
+                    "approval-more-lines",
+                    &[("count", &(total - shown).to_string())],
+                ),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    if show_rule {
+        let rule = format!(
+            "{} ({}): {}",
+            app.i18n.text("approval-rule"),
+            app.i18n.text("approval-rule-scope"),
+            approval.rule_preview
+        );
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            truncate_display(&rule, width),
+            Style::default().fg(Color::Cyan),
+        )));
+        lines.push(Line::from(""));
+    } else {
+        lines.push(Line::from(""));
+    }
+    for (index, key) in [
+        "approval-deny",
+        "approval-allow-once",
+        "approval-allow-always",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let label = app.i18n.text(key);
+        let style = if index == app.approval_choice {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let marker = if index == app.approval_choice {
+            ">"
+        } else {
+            " "
+        };
+        lines.push(Line::from(Span::styled(format!("{marker} {label}"), style)));
+    }
+    if hint_rows > 0 {
+        lines.push(Line::from(""));
+        for row in wrap_composer_line(&app.i18n.text("approval-hint"), width)
+            .into_iter()
+            .take(hint_rows)
+        {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("approval-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn truncate_display(value: &str, width: usize) -> String {
+    let mut output = String::new();
+    let mut used = 0usize;
+    for grapheme in value.graphemes(true) {
+        let glyph = UnicodeWidthStr::width(grapheme);
+        if used + glyph > width {
+            output.push('…');
+            break;
+        }
+        output.push_str(grapheme);
+        used += glyph;
+    }
+    output
+}
+
+fn approval_input(approval: &aox_api::ApprovalView) -> String {
+    if let Some(command) = approval
+        .input
+        .get("command")
+        .and_then(|value| value.as_str())
+    {
+        return command.to_string();
+    }
+    serde_json::to_string_pretty(&approval.input).unwrap_or_default()
+}
+
+fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(picker) = &app.picker else {
+        return;
+    };
+    let popup = centered_rect(80, 70, area);
+    frame.render_widget(Clear, popup);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let untitled = app.i18n.text("sessions-untitled");
+    if picker.confirming_prune {
+        lines.push(Line::from(app.i18n.text("sessions-prune-title")));
+        if let Some(preview) = &picker.prune {
+            for summary in preview.sessions.iter().take(20) {
+                let title = summary
+                    .title
+                    .as_deref()
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| untitled.clone());
+                lines.push(Line::from(format!(
+                    "{}  [{}]  {}",
+                    title,
+                    short_id(summary.id),
+                    summary.cwd
+                )));
+            }
+            if preview.sessions.len() > 20 {
+                lines.push(Line::from(app.i18n.text_args(
+                    "sessions-prune-more",
+                    &[("count", &(preview.sessions.len() - 20).to_string())],
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "{}: {}",
+                app.i18n.text("sessions-prune-bytes"),
+                preview.total_bytes
+            )));
+            let retention = if app.retention_days == 0 {
+                app.i18n.text("sessions-prune-retention-all")
+            } else {
+                app.i18n.text_args(
+                    "sessions-prune-retention",
+                    &[("days", &app.retention_days.to_string())],
+                )
+            };
+            lines.push(Line::from(retention));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                app.i18n.text("sessions-prune-hint"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    } else {
+        lines.push(Line::from(format!("/{}", app.picker_filter)));
+        let sessions = app.filtered_sessions();
+        if sessions.is_empty() {
+            lines.push(Line::from(app.i18n.text("sessions-empty")));
+        } else {
+            for (index, summary) in sessions.iter().take(20).enumerate() {
+                let marker = if index == picker.selected { "> " } else { "  " };
+                let title = summary
+                    .title
+                    .as_deref()
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| untitled.clone());
+                let current = if summary.id == app.diagnostics.session_id {
+                    format!("  {}", app.i18n.text("sessions-current"))
+                } else {
+                    String::new()
+                };
+                lines.push(Line::from(format!(
+                    "{marker}{title}  [{}]  {}  {}  {}{current}",
+                    short_id(summary.id),
+                    summary.cwd,
+                    app.i18n.text_args(
+                        "sessions-message-count",
+                        &[("count", &summary.message_count.to_string())]
+                    ),
+                    format_timestamp(summary.updated_at)
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("sessions-hint"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let title = if picker.confirming_prune {
+        "sessions-prune-title"
+    } else {
+        "sessions-title"
+    };
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text(title)))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn render_palette(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(palette) = &app.palette else {
+        return;
+    };
+    let popup = centered_rect(60, 60, area);
+    frame.render_widget(Clear, popup);
+    let items = app
+        .filtered_palette()
+        .into_iter()
+        .take(popup.height.saturating_sub(5) as usize)
+        .collect::<Vec<_>>();
+    let mut lines = vec![Line::from(format!("/{}", palette.filter)), Line::from("")];
+    for (index, (label, _)) in items.iter().enumerate() {
+        let style = if index == palette.selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let marker = if index == palette.selected { ">" } else { " " };
+        lines.push(Line::from(Span::styled(format!("{marker} {label}"), style)));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("palette-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("palette-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn short_id(id: aox_api::SessionId) -> String {
+    let text = id.to_string();
+    text.get(text.len().saturating_sub(8)..)
+        .unwrap_or(&text)
+        .to_string()
+}
+
+fn format_timestamp(ms: i64) -> String {
+    let seconds = ms.div_euclid(1_000);
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        remainder / 3_600,
+        (remainder % 3_600) / 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(80, 70, area);
+    frame.render_widget(Clear, popup);
+    let trust = app.i18n.text(if app.diagnostics.workspace_trusted {
+        "trust-trusted"
+    } else {
+        "trust-untrusted"
+    });
+    let rows = [
+        ("settings-provider", app.diagnostics.provider.clone()),
+        ("settings-model", app.diagnostics.model.clone()),
+        (
+            "settings-api-key-env",
+            app.diagnostics
+                .api_key_env
+                .clone()
+                .unwrap_or_else(|| "-".to_string()),
+        ),
+        (
+            "settings-permission",
+            app.diagnostics.permission_mode.clone(),
+        ),
+        (
+            "settings-base-url",
+            app.diagnostics
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "-".to_string()),
+        ),
+        ("settings-workspace", app.diagnostics.workspace.clone()),
+        ("settings-sandbox", app.diagnostics.sandbox_mode.clone()),
+        ("settings-trust", trust),
+    ];
+    let mut lines = Vec::new();
+    for (index, (label, value)) in rows.iter().enumerate() {
+        let marker = if index == app.settings_selected && index < 4 {
+            "> "
+        } else {
+            "  "
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("{}: ", app.i18n.text(label)),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(value.clone(), Style::default()),
+        ]));
+    }
+    lines.push(Line::from(""));
+    if let Some(input) = &app.settings_edit {
+        let label = match app.settings_selected {
+            0 => "settings-provider",
+            1 => "settings-model",
+            2 => "settings-api-key-env",
+            _ => "settings-permission",
+        };
+        lines.push(Line::from(format!("{}: {input}_", app.i18n.text(label))));
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("settings-edit-hint"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        if let Some(notice) = &app.settings_notice {
+            lines.push(Line::from(Span::styled(
+                notice.clone(),
+                Style::default().fg(Color::Green),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("settings-config-hint"),
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("settings-hint"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("settings-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn setting_line(label: String, value: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("{label}: "),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(value.to_string(), Style::default()),
+    ])
+}
+
+fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(84, 78, area);
+    frame.render_widget(Clear, popup);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if app.tasks.is_empty() {
+        lines.push(Line::from(app.i18n.text("tasks-empty")));
+    } else {
+        for (index, task) in app.tasks.iter().enumerate() {
+            let marker = if index == app.task_selected {
+                "> "
+            } else {
+                "  "
+            };
+            let status_color = task_color(task.status);
+            lines.push(Line::from(vec![
+                Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!(
+                        "[{}] ",
+                        app.i18n
+                            .text(&format!("task-status-{}", task.status.label()))
+                    ),
+                    Style::default().fg(status_color),
+                ),
+                Span::styled(
+                    task.name.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "  {} ms · {} tools · {} tok",
+                        task.duration_ms,
+                        task.tool_uses,
+                        task.usage.total_tokens()
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+        }
+        if let Some(task) = app.tasks.get(app.task_selected) {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("{}: {}", app.i18n.text("tasks-prompt"), task.prompt),
+                Style::default().fg(Color::Gray),
+            )));
+            if !task.output.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("{}:", app.i18n.text("tasks-output")),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.extend(task.output.lines().map(|line| Line::from(line.to_string())));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("tasks-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("tasks-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn task_color(status: SubagentTaskStatus) -> Color {
+    match status {
+        SubagentTaskStatus::Running => Color::Yellow,
+        SubagentTaskStatus::Completed => Color::Green,
+        SubagentTaskStatus::Aborted => Color::DarkGray,
+        SubagentTaskStatus::Error | SubagentTaskStatus::Blocked => Color::Red,
+        SubagentTaskStatus::MaxTokens | SubagentTaskStatus::MaxTurns => Color::Magenta,
+    }
+}
+
+fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(80, 70, area);
+    frame.render_widget(Clear, popup);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let entries = app
+        .queue
+        .next_turn
+        .iter()
+        .map(|entry| (app.i18n.text("queue-next-turn"), entry))
+        .chain(
+            app.queue
+                .next_step
+                .iter()
+                .map(|entry| (app.i18n.text("queue-next-step"), entry)),
+        )
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        lines.push(Line::from(app.i18n.text("queue-empty")));
+    } else {
+        for (index, (target, entry)) in entries.iter().enumerate() {
+            let marker = if index == app.queue_selected {
+                "> "
+            } else {
+                "  "
+            };
+            lines.push(Line::from(format!("{marker}[{target}] {}", entry.text)));
+        }
+    }
+    lines.push(Line::from(""));
+    if let Some(input) = &app.queue_edit {
+        lines.push(Line::from(format!("{input}_")));
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("queue-edit-hint"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        if let Some(notice) = &app.queue_notice {
+            lines.push(Line::from(Span::styled(
+                notice.clone(),
+                Style::default().fg(Color::Green),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("queue-hint"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("queue-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(88, 82, area);
+    frame.render_widget(Clear, popup);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if app.plugins.is_empty() {
+        lines.push(Line::from(app.i18n.text("plugins-empty")));
+    } else {
+        for (index, plugin) in app.plugins.iter().enumerate() {
+            let marker = if index == app.plugin_selected {
+                ">"
+            } else {
+                " "
+            };
+            let state = app.i18n.text(if plugin.enabled {
+                "plugins-enabled"
+            } else {
+                "plugins-disabled"
+            });
+            let digest = app.i18n.text(if plugin.digest_ok {
+                "plugins-digest-ok"
+            } else {
+                "plugins-digest-failed"
+            });
+            let mut details = format!("{marker} [{state}] {} {}", plugin.id, plugin.version);
+            details.push_str(&format!("  {digest}"));
+            if plugin.executable {
+                details.push_str("  exec");
+            }
+            let color = if !plugin.digest_ok {
+                Color::Red
+            } else if plugin.enabled {
+                Color::Green
+            } else {
+                Color::Gray
+            };
+            lines.push(Line::from(Span::styled(
+                details,
+                Style::default().fg(color),
+            )));
+        }
+        if let Some(plugin) = app.plugins.get(app.plugin_selected) {
+            lines.push(Line::from(""));
+            lines.push(setting_line(app.i18n.text("plugins-name"), &plugin.name));
+            lines.push(setting_line(
+                app.i18n.text("plugins-declared"),
+                &surface_summary(&plugin.declared),
+            ));
+            if let Some(grant) = &plugin.grant {
+                lines.push(setting_line(
+                    app.i18n.text("plugins-grant"),
+                    &surface_summary(grant),
+                ));
+            }
+            lines.push(setting_line(
+                app.i18n.text("plugins-contributions"),
+                &contribution_summary(plugin),
+            ));
+            if let Some(error) = &plugin.error {
+                lines.push(Line::from(Span::styled(
+                    error.clone(),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("plugins-mcp"),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for pending in &app.diagnostics.pending_mcp {
+        let digest = pending.digest.chars().take(12).collect::<String>();
+        lines.push(Line::from(Span::styled(
+            app.i18n.text_args(
+                "plugins-mcp-pending",
+                &[("name", &pending.name), ("digest", &digest)],
+            ),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    if app.diagnostics.mcp_servers.is_empty() && app.diagnostics.pending_mcp.is_empty() {
+        lines.push(Line::from(app.i18n.text("plugins-mcp-empty")));
+    } else {
+        for server in &app.diagnostics.mcp_servers {
+            let status = if server.connected {
+                app.i18n.text_args(
+                    "plugins-mcp-connected",
+                    &[
+                        ("tools", &server.tools.to_string()),
+                        ("sandbox", &server.sandbox),
+                    ],
+                )
+            } else {
+                format!(
+                    "{}: {}",
+                    app.i18n.text("plugins-mcp-failed"),
+                    server.error.as_deref().unwrap_or("-")
+                )
+            };
+            lines.push(Line::from(format!("{}: {status}", server.name)));
+        }
+    }
+    if let Some(notice) = &app.plugin_notice {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            notice.clone(),
+            Style::default().fg(Color::Green),
+        )));
+    }
+    if let Some(error) = &app.plugin_error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(""));
+    if let Some(input) = &app.plugin_input {
+        lines.push(Line::from(format!(
+            "{} {input}_",
+            app.i18n.text("plugins-install")
+        )));
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("plugins-install-hint"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("plugins-hint"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("plugins-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn surface_summary(surface: &PluginSurfaceView) -> String {
+    let surfaces = [
+        ("tools", surface.tools),
+        ("resources", surface.resources),
+        ("instructions", surface.instructions),
+        ("commands", surface.commands),
+        ("skills", surface.skills),
+        ("agents", surface.agents),
+        ("hooks", surface.hooks),
+        ("lsp", surface.lsp),
+        ("prompt", surface.prompt_sections),
+    ];
+    let active = surfaces
+        .into_iter()
+        .filter_map(|(name, active)| active.then_some(name))
+        .collect::<Vec<_>>();
+    let summary = if active.is_empty() {
+        "none".to_string()
+    } else {
+        active.join(", ")
+    };
+    format!("{summary} · sandbox={}", surface.sandbox)
+}
+
+fn contribution_summary(plugin: &aox_api::PluginView) -> String {
+    let contributions = [
+        ("commands", plugin.contributions.commands),
+        ("skills", plugin.contributions.skills),
+        ("agents", plugin.contributions.agents),
+        ("hooks", plugin.contributions.hooks),
+        ("lsp", plugin.contributions.lsp),
+        ("prompts", plugin.contributions.prompt_sections),
+    ];
+    let active = contributions
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(name, count)| format!("{name}={count}"))
+        .collect::<Vec<_>>();
+    if active.is_empty() {
+        "none".to_string()
+    } else {
+        active.join(" ")
+    }
+}
+
+fn render_diagnostics(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(74, 80, area);
+    frame.render_widget(Clear, popup);
+    let recovery = if app.recovery.recovered() {
+        app.i18n.text("diagnostics-yes")
+    } else {
+        app.i18n.text("diagnostics-no")
+    };
+    let mut lines = vec![
+        setting_line(
+            app.i18n.text("diagnostics-version"),
+            &format!("aox {}", env!("CARGO_PKG_VERSION")),
+        ),
+        setting_line(app.i18n.text("diagnostics-status"), &app.status_text()),
+        setting_line(
+            app.i18n.text("diagnostics-session"),
+            &app.diagnostics.session_id.to_string(),
+        ),
+        setting_line(
+            app.i18n.text("diagnostics-root"),
+            &app.diagnostics.session_root,
+        ),
+        setting_line(
+            app.i18n.text("settings-workspace"),
+            &app.diagnostics.workspace,
+        ),
+        setting_line(
+            app.i18n.text("settings-permission"),
+            &app.diagnostics.permission_mode,
+        ),
+        setting_line(
+            app.i18n.text("settings-sandbox"),
+            &app.i18n.text_args(
+                "diagnostics-sandbox-value",
+                &[
+                    ("mode", &app.diagnostics.sandbox_mode),
+                    (
+                        "state",
+                        &app.i18n.text(if app.diagnostics.sandbox_available {
+                            "diagnostics-available"
+                        } else {
+                            "diagnostics-unavailable"
+                        }),
+                    ),
+                ],
+            ),
+        ),
+        setting_line(
+            app.i18n.text("diagnostics-provider"),
+            &format!(
+                "{} / {} · {}",
+                app.diagnostics.provider,
+                app.diagnostics.model,
+                app.i18n.text(match app.metrics.provider_reachable {
+                    Some(true) => "diagnostics-provider-ok",
+                    Some(false) => "diagnostics-provider-failed",
+                    None => "diagnostics-provider-untested",
+                })
+            ),
+        ),
+        setting_line(
+            app.i18n.text("diagnostics-credentials"),
+            &app.i18n.text_args(
+                "diagnostics-credentials-value",
+                &[
+                    (
+                        "state",
+                        &app.i18n.text(if app.diagnostics.credential_present {
+                            "diagnostics-present"
+                        } else {
+                            "diagnostics-missing"
+                        }),
+                    ),
+                    (
+                        "name",
+                        app.diagnostics.api_key_env.as_deref().unwrap_or("—"),
+                    ),
+                ],
+            ),
+        ),
+        setting_line(
+            app.i18n.text("diagnostics-runtime"),
+            &app.i18n.text_args(
+                "diagnostics-runtime-values",
+                &[
+                    ("turns", &app.metrics.turns_completed.to_string()),
+                    ("tools", &app.metrics.tool_calls.to_string()),
+                    ("failed", &app.metrics.tool_failures.to_string()),
+                    ("errors", &app.metrics.errors.to_string()),
+                ],
+            ),
+        ),
+        {
+            let free = app.diagnostics.disk_free_bytes.map_or_else(
+                || app.i18n.text("diagnostics-free-unknown"),
+                |bytes| {
+                    app.i18n.text_args(
+                        "diagnostics-free",
+                        &[("gib", &format!("{:.1}", bytes as f64 / 1_073_741_824.0))],
+                    )
+                },
+            );
+            let locale = if app.diagnostics.locale.is_empty() {
+                app.i18n.locale().as_str().to_string()
+            } else {
+                app.diagnostics.locale.clone()
+            };
+            setting_line(
+                app.i18n.text("diagnostics-disk"),
+                &app.i18n.text_args(
+                    "diagnostics-disk-values",
+                    &[("free", &free), ("locale", &locale)],
+                ),
+            )
+        },
+        setting_line(
+            app.i18n.text("diagnostics-usage"),
+            &app.i18n.text_args(
+                "diagnostics-usage-values",
+                &[
+                    ("input", &app.usage.context_tokens().to_string()),
+                    ("output", &app.usage.output_tokens.to_string()),
+                    (
+                        "cache",
+                        &(app.usage.cache_read_input_tokens
+                            + app.usage.cache_creation_input_tokens)
+                            .to_string(),
+                    ),
+                ],
+            ),
+        ),
+        setting_line(
+            app.i18n.text("diagnostics-queue"),
+            &app.queued_inputs.to_string(),
+        ),
+        setting_line(
+            app.i18n.text("diagnostics-trust"),
+            &app.i18n.text(if app.diagnostics.workspace_trusted {
+                "trust-trusted"
+            } else {
+                "trust-untrusted"
+            }),
+        ),
+        setting_line(app.i18n.text("diagnostics-recovery"), &recovery),
+    ];
+    if !app.diagnostics.mcp.is_empty() {
+        lines.push(setting_line(
+            app.i18n.text("diagnostics-mcp"),
+            &app.diagnostics.mcp,
+        ));
+    }
+    if !app.diagnostics.plugins.is_empty() {
+        lines.push(setting_line(
+            app.i18n.text("diagnostics-plugins"),
+            &app.diagnostics.plugins,
+        ));
+    }
+    if app.diagnostics.policy_rules > 0
+        || (!app.diagnostics.policy_source.is_empty() && app.diagnostics.policy_source != "none")
+    {
+        let policy_rules = app.diagnostics.policy_rules.to_string();
+        lines.push(setting_line(
+            app.i18n.text("diagnostics-policy"),
+            &app.i18n.text_args(
+                "diagnostics-policy-value",
+                &[
+                    ("source", &app.diagnostics.policy_source),
+                    ("rules", &policy_rules),
+                ],
+            ),
+        ));
+    }
+    if let Some(reason) = &app.last_turn_end {
+        lines.push(setting_line(
+            app.i18n.text("diagnostics-turn"),
+            &app.turn_status_text(reason),
+        ));
+    }
+    if let Some(trace) = &app.diagnostics.trace_path {
+        lines.push(setting_line(app.i18n.text("diagnostics-trace"), trace));
+    }
+    if let Some(notice) = &app.diagnostics_notice {
+        lines.push(setting_line(app.i18n.text("diagnostics-exported"), notice));
+    }
+    if let Some(error) = &app.error {
+        lines.push(setting_line(
+            app.i18n.text("diagnostics-error"),
+            &format!("{} ({})", app.notice_text(error), error.code()),
+        ));
+        if let Some(detail) = error.detail() {
+            lines.push(setting_line(app.i18n.text("diagnostics-detail"), detail));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("diagnostics-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("diagnostics-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn render_error_details(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(error) = &app.error else {
+        return;
+    };
+    let popup = centered_rect(72, 42, area);
+    frame.render_widget(Clear, popup);
+    let detail = error
+        .detail()
+        .map(str::to_string)
+        .unwrap_or_else(|| app.i18n.text("error-details-none"));
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("{}: {}", app.i18n.text("error-details-code"), error.code()),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!(
+            "{}: {}",
+            app.i18n.text("error-details-message"),
+            app.notice_text(error)
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            app.i18n.text("error-details-detail"),
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(detail),
+        Line::from(""),
+        Line::from(Span::styled(
+            app.i18n.text("error-details-hint"),
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("error-details-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(64, 60, area);
+    frame.render_widget(Clear, popup);
+    let lines = vec![
+        Line::from(app.i18n.text("help-title")),
+        Line::from(app.i18n.text("help-submit")),
+        Line::from(app.i18n.text("help-newline")),
+        Line::from(app.i18n.text("help-cancel")),
+        Line::from(app.i18n.text("help-sessions")),
+        Line::from(app.i18n.text("help-settings")),
+        Line::from(app.i18n.text("help-diagnostics")),
+        Line::from(app.i18n.text("help-tasks")),
+        Line::from(app.i18n.text("help-error-details")),
+        Line::from(app.i18n.text("help-diff")),
+        Line::from(app.i18n.text("help-palette")),
+        Line::from(app.i18n.text("help-close")),
+        Line::from(app.i18n.text("help-quit")),
+    ];
+    let help = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("help-title")))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(help, popup);
+}
+
+pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::vertical([
+        Constraint::Percentage((100 - percent_y) / 2),
+        Constraint::Percentage(percent_y),
+        Constraint::Percentage((100 - percent_y) / 2),
+    ])
+    .split(area);
+    Layout::horizontal([
+        Constraint::Percentage((100 - percent_x) / 2),
+        Constraint::Percentage(percent_x),
+        Constraint::Percentage((100 - percent_x) / 2),
+    ])
+    .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_cursor_tracks_wrapped_and_trailing_lines() {
+        let layout = ComposerLayout::new("", 0, 10);
+        assert_eq!(layout.rows, ["> "]);
+        assert_eq!((layout.cursor_row, layout.cursor_column), (0, 0));
+
+        let layout = ComposerLayout::new("abc\n", 4, 10);
+        assert_eq!(layout.rows.len(), 2);
+        assert_eq!((layout.cursor_row, layout.cursor_column), (1, 0));
+
+        let filled = "a".repeat(10);
+        let layout = ComposerLayout::new(&filled, 10, 10);
+        assert_eq!(layout.rows, [format!("> {filled}"), "  ".to_string()]);
+        assert_eq!((layout.cursor_row, layout.cursor_column), (1, 0));
+
+        let wrapped = format!("{}{}", "a".repeat(10), "bbbb");
+        let layout = ComposerLayout::new(&wrapped, wrapped.len(), 10);
+        assert_eq!(
+            layout.rows,
+            [format!("> {}", "a".repeat(10)), "  bbbb".to_string()]
+        );
+        assert_eq!((layout.cursor_row, layout.cursor_column), (1, 4));
+
+        let layout = ComposerLayout::new("123456\nab", 9, 4);
+        assert_eq!(layout.rows, ["> 1234", "  56", "  ab"]);
+        assert_eq!((layout.cursor_row, layout.cursor_column), (2, 2));
+
+        let layout = ComposerLayout::new("你a", 3, 1);
+        assert_eq!(layout.rows, ["> 你", "  a"]);
+        assert_eq!((layout.cursor_row, layout.cursor_column), (1, 0));
+    }
+
+    #[test]
+    fn composer_scroll_keeps_the_cursor_in_view() {
+        let input = (0..20)
+            .map(|index| format!("l{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let layout = ComposerLayout::new(&input, input.len(), 10);
+        assert_eq!(layout.height(), 8);
+        assert_eq!(layout.cursor_row, 19);
+        assert_eq!(layout.scroll_for(COMPOSER_MAX_ROWS), 12);
+        assert_eq!(layout.rows[12], "  l12");
+    }
+}

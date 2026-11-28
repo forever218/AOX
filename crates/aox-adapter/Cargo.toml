@@ -1,0 +1,15 @@
+[package]
+name = "aox-adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared JSON-RPC adapter configuration and framing for AOX"
+
+[dependencies]
+aox-api.workspace = true
+aox-config.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

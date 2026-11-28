@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build, package, SBOM and checksum
+        shell: pwsh
+        env:
+          AOX_BUILD_COMMIT: ${{ github.sha }}
+        run: ./scripts/package.ps1
+      - name: Verify packaged version names the commit
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          if (-not $zip) { throw "package zip was not created" }
+          $stage = Join-Path $env:RUNNER_TEMP "aox-release-smoke"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $stage
+          $root = Get-ChildItem $stage -Directory | Select-Object -First 1
+          $version = & (Join-Path $root.FullName "aox.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "packaged aox --version failed" }
+          if ($version -notmatch [regex]::Escape($env:GITHUB_SHA.Substring(0, 12))) {
+            throw "packaged version does not name commit: $version"
+          }
+          foreach ($name in @("aox-sbom.cdx.json", "THIRD-PARTY-NOTICES.txt", "BUILD-INFO.txt")) {
+            if (-not (Test-Path (Join-Path $root.FullName $name))) { throw "missing $name" }
+          }
+      - name: Attest release provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.zip
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = Get-ChildItem dist | ForEach-Object { $_.FullName }
+          if ($files.Count -eq 0) { throw "no release assets" }
+          gh release create $env:GITHUB_REF_NAME @files --generate-notes --verify-tag

@@ -1,0 +1,18 @@
+[package]
+name = "aox-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic test doubles and fixtures"
+
+[dependencies]
+tempfile.workspace = true
+aox-agent.workspace = true
+aox-llm.workspace = true
+aox-policy.workspace = true
+aox-session.workspace = true
+aox-types.workspace = true
+
+[lints]
+workspace = true

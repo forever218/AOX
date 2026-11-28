@@ -1,0 +1,463 @@
+use aox_llm::{collect_stream, FinishReason, LlmAdapter, ModelRequest};
+use aox_llm_openai::{OpenAiAdapter, OpenAiConfig};
+use aox_types::{ApiErrorClass, ContentBlock, ErrorCode, Message, ToolCallId, ToolResult};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn request() -> ModelRequest {
+    ModelRequest {
+        provider: "openai".to_string(),
+        model: "gpt-test".to_string(),
+        system: Some("be concise".to_string()),
+        cache_boundary: None,
+        messages: vec![Message::user("hello")],
+        tools: Vec::new(),
+        max_output_tokens: 128,
+        reasoning_effort: None,
+    }
+}
+
+fn adapter(server: &MockServer) -> OpenAiAdapter {
+    OpenAiAdapter::new(OpenAiConfig::new("test-key").with_base_url(format!("{}/v1", server.uri())))
+        .unwrap()
+}
+
+fn sse(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(body.to_string())
+}
+
+#[tokio::test]
+async fn maps_streamed_text_usage_and_finish() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":1},\"prompt_tokens_details\":{\"cached_tokens\":2}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+
+    let request = request();
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let stream = adapter.stream(&request, cancel.clone());
+    let collected = collect_stream(stream, &cancel).await.unwrap();
+    assert_eq!(collected.output.text(), "Hello");
+    assert_eq!(collected.output.finish, FinishReason::Stop);
+    assert_eq!(collected.output.usage.input_tokens, 3);
+    assert_eq!(collected.output.usage.output_tokens, 3);
+    assert_eq!(collected.output.usage.cache_read_input_tokens, 2);
+    assert_eq!(collected.output.usage.reasoning_tokens, 1);
+}
+
+#[tokio::test]
+async fn maps_tool_call_arguments_and_request_shape() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+
+    let mut request = request();
+    request.messages = vec![Message::user("read a.txt")];
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let stream = adapter.stream(&request, cancel.clone());
+    let collected = collect_stream(stream, &cancel).await.unwrap();
+    let calls = collected.output.tool_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "read_file");
+    assert_eq!(calls[0].arguments, "{\"file_path\":\"a.txt\"}");
+
+    let received = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert_eq!(
+        received[0].headers.get("authorization").unwrap(),
+        "Bearer test-key"
+    );
+}
+
+#[tokio::test]
+async fn maps_assistant_tool_calls_and_tool_results_back_to_the_wire() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse("data: [DONE]\n\n"))
+        .mount(&server)
+        .await;
+
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let mut assistant = Message::assistant("thinking", "openai", "gpt-test");
+    assistant.content.push(ContentBlock::ToolCall {
+        id: call_id.clone(),
+        name: "read_file".to_string(),
+        arguments: "{\"file_path\":\"a.txt\"}".to_string(),
+    });
+    let tool = Message::tool_result(ToolResult {
+        call_id: call_id.clone(),
+        content: vec![ContentBlock::text("contents")],
+        is_error: false,
+        meta: None,
+        error: None,
+    });
+    let mut request = request();
+    request.messages = vec![Message::user("go"), assistant, tool];
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let stream = adapter.stream(&request, cancel.clone());
+    let failure = collect_stream(stream, &cancel).await.unwrap_err();
+    assert_eq!(failure.error.code, ErrorCode::EmptyResponse);
+
+    let received = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["messages"][2]["tool_calls"][0]["id"], "call-1");
+    assert_eq!(
+        body["messages"][2]["tool_calls"][0]["function"]["name"],
+        "read_file"
+    );
+    assert_eq!(body["messages"][3]["role"], "tool");
+    assert_eq!(body["messages"][3]["tool_call_id"], "call-1");
+}
+
+#[tokio::test]
+async fn maps_retry_after_and_rate_limit_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "2")
+                .set_body_string(
+                    "{\"error\":{\"message\":\"Rate limit reached\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\"}}",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let request = request();
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let stream = adapter.stream(&request, cancel.clone());
+    let failure = collect_stream(stream, &cancel).await.unwrap_err();
+    assert_eq!(failure.error.class, ApiErrorClass::Retryable);
+    assert_eq!(failure.error.code, ErrorCode::RateLimit);
+    assert_eq!(failure.error.retry_after_ms, Some(2000));
+}
+
+#[tokio::test]
+async fn insufficient_quota_is_terminal() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(429).set_body_string(
+            "{\"error\":{\"message\":\"You exceeded your current quota\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}",
+        ))
+        .mount(&server)
+        .await;
+
+    let request = request();
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let stream = adapter.stream(&request, cancel.clone());
+    let failure = collect_stream(stream, &cancel).await.unwrap_err();
+    assert_eq!(failure.error.class, ApiErrorClass::Fatal);
+    assert_eq!(failure.error.code, ErrorCode::QuotaExhausted);
+}
+
+#[tokio::test]
+async fn preserves_tool_result_images_and_marks_capped_media() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )))
+        .mount(&server)
+        .await;
+
+    let mut messages = Vec::new();
+    for index in 0..21 {
+        let mut message = Message::user(format!("image {index}"));
+        message.content.push(ContentBlock::Image {
+            source: format!("base64-{index}"),
+            media_type: "image/png".to_string(),
+        });
+        messages.push(message);
+    }
+    let call_id = ToolCallId::new("call_1").unwrap();
+    let mut assistant = Message::assistant("reading", "openai", "gpt-test");
+    assistant.content.push(ContentBlock::ToolCall {
+        id: call_id.clone(),
+        name: "screenshot".to_string(),
+        arguments: "{}".to_string(),
+    });
+    messages.push(assistant);
+    messages.push(Message::tool_result(ToolResult {
+        call_id,
+        content: vec![
+            ContentBlock::text("shot"),
+            ContentBlock::Image {
+                source: "tool-image".to_string(),
+                media_type: "image/png".to_string(),
+            },
+        ],
+        is_error: false,
+        meta: None,
+        error: None,
+    }));
+    let mut request = request();
+    request.messages = messages;
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let stream = adapter.stream(&request, cancel.clone());
+    collect_stream(stream, &cancel).await.unwrap();
+
+    let received = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(
+        body.to_string()
+            .matches("[image omitted: request media limit reached]")
+            .count(),
+        2
+    );
+    let user_messages = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .collect::<Vec<_>>();
+    for message in &user_messages[..2] {
+        let parts = message["content"].as_array().unwrap();
+        assert_eq!(parts[1]["type"], "text");
+        assert!(parts[1]["text"].as_str().unwrap().contains("media limit"));
+    }
+    let kept = user_messages[2]["content"].as_array().unwrap();
+    assert_eq!(kept[1]["type"], "image_url");
+    let tool_index = messages
+        .iter()
+        .position(|message| message["role"] == "tool")
+        .expect("tool message");
+    assert_eq!(messages[tool_index]["content"], "shot");
+    let follow_up = &messages[tool_index + 1];
+    assert_eq!(follow_up["role"], "user");
+    let follow_parts = follow_up["content"].as_array().unwrap();
+    assert!(follow_parts[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Images returned"));
+    assert_eq!(follow_parts[1]["type"], "image_url");
+    assert!(follow_parts[1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .ends_with("base64,tool-image"));
+}
+
+#[tokio::test]
+async fn rejects_a_stream_without_a_terminal_event() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":null}]}\n\n",
+        ))
+        .mount(&server)
+        .await;
+
+    let request = request();
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let stream = adapter.stream(&request, cancel.clone());
+    let failure = collect_stream(stream, &cancel).await.unwrap_err();
+    assert_eq!(failure.error.code, ErrorCode::StreamClosed);
+    assert_eq!(failure.error.class, ApiErrorClass::Fatal);
+    assert!(failure.collected.chunks.iter().any(|chunk| matches!(
+        chunk,
+        aox_llm::StreamChunk::TextDelta { text, .. } if text == "cut"
+    )));
+}
+
+#[tokio::test]
+async fn maps_reasoning_content() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"why\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+
+    let request = request();
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let stream = adapter.stream(&request, cancel.clone());
+    let collected = collect_stream(stream, &cancel).await.unwrap();
+    assert!(collected.output.content.iter().any(|block| matches!(
+        block,
+        ContentBlock::Reasoning { text, .. } if text == "why"
+    )));
+    assert_eq!(collected.output.text(), "answer");
+}
+
+#[tokio::test]
+async fn maps_context_overflow_to_fallback() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(
+            "{\"error\":{\"message\":\"Your input exceeds the context window of this model\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+        ))
+        .mount(&server)
+        .await;
+
+    let request = request();
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let stream = adapter.stream(&request, cancel.clone());
+    let failure = collect_stream(stream, &cancel).await.unwrap_err();
+    assert_eq!(failure.error.class, ApiErrorClass::Fallback);
+    assert_eq!(failure.error.code, ErrorCode::ContextWindowExceeded);
+}
+
+#[tokio::test]
+async fn in_stream_conditions_keep_their_codes() {
+    for (frame, class, code) in [
+        (
+            "data: {\"error\":{\"message\":\"Rate limit reached\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\"}}
+
+",
+            ApiErrorClass::Retryable,
+            ErrorCode::RateLimit,
+        ),
+        (
+            "data: {\"error\":{\"message\":\"Overloaded\",\"type\":\"overloaded_error\"}}
+
+",
+            ApiErrorClass::Retryable,
+            ErrorCode::Overloaded,
+        ),
+        (
+            "data: {\"error\":{\"message\":\"Bad key\",\"type\":\"authentication_error\"}}
+
+",
+            ApiErrorClass::Fatal,
+            ErrorCode::Auth,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(frame))
+            .mount(&server)
+            .await;
+        let request = request();
+        let cancel = CancellationToken::new();
+        let adapter = adapter(&server);
+        let stream = adapter.stream(&request, cancel.clone());
+        let failure = collect_stream(stream, &cancel).await.unwrap_err();
+        assert_eq!(failure.error.class, class);
+        assert_eq!(failure.error.code, code);
+    }
+}
+
+#[tokio::test]
+async fn deepseek_cache_usage_maps_to_cache_read_tokens() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_cache_hit_tokens\":30,\"prompt_cache_miss_tokens\":70,\"completion_tokens\":5}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let request = request();
+    let stream = adapter.stream(&request, cancel.clone());
+    let collected = collect_stream(stream, &cancel).await.unwrap();
+    assert_eq!(collected.output.usage.input_tokens, 70);
+    assert_eq!(collected.output.usage.cache_read_input_tokens, 30);
+    assert_eq!(collected.output.usage.output_tokens, 5);
+}
+
+#[tokio::test]
+async fn reasoning_effort_and_extra_headers_reach_the_wire() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("x-extra", "1"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+    let mut request = request();
+    request.reasoning_effort = Some("max".to_string());
+    let config = OpenAiConfig::new("test-key")
+        .with_base_url(format!("{}/v1", server.uri()))
+        .with_headers(
+            [("x-extra".to_string(), "1".to_string())]
+                .into_iter()
+                .collect(),
+        );
+    let adapter = OpenAiAdapter::new(config).unwrap();
+    let cancel = CancellationToken::new();
+    let stream = adapter.stream(&request, cancel.clone());
+    collect_stream(stream, &cancel).await.unwrap();
+    let received = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["reasoning_effort"], "high");
+    assert_eq!(received[0].headers.get("x-extra").unwrap(), "1");
+}
+
+#[tokio::test]
+async fn http_errors_carry_status_and_request_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("x-request-id", "req-openai-1")
+                .set_body_string(
+                    "{\"error\":{\"type\":\"rate_limit_error\",\"code\":\"rate_limit\",\"message\":\"slow down\"}}",
+                ),
+        )
+        .mount(&server)
+        .await;
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let request = request();
+    let stream = adapter.stream(&request, cancel.clone());
+    let failure = collect_stream(stream, &cancel).await.unwrap_err();
+    let error = failure.error;
+    assert_eq!(error.status, Some(429));
+    assert_eq!(error.request_id.as_deref(), Some("req-openai-1"));
+    assert!(error.message.contains("req-openai-1"));
+}

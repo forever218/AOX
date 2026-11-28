@@ -1,0 +1,59 @@
+# Copy to ~/.config/aox/config.toml (or pass with --config) and edit.
+# The default provider is mock, which does not call a real model.
+
+[provider]
+name = "anthropic"
+model = "claude-sonnet-5"
+api_key_env = "ANTHROPIC_API_KEY"
+context_window = 200000
+
+[agent]
+# Turns one submitted activity may run; 0 is unlimited.
+max_turns = 0
+max_steps = 16
+max_retries = 2
+max_output_tokens = 4096
+idle_timeout_ms = 90000
+# Complete replacement for the default sectioned system prompt.
+# system_prompt = "You are a deployment assistant."
+
+[compaction]
+enabled = true
+retain_percent = 16
+max_summary_tokens = 20000
+
+[permissions]
+mode = "default"
+allow = []
+deny = []
+
+[session]
+root = ".aox/sessions"
+# Days after a session's last event before an explicit prune may delete it.
+# 0 disables the age filter. Project config cannot set this.
+retention_days = 30
+
+[ui]
+locale = "en-US"
+
+# MCP servers are off by default. Define them in user config, an explicit
+# --config, or an ACP/SDK controller; project .aox/config.toml cannot enable or
+# define servers, grant allow rules, or switch to bypass/accept-edits mode.
+# Allowed project settings are non-capability settings and deny rules.
+# [mcp]
+# enabled = true
+# Servers default to "read-only" restricted-token mode. Set "off" explicitly
+# only for a trusted server that cannot run under the helper.
+# default_sandbox = "read-only"
+#
+# [mcp.servers.filesystem]
+# command = "npx.cmd"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "E:/work"]
+# tool_timeout_ms = 60000
+# startup_timeout_ms = 30000
+# Sandboxed commands must be absolute native .exe files; npx.cmd requires an
+# explicit opt-out. Prefer a native server and "read-only" or "workspace-write".
+# sandbox = "off"
+#
+# [mcp.servers.filesystem.env]
+# EXAMPLE_TOKEN = "explicit-only"

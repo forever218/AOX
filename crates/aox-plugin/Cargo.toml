@@ -1,0 +1,33 @@
+[package]
+name = "aox-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Data-only plugin manifests, digest trust, and MCP host for AOX"
+
+[dependencies]
+aox-mcp.workspace = true
+aox-sandbox.workspace = true
+aox-tools.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+semver = "1"
+sha2 = "0.10"
+fs2 = { workspace = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+aox-tools.workspace = true
+aox-types.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "aox-plugin-fixture"
+path = "src/bin/plugin-fixture.rs"
+test = false
+doc = false

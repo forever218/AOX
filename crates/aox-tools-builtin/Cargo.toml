@@ -1,0 +1,23 @@
+[package]
+name = "aox-tools-builtin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Built-in filesystem, search, shell, and todo tools"
+
+[dependencies]
+aox-sandbox.workspace = true
+aox-tools.workspace = true
+aox-types.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+regex.workspace = true
+ignore.workspace = true
+globset.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

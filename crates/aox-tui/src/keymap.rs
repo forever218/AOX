@@ -1,0 +1,124 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Action {
+    Quit,
+    ToggleHelp,
+    ToggleDiff,
+    CloseHelp,
+    Up,
+    Down,
+    Submit,
+    Cancel,
+    Backspace,
+    Delete,
+    CursorLeft,
+    CursorRight,
+    CursorHome,
+    CursorEnd,
+    HistoryPrev,
+    HistoryNext,
+    Newline,
+    Paste(String),
+    Char(char),
+    ApprovalPrev,
+    ApprovalNext,
+    ApprovalConfirm,
+    ApprovalDeny,
+    ApprovalAllowOnce,
+    ApprovalAllowAlways,
+    OpenSessions,
+    SessionNew,
+    SessionFork,
+    SessionPrune,
+    PaletteOpen,
+    SettingsOpen,
+    DiagnosticsOpen,
+    TasksOpen,
+    QueueOpen,
+    ErrorDetails,
+    CompactSession,
+    RunCommand(String),
+    Escape,
+    None,
+}
+
+#[must_use]
+pub fn map_key(key: KeyEvent, help_open: bool, approval_open: bool, picker_open: bool) -> Action {
+    if key.kind == KeyEventKind::Release {
+        return Action::None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if approval_open {
+        return match key.code {
+            KeyCode::Char('q') if ctrl && !alt => Action::Quit,
+            KeyCode::Char('c') if ctrl && !alt => Action::Cancel,
+            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => Action::ApprovalPrev,
+            KeyCode::Down | KeyCode::Right | KeyCode::Tab => Action::ApprovalNext,
+            KeyCode::Enter => Action::ApprovalConfirm,
+            KeyCode::Esc => Action::ApprovalDeny,
+            KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => Action::ApprovalAllowOnce,
+            KeyCode::Char('a') | KeyCode::Char('A') if !ctrl && !alt => Action::ApprovalAllowAlways,
+            KeyCode::Char('n') | KeyCode::Char('N') if !ctrl && !alt => Action::ApprovalDeny,
+            _ => Action::None,
+        };
+    }
+    if picker_open {
+        return match key.code {
+            KeyCode::Char('q') if ctrl && !alt => Action::Quit,
+            KeyCode::Char('c') if ctrl && !alt => Action::Cancel,
+            KeyCode::Esc => Action::Escape,
+            KeyCode::Up => Action::Up,
+            KeyCode::Down => Action::Down,
+            KeyCode::Enter => Action::Submit,
+            KeyCode::Backspace => Action::Backspace,
+            KeyCode::Char('d') if ctrl && !alt => Action::SessionPrune,
+            KeyCode::Char('f') if ctrl && !alt => Action::SessionFork,
+            KeyCode::Char('n') if ctrl && !alt => Action::SessionNew,
+            KeyCode::Char(character) if inserts_text(ctrl, alt) => Action::Char(character),
+            _ => Action::None,
+        };
+    }
+    match key.code {
+        KeyCode::F(2) => Action::OpenSessions,
+        KeyCode::F(3) => Action::DiagnosticsOpen,
+        KeyCode::F(4) => Action::SettingsOpen,
+        KeyCode::F(5) => Action::TasksOpen,
+        KeyCode::Char('u') if ctrl && !alt => Action::QueueOpen,
+        KeyCode::F(6) => Action::ErrorDetails,
+        KeyCode::Char('e') if ctrl && !alt => Action::ToggleDiff,
+        KeyCode::Char('k') if ctrl && !alt => Action::PaletteOpen,
+        KeyCode::Char('q') if ctrl && !alt => Action::Quit,
+        KeyCode::F(1) => Action::ToggleHelp,
+        KeyCode::Esc if help_open => Action::CloseHelp,
+        KeyCode::Esc => Action::Escape,
+        KeyCode::Char('c') if ctrl && !alt => Action::Cancel,
+        KeyCode::Char('j') if ctrl && !alt && !help_open => Action::Newline,
+        KeyCode::Char('p') if ctrl && !alt && !help_open => Action::HistoryPrev,
+        KeyCode::Char('n') if ctrl && !alt && !help_open => Action::HistoryNext,
+        KeyCode::Enter if !help_open && (key.modifiers.contains(KeyModifiers::SHIFT) || alt) => {
+            Action::Newline
+        }
+        KeyCode::Up => Action::Up,
+        KeyCode::Down => Action::Down,
+        KeyCode::PageUp => Action::Up,
+        KeyCode::PageDown => Action::Down,
+        KeyCode::Backspace if !help_open => Action::Backspace,
+        KeyCode::Delete if !help_open => Action::Delete,
+        KeyCode::Left if !help_open => Action::CursorLeft,
+        KeyCode::Right if !help_open => Action::CursorRight,
+        KeyCode::Home if !help_open => Action::CursorHome,
+        KeyCode::End if !help_open => Action::CursorEnd,
+        KeyCode::Enter if !help_open => Action::Submit,
+        KeyCode::Char(character) if inserts_text(ctrl, alt) && !help_open => {
+            Action::Char(character)
+        }
+        _ => Action::None,
+    }
+}
+
+fn inserts_text(ctrl: bool, alt: bool) -> bool {
+    // AltGr arrives as Ctrl+Alt on Windows; pure Alt is also treated as text.
+    !ctrl || alt
+}

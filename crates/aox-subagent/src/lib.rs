@@ -1,0 +1,1096 @@
+//! In-process subagent provider (P5)
+#![forbid(unsafe_code)]
+
+mod presets;
+mod tools;
+
+pub use presets::{
+    AgentCatalog, AgentPreset, DEFAULT_CHILD_STEPS, DEFAULT_PRESET, MAX_DESCRIPTION_CHARS,
+    MAX_NAME_CHARS, MAX_PRESETS, MAX_PRESET_STEPS, MAX_PROMPT_BYTES, MAX_TOOLS,
+};
+pub use tools::{InterruptAgentTool, ListAgentsTool, SendMessageTool, WaitAgentTool};
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aox_agent::{AbortReasonHandle, Agent, AgentSession, Inbox, TurnOutcome};
+use aox_session::{
+    try_derive_messages, NewSessionEvent, Projection, SessionEventData, SessionHeader,
+    TurnEndReason, UsageProjection,
+};
+use aox_tools::{Tool, ToolCapabilities, ToolContext, ToolError, ToolSpec};
+use aox_types::{
+    AbortReason, ContentBlock, ErrorCode, Message, MessageId, MessageRole, MessageSource,
+    SessionId, TokenUsage, ToolResult, ToolSchema,
+};
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+pub const DEFAULT_MAX_DEPTH: u32 = 1;
+pub const DEFAULT_MAX_ACTIVE: usize = 8;
+pub const NOTIFICATION_SOURCE: &str = "aox.subagent";
+const MAX_PROMPT_CHARS: usize = 16_000;
+const MAX_RESULT_CHARS: usize = 8_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SubagentError {
+    #[error("subagent depth exceeded")]
+    DepthExceeded,
+    #[error("subagent capacity reached")]
+    Capacity,
+    #[error("invalid subagent request: {0}")]
+    Invalid(String),
+    #[error("child session failed: {0}")]
+    Session(String),
+    #[error("child agent failed: {0}")]
+    Agent(String),
+    #[error("subagent was cancelled")]
+    Cancelled,
+}
+
+impl SubagentError {
+    #[must_use]
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::DepthExceeded => ErrorCode::SubagentDepthExceeded,
+            Self::Capacity => ErrorCode::SubagentCapacity,
+            Self::Invalid(_) => ErrorCode::SubagentInvalid,
+            Self::Session(_) => ErrorCode::SubagentSession,
+            Self::Agent(_) => ErrorCode::SubagentFailed,
+            Self::Cancelled => ErrorCode::Aborted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    Parent,
+    Caller,
+}
+
+#[derive(Clone, Debug)]
+pub struct SubagentStartRequest {
+    pub prompt: String,
+    pub name: Option<String>,
+    pub preset: Option<AgentPreset>,
+    pub delivery: Delivery,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Clone, Debug)]
+pub struct SubagentContinueRequest {
+    pub child_id: SessionId,
+    pub prompt: String,
+    /// Fork the existing child into a new session before running.
+    pub fork: bool,
+    pub delivery: Delivery,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubagentStopReason {
+    Completed,
+    Aborted,
+    Error { code: ErrorCode, message: String },
+    Blocked(String),
+    MaxTokens,
+    MaxTurns,
+}
+
+impl SubagentStopReason {
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Aborted => "aborted",
+            Self::Error { .. } => "error",
+            Self::Blocked(_) => "blocked",
+            Self::MaxTokens => "max-tokens",
+            Self::MaxTurns => "max-turns",
+        }
+    }
+
+    #[must_use]
+    pub fn is_completed(&self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SubagentResult {
+    pub child_id: SessionId,
+    pub name: String,
+    pub output: String,
+    pub usage: TokenUsage,
+    pub tool_uses: usize,
+    pub stop_reason: SubagentStopReason,
+    pub duration: Duration,
+}
+
+pub struct SubagentRun {
+    pub child_id: SessionId,
+    pub name: String,
+    pub cancel: CancellationToken,
+    pub result: oneshot::Receiver<SubagentResult>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubagentTaskStatus {
+    Running,
+    Completed,
+    Aborted,
+    Error,
+    Blocked,
+    MaxTokens,
+    MaxTurns,
+}
+
+impl SubagentTaskStatus {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Aborted => "aborted",
+            Self::Error => "error",
+            Self::Blocked => "blocked",
+            Self::MaxTokens => "max-tokens",
+            Self::MaxTurns => "max-turns",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentTaskView {
+    pub id: SessionId,
+    pub name: String,
+    pub prompt: String,
+    pub status: SubagentTaskStatus,
+    pub output: String,
+    pub usage: TokenUsage,
+    pub tool_uses: usize,
+    pub duration_ms: u128,
+}
+
+#[derive(Clone, Debug)]
+struct TaskRecord {
+    name: String,
+    prompt: String,
+    status: SubagentTaskStatus,
+    started: Instant,
+    output: String,
+    usage: TokenUsage,
+    tool_uses: usize,
+    duration: Option<Duration>,
+}
+
+pub struct ChildSession {
+    pub agent: Agent,
+    pub session: Box<dyn AgentSession>,
+}
+
+pub trait ChildFactory: Send + Sync {
+    fn create(
+        &self,
+        parent: &SessionHeader,
+        depth: u32,
+        preset: Option<&AgentPreset>,
+    ) -> Result<ChildSession, SubagentError>;
+
+    /// Reopens an existing child session, optionally forking it first.
+    fn resume(
+        &self,
+        _parent: &SessionHeader,
+        child: SessionId,
+        _fork: bool,
+    ) -> Result<ChildSession, SubagentError> {
+        Err(SubagentError::Invalid(format!(
+            "subagent provider cannot resume {child}"
+        )))
+    }
+
+    /// Durable child sessions known to the store.
+    fn catalog(&self, _parent: &SessionHeader) -> Vec<SubagentTaskView> {
+        Vec::new()
+    }
+}
+
+pub type SubagentFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<SubagentRun, SubagentError>> + Send + 'a>>;
+
+pub trait SubagentProvider: Send + Sync {
+    fn start<'a>(&'a self, request: SubagentStartRequest) -> SubagentFuture<'a>;
+
+    fn continue_session<'a>(&'a self, _request: SubagentContinueRequest) -> SubagentFuture<'a> {
+        Box::pin(async move {
+            Err(SubagentError::Invalid(
+                "subagent provider does not support continuation".to_string(),
+            ))
+        })
+    }
+
+    fn tasks(&self) -> Vec<SubagentTaskView> {
+        Vec::new()
+    }
+
+    fn stop_task(&self, _id: SessionId) -> bool {
+        false
+    }
+}
+
+pub struct InProcessSubagentProvider {
+    factory: Arc<dyn ChildFactory>,
+    parent: SessionHeader,
+    inbox: Arc<Mutex<Inbox>>,
+    max_depth: u32,
+    max_active: usize,
+    active: Arc<AtomicUsize>,
+    tasks: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
+    records: Arc<Mutex<HashMap<SessionId, TaskRecord>>>,
+    closed: Arc<AtomicBool>,
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
+}
+
+impl InProcessSubagentProvider {
+    #[must_use]
+    pub fn new(
+        factory: Arc<dyn ChildFactory>,
+        parent: SessionHeader,
+        inbox: Arc<Mutex<Inbox>>,
+        max_depth: u32,
+        max_active: usize,
+    ) -> Self {
+        let mut records = HashMap::new();
+        for view in factory.catalog(&parent) {
+            records.insert(
+                view.id,
+                TaskRecord {
+                    name: view.name,
+                    prompt: view.prompt,
+                    status: view.status,
+                    started: Instant::now(),
+                    output: view.output,
+                    usage: view.usage,
+                    tool_uses: view.tool_uses,
+                    duration: Some(Duration::from_millis(
+                        u64::try_from(view.duration_ms).unwrap_or(0),
+                    )),
+                },
+            );
+        }
+        Self {
+            factory,
+            parent,
+            inbox,
+            max_depth,
+            max_active,
+            active: Arc::new(AtomicUsize::new(0)),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            records: Arc::new(Mutex::new(records)),
+            closed: Arc::new(AtomicBool::new(false)),
+            runtime: Mutex::new(None),
+        }
+    }
+
+    #[must_use]
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel_all(&self) {
+        let tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for token in tasks.values() {
+            token.cancel();
+        }
+    }
+
+    #[must_use]
+    pub fn tasks(&self) -> Vec<SubagentTaskView> {
+        let records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ordered: Vec<_> = records.iter().collect();
+        ordered.sort_by_key(|(_, record)| std::cmp::Reverse(record.started));
+        ordered
+            .into_iter()
+            .map(|(id, record)| SubagentTaskView {
+                id: *id,
+                name: record.name.clone(),
+                prompt: record.prompt.clone(),
+                status: record.status,
+                output: record.output.clone(),
+                usage: record.usage,
+                tool_uses: record.tool_uses,
+                duration_ms: record
+                    .duration
+                    .unwrap_or_else(|| record.started.elapsed())
+                    .as_millis(),
+            })
+            .collect()
+    }
+
+    pub fn stop_task(&self, id: SessionId) -> bool {
+        let tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.get(&id).is_some_and(|token| {
+            token.cancel();
+            true
+        })
+    }
+
+    pub async fn shutdown(&self, timeout: Duration) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cancel_all();
+        let deadline = Instant::now() + timeout;
+        while self.active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(runtime) = runtime {
+            runtime.shutdown_background();
+        }
+    }
+
+    fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        let handle = {
+            let mut runtime = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if runtime.is_none() {
+                *runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(self.max_active.clamp(2, 8))
+                    .enable_all()
+                    .build()
+                    .ok();
+            }
+            runtime.as_ref().map(|runtime| runtime.handle().clone())
+        };
+        if let Some(handle) = handle {
+            handle.spawn(future);
+        } else {
+            tokio::spawn(future);
+        }
+    }
+
+    fn validate_name(name: &str) -> Result<(), SubagentError> {
+        let valid = (1..=32).contains(&name.len())
+            && name
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_alphabetic())
+            && name.chars().all(|character| {
+                character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+            });
+        if valid {
+            Ok(())
+        } else {
+            Err(SubagentError::Invalid(
+                "name must be 1-32 lowercase letters, digits, or hyphens and start with a letter"
+                    .to_string(),
+            ))
+        }
+    }
+
+    fn start_inner(&self, request: SubagentStartRequest) -> Result<SubagentRun, SubagentError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(SubagentError::Cancelled);
+        }
+        if request.prompt.trim().is_empty() || request.prompt.chars().count() > MAX_PROMPT_CHARS {
+            return Err(SubagentError::Invalid(format!(
+                "prompt must be 1-{MAX_PROMPT_CHARS} characters"
+            )));
+        }
+        if let Some(name) = &request.name {
+            Self::validate_name(name)?;
+        }
+        let depth = self.parent.delegation_depth.saturating_add(1);
+        if depth > self.max_depth {
+            return Err(SubagentError::DepthExceeded);
+        }
+        let previous = self.active.fetch_add(1, Ordering::SeqCst);
+        if previous >= self.max_active {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            return Err(SubagentError::Capacity);
+        }
+        let child = match self
+            .factory
+            .create(&self.parent, depth, request.preset.as_ref())
+        {
+            Ok(child) => child,
+            Err(error) => {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        Ok(self.launch(
+            child,
+            request.prompt,
+            request.name,
+            request.delivery,
+            request.cancel,
+        ))
+    }
+
+    fn launch(
+        &self,
+        mut child: ChildSession,
+        prompt: String,
+        name: Option<String>,
+        delivery: Delivery,
+        request_cancel: CancellationToken,
+    ) -> SubagentRun {
+        let child_id = child.session.header().id;
+        let name = name.unwrap_or_else(|| generated_name(child_id));
+        let _ = child
+            .session
+            .append(&[NewSessionEvent::new(SessionEventData::Custom {
+                type_name: "aox.subagent".to_string(),
+                payload: json!({"name": name}),
+            })]);
+        let cancel = match delivery {
+            Delivery::Caller => request_cancel,
+            Delivery::Parent => CancellationToken::new(),
+        };
+        {
+            self.tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(child_id, cancel.clone());
+            let mut records = self
+                .records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            records.insert(
+                child_id,
+                TaskRecord {
+                    name: name.clone(),
+                    prompt: truncate(&prompt, 2_000),
+                    status: SubagentTaskStatus::Running,
+                    started: Instant::now(),
+                    output: String::new(),
+                    usage: TokenUsage::default(),
+                    tool_uses: 0,
+                    duration: None,
+                },
+            );
+            prune_records(&mut records);
+        }
+        let (sender, receiver) = oneshot::channel();
+        let inbox = self.inbox.clone();
+        let guard = TaskGuard {
+            active: self.active.clone(),
+            tasks: self.tasks.clone(),
+            records: self.records.clone(),
+            id: child_id,
+        };
+        let run_name = name.clone();
+        let run_cancel = cancel.clone();
+        let records = self.records.clone();
+        self.spawn(async move {
+            let result = run_child(
+                child, prompt, run_cancel, delivery, inbox, child_id, run_name,
+            )
+            .await;
+            if let Some(record) = records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_mut(&child_id)
+            {
+                record.status = status_for_result(&result);
+                record.output = truncate(&result.output, MAX_RESULT_CHARS);
+                record.usage = result.usage;
+                record.tool_uses = result.tool_uses;
+                record.duration = Some(result.duration);
+            }
+            drop(guard);
+            let _ = sender.send(result);
+        });
+        SubagentRun {
+            child_id,
+            name,
+            cancel,
+            result: receiver,
+        }
+    }
+
+    fn continue_inner(
+        &self,
+        request: SubagentContinueRequest,
+    ) -> Result<SubagentRun, SubagentError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(SubagentError::Cancelled);
+        }
+        if request.prompt.trim().is_empty() || request.prompt.chars().count() > MAX_PROMPT_CHARS {
+            return Err(SubagentError::Invalid(format!(
+                "prompt must be 1-{MAX_PROMPT_CHARS} characters"
+            )));
+        }
+        {
+            let records = self
+                .records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if records
+                .get(&request.child_id)
+                .is_some_and(|record| record.status == SubagentTaskStatus::Running)
+            {
+                return Err(SubagentError::Invalid(
+                    "subagent is already running".to_string(),
+                ));
+            }
+        }
+        let depth = self.parent.delegation_depth.saturating_add(1);
+        if depth > self.max_depth {
+            return Err(SubagentError::DepthExceeded);
+        }
+        let previous = self.active.fetch_add(1, Ordering::SeqCst);
+        if previous >= self.max_active {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            return Err(SubagentError::Capacity);
+        }
+        let child = match self
+            .factory
+            .resume(&self.parent, request.child_id, request.fork)
+        {
+            Ok(child) => child,
+            Err(error) => {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        let name = if request.fork {
+            None
+        } else {
+            self.records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&request.child_id)
+                .map(|record| record.name.clone())
+        };
+        Ok(self.launch(
+            child,
+            request.prompt,
+            name,
+            request.delivery,
+            request.cancel,
+        ))
+    }
+}
+
+struct TaskGuard {
+    active: Arc<AtomicUsize>,
+    tasks: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
+    records: Arc<Mutex<HashMap<SessionId, TaskRecord>>>,
+    id: SessionId,
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        self.tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+        if let Some(record) = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(&self.id)
+        {
+            if record.status == SubagentTaskStatus::Running {
+                record.status = SubagentTaskStatus::Aborted;
+            }
+        }
+    }
+}
+
+impl Drop for InProcessSubagentProvider {
+    fn drop(&mut self) {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(runtime) = runtime {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl SubagentProvider for InProcessSubagentProvider {
+    fn start<'a>(&'a self, request: SubagentStartRequest) -> SubagentFuture<'a> {
+        Box::pin(async move { self.start_inner(request) })
+    }
+
+    fn continue_session<'a>(&'a self, request: SubagentContinueRequest) -> SubagentFuture<'a> {
+        Box::pin(async move { self.continue_inner(request) })
+    }
+
+    fn tasks(&self) -> Vec<SubagentTaskView> {
+        Self::tasks(self)
+    }
+
+    fn stop_task(&self, id: SessionId) -> bool {
+        Self::stop_task(self, id)
+    }
+}
+
+fn status_for_result(result: &SubagentResult) -> SubagentTaskStatus {
+    match result.stop_reason {
+        SubagentStopReason::Completed => SubagentTaskStatus::Completed,
+        SubagentStopReason::Aborted => SubagentTaskStatus::Aborted,
+        SubagentStopReason::Error { .. } => SubagentTaskStatus::Error,
+        SubagentStopReason::Blocked(_) => SubagentTaskStatus::Blocked,
+        SubagentStopReason::MaxTokens => SubagentTaskStatus::MaxTokens,
+        SubagentStopReason::MaxTurns => SubagentTaskStatus::MaxTurns,
+    }
+}
+
+fn prune_records(records: &mut HashMap<SessionId, TaskRecord>) {
+    const MAX_RECORDS: usize = 64;
+    while records.len() > MAX_RECORDS {
+        let Some(oldest) = records
+            .iter()
+            .filter(|(_, record)| record.status != SubagentTaskStatus::Running)
+            .min_by_key(|(_, record)| record.started)
+            .map(|(id, _)| *id)
+        else {
+            break;
+        };
+        records.remove(&oldest);
+    }
+}
+
+async fn run_child(
+    mut child: ChildSession,
+    prompt: String,
+    cancel: CancellationToken,
+    delivery: Delivery,
+    inbox: Arc<Mutex<Inbox>>,
+    child_id: SessionId,
+    name: String,
+) -> SubagentResult {
+    let start = Instant::now();
+    let abort_reason: AbortReasonHandle = Arc::new(Mutex::new(AbortReason::UserCancel));
+    let outcome = child
+        .agent
+        .run_turn_with_abort_reason(
+            &mut *child.session,
+            Message::user(prompt),
+            cancel.clone(),
+            abort_reason,
+            None,
+        )
+        .await;
+    let _ = child.session.flush();
+    let events = child.session.events().unwrap_or_default();
+    drop(child);
+    let stop_reason = match &outcome {
+        Ok(TurnOutcome { reason, .. }) => stop_reason_for(reason),
+        Err(error) => SubagentStopReason::Error {
+            code: error.error_code(),
+            message: error.to_string(),
+        },
+    };
+    let output = final_assistant_text(&events);
+    let usage = usage_for(&events);
+    let tool_uses = events
+        .iter()
+        .filter(|event| matches!(event.data, SessionEventData::ToolCall { .. }))
+        .count();
+    let result = SubagentResult {
+        child_id,
+        name: name.clone(),
+        output,
+        usage,
+        tool_uses,
+        stop_reason,
+        duration: start.elapsed(),
+    };
+    if delivery == Delivery::Parent {
+        let message = notification_message(&result);
+        inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .submit_notice(message);
+    }
+    result
+}
+
+fn stop_reason_for(reason: &TurnEndReason) -> SubagentStopReason {
+    match reason {
+        TurnEndReason::Completed | TurnEndReason::Forked => SubagentStopReason::Completed,
+        TurnEndReason::Interrupted | TurnEndReason::Aborted { .. } => SubagentStopReason::Aborted,
+        TurnEndReason::Error { code, message } => SubagentStopReason::Error {
+            code: ErrorCode::parse(code).unwrap_or(ErrorCode::SubagentFailed),
+            message: message.clone(),
+        },
+        TurnEndReason::Blocked { reason } => SubagentStopReason::Blocked(reason.clone()),
+        TurnEndReason::MaxTokens => SubagentStopReason::MaxTokens,
+        TurnEndReason::MaxSteps | TurnEndReason::MaxTurns => SubagentStopReason::MaxTurns,
+    }
+}
+
+fn final_assistant_text(events: &[aox_session::SessionEvent]) -> String {
+    try_derive_messages(events)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .filter(|message| message.role == MessageRole::Assistant)
+        .find_map(|message| {
+            let text = message
+                .content
+                .iter()
+                .filter_map(ContentBlock::as_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!text.trim().is_empty()).then_some(text)
+        })
+        .unwrap_or_default()
+}
+
+fn usage_for(events: &[aox_session::SessionEvent]) -> TokenUsage {
+    let mut projection = UsageProjection::default();
+    for event in events {
+        projection.apply(event);
+    }
+    projection.total()
+}
+
+fn generated_name(id: SessionId) -> String {
+    let compact = id.to_string().replace('-', "");
+    let tail = compact
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    format!("agent-{tail}")
+}
+
+fn notification_message(result: &SubagentResult) -> Message {
+    let status = match &result.stop_reason {
+        SubagentStopReason::Completed => format!("Subagent \"{}\" completed.", result.name),
+        SubagentStopReason::Aborted => format!("Subagent \"{}\" was stopped.", result.name),
+        SubagentStopReason::Error { message, .. } => {
+            format!("Subagent \"{}\" failed: {message}", result.name)
+        }
+        SubagentStopReason::Blocked(reason) => {
+            format!("Subagent \"{}\" was blocked: {reason}", result.name)
+        }
+        SubagentStopReason::MaxTokens => {
+            format!("Subagent \"{}\" stopped at the output limit.", result.name)
+        }
+        SubagentStopReason::MaxTurns => {
+            format!("Subagent \"{}\" stopped at the step limit.", result.name)
+        }
+    };
+    let output = if result.output.trim().is_empty() {
+        "It left no closing message.".to_string()
+    } else {
+        truncate(&result.output, MAX_RESULT_CHARS)
+    };
+    let text = format!(
+        "<task-notification>\n{status}\nSession: {}\nResult:\n{output}\nUsage: {} tokens, {} tool calls, {} ms.\n</task-notification>",
+        result.child_id,
+        result.usage.total_tokens(),
+        result.tool_uses,
+        result.duration.as_millis()
+    );
+    let text = aox_types::redact_secrets(&text);
+    let mut message = Message::new(
+        MessageRole::User,
+        MessageSource::Plugin {
+            name: NOTIFICATION_SOURCE.to_string(),
+        },
+        vec![ContentBlock::text(text)],
+    );
+    message.id = MessageId::from_seed(format!("subagent-notice:{}", result.child_id));
+    message.is_error = !result.stop_reason.is_completed();
+    message
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let cut = text
+        .char_indices()
+        .nth(limit)
+        .map_or(text.len(), |(index, _)| index);
+    format!("{}\n[truncated]", &text[..cut])
+}
+
+/// Named subagent providers. The default is used when `task` omits a
+/// provider; unknown names are argument errors.
+pub struct SubagentProviderRegistry {
+    default: String,
+    providers: BTreeMap<String, Arc<dyn SubagentProvider>>,
+}
+
+impl SubagentProviderRegistry {
+    #[must_use]
+    pub fn new(default: impl Into<String>, provider: Arc<dyn SubagentProvider>) -> Self {
+        let default = default.into();
+        let mut providers = BTreeMap::new();
+        providers.insert(default.clone(), provider);
+        Self { default, providers }
+    }
+
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        self.providers.keys().cloned().collect()
+    }
+
+    #[must_use]
+    pub fn default_name(&self) -> &str {
+        &self.default
+    }
+
+    pub fn register(&mut self, name: impl Into<String>, provider: Arc<dyn SubagentProvider>) {
+        self.providers.insert(name.into(), provider);
+    }
+
+    fn resolve(&self, name: Option<&str>) -> Result<Arc<dyn SubagentProvider>, SubagentError> {
+        let name = name.unwrap_or(&self.default);
+        self.providers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| SubagentError::Invalid(format!("unknown subagent provider: {name}")))
+    }
+}
+
+pub struct TaskTool {
+    providers: Arc<SubagentProviderRegistry>,
+    agents: Arc<AgentCatalog>,
+}
+
+impl TaskTool {
+    #[must_use]
+    pub fn new(provider: Arc<dyn SubagentProvider>) -> Self {
+        Self {
+            providers: Arc::new(SubagentProviderRegistry::new("in-process", provider)),
+            agents: Arc::new(AgentCatalog::builtins()),
+        }
+    }
+
+    #[must_use]
+    pub fn with_catalog(provider: Arc<dyn SubagentProvider>, agents: Arc<AgentCatalog>) -> Self {
+        Self {
+            providers: Arc::new(SubagentProviderRegistry::new("in-process", provider)),
+            agents,
+        }
+    }
+
+    #[must_use]
+    pub fn with_registry(
+        providers: Arc<SubagentProviderRegistry>,
+        agents: Arc<AgentCatalog>,
+    ) -> Self {
+        Self { providers, agents }
+    }
+}
+
+impl Tool for TaskTool {
+    fn spec(&self) -> ToolSpec {
+        let mut description = String::from(
+            "Delegate a task to an in-process subagent with its own session. Presets may be read-only or scoped to workspace writes and allowed shell prefixes.",
+        );
+        let names = self
+            .agents
+            .presets()
+            .iter()
+            .map(|preset| preset.name.clone())
+            .collect::<Vec<_>>();
+        if !names.is_empty() {
+            description.push_str(" Agent types: ");
+            description.push_str(&self.agents.render_catalog());
+            description.push('.');
+        }
+        let providers = self.providers.names();
+        if providers.len() > 1 || providers.first().is_some_and(|name| name != "in-process") {
+            description.push_str(" Providers: ");
+            description.push_str(&providers.join(", "));
+            description.push('.');
+        }
+        ToolSpec::new(
+            ToolSchema::new(
+                "task",
+                description,
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "prompt": {
+                            "type": "string",
+                            "description": "The task for the subagent. Available tools depend on the selected agent preset."
+                        },
+                        "name": {
+                            "type": "string",
+                            "description": "Optional 1-32 character lowercase label for the subagent."
+                        },
+                        "agent": {
+                            "type": "string",
+                            "enum": names,
+                            "description": "Agent preset name; defaults to explore."
+                        },
+                        "provider": {
+                            "type": "string",
+                            "enum": self.providers.names(),
+                            "description": "Subagent provider; defaults to in-process."
+                        },
+                        "wait": {
+                            "type": "boolean",
+                            "description": "Wait for the result (default true). Set false to run in the background and receive a task notification."
+                        }
+                    },
+                    "required": ["prompt"]
+                }),
+            ),
+            false,
+        )
+        .with_capabilities(ToolCapabilities {
+            read_only: false,
+            concurrency_safe: true,
+            destructive: false,
+            open_world: false,
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> futures_util::future::BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let prompt = input
+                .get("prompt")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::new("task requires a string 'prompt' field"))?
+                .to_string();
+            let name = input
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let preset = match input
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                Some(agent) => Some(self.agents.get(agent).cloned().ok_or_else(|| {
+                    ToolError::new(format!(
+                        "unknown agent preset: {agent}; available: {}",
+                        self.agents.render_catalog()
+                    ))
+                    .with_code(ErrorCode::InvalidArguments)
+                })?),
+                None => self.agents.get(DEFAULT_PRESET).cloned(),
+            };
+            let provider_name = input
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(ToString::to_string);
+            let provider = self
+                .providers
+                .resolve(provider_name.as_deref())
+                .map_err(|error| {
+                    ToolError::new(error.to_string()).with_code(ErrorCode::InvalidArguments)
+                })?;
+            let agent_type = preset.as_ref().map(|preset| preset.name.clone());
+            let wait = input.get("wait").and_then(Value::as_bool).unwrap_or(true);
+            let request = SubagentStartRequest {
+                prompt,
+                name,
+                preset,
+                delivery: if wait {
+                    Delivery::Caller
+                } else {
+                    Delivery::Parent
+                },
+                cancel: context.cancel.clone(),
+            };
+            let run = provider
+                .start(request)
+                .await
+                .map_err(|error| ToolError::new(error.to_string()).with_code(error.code()))?;
+            if !wait {
+                let text = format!(
+                    "Subagent \"{}\" started in the background (session {}). Its completion will arrive as a task notification.",
+                    run.name, run.child_id
+                );
+                let mut result = ToolResult::text(context.call_id, text, false);
+                result.meta = Some(json!({
+                    "subagent": {
+                        "id": run.child_id,
+                        "name": run.name,
+                        "agent": agent_type,
+                        "status": "running",
+                    }
+                }));
+                return Ok(result);
+            }
+            let result = run.result.await.map_err(|_| {
+                ToolError::new("subagent result channel closed")
+                    .with_code(ErrorCode::SubagentFailed)
+            })?;
+            let mut tool_result = if result.stop_reason.is_completed() {
+                let output = if result.output.trim().is_empty() {
+                    "(subagent returned no closing message)".to_string()
+                } else {
+                    result.output.clone()
+                };
+                ToolResult::text(context.call_id, output, false)
+            } else {
+                let (code, message) = match &result.stop_reason {
+                    SubagentStopReason::Aborted => {
+                        (ErrorCode::Aborted, "subagent was stopped".to_string())
+                    }
+                    SubagentStopReason::Error { code, message } => (*code, message.clone()),
+                    SubagentStopReason::Blocked(reason) => {
+                        (ErrorCode::SubagentBlocked, reason.clone())
+                    }
+                    SubagentStopReason::MaxTokens | SubagentStopReason::MaxTurns => (
+                        ErrorCode::SubagentLimit,
+                        "subagent stopped at a step or output limit".to_string(),
+                    ),
+                    SubagentStopReason::Completed => unreachable!(),
+                };
+                ToolResult::error(context.call_id, code, message)
+            };
+            tool_result.meta = Some(json!({
+                "subagent": {
+                    "id": result.child_id,
+                    "name": result.name,
+                    "agent": agent_type,
+                    "status": result.stop_reason.label(),
+                    "output": truncate(&result.output, MAX_RESULT_CHARS),
+                    "usage": result.usage,
+                    "tool_uses": result.tool_uses,
+                    "duration_ms": result.duration.as_millis(),
+                }
+            }));
+            Ok(tool_result)
+        })
+    }
+}

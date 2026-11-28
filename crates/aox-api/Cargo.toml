@@ -1,0 +1,46 @@
+[package]
+name = "aox-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core handle, events, and frontend view models"
+
+[dependencies]
+aox-agent.workspace = true
+aox-prompt.workspace = true
+aox-config.workspace = true
+aox-memory.workspace = true
+aox-subagent.workspace = true
+aox-session.workspace = true
+aox-session-jsonl.workspace = true
+aox-tools.workspace = true
+aox-tools-builtin.workspace = true
+aox-mcp.workspace = true
+aox-plugin.workspace = true
+aox-sandbox.workspace = true
+aox-policy.workspace = true
+aox-llm.workspace = true
+aox-llm-openai.workspace = true
+aox-llm-anthropic.workspace = true
+async-stream.workspace = true
+futures-core.workspace = true
+aox-compact.workspace = true
+aox-types.workspace = true
+fs2.workspace = true
+aox-hooks.workspace = true
+aox-skills.workspace = true
+aox-lsp.workspace = true
+aox-team.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "aox-subagent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "In-process subagent provider (P5)"
+
+[dependencies]
+aox-agent.workspace = true
+aox-session.workspace = true
+aox-tools.workspace = true
+futures-util.workspace = true
+aox-types.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+aox-llm.workspace = true
+aox-policy.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

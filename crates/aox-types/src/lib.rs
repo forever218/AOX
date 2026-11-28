@@ -1,0 +1,32 @@
+//! Core contracts shared by every AOX crate.
+#![forbid(unsafe_code)]
+
+mod content;
+mod decision;
+mod error;
+mod id;
+mod media;
+mod message;
+mod model;
+mod redact;
+mod todo;
+mod tool;
+mod usage;
+
+pub use content::{ContentBlock, ToolErrorInfo, ToolResult};
+pub use decision::{
+    AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest, PermissionBehavior,
+    PermissionDecision, PermissionMode,
+};
+pub use error::{AoxError, ErrorCode, MessageKey};
+pub use id::{ApprovalId, EventSeq, IdError, MessageId, SessionId, StepId, ToolCallId, TurnId};
+pub use media::{supported_image_mime, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQUEST};
+pub use message::{Message, MessageRole, MessageSource};
+pub use model::{
+    model_context_window, model_info, model_max_output_tokens, ModelInfo, DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_MAX_OUTPUT_TOKENS, MODEL_CATALOG,
+};
+pub use redact::{redact_secrets, redact_value};
+pub use todo::{TodoCounts, TodoItem, TodoStatus};
+pub use tool::ToolSchema;
+pub use usage::TokenUsage;

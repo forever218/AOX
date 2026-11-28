@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "cases": [
+    {"id": "bad-version", "args": ["--case", "bad-version"], "expect_error": "MCP_PROTOCOL"},
+    {"id": "invalid-json", "args": ["--case", "invalid-json"], "expect_error": "MCP_PROTOCOL"},
+    {"id": "stdout-noise", "args": ["--case", "stdout-noise"], "expect_error": "MCP_PROTOCOL"},
+    {"id": "oversize-frame", "args": ["--case", "oversize-frame"], "expect_error": "MCP_PROTOCOL"},
+    {
+      "id": "stderr-secret",
+      "args": ["--case", "stderr-secret"],
+      "env": {"AOX_TEST_MARKER": "abcdefgh"},
+      "expect_error": "MCP_PROTOCOL"
+    },
+    {
+      "id": "stderr-flood",
+      "args": ["--case", "stderr-flood"],
+      "env": {"AOX_TEST_MARKER": "abcdefgh"},
+      "expect_error": "MCP_PROTOCOL"
+    }
+  ]
+}

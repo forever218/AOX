@@ -1,0 +1,532 @@
+# AOX Architecture
+
+This is the implementation-level architecture of the current Windows-only
+build (P0-P5 complete, P6 skipped, P7 hardening complete, P8 automation
+adapters and plugin security implemented; P8-04 remote sessions are skipped). The phase plan,
+reference audit, and intentional divergences live in
+[`docs/aox-implementation`](aox-implementation/README.md). Chinese summaries
+are in [`docs/zh-CN/architecture.md`](zh-CN/architecture.md) and
+[`docs/zh-CN/adr.md`](zh-CN/adr.md).
+
+## Shape
+
+AOX is one Rust core with a ratatui frontend. `aox` opens the TUI; there is no
+CLI subcommand surface. Frontends consume `aox-api` view models and commands;
+the core owns the agent loop, tools, policy, persistence, and provider
+adapters.
+
+Dependency direction:
+
+```text
+aox-types
+  -> aox-session -> aox-session-jsonl
+  -> aox-config, aox-i18n
+  -> aox-llm -> aox-llm-openai, aox-llm-anthropic
+  -> aox-prompt, aox-compact, aox-memory
+  -> aox-policy, aox-sandbox, aox-tools -> aox-tools-builtin
+  -> aox-mcp (MCP tools adapt into aox-tools)
+  -> aox-plugin (manifests and grants become MCP configs)
+  -> aox-agent
+  -> aox-subagent
+  -> aox-api
+  -> aox-tui
+  -> aox-adapter -> aox-acp, aox-sdk (separate stdio binaries)
+```
+
+`aox-testkit` is test-only. Every crate forbids unsafe code except
+`aox-sandbox-win`, the audited Win32 restricted-token helper.
+
+## Session log
+
+The append-only JSONL event log is the only message store. A session directory
+contains `header.json`, the current event generation (`events.jsonl` for a v1
+generation; a generation at vN where N > 1 uses `events.vN.jsonl`, so a
+v0 -> v1 migration targets `events.jsonl`), `artifacts/tool-results/`, and
+`memory/summary.md`. Events carry a contiguous `seq`, a timestamp, surface
+intent, and an ignorable flag. `derive_messages()` replays the surface to the
+model-visible history; replacements rebuild it deterministically.
+
+The store returns only a contiguous valid prefix, truncates a torn tail before
+the next append, and appends synthetic closers for an open turn, step, tool
+call, or approval during recovery. Reads require the sequence to start at 0 and
+advance by one, including unknown ignorable events; a gap or reordering is
+corruption and the session fails to open. A read on a write handle flushes
+buffered appends first, so it includes every accepted event. A failed write or
+flush poisons the handle (`StoreError::Broken`): later appends cannot reuse a
+sequence, reads refuse, and close still attempts to flush the accepted prefix.
+Surface derivation is checked at open, so an underivable log fails the open
+instead of yielding an empty history; a live derivation failure is reported as
+a `SESSION_DERIVE` error and suppresses the conversation view. A pending tool
+call becomes `TOOL_NOT_STARTED` when the log proves dispatch never began and
+`TOOL_OUTCOME_UNKNOWN` otherwise, so the model verifies side effects before
+retrying. Store-level read opens take no lock and write no recovery events.
+One writer per session is enforced by a lock file.
+
+`header.json` carries `format` and the authoritative `version`. Opening an
+older session for writing applies one adjacent migration module per step,
+stages the migrated events as a new generation, validates them with the current
+typed reader, renames the generation into place, and then atomically replaces
+the header as the commit point; the source generation is never modified.
+Read-only opens of an older generation report `MigrationRequired`. A newer
+version is refused before header decoding with the session path and the upgrade
+direction; an older version without a complete adjacent chain is refused the
+same way. A future version is not listed or pruned; an older unregistered
+version is listed but excluded from pruning. Steps may rename or
+rewrite event fields but must keep the event count, order, and sequence numbers,
+because surface ranges and compaction summaries reference absolute sequences.
+
+Pending user input is also durable. `InboxSpliced` events splice two lists,
+next-turn and next-step; the inbox projection rejects out-of-bounds splices and
+duplicate message ids. Submit and steer validate the message, then append their
+splice before returning, so the returned message id is a durable receipt. At a
+turn start the core claims one next-turn entry after publishing Running; the
+agent then claims all pending next-step input and admits it before the new
+prompt, matching DSH's order. A running turn claims next-step input at each step
+boundary. Claims write the removal splice first. A reopen folds the same events
+and executes whatever is still pending, but only after a frontend subscribes or
+a new submit arrives, so the turn's events have a receiver. Subagent/plugin
+notices remain process-local and are recovered by F5-06.
+Fork copies the contiguous valid event prefix byte-for-byte with its sequence
+numbers, appends `SessionEndSeed { inherited: true }`, and closes an open tail
+with fork-specific tool results, `StepEnd`, and `TurnEnd { Forked }`. The new
+header copies the cwd and sets `parent`, `seeded`, and `SessionOrigin::Fork`;
+message ids, usage, request headers, and pending inbox entries are inherited.
+A torn source is refused. Resume replays without mutating the source. The
+default session root is `.aox/sessions` under the launch directory.
+
+Retention is explicit. `[session].retention_days` defaults to 30 and 0 disables
+the age filter. A session is eligible when its latest persisted event time
+(clamped to `created_at`) is strictly older than `now - days * 24h`. The current
+session, subagent sessions (including legacy child logs with a delegation
+depth), non-current formats, sessions locked by another process, and logs this
+build cannot decode or derive are never selected. The TUI prune flow is a
+dry-run preview, confirmation, then deletion of exactly the previewed ids;
+confirmation re-checks age, format, interpretability, and the writer lock. The
+API also exposes `delete_session` for one id. There is no background sweep, so
+age never deletes history without the preview. An unreadable log falls back to
+its file time only for display and sorting. Project config cannot set retention.
+
+`SurfaceCache` is the incremental form of `derive_messages()`: appending one
+event costs its own message plus a push, while a replacement locates the two
+endpoint rows, splices the inclusive range, and increments `replace_generation`
+and `content_generation`; appends bump neither. `try_derive_surface` is the
+same fold rebuilt from scratch, so live and replayed surfaces cannot drift. The
+agent folds one cache per turn from the events the core read and syncs it with
+the turn's growing event vector. The core keeps one `SessionView` (surface plus
+tool cards) across turns; the observer appends only the new row, and a
+log-only event updates projections without a conversation snapshot. A
+view-changing event materializes the current message and card lists for
+`ConversationView` behind `Arc` caches, so a snapshot reuses an unchanged list.
+Tool cards fold incrementally and rebuild only on a surface replacement; their
+full-fold ordering is event-created cards in log order followed by row-created
+cards in surface order. `send_conversation`, context assembly, and session
+memory use the view; only the turn's shared event read touches disk.
+`aox-bench` records the fold-only append, append-plus-message materialization,
+and one-step context estimation.
+
+## Agent loop
+
+Before each turn the agent builds a sectioned system prompt: identity,
+operating rules, the visible tool names, task/todo guidance, safety, optional
+embedded-agent constraints, and the workspace/platform/shell/model environment.
+`[agent].system_prompt` replaces the whole prompt; project instructions and
+memory remain context messages. A bounded skill catalog from `~/.config/aox/skills` and, when trusted,
+`<workspace>/.aox/skills` becomes a stable prompt section; the full `SKILL.md`
+body is loaded on demand through the `skill` tool. The environment section is
+dynamic, so the preceding sections form a byte-stable prefix that the Anthropic adapter sends
+with `cache_control`; OpenAI-compatible providers cache automatically and their
+cached-token usage is parsed. A `ContextRegistry` refreshes date, working
+directory, model, git status, and carried todos with per-provider timeouts and
+fail-open notes, appending one `aox.context.runtime` user snapshot only when it
+changed. A turn contains steps; each
+step is one model request plus its tool batch. Retries happen at the step's
+request boundary and never repeat user admission or `pre_step` work. Recoverable
+provider errors are withheld until recovery is exhausted; fallback is a
+control signal. A 90-second idle watchdog aborts stalled streams. Cancellation
+propagates to the stream and tool calls; a cancelled stream with visible text
+records an interrupted assistant message, otherwise an assistant attempt.
+
+Token estimates count ASCII at four characters per token and other scripts at
+one token per character, so CJK and mixed sessions compact at roughly the right
+size. Provider finish replay metadata is appended as a non-surface
+`AssistantReplayState` event and survives resume.
+
+The core reads the session log once per turn and passes the events to the
+agent; the agent folds one surface from them, and the core's persistent view
+applies each committed event incrementally. Context estimates reuse cached row
+estimates, and step recovery scans only the current step. `max_turns` caps how many
+queued next-turn inputs one activity may run; 0 is unlimited. When the cap is
+reached the core does not claim another turn, retains the queue, reports a
+`TURN_LIMIT` notice, and a new submit starts a fresh budget. `max_steps` bounds
+model requests within one turn; hitting it ends the turn with `MaxSteps`.
+`cancel(reason, keep_inbox)` durably cancels queued next-turn and next-step
+input unless kept, then aborts the active turn; the first cancel cause wins.
+Session-memory writes run under `Maintenance`. Shutdown, a core panic, or a
+runtime failure ends in `Disposed`; an unexpected unwind reports `CORE_PANIC`.
+`when_idle()` waits through maintenance and every queued next-turn turn, treats
+a turn-limit pause as idle, and fails once the core is disposed.
+
+Token usage is a projection shown in the TUI header. Compaction first runs a
+model-free microcompaction: each tool result over 8,192 code points on the
+current surface becomes a `ToolResultPruned` replacement keeping a 4,096-point
+head, a marker, and a 1,024-point tail, while the full original event stays in
+the log. If the remeasured request falls below the trigger, no summary is
+requested. Otherwise automatic or overflow-triggered compaction writes
+`CompactionStart`, `CompactionSummary`, and `CompactionEnd`, replaces a surface
+range with a user checkpoint built from the pruned prefix, and retains a
+tool-paired tail. An explicit `CoreHandle::compact()` runs the same maintenance
+at idle, so a blocked session recovers without losing queued input. Three
+consecutive failures disable automatic compaction for the session. A
+successful compaction also rebuilds the context it shadowed: the agent refreshes
+its runtime snapshot, then restores project instructions, the memory index,
+conditional rules for touched paths, and the current contents of recently read
+files through `PostCompactContext`; messages already on the surface are not
+duplicated.
+
+Model budgets come from `aox_types::MODEL_CATALOG` unless the config sets an
+explicit context window or output budget; the active model's limits are
+recomputed after a fallback switch. Reasoning effort is a five-value request
+option mapped to Anthropic thinking budgets or OpenAI `reasoning_effort`.
+Provider extra headers and an optional request timeout are config-only and
+never logged; HTTP errors carry status and request id. Usage includes cache
+reads/creation, reasoning tokens, and compaction summary calls. Provider retries
+use five attempts by default with equal-jitter exponential backoff capped at
+30 seconds; a provider `retry-after` takes priority. A configured fallback
+route can change both provider and model; the destination's catalog limits and
+effort are applied, and the request must fit its blocking threshold or the turn
+enters overflow compaction. A router dispatches each request by provider.
+
+A changed request identity writes `RequestHeader` plus `RequestContext`:
+provider/model/params, a SHA-256 digest of the system prompt, the full tool
+schemas, and a digest of them. Reasons are `Initial`, `SystemChanged`,
+`ToolsChanged`, `ParamsChanged`, `Retry`, and `Compaction`. Resume compares
+against the last persisted header, so an unchanged configuration logs nothing;
+a fork starts with `Initial`. The persisted schemas and digests let a request be
+reconstructed and a replay detect drift.
+
+## Tools, policy, and sandbox
+
+The todo list is one session-level projection shared by the model's runtime
+snapshot and the TUI. It survives turn boundaries and clears only when every
+item is completed; at 72+ columns a right-hand Plan sidebar shows it next to
+the transcript.
+
+The tool pipeline is validate -> pre-execute -> approval -> guards -> execute
+-> post-execute -> finalize -> result. Guards can only deny. Arguments are
+frozen before policy evaluation. Scheduling uses a bounded semaphore;
+concurrency-safe tools may overlap, everything else is an exclusive barrier,
+and results are emitted in model order. Oversized results spill under the
+session artifacts directory with a locator.
+
+Policy is deny-first: tool deny, tool ask, policy self-check, tool deny,
+interaction requirement, content ask, safety check, bypass, tool allow, then
+default ask. `AllowedOnce` is the only approving outcome; every approval writes
+audit events. Path checks canonicalize and resolve symlinks, enforce the
+workspace boundary, and reject UNC, device, ADS, environment-expansion, and
+protected paths. Shell rules distinguish exact, prefix, and wildcard forms and
+reject known dangerous patterns; unparsable or compound commands stay
+conservative.
+
+On Windows the shell runs through `aox-sandbox-win.exe`, which must sit next to
+`aox.exe`. The helper derives a per-workspace write SID and a per-run temp SID,
+grants inheritable write ACEs on the workspace and a disjoint temp directory,
+denies `FILE_DELETE_CHILD`, creates a `WRITE_RESTRICTED` token, starts
+PowerShell with `CreateProcessAsUserW`, and owns the process tree with a
+kill-on-close Job Object. The helper resolves the absolute System32 PowerShell
+path and sets `NoDefaultCurrentDirectoryInExePath` so the workspace cannot
+shadow the executable; shell children receive an allowlisted environment.
+`aox-lsp` adds an optional read-only `lsp` tool for definition, references,
+implementation, and hover. `[lsp]` is disabled by default; enabled servers are
+trusted configs (`command`, `args`, `env`, `extensions`, `root`,
+`request_timeout_ms`). A file routes by extension to the first matching server,
+which starts lazily over stdio with Content-Length framed JSON-RPC. The tool
+opens and synchronizes documents in memory, converts 1-based positions to
+UTF-16, and never edits files. Timeouts and server exits surface as tool
+errors.
+
+Git commands require approval because repository config can invoke external
+programs. Sandbox classification gates on the exit code: exit 0 is allowed,
+exit 127 with a runner-failure signature is a runner failure, and a denial
+marker counts only when the command actually failed. Enforcement
+is reported as `Partial`: reads and network are not confined, the Low integrity
+label is unavailable to a standard user, and the workspace ACL grant is
+standing. Other platforms fail closed. The internal review is in
+[`security-review-2026-11-26.md`](security-review-2026-11-26.md).
+
+## Context and memory
+
+Workspace trust is explicit and persisted in `~/.config/aox/trust.json`;
+project configuration cannot grant it. Untrusted runs ignore project
+`.aox/config.toml`. A trusted project config can steer non-capability settings
+and add deny rules, but cannot add allow rules, enable bypass/accept-edits
+mode, define MCP servers, or interpolate arbitrary parent secrets. It loads
+together with the `.git`-bounded
+`AGENTS.md` chain, `.aox/rules` (including lazy `paths:` rules), and the
+`.aox/memory` index. Includes are depth-limited, cycle-checked, and contained to
+the instruction root. Project memory recall is deterministic and lexical;
+session memory is a sectioned digest derived from the log, written atomically
+with coverage and digest markers and with empty or duplicate content omitted.
+A digest matching its marker can serve as a manual compaction checkpoint
+without a model call, and a failed summary falls back to it. Trusted workspaces
+also get a stable memory prompt section and a bounded `memory_write` tool that
+validates frontmatter, updates one deduplicated index line, and rejects
+secrets; the tool is absent in untrusted workspaces and read-only subagents.
+Memory writes and injections pass a secret-redaction backstop. Persisted always-allow rules are replayed only when
+the session workspace and launch context are trusted.
+
+## Subagents
+
+`aox-subagent` runs in-process one-shot children with their own JSONL session,
+cancellation token, and dedicated Tokio runtime. Children may use `read_file`,
+`list_dir`, `glob`, `grep`, and `todo_write` only. An `AgentCatalog` of built-in
+(`explore`, `review`, `plan`), user, and trusted project presets can be selected
+with `task.agent`; a preset may narrow the read-only tool set, choose a model,
+tighten the permission mode, and lower the step cap. A preset that declares
+`write` or shell prefixes may add workspace write/edit and prefix-scoped shell
+tools; the child policy allows only those tools and matching shell prefixes,
+and the approval on the parent `task` call covers that scope. Foreground `task`
+calls return the child result; background calls deliver
+one Plugin user-role notice to the parent. The task registry exposes status, output, usage, tool count, and
+duration; the TUI F5 panel renders it and can stop running children. Child
+sessions carry non-surface `aox.subagent` metadata (preset and name), so the
+task registry can be rebuilt from the log after a restart. A shared `TeamHandle`
+gives the parent and every child one CAS-guarded task board (status, owner,
+dependencies, version) and per-owner mailbox through the `team` tool; only the
+owner may complete a task and dependencies must be completed first. `send_message`
+resumes an idle child or forks it, while `list_agents`, `wait_agent`, and
+`interrupt_agent` operate on the durable catalog. All children are cancelled
+and joined at shutdown. `[subagent]` configures
+enablement, depth, active capacity, a default model, and extra prompt text;
+providers are named in a registry and `task.provider` selects one (default
+`in-process`).
+
+## API and TUI
+
+The TUI composer turns `@path` tokens into image blocks (base64, 5 MiB cap) or
+file references; ACP `session/prompt` and SDK `contentBlocks` accept text,
+image, and file/resource-link content under the same caps. Providers send
+images natively (Anthropic also inside tool results; OpenAI through a following
+user message), cap a request at 20 images with explicit placeholders, and a
+text-only adapter rejects images with `UNSUPPORTED_CONTENT`.
+
+`CoreHandle` exposes submit (with a durable message receipt), steer, queue
+list/edit/remove, `cancel(reason, keep_inbox)`, `when_idle`, `turn_limited`,
+`status` (`Idle`, `Running`, `Maintenance`, `Disposed`), permission responses,
+event subscription, projection snapshots, derived conversation views, session
+list/prune, diagnostics, and task controls. The core owns one `ProjectionRegistry`: usage, todos, request
+(model/provider/context), turn, approval queue, permission mode, and status. It
+replays at open, applies each event once, and exposes `ProjectionSnapshot`s
+with `as_of_seq` through `CoreHandle::projections()` and
+`CoreEvent::Projections`; `ConversationView` usage, last turn, and pending
+approval come from the same projections. Messages and tool cards come from the
+persistent incremental surface view; snapshots share unchanged message/card
+lists through `Arc` caches. A frontend-level read-only session view is still
+F6-04.
+`CoreEvent` carries raw session events, derived conversation views, transient
+frames, status, queue changes, and approval requests. Frontends never fold
+logs or evaluate policy. `[ui] notifications` selects BEL, OSC 9, and/or a
+window-title escape for first approvals and new subagent notifications; the
+messages are control-character stripped and bounded, and the first transcript
+snapshot primes history so a resume does not replay old notices.
+
+The F4 settings panel edits provider, model, API-key variable, and permission
+mode, persists locale/notifications, and can revoke workspace trust; permission
+mode changes apply live while provider changes wait for a new session. The TUI
+renders a header (provider/model, workspace, session, usage), a
+height-cached virtual transcript with markdown assistant text, numbered diff
+and tool cards, a multiline composer, and a footer. Ctrl+E expands diff
+bodies, `NO_COLOR`/`AOX_THEME` adjust color output, and terminals below 40x12
+show a stable minimum-size notice. F1 help, F2 sessions, F3 diagnostics, F4 settings, F5
+tasks, and Ctrl+K commands are the primary surfaces. Switching sessions parks
+the whole app and keeps its core running; returning drains queued events. The
+read-only client opens a session with `Access::Read`, takes no writer lock, and
+rejects every mutation. F3 also shows credential presence, sandbox and disk
+state, locale, runtime metrics, and observed provider health; `x` exports a
+redacted report, and `AOX_DIAGNOSTICS_FILE` enables the JSONL trace. The palette is generated
+from the slash-command registry: built-ins plus user prompt files and, when the
+workspace is trusted, project prompt files; the composer also executes
+`/name args` directly. The approval modal defaults to deny; Ctrl+C cancels the
+turn. Rendering is dirty-driven, token
+deltas are coalesced per frame, and the terminal is restored on every exit
+path.
+
+## Errors and diagnostics
+
+Every user-visible failure carries a stable `ErrorCode`, a Fluent message key,
+and an optional redacted detail. `aox-types::error` defines both closed sets in
+one table, so the generated `ErrorCode::ALL`/`parse`/`as_str` and
+`MessageKey::ALL`/`english` views cannot drift apart. `AoxError` (re-exported as
+`aox_api::Notice`) redacts its detail in constructors and on deserialization,
+never serializes its source, and formats as `CODE: English (detail)`.
+
+Classification happens once in the layer that understands the failure: provider
+adapters map HTTP and stream conditions, built-in tools emit their own variants,
+`StoreError::error_code` (in `aox-session`) supplies the session condition code, and ACP/SDK report
+`{code, messageKey, detail}` in JSON-RPC error data while malformed protocol
+frames keep numeric codes and raw text. No consumer routes on message text or on
+a code substring. The TUI localizes the key in the footer, diagnostics, tool
+cards, and the turn-end line; F6 opens an error-details overlay with the code,
+the localized message, and the redacted detail. Persisted `ToolErrorInfo.code`
+and turn-end codes stay strings so old logs remain readable; producers can only
+supply an `ErrorCode`, and readers fall back for values written by another
+build. The complete code-to-message table is in [errors.md](errors.md).
+
+## MCP and external processes
+
+`aox-mcp` is a local Model Context Protocol client. It starts configured stdio
+servers on a dedicated runtime thread, performs the `initialize` handshake,
+discovers tools and resources, and registers every server tool as
+`mcp__<server>__<tool>` in the normal tool registry. Resource-capable servers
+also get `list_resources` and `read_resource` tools. Names are sanitized to
+`[A-Za-z0-9_-]`, capped at 64 characters, and disambiguated with a short hash on
+collision.
+
+Prompt-capable servers get a `prompt` tool that lists prompts with their
+required arguments and renders a selected prompt as role-tagged content blocks.
+Resource-capable servers get list/read and subscription tools; resource
+templates are listed with a marker, text and image contents are preserved, and
+other binary or audio content is explicitly omitted with its MIME type and
+size. No MCP content is silently dropped.
+
+MCP tools are fail-closed: they are open-world, non-read-only, and require
+approval unless a rule allows them. Rules can target `mcp__<server>` for a
+whole server or `mcp__<server>__*` for its tools; names cannot cross those
+scopes, and content-scoped MCP rules are rejected. Server annotations are
+ignored. Instructions are escaped, bounded, and injected as a framed Plugin
+context message. Startup failures are isolated per server; `fail_on_startup`
+can make one fatal. A failed server does not remove tools from the others.
+
+stdio framing is one JSON-RPC object per line; the 16 MiB inbound cap is
+enforced incrementally, and stderr keeps a bounded, secret-redacted tail that
+never enters the protocol stream.
+
+A server may instead be a Streamable HTTP endpoint. The client POSTs JSON-RPC
+with `Accept: application/json, text/event-stream`, replays `Mcp-Session-Id`,
+adds configured headers and an optional bearer token read from
+`auth_token_env`, and accepts JSON or SSE responses. Redirects are disabled,
+URL credentials are rejected, and header/token values never enter `Debug`.
+401/403 is `MCP_AUTH`; a 404 after a session is expiry. Safe list/initialize
+requests retry network and 5xx failures with exponential backoff, while tool
+calls never retry. A GET SSE stream reconnects with backoff and forwards
+notifications; `tools/list_changed` rebuilds the manager's tool snapshot
+atomically. WebSocket MCP uses one JSON-RPC message per frame with header/bearer
+auth; full interactive OAuth is not
+implemented. Children receive an allowlisted environment
+plus explicit config values, never the caller's full environment. Tool calls
+have a 60-second default timeout and observe AOX cancellation. The manager
+terminates the process tree on Windows (`taskkill /T /F`) in addition to
+`kill_on_drop`. Per-server mode defaults to `read-only`; `workspace-write`
+pre-creates `.aox` and adds workspace write plus deny ACEs on `.aox` and an
+existing `.git` directory or worktree file, and `off` is an explicit opt-out.
+It runs an absolute native `.exe` through
+`aox-sandbox-win --stdio`: the helper forwards the three stdio pipes, creates a
+private temp, uses a restricted token and a memory/process-limited kill-on-close
+Job Object, and fails closed without an unsandboxed fallback.
+`crates/aox-mcp/README.md` has the full invariants. Configured stdio and HTTP
+servers are trusted code, but a server built from configuration does not start
+until its authority digest is approved for this workspace. The approval file
+stores only digests; changing a command, URL, argument, environment, header,
+working directory, sandbox, or enabled surface invalidates the approval and
+shows the server as pending. Plugin-provided servers are bound by the plugin
+install digest and grant instead. Approval is not a signature, and the sandbox
+is write confinement only. The plugin mechanism choice is
+[ADR-011](adr/0011-dynamic-plugins.md); the threat model and corpus are in
+[p8-plugin-security.md](p8-plugin-security.md).
+
+`aox-plugin` adds a data-only `plugin.json` layer over the same MCP transport.
+A plugin is installed by reference, disabled by default, and enabled only with a
+grant no broader than its manifest. The registry is strict and fail-closed;
+every load re-hashes the canonical manifest, entrypoint, and a bounded tree.
+`PluginHost` exposes granted tools/resources/instructions; `aox-api` appends
+enabled records to ordinary MCP settings when core settings are assembled, so
+TUI, ACP, and SDK share one path and plugin tools use the same policy and
+approval pipeline. Manifest v2 adds `api_version` negotiation and relative
+contributions for commands, skills, agents, hooks, LSP, and prompt sections;
+each surface needs its capability and grant, and contribution-only plugins need
+no executable. The `/plugin` panel lists installed plugins with digest status,
+declared and granted surfaces, contribution counts, and MCP server status;
+install, enable, disable, uninstall, and refresh call the same registry, and an
+installed plugin stays disabled until enabled. There is no CLI subcommand,
+`[plugins]` config section, marketplace, or in-process loader.
+See [p8-plugin-host.md](p8-plugin-host.md). The offline P8-06 classifier
+evaluation is in [p8-classifier.md](p8-classifier.md); it is not connected to
+the policy engine.
+
+## ACP automation adapter
+
+`aox-acp` advertises the prompt capabilities it actually enforces: text,
+images, and embedded file links are accepted, while audio and HTTP/SSE MCP are
+not. Sessions return the available permission modes, and
+`session/set_mode`/`session/set_config_option` apply a mode at runtime. The SDK
+adapter implements `session/query` as prompt, wait, and final assistant text; it
+streams every session event, including Plugin task notifications. ACP does not
+surface user/Plugin updates, and neither adapter implements `ask_user` or a live
+working-directory change.
+
+`aox-acp` is a separate binary, not a subcommand of `aox`. It speaks
+newline-delimited JSON-RPC 2.0 over stdio using ACP v1. The controller sends
+`initialize`, `session/new`/`session/resume`, `session/prompt`,
+`session/cancel`, and `session/close`; the adapter sends `session/update`
+notifications for committed assistant messages, reasoning, and tool-call
+lifecycle, and `session/request_permission` requests with allow-once,
+always-allow, and reject choices.
+
+Each session owns a `CoreHandle`. One prompt runs at a time per session; the
+event pump serializes updates and the prompt response follows the final
+committed update. A session prompt is text plus resource-link references;
+images and `session/set_config_option` are rejected. Session list/resume/close
+are AOX extensions over the standard automation surface. Project configuration
+is loaded only for a trusted workspace; `--trust-project` names the process
+directory, and ACP-supplied MCP servers must use absolute stdio commands.
+stdout carries only protocol frames; diagnostics go to stderr.
+
+## SDK automation adapter
+
+`aox-sdk` is the DSH-shaped SDK JSON-RPC server, also a separate stdio binary.
+The controller calls `initialize` with a canonical working directory, provider,
+model, optional `maxTokens`, and an `approvalRequests` opt-in; then
+`session/prompt` with ordered text/image content blocks. A prompt returns the
+identity of the queued user message, not a turn result. `session/wait` returns
+after the root and its managed subagents are idle, queued input is drained, and
+the session sequence is stable. `session/resume` reopens a persisted session;
+`session/working-directory/get` reports its workspace; `shutdown` closes every
+root.
+
+Every newly committed `SessionEvent` is forwarded as `session.event`, and
+whole-agent transitions are sent as `session.status`. When approval handling is
+enabled, the adapter sends `approval/request` with the tool, call id, and reason,
+accepting only allowed-once, rejected, or cancelled; with approvals disabled,
+asks fail closed as rejected. Unknown SDK session names lazily create a root
+session; a UUID name is used as the durable session identity and any other name
+derives a stable UUIDv5, so `session/resume` works after a restart. A resumed
+session must belong to the initialized workspace. Project configuration still
+loads only after workspace trust, and `--trust-project` names the process
+directory.
+
+The SDK surface is deliberately smaller than DSH: `session/query` (native
+commands), working-directory changes, user questions, and subagent
+notifications are absent; `timeZone`, `reasoningEffort`, and `capabilities` are
+validated but not applied; images require non-empty accompanying text; and an
+approval grants only one operation. stdout is protocol-only.
+`crates/aox-adapter` holds the shared newline framing, config loader, and MCP
+config validation used by both adapters.
+
+## Configuration, performance, and quality
+
+Configuration precedence is launch flags > explicit `--config` >
+`AOX_PROVIDER`/`AOX_MODEL`/`AOX_LOCALE`/`AOX_SESSION_ROOT` > project
+`.aox/config.toml` > user `~/.config/aox/config.toml` > defaults, with typed
+values and `${ENV}` interpolation only. Allow rules union across sources; deny
+rules union and can only widen. A missing explicit `--config` is an error.
+`[session].retention_days` (default 30; 0 = no age filter) is accepted only
+from user config or `--config`; project config cannot set it. The default
+provider is `mock`.
+
+`crates/aox-bench` records startup, 10k-event derivation, cached surface tail
+append (fold only and with message materialization), 10k-event session open,
+1k-event append, and tool-scheduling medians against `benchmarks/baseline.json`;
+a 20% regression and the 5 ms cached-derive ceiling fail. TUI latency budgets are
+covered by the release latency test. Idle and 100k-token RSS are measured by
+`scripts/measure-rss.ps1`; binary size and LLVM snapshots are in
+`benchmarks/size.md`. `fuzz/` holds the cargo-fuzz targets for session-event
+JSON and permission-rule parsing. Security boundaries are in `SECURITY.md`.

@@ -1,0 +1,359 @@
+use aox_types::{
+    redact_secrets, redact_value, AbortReason, ApprovalId, ApprovalOutcome, ApprovalRequest,
+    ContentBlock, EventSeq, Message, StepId, TodoItem, TokenUsage, ToolCallId, ToolResult, TurnId,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::surface::SurfaceIntent;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum SessionEventData {
+    TurnStart {
+        turn: TurnId,
+    },
+    TurnEnd {
+        turn: TurnId,
+        reason: TurnEndReason,
+    },
+    StepStart {
+        turn: TurnId,
+        step: StepId,
+    },
+    StepEnd {
+        turn: TurnId,
+        step: StepId,
+    },
+    UserMessage {
+        message: Message,
+    },
+    DeveloperMessage {
+        turn: TurnId,
+        step: StepId,
+        message: Message,
+    },
+    SystemMessage {
+        turn: TurnId,
+        step: StepId,
+        message: Message,
+    },
+    AssistantMessage {
+        turn: TurnId,
+        step: StepId,
+        message: Message,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
+        #[serde(default)]
+        interrupted: bool,
+    },
+    AssistantAttempt {
+        turn: TurnId,
+        step: StepId,
+        stream: Vec<StreamRecord>,
+    },
+    AssistantReplayState {
+        turn: TurnId,
+        step: StepId,
+        state: Value,
+    },
+    ToolCall {
+        turn: TurnId,
+        step: StepId,
+        call_id: ToolCallId,
+        name: String,
+        arguments: String,
+    },
+    ToolStarted {
+        turn: TurnId,
+        step: StepId,
+        call_id: ToolCallId,
+    },
+    ToolResult {
+        turn: TurnId,
+        step: StepId,
+        result: ToolResult,
+    },
+    ToolResultPruned {
+        turn: TurnId,
+        step: StepId,
+        result: ToolResult,
+    },
+    TodoWrite {
+        todos: Vec<TodoItem>,
+    },
+    RequestHeader {
+        header: RequestHeader,
+        reason: RequestHeaderReason,
+    },
+    RequestContext {
+        context: RequestContext,
+    },
+    CompactionStart {
+        turn: TurnId,
+    },
+    CompactionSummary {
+        summary: Vec<ContentBlock>,
+        shadowed: Vec<EventSeq>,
+        tokens: u64,
+    },
+    CompactionEnd {
+        turn: TurnId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// Usage of the summary request, included in the session usage total.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<aox_types::TokenUsage>,
+    },
+    ApprovalAsked {
+        request: ApprovalRequest,
+    },
+    ApprovalDecided {
+        id: ApprovalId,
+        outcome: ApprovalOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<String>,
+    },
+    InboxSpliced {
+        target: InboxTarget,
+        start: usize,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        removed: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inserted: Vec<Message>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<InboxOutcome>,
+    },
+    SessionEndSeed {
+        inherited: bool,
+    },
+    Custom {
+        type_name: String,
+        payload: Value,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InboxTarget {
+    NextTurn,
+    NextStep,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxOutcome {
+    Canceled,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnEndReason {
+    Completed,
+    Interrupted,
+    Aborted { reason: AbortReason },
+    Blocked { reason: String },
+    Error { code: String, message: String },
+    MaxTokens,
+    MaxSteps,
+    MaxTurns,
+    Forked,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamRecordKind {
+    Text,
+    Reasoning,
+    ToolCall,
+    Usage,
+    Finish,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StreamRecord {
+    pub kind: StreamRecordKind,
+    pub data: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestHeader {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tools_digest: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_schemas: Vec<aox_types::ToolSchema>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestHeaderReason {
+    Initial,
+    ToolsChanged,
+    SystemChanged,
+    ParamsChanged,
+    Retry,
+    Compaction,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestContext {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionEvent {
+    pub seq: EventSeq,
+    pub time: i64,
+    pub data: SessionEventData,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SurfaceIntent>,
+    #[serde(default)]
+    pub ignorable: bool,
+}
+
+impl SessionEvent {
+    #[must_use]
+    pub fn materialize(input: NewSessionEvent, seq: EventSeq) -> Self {
+        Self::materialize_at(input, seq, now_millis())
+    }
+
+    #[must_use]
+    pub fn materialize_at(input: NewSessionEvent, seq: EventSeq, time: i64) -> Self {
+        let mut data = input.data;
+        redact_event_data(&mut data);
+        Self {
+            seq,
+            time,
+            data,
+            surface: input.surface,
+            ignorable: input.ignorable,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NewSessionEvent {
+    pub data: SessionEventData,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SurfaceIntent>,
+    #[serde(default)]
+    pub ignorable: bool,
+}
+
+impl NewSessionEvent {
+    #[must_use]
+    pub fn new(data: SessionEventData) -> Self {
+        Self {
+            data,
+            surface: None,
+            ignorable: false,
+        }
+    }
+
+    #[must_use]
+    pub fn visible(data: SessionEventData) -> Self {
+        Self::new(data).with_surface(SurfaceIntent::append())
+    }
+
+    #[must_use]
+    pub fn with_surface(mut self, surface: SurfaceIntent) -> Self {
+        self.surface = Some(surface);
+        self
+    }
+
+    #[must_use]
+    pub fn replace(data: SessionEventData, start: EventSeq, end: EventSeq) -> Self {
+        Self::new(data).with_surface(SurfaceIntent::replace(start, end))
+    }
+
+    #[must_use]
+    pub fn ignorable(mut self) -> Self {
+        self.ignorable = true;
+        self
+    }
+}
+
+fn redact_event_data(data: &mut SessionEventData) {
+    use SessionEventData as Data;
+    match data {
+        Data::RequestHeader { header, .. } => redact_value(&mut header.params),
+        Data::CompactionEnd { error, .. } => {
+            if let Some(error) = error {
+                *error = redact_secrets(error);
+            }
+        }
+        Data::ApprovalAsked { request } => {
+            request.reason = redact_secrets(&request.reason);
+            if let Some(preview) = &mut request.input_preview {
+                redact_value(preview);
+            }
+        }
+        Data::TurnEnd { reason, .. } => match reason {
+            TurnEndReason::Blocked { reason } => *reason = redact_secrets(reason),
+            TurnEndReason::Error { message, .. } => *message = redact_secrets(message),
+            _ => {}
+        },
+        // The rule is derived from tool input and may embed a command with a
+        // credential, so it is not conversation content and must be redacted.
+        Data::ApprovalDecided { rule, .. } => {
+            if let Some(rule) = rule {
+                *rule = redact_secrets(rule);
+            }
+        }
+        // Failed-attempt stream records are diagnostics; text and reasoning
+        // records stay verbatim because they are model-visible.
+        Data::AssistantAttempt { stream, .. } => {
+            for record in stream {
+                if record.kind == StreamRecordKind::Error {
+                    redact_value(&mut record.data);
+                }
+            }
+        }
+        Data::Custom { payload, .. } => redact_value(payload),
+        Data::TurnStart { .. }
+        | Data::StepStart { .. }
+        | Data::StepEnd { .. }
+        | Data::RequestContext { .. }
+        | Data::CompactionStart { .. }
+        | Data::SessionEndSeed { .. }
+        | Data::UserMessage { .. }
+        | Data::DeveloperMessage { .. }
+        | Data::SystemMessage { .. }
+        | Data::AssistantMessage { .. }
+        | Data::AssistantReplayState { .. }
+        | Data::ToolCall { .. }
+        | Data::ToolStarted { .. }
+        | Data::ToolResult { .. }
+        | Data::ToolResultPruned { .. }
+        | Data::TodoWrite { .. }
+        | Data::InboxSpliced { .. }
+        | Data::CompactionSummary { .. } => {}
+    }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}

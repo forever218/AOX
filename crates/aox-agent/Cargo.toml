@@ -1,0 +1,32 @@
+[package]
+name = "aox-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Turn/step agent loop, inbox, cancellation, and retry orchestration"
+
+[dependencies]
+aox-llm.workspace = true
+aox-compact.workspace = true
+aox-memory.workspace = true
+aox-policy.workspace = true
+aox-sandbox.workspace = true
+aox-prompt.workspace = true
+aox-session.workspace = true
+aox-tools.workspace = true
+aox-types.workspace = true
+aox-hooks.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+aox-tools-builtin.workspace = true
+futures-core.workspace = true
+
+[lints]
+workspace = true

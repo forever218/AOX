@@ -1,0 +1,8 @@
+[build]
+target-dir = "target"
+incremental = false
+
+[env]
+TMP = { value = "target/tmp", relative = true, force = true }
+TEMP = { value = "target/tmp", relative = true, force = true }
+TMPDIR = { value = "target/tmp", relative = true, force = true }

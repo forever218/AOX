@@ -1,0 +1,214 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "valid-tools",
+      "valid": true,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"tools": true, "resources": false, "instructions": false}
+      }
+    },
+    {
+      "id": "valid-prompt-alias",
+      "valid": true,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.2.3-beta.1",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"prompts": true}
+      }
+    },
+    {
+      "id": "unknown-field",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "unknown": true,
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "uppercase-id",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "Fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "double-underscore",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fix__ture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "edge-underscore",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "_fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "bad-version",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "control-name",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "bad\nname",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "no-capabilities",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"tools": false, "resources": false, "instructions": false}
+      }
+    },
+    {
+      "id": "unknown-capability",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"tools": true, "hooks": true}
+      }
+    },
+    {
+      "id": "traversal-entrypoint",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "../plugin.exe",
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "absolute-entrypoint",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "C:/plugin.exe",
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "schema-two",
+      "valid": false,
+      "manifest": {
+        "schema_version": 2,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "invalid-sandbox",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "sandbox": "danger-full-access",
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "env-key-equals",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "env": {"BAD=KEY": "value"},
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "env-value-nul",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "env": {"GOOD": "bad\u0000value"},
+        "capabilities": {"tools": true}
+      }
+    },
+    {
+      "id": "nul-arg",
+      "valid": false,
+      "manifest": {
+        "schema_version": 1,
+        "id": "fixture",
+        "name": "Fixture plugin",
+        "version": "1.0.0",
+        "entrypoint": "plugin.exe",
+        "args": ["bad\u0000arg"],
+        "capabilities": {"tools": true}
+      }
+    }
+  ]
+}

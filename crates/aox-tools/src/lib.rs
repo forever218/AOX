@@ -1,0 +1,369 @@
+//! Tool contracts, registry, pipeline, scheduler, and result governance.
+#![forbid(unsafe_code)]
+
+mod file_state;
+mod pipeline;
+mod scheduler;
+mod schema;
+mod spill;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use aox_sandbox::SandboxMode;
+use aox_types::{ErrorCode, PermissionDecision, ToolCallId, ToolResult, ToolSchema};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+pub use file_state::{
+    digest_bytes, digest_file, FileReadRecord, FileState, FileStateError, SharedFileState,
+};
+pub use pipeline::{
+    PostToolDecision, PreToolDecision, ToolCallView, ToolGuard, ToolPipeline, ToolPostHook,
+    ToolPreHook,
+};
+pub use scheduler::{ToolInvocation, ToolScheduler};
+pub use spill::{
+    ContentReplacementState, SpillError, SpillOutcome, SpillPolicy, ToolResultSpiller,
+    DEFAULT_AGGREGATE_BUDGET, DEFAULT_PREVIEW_BYTES, DEFAULT_RESULT_THRESHOLD,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ToolCapabilities {
+    pub read_only: bool,
+    pub concurrency_safe: bool,
+    pub destructive: bool,
+    pub open_world: bool,
+}
+
+impl Default for ToolCapabilities {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            concurrency_safe: false,
+            destructive: true,
+            open_world: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolSpec {
+    pub schema: ToolSchema,
+    pub capabilities: ToolCapabilities,
+}
+
+impl ToolSpec {
+    #[must_use]
+    pub fn new(schema: ToolSchema, concurrency_safe: bool) -> Self {
+        Self {
+            schema,
+            capabilities: ToolCapabilities {
+                concurrency_safe,
+                ..ToolCapabilities::default()
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: ToolCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    #[must_use]
+    pub fn with_output_schema(mut self, output: Value) -> Self {
+        self.schema.output = output;
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolContext {
+    pub call_id: ToolCallId,
+    pub cwd: PathBuf,
+    pub workspace: PathBuf,
+    pub sandbox_mode: SandboxMode,
+    pub cancel: CancellationToken,
+    pub file_state: SharedFileState,
+}
+
+impl ToolContext {
+    #[must_use]
+    pub fn new(call_id: ToolCallId, cwd: impl Into<PathBuf>) -> Self {
+        let cwd = cwd.into();
+        let cwd = cwd.canonicalize().unwrap_or(cwd);
+        Self {
+            call_id,
+            workspace: cwd.clone(),
+            cwd,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            cancel: CancellationToken::new(),
+            file_state: Arc::new(std::sync::Mutex::new(FileState::new())),
+        }
+    }
+
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = workspace.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
+        self.sandbox_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    #[must_use]
+    pub fn with_file_state(mut self, file_state: SharedFileState) -> Self {
+        self.file_state = file_state;
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolScopeContext {
+    pub cwd: PathBuf,
+    pub workspace: PathBuf,
+    pub sandbox_mode: SandboxMode,
+}
+
+impl ToolScopeContext {
+    #[must_use]
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        let cwd = cwd.into();
+        Self {
+            workspace: cwd.clone(),
+            cwd,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+        }
+    }
+
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = workspace.into();
+        self
+    }
+}
+
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+
+    fn is_active(&self, _context: &ToolScopeContext) -> bool {
+        true
+    }
+
+    fn is_concurrency_safe(&self, _input: &Value) -> bool {
+        self.spec().capabilities.concurrency_safe
+    }
+
+    fn check_permissions(&self, _input: &Value, _context: &ToolContext) -> PermissionDecision {
+        PermissionDecision::Passthrough
+    }
+
+    fn finalize_content(&self, result: ToolResult) -> ToolResult {
+        result
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>>;
+}
+
+#[derive(Default, Clone)]
+pub struct ToolRegistry {
+    global: BTreeMap<String, Arc<dyn Tool>>,
+    scoped: BTreeMap<String, Arc<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, tool: Arc<dyn Tool>) {
+        self.global.insert(tool.spec().schema.name, tool);
+    }
+
+    pub fn register_scoped(&mut self, tool: Arc<dyn Tool>) {
+        self.scoped.insert(tool.spec().schema.name, tool);
+    }
+
+    pub fn clear_scoped(&mut self) {
+        self.scoped.clear();
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.scoped
+            .get(name)
+            .or_else(|| self.global.get(name))
+            .cloned()
+    }
+
+    #[must_use]
+    pub fn get_for(&self, name: &str, context: &ToolScopeContext) -> Option<Arc<dyn Tool>> {
+        self.get(name).filter(|tool| tool.is_active(context))
+    }
+
+    #[must_use]
+    pub fn specs(&self) -> Vec<ToolSchema> {
+        self.names()
+            .into_iter()
+            .filter_map(|name| self.get(name).map(|tool| tool.spec().schema))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn specs_for(&self, context: &ToolScopeContext) -> Vec<ToolSchema> {
+        self.names()
+            .into_iter()
+            .filter_map(|name| self.get(name))
+            .filter(|tool| tool.is_active(context))
+            .map(|tool| tool.spec().schema)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.global.is_empty() && self.scoped.is_empty()
+    }
+
+    pub fn restrict(
+        &self,
+        allow: Option<&[&str]>,
+        deny: &[&str],
+    ) -> Result<Self, ToolRegistryError> {
+        let known = self.names();
+        if let Some(allow) = allow {
+            for name in allow {
+                if !known.contains(*name) {
+                    return Err(ToolRegistryError::UnknownTool((*name).to_string()));
+                }
+            }
+        }
+        for name in deny {
+            if !known.contains(*name) {
+                return Err(ToolRegistryError::UnknownTool((*name).to_string()));
+            }
+        }
+        let allow = allow.map(|names| names.iter().copied().collect::<BTreeSet<_>>());
+        let deny = deny.iter().copied().collect::<BTreeSet<_>>();
+        let keep = |name: &String| match &allow {
+            Some(allow) => allow.contains(name.as_str()) && !deny.contains(name.as_str()),
+            None => !deny.contains(name.as_str()),
+        };
+        let global = self
+            .global
+            .iter()
+            .filter(|(name, _)| keep(name))
+            .map(|(name, tool)| (name.clone(), tool.clone()))
+            .collect();
+        let scoped = self
+            .scoped
+            .iter()
+            .filter(|(name, _)| keep(name))
+            .map(|(name, tool)| (name.clone(), tool.clone()))
+            .collect();
+        Ok(Self { global, scoped })
+    }
+
+    #[must_use]
+    pub fn names(&self) -> BTreeSet<&str> {
+        self.global
+            .keys()
+            .chain(self.scoped.keys())
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ToolRegistryError {
+    #[error("unknown tool: {0}")]
+    UnknownTool(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ToolError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl ToolError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::ToolError,
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_code(mut self, code: ErrorCode) -> Self {
+        self.code = code;
+        self
+    }
+
+    #[must_use]
+    pub fn retryable(mut self) -> Self {
+        self.retryable = true;
+        self
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct EchoTool;
+
+impl Tool for EchoTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            ToolSchema::new(
+                "echo",
+                "Echo the provided text back.",
+                json!({
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                    "additionalProperties": false
+                }),
+            ),
+            true,
+        )
+        .with_capabilities(ToolCapabilities {
+            read_only: true,
+            concurrency_safe: true,
+            destructive: false,
+            open_world: false,
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let text = input
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::new("echo requires a string 'text' field"))?;
+            Ok(ToolResult::text(context.call_id, text, false))
+        })
+    }
+}

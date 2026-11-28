@@ -1,0 +1,20 @@
+[package]
+name = "aox-i18n"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Locale loading and message lookup"
+
+[dependencies]
+fluent-bundle.workspace = true
+fluent-syntax.workspace = true
+unic-langid.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+aox-types.workspace = true
+
+[lints]
+workspace = true

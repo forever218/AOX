@@ -1,0 +1,318 @@
+use aox_api::{
+    AgentStatus, ApprovalId, ApprovalView, ContentBlock, ConversationView, CoreEvent,
+    DiagnosticsView, DiffKind, DiffLine, DiffView, ErrorCode, Message, Notice, PrunePreview,
+    RecoveryReport, SessionId, SessionSummary, StreamDelta, TokenUsage, ToolCallId, ToolCardStatus,
+    ToolCardView, TurnId,
+};
+use aox_i18n::{I18n, Locale};
+use aox_tui::app::App;
+use aox_tui::keymap::Action;
+use aox_tui::screens;
+use aox_types::EventSeq;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+fn app() -> App {
+    App::new(I18n::new(Locale::EnUs).unwrap())
+}
+
+fn draw(app: &mut App, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| screens::render(frame, app)).unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+fn session_id() -> SessionId {
+    "00000000-0000-0000-0000-000000000001".parse().unwrap()
+}
+
+fn empty_view(messages: Vec<Message>) -> ConversationView {
+    ConversationView {
+        session_id: session_id(),
+        messages: messages.into(),
+        status: AgentStatus::Idle,
+        last_error: None,
+        last_turn_end: None,
+        queued_inputs: 0,
+        usage: TokenUsage::default(),
+        tool_cards: std::sync::Arc::new(Vec::new()),
+        pending_approval: None,
+    }
+}
+
+#[test]
+fn snapshot_empty_shell() {
+    let mut app = app();
+    insta::assert_snapshot!("empty_shell", draw(&mut app, 80, 24));
+}
+
+#[test]
+fn snapshot_transcript() {
+    let mut app = app();
+    let mut assistant = Message::assistant(
+        "Here is the plan:\n\n1. Read the file\n2. Apply the edit\n\n```rust\nfn main() {}\n```",
+        "mock",
+        "mock-1",
+    );
+    assistant.content.push(ContentBlock::Reasoning {
+        text: "I should inspect the file first.".to_string(),
+        signature: None,
+    });
+    app.apply_event(CoreEvent::Conversation(empty_view(vec![
+        Message::user("fix the parser"),
+        assistant,
+    ])));
+    app.apply_event(CoreEvent::Stream(StreamDelta::Text(
+        "Working on the change".to_string(),
+    )));
+    insta::assert_snapshot!("transcript", draw(&mut app, 80, 24));
+}
+
+fn plan_snapshot() -> aox_api::ProjectionSnapshot {
+    aox_api::ProjectionSnapshot {
+        as_of_seq: EventSeq::new(0),
+        values: [(
+            "todos".to_string(),
+            serde_json::json!([
+                {"content": "Read parser", "status": "completed"},
+                {"content": "Apply edit", "status": "in_progress"},
+                {"content": "Run tests", "status": "pending"}
+            ]),
+        )]
+        .into_iter()
+        .collect(),
+    }
+}
+
+#[test]
+fn plan_sidebar_shows_the_todo_projection() {
+    let mut app = app();
+    app.apply_event(CoreEvent::Projections(plan_snapshot()));
+    let screen = draw(&mut app, 100, 24);
+    assert!(screen.contains("Plan"));
+    assert!(screen.contains("[x] Read parser"));
+    assert!(screen.contains("[~] Apply edit"));
+    assert!(screen.contains("[ ] Run tests"));
+}
+
+#[test]
+fn a_narrow_terminal_keeps_the_plan_sidebar_hidden() {
+    let mut app = app();
+    app.apply_event(CoreEvent::Projections(plan_snapshot()));
+    let screen = draw(&mut app, 60, 24);
+    assert!(!screen.contains("Plan"));
+}
+
+#[test]
+fn completed_todos_clear_the_plan_sidebar() {
+    let mut app = app();
+    app.apply_event(CoreEvent::Projections(plan_snapshot()));
+    app.apply_event(CoreEvent::Projections(aox_api::ProjectionSnapshot {
+        as_of_seq: EventSeq::new(1),
+        values: [("todos".to_string(), serde_json::json!([]))]
+            .into_iter()
+            .collect(),
+    }));
+    assert!(!draw(&mut app, 100, 24).contains("Plan"));
+}
+
+#[test]
+fn snapshot_tool_card() {
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let mut assistant = Message::assistant("Editing the file.", "mock", "mock-1");
+    assistant.content.push(ContentBlock::ToolCall {
+        id: call_id.clone(),
+        name: "edit_file".to_string(),
+        arguments: "{}".to_string(),
+    });
+    let mut view = empty_view(vec![Message::user("fix it"), assistant]);
+    view.tool_cards = std::sync::Arc::new(vec![ToolCardView {
+        call_id,
+        name: "edit_file".to_string(),
+        turn: TurnId::new(1),
+        step: aox_api::StepId::new(1),
+        status: ToolCardStatus::Succeeded,
+        input: serde_json::json!({
+            "file_path": "src/parser.rs",
+            "old_string": "let value = parse(input);",
+            "new_string": "let value = parse(input)?;"
+        }),
+        output: "updated".to_string(),
+        output_truncated: false,
+        error: None,
+        diff: Some(DiffView {
+            path: "src/parser.rs".to_string(),
+            lines: vec![
+                DiffLine {
+                    kind: DiffKind::Remove,
+                    text: "let value = parse(input);".to_string(),
+                    old_line: Some(4),
+                    new_line: None,
+                },
+                DiffLine {
+                    kind: DiffKind::Add,
+                    text: "let value = parse(input)?;".to_string(),
+                    old_line: None,
+                    new_line: Some(4),
+                },
+            ],
+            truncated: false,
+        }),
+    }]);
+    let mut app = app();
+    app.apply_event(CoreEvent::Conversation(view));
+    insta::assert_snapshot!("tool_card", draw(&mut app, 80, 24));
+}
+
+#[test]
+fn snapshot_approval() {
+    let mut app = app();
+    let mut view = empty_view(vec![Message::user("run the tests")]);
+    view.status = AgentStatus::Running;
+    view.pending_approval = Some(ApprovalView {
+        id: ApprovalId::new(),
+        call_id: ToolCallId::new("call-1").unwrap(),
+        tool_name: "shell".to_string(),
+        reason: "shell command needs approval".to_string(),
+        input: serde_json::json!({"command": "cargo test --workspace"}),
+        rule_preview: "shell(cargo test:*)".to_string(),
+    });
+    app.apply_event(CoreEvent::Conversation(view));
+    insta::assert_snapshot!("approval", draw(&mut app, 90, 26));
+}
+
+#[test]
+fn snapshot_picker_and_prune() {
+    let mut app = app();
+    app.sessions = vec![
+        SessionSummary {
+            id: session_id(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_500_000,
+            cwd: "E:/alpha".to_string(),
+            parent: None,
+            title: Some("fix the parser".to_string()),
+            message_count: 12,
+            bytes: 4_096,
+            origin: aox_api::SessionOrigin::User,
+            format_version: aox_session::CURRENT_FORMAT_VERSION,
+            delegation_depth: 0,
+            interpretable: true,
+        },
+        SessionSummary {
+            id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
+            created_at: 1_699_000_000_000,
+            updated_at: 1_699_000_500_000,
+            cwd: "E:/beta".to_string(),
+            parent: Some(session_id()),
+            title: Some("add a test".to_string()),
+            message_count: 4,
+            bytes: 1_024,
+            origin: aox_api::SessionOrigin::Fork,
+            format_version: aox_session::CURRENT_FORMAT_VERSION,
+            delegation_depth: 0,
+            interpretable: true,
+        },
+    ];
+    app.picker = Some(aox_tui::app::SessionPicker::default());
+    insta::assert_snapshot!("picker", draw(&mut app, 100, 28));
+
+    let picker = app.picker.as_mut().unwrap();
+    picker.confirming_prune = true;
+    picker.prune = Some(PrunePreview {
+        sessions: app.sessions.clone(),
+        total_bytes: 5_120,
+    });
+    insta::assert_snapshot!("prune_preview", draw(&mut app, 100, 28));
+}
+
+#[test]
+fn snapshot_help_palette_settings_diagnostics() {
+    let mut app = app();
+    app.help_open = true;
+    insta::assert_snapshot!("help", draw(&mut app, 80, 24));
+
+    app.help_open = false;
+    app.handle_action(aox_tui::keymap::Action::PaletteOpen);
+    insta::assert_snapshot!("palette", draw(&mut app, 80, 24));
+
+    app.palette = None;
+    app.diagnostics = DiagnosticsView {
+        session_id: session_id(),
+        provider: "anthropic".to_string(),
+        model: "claude-sonnet-5".to_string(),
+        base_url: Some("https://api.anthropic.com".to_string()),
+        workspace: "E:/work".to_string(),
+        session_root: "E:/work/.aox/sessions".to_string(),
+        permission_mode: "default".to_string(),
+        sandbox_mode: "workspace_write".to_string(),
+        workspace_trusted: true,
+        ..DiagnosticsView::default()
+    };
+    app.settings_open = true;
+    insta::assert_snapshot!("settings", draw(&mut app, 80, 24));
+
+    app.settings_open = false;
+    app.diagnostics_open = true;
+    insta::assert_snapshot!("diagnostics", draw(&mut app, 80, 24));
+}
+
+#[test]
+fn snapshot_recovery_banner() {
+    let mut app = app();
+    app.recovery = RecoveryReport {
+        interrupted_turn: true,
+        closed_tool_calls: 2,
+        closed_approvals: 1,
+        closed_compaction: false,
+        truncated_tail_bytes: 12,
+    };
+    app.recovery_banner = true;
+    app.apply_event(CoreEvent::Conversation(empty_view(vec![Message::user(
+        "continue after the crash",
+    )])));
+    insta::assert_snapshot!("recovery", draw(&mut app, 90, 24));
+}
+
+#[test]
+fn snapshots_are_locale_independent_by_state() {
+    let mut app = app();
+    let mut view = empty_view(vec![Message::user("hello")]);
+    view.status = AgentStatus::Idle;
+    app.apply_event(CoreEvent::Conversation(view));
+    let english = draw(&mut app, 80, 24);
+    app.handle_action(aox_tui::keymap::Action::SettingsOpen);
+    app.handle_action(aox_tui::keymap::Action::Char('l'));
+    app.handle_action(aox_tui::keymap::Action::Escape);
+    assert_eq!(app.i18n.locale(), Locale::ZhCn);
+    let chinese = draw(&mut app, 80, 24);
+    assert_ne!(english, chinese);
+}
+
+#[test]
+fn snapshot_error_details() {
+    let mut app = app();
+    app.error = Some(Notice::new(ErrorCode::SessionOpen, "io failed"));
+    app.handle_action(Action::ErrorDetails);
+    insta::assert_snapshot!("error_details", draw(&mut app, 80, 24));
+}
+
+#[test]
+fn snapshot_wide_transcript() {
+    let mut app = app();
+    app.apply_event(CoreEvent::Conversation(empty_view(vec![
+        Message::assistant(
+            "# Result\n\n- first item\n- second item with `code`\n\n> quoted note",
+            "mock",
+            "mock-1",
+        ),
+    ])));
+    insta::assert_snapshot!("transcript_wide", draw(&mut app, 120, 40));
+}

@@ -1,0 +1,35 @@
+[workspace]
+
+[package]
+name = "aox-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+aox-policy = { path = "../crates/aox-policy" }
+aox-session = { path = "../crates/aox-session" }
+aox-types = { path = "../crates/aox-types" }
+serde_json = "1"
+
+[[bin]]
+name = "jsonl_event"
+path = "fuzz_targets/jsonl_event.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "policy_rule"
+path = "fuzz_targets/policy_rule.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "mutation_runner"
+path = "runner/main.rs"
+test = false
+doc = false

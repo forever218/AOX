@@ -1,0 +1,22 @@
+[package]
+name = "aox-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tool contracts, registry, pipeline, scheduler, and spill"
+
+[dependencies]
+aox-types.workspace = true
+aox-policy.workspace = true
+aox-sandbox.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

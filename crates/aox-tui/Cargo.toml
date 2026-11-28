@@ -1,0 +1,43 @@
+[package]
+name = "aox-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Ratatui TUI and the aox binary"
+
+[dependencies]
+aox-api.workspace = true
+aox-config.workspace = true
+aox-i18n.workspace = true
+aox-types.workspace = true
+base64.workspace = true
+anyhow.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
+lexopt.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+aox-agent.workspace = true
+aox-llm.workspace = true
+aox-policy.workspace = true
+aox-sandbox.workspace = true
+aox-tools.workspace = true
+aox-tools-builtin.workspace = true
+aox-session.workspace = true
+aox-session-jsonl.workspace = true
+insta.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "aox"
+path = "src/main.rs"

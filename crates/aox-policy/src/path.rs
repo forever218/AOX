@@ -1,0 +1,251 @@
+use std::path::{Component, Path, PathBuf};
+
+use crate::SafetyVerdict;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathAccess {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Debug)]
+pub struct PathPolicy {
+    workspace: PathBuf,
+}
+
+impl PathPolicy {
+    #[must_use]
+    pub fn new(workspace: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace: workspace.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    #[must_use]
+    pub fn check_read(&self, path: &Path, cwd: &Path) -> SafetyVerdict {
+        self.check(path, cwd, PathAccess::Read)
+    }
+
+    #[must_use]
+    pub fn check_write(&self, path: &Path, cwd: &Path) -> SafetyVerdict {
+        self.check(path, cwd, PathAccess::Write)
+    }
+
+    #[must_use]
+    pub fn check(&self, path: &Path, cwd: &Path, access: PathAccess) -> SafetyVerdict {
+        if let Some(reason) = raw_path_rejection(path) {
+            return SafetyVerdict::Deny(reason);
+        }
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        let Ok(resolved) = canonicalize_future(&absolute) else {
+            return SafetyVerdict::Deny("path cannot be resolved".to_string());
+        };
+        let workspace = self
+            .workspace
+            .canonicalize()
+            .unwrap_or_else(|_| self.workspace.clone());
+
+        if protected(&resolved) {
+            return match access {
+                PathAccess::Write => {
+                    SafetyVerdict::Deny("path is protected from writes".to_string())
+                }
+                PathAccess::Read => {
+                    SafetyVerdict::AskProtected("protected path requires approval".to_string())
+                }
+            };
+        }
+
+        if within(&resolved, &workspace) {
+            SafetyVerdict::Allow
+        } else {
+            SafetyVerdict::Ask("path is outside the workspace".to_string())
+        }
+    }
+}
+
+fn raw_path_rejection(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return Some("path is empty".to_string());
+    }
+    let text = path.to_string_lossy();
+    if text.contains('\0') {
+        return Some("path contains NUL".to_string());
+    }
+    if text.starts_with('~') {
+        return Some("home-directory expansion is not allowed".to_string());
+    }
+    if text.contains('$') || text.contains('%') {
+        return Some("environment expansion is not allowed".to_string());
+    }
+    if text.starts_with("\\\\") || text.starts_with("//") {
+        return Some("UNC paths are not allowed".to_string());
+    }
+    if is_blocked_device_path(&text) {
+        return Some("device paths are not allowed".to_string());
+    }
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        let part = part.to_string_lossy();
+        if part.ends_with('.') || part.ends_with(' ') {
+            return Some("path component has a trailing dot or space".to_string());
+        }
+        if is_device_name(&part) {
+            return Some("device names are not allowed".to_string());
+        }
+        #[cfg(windows)]
+        if part.contains(':') {
+            return Some("alternate data streams are not allowed".to_string());
+        }
+    }
+    None
+}
+
+fn is_blocked_device_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/dev/zero"
+            | "/dev/random"
+            | "/dev/urandom"
+            | "/dev/full"
+            | "/dev/stdin"
+            | "/dev/tty"
+            | "/dev/console"
+            | "/dev/stdout"
+            | "/dev/stderr"
+            | "/dev/fd/0"
+            | "/dev/fd/1"
+            | "/dev/fd/2"
+    ) || (path.starts_with("/proc/")
+        && (path.ends_with("/fd/0") || path.ends_with("/fd/1") || path.ends_with("/fd/2")))
+}
+
+fn is_device_name(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn canonicalize_future(path: &Path) -> std::io::Result<PathBuf> {
+    if path.exists() {
+        return path.canonicalize();
+    }
+    let mut existing = path.to_path_buf();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let name = existing
+            .file_name()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing path"))?;
+        suffix.push(name.to_os_string());
+        existing = existing
+            .parent()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing root"))?
+            .to_path_buf();
+    }
+    let mut base = existing.canonicalize()?;
+    for part in suffix.iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
+}
+
+fn within(path: &Path, root: &Path) -> bool {
+    if cfg!(windows) {
+        let path = path.to_string_lossy().to_ascii_lowercase();
+        let root = root.to_string_lossy().to_ascii_lowercase();
+        path == root || path.starts_with(&(root.clone() + "\\")) || path.starts_with(&(root + "/"))
+    } else {
+        path.starts_with(root)
+    }
+}
+
+fn protected(path: &Path) -> bool {
+    let case_insensitive = cfg!(windows);
+    let parts = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => {
+                let part = part.to_string_lossy();
+                Some(if case_insensitive {
+                    part.to_ascii_lowercase()
+                } else {
+                    part.into_owned()
+                })
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut memory = false;
+    let mut index = 0;
+    while index < parts.len() {
+        if parts[index] == ".aox" && parts.get(index + 1).is_some_and(|part| part == "memory") {
+            memory = true;
+            index += 2;
+            continue;
+        }
+        if matches!(parts[index].as_str(), ".git" | ".aox" | ".vscode" | ".idea") {
+            return true;
+        }
+        index += 1;
+    }
+    if memory {
+        return false;
+    }
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        let name = if case_insensitive {
+            name.to_ascii_lowercase()
+        } else {
+            name.into_owned()
+        };
+        matches!(
+            name.as_str(),
+            ".bashrc"
+                | ".bash_profile"
+                | ".zshrc"
+                | ".profile"
+                | ".gitconfig"
+                | "settings.json"
+                | "aox-policy.toml"
+        )
+    })
+}

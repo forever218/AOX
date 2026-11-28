@@ -1,0 +1,345 @@
+use aox_session::{SessionEvent, SessionEventData, SurfaceRow};
+use aox_types::{
+    ContentBlock, EventSeq, Message, MessageRole, MessageSource, StepId, ToolResult, TurnId,
+};
+
+use crate::estimate::estimate_message;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionPlan {
+    pub start: EventSeq,
+    pub end: EventSeq,
+    pub shadowed: Vec<EventSeq>,
+    pub prefix: Vec<Message>,
+    pub tokens: u64,
+}
+
+#[must_use]
+pub fn plan_compaction(rows: &[SurfaceRow], retain_tokens: u64) -> Option<CompactionPlan> {
+    let first = rows.iter().position(|row| {
+        !matches!(
+            row.message.role,
+            MessageRole::System | MessageRole::Developer
+        )
+    })?;
+    let mut cut = retained_cut(rows, first, retain_tokens);
+    while cut > first && !balanced(&rows[..cut]) {
+        cut -= 1;
+    }
+    if cut <= first {
+        return None;
+    }
+    let selected = &rows[first..cut];
+    let mut prefix = selected
+        .iter()
+        .map(|row| row.message.clone())
+        .collect::<Vec<_>>();
+    prune_tool_results(&mut prefix, KEEP_RECENT_TOOL_RESULTS);
+    let tokens = prefix
+        .iter()
+        .map(estimate_message)
+        .fold(0, u64::saturating_add);
+    Some(CompactionPlan {
+        start: selected.first()?.seq,
+        end: selected.last()?.seq,
+        shadowed: selected.iter().map(|row| row.seq).collect(),
+        prefix,
+        tokens,
+    })
+}
+
+fn retained_cut(rows: &[SurfaceRow], first: usize, retain_tokens: u64) -> usize {
+    if rows.len() <= first + 1 {
+        return rows.len();
+    }
+    let mut cut = rows.len();
+    let mut retained = 0u64;
+    while cut > first + 1 {
+        retained = retained.saturating_add(estimate_message(&rows[cut - 1].message));
+        cut -= 1;
+        if retained >= retain_tokens {
+            break;
+        }
+    }
+    if cut >= rows.len() {
+        cut = rows.len() - 1;
+    }
+    cut
+}
+
+/// Tool results beyond the most recent `keep` are replaced with a small,
+/// deterministic excerpt before the summary request. History is not modified.
+pub const KEEP_RECENT_TOOL_RESULTS: usize = 8;
+const PRUNED_EXCERPT_CHARS: usize = 160;
+
+/// Model-free microcompaction budgets, in Unicode code points. A result over
+/// `PRUNE_THRESHOLD_CHARS` keeps its first `PRUNE_HEAD_CHARS` and last
+/// `PRUNE_TAIL_CHARS`, joined by `PRUNE_MARKER`.
+pub const PRUNE_THRESHOLD_CHARS: usize = 8_192;
+pub const PRUNE_HEAD_CHARS: usize = 4_096;
+pub const PRUNE_TAIL_CHARS: usize = 1_024;
+pub const PRUNE_MARKER: &str = "\n\n[... tool result middle pruned ...]\n\n";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrunedToolResult {
+    pub seq: EventSeq,
+    pub turn: TurnId,
+    pub step: StepId,
+    pub result: ToolResult,
+}
+
+/// Deterministic pruning of over-budget tool results on the current surface.
+/// Only original `ToolResult` rows are candidates; a replacement is emitted as
+/// `ToolResultPruned`, so the recorded history keeps the full output.
+#[must_use]
+pub fn prune_candidates(events: &[SessionEvent], rows: &[SurfaceRow]) -> Vec<PrunedToolResult> {
+    let mut candidates = Vec::new();
+    for row in rows {
+        if row.message.role != MessageRole::Tool {
+            continue;
+        }
+        let Ok(index) = events.binary_search_by(|event| event.seq.cmp(&row.seq)) else {
+            continue;
+        };
+        let SessionEventData::ToolResult { turn, step, result } = &events[index].data else {
+            continue;
+        };
+        let Some(content) = prune_content(&result.content) else {
+            continue;
+        };
+        let mut result = result.clone();
+        result.content = content;
+        candidates.push(PrunedToolResult {
+            seq: row.seq,
+            turn: *turn,
+            step: *step,
+            result,
+        });
+    }
+    candidates
+}
+
+/// Replaces the text middle of an over-budget tool result while preserving the
+/// order of non-text blocks. Returns `None` when the result is within budget.
+#[must_use]
+pub fn prune_content(blocks: &[ContentBlock]) -> Option<Vec<ContentBlock>> {
+    let total = text_chars(blocks);
+    if total <= PRUNE_THRESHOLD_CHARS {
+        return None;
+    }
+    let removed_start = PRUNE_HEAD_CHARS;
+    let removed_end = total.saturating_sub(PRUNE_TAIL_CHARS);
+    let mut pruned = Vec::with_capacity(blocks.len());
+    let mut consumed = 0usize;
+    let mut marker_inserted = false;
+    for block in blocks {
+        let ContentBlock::Text { text } = block else {
+            pruned.push(block.clone());
+            continue;
+        };
+        let points = text.chars().collect::<Vec<_>>();
+        let block_start = consumed;
+        let block_end = block_start.saturating_add(points.len());
+        let head_end = points.len().min(removed_start.saturating_sub(block_start));
+        let tail_start = points.len().min(removed_end.saturating_sub(block_start));
+        let intersects = block_start < removed_end && block_end > removed_start;
+        let marker = if intersects && !marker_inserted {
+            marker_inserted = true;
+            PRUNE_MARKER
+        } else {
+            ""
+        };
+        let mut text = points[..head_end].iter().collect::<String>();
+        text.push_str(marker);
+        text.extend(&points[tail_start..]);
+        if !text.is_empty() {
+            pruned.push(ContentBlock::text(text));
+        }
+        consumed = block_end;
+    }
+    if !marker_inserted {
+        return None;
+    }
+    let after = text_chars(&pruned);
+    (after <= PRUNE_THRESHOLD_CHARS && after < total).then_some(pruned)
+}
+
+fn text_chars(blocks: &[ContentBlock]) -> usize {
+    blocks
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .map(|text| text.chars().count())
+        .sum()
+}
+
+pub fn prune_tool_results(messages: &mut [Message], keep: usize) {
+    let mut seen = 0usize;
+    for message in messages.iter_mut().rev() {
+        if message.role != MessageRole::Tool {
+            continue;
+        }
+        seen += 1;
+        if seen <= keep {
+            continue;
+        }
+        let original = message
+            .content
+            .iter()
+            .filter_map(ContentBlock::as_text)
+            .collect::<String>();
+        let size = original.len();
+        let excerpt = original
+            .chars()
+            .take(PRUNED_EXCERPT_CHARS)
+            .collect::<String>();
+        let call = match &message.source {
+            MessageSource::Tool { call_id } => call_id.to_string(),
+            _ => "unknown".to_string(),
+        };
+        message.content = vec![ContentBlock::text(format!(
+            "[tool result pruned before compaction: call {call}, {size} bytes; excerpt: {excerpt}]"
+        ))];
+    }
+}
+
+fn balanced(rows: &[SurfaceRow]) -> bool {
+    let mut pending = 0i64;
+    for row in rows {
+        match row.message.role {
+            MessageRole::Assistant => {
+                let calls = row
+                    .message
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
+                    .count() as i64;
+                pending = pending.saturating_add(calls);
+            }
+            MessageRole::Tool => {
+                pending = pending.saturating_sub(1);
+                if pending < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    pending == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aox_session::{NewSessionEvent, SurfaceCache};
+    use aox_types::{Message, ToolCallId};
+
+    #[test]
+    fn over_budget_results_keep_head_and_tail_with_one_marker() {
+        let text = format!(
+            "{}{}{}",
+            "h".repeat(PRUNE_HEAD_CHARS),
+            "m".repeat(10_000),
+            "t".repeat(PRUNE_TAIL_CHARS)
+        );
+        let pruned = prune_content(&[ContentBlock::text(text)]).expect("over budget");
+        let text = pruned[0].as_text().expect("text block");
+        assert!(text.starts_with(&"h".repeat(PRUNE_HEAD_CHARS)));
+        assert!(text.ends_with(&"t".repeat(PRUNE_TAIL_CHARS)));
+        assert_eq!(text.matches(PRUNE_MARKER).count(), 1);
+        assert_eq!(
+            text.chars().count(),
+            PRUNE_HEAD_CHARS + PRUNE_MARKER.chars().count() + PRUNE_TAIL_CHARS
+        );
+    }
+
+    #[test]
+    fn in_budget_and_rich_blocks_are_preserved() {
+        assert!(prune_content(&[ContentBlock::text("short")]).is_none());
+        let blocks = vec![
+            ContentBlock::Image {
+                source: "img".to_string(),
+                media_type: "image/png".to_string(),
+            },
+            ContentBlock::text("x".repeat(PRUNE_THRESHOLD_CHARS + 1)),
+        ];
+        let pruned = prune_content(&blocks).expect("over budget");
+        assert!(matches!(pruned[0], ContentBlock::Image { .. }));
+        assert_eq!(pruned.len(), 2);
+        assert!(pruned[1].as_text().unwrap().contains(PRUNE_MARKER));
+    }
+
+    #[test]
+    fn only_over_budget_surface_tool_results_are_candidates() {
+        let big = ToolResult::text(
+            ToolCallId::new("big").unwrap(),
+            "x".repeat(PRUNE_THRESHOLD_CHARS + 100),
+            false,
+        );
+        let small = ToolResult::text(ToolCallId::new("small").unwrap(), "ok", false);
+        let events = vec![
+            SessionEvent::materialize_at(
+                NewSessionEvent::visible(SessionEventData::UserMessage {
+                    message: Message::user("go"),
+                }),
+                EventSeq::new(0),
+                0,
+            ),
+            SessionEvent::materialize_at(
+                NewSessionEvent::visible(SessionEventData::ToolResult {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    result: small,
+                }),
+                EventSeq::new(1),
+                0,
+            ),
+            SessionEvent::materialize_at(
+                NewSessionEvent::visible(SessionEventData::ToolResult {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    result: big,
+                }),
+                EventSeq::new(2),
+                0,
+            ),
+        ];
+        let rows = SurfaceCache::from_events(&events).unwrap();
+        let candidates = prune_candidates(&events, rows.rows());
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].seq, EventSeq::new(2));
+        assert_eq!(candidates[0].result.call_id.as_str(), "big");
+        assert!(candidates[0].result.content[0]
+            .as_text()
+            .unwrap()
+            .contains(PRUNE_MARKER));
+    }
+
+    #[test]
+    fn old_tool_results_are_pruned_deterministically() {
+        let mut messages = (0..10)
+            .map(|index| {
+                let mut message = Message::tool_result(aox_types::ToolResult::text(
+                    ToolCallId::new(format!("call-{index}")).unwrap(),
+                    format!("result {index}"),
+                    false,
+                ));
+                message.source = MessageSource::Tool {
+                    call_id: ToolCallId::new(format!("call-{index}")).unwrap(),
+                };
+                message
+            })
+            .collect::<Vec<_>>();
+        prune_tool_results(&mut messages, 3);
+        for message in &messages[..7] {
+            let text = message.text();
+            assert!(
+                text.starts_with("[tool result pruned before compaction:"),
+                "{text}"
+            );
+            assert!(text.contains("call-"));
+        }
+        for (index, message) in messages[7..].iter().enumerate() {
+            assert_eq!(message.text(), format!("result {}", index + 7));
+        }
+    }
+}

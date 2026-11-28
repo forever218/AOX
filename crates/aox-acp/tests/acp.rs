@@ -1,0 +1,426 @@
+use std::process::Stdio;
+use std::time::Duration;
+
+use aox_session::{
+    Access, InboxTarget, NewSessionEvent, SessionEventData, SessionHandle, SessionStore,
+};
+use aox_session_jsonl::JsonlSessionStore;
+use aox_types::SessionId;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+    notifications: Vec<Value>,
+}
+
+impl Client {
+    async fn start(workspace: &TempDir, config: &std::path::Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aox-acp"))
+            .arg("--config")
+            .arg(config)
+            .current_dir(workspace.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+            notifications: Vec::new(),
+        }
+    }
+
+    async fn send(&mut self, value: Value) {
+        let mut line = serde_json::to_vec(&value).unwrap();
+        line.push(b'\n');
+        self.stdin.write_all(&line).await.unwrap();
+        self.stdin.flush().await.unwrap();
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(15), self.readline())
+                .await
+                .expect("ACP response timed out");
+            let value: Value = serde_json::from_str(&line).expect("ACP emitted a non-JSON line");
+            if value.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = value.get("error") {
+                    return Err(error.clone());
+                }
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if value.get("method").is_some() {
+                self.notifications.push(value);
+            }
+        }
+    }
+
+    async fn readline(&mut self) -> String {
+        let mut line = String::new();
+        let read = self.stdout.read_line(&mut line).await.unwrap();
+        assert!(read > 0, "ACP server closed stdout");
+        line.trim_end().to_string()
+    }
+
+    async fn wait(mut self) {
+        drop(self.stdin);
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("ACP server did not exit")
+            .unwrap();
+        assert!(status.success(), "ACP server exited with {status}");
+    }
+}
+
+fn config(workspace: &TempDir) -> std::path::PathBuf {
+    let root = workspace.path().join("sessions");
+    let config = workspace.path().join("aox.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[provider]\nname = \"mock\"\nmodel = \"mock-1\"\n\n[session]\nroot = \"{}\"\n",
+            root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    config
+}
+
+#[tokio::test]
+async fn acp_runs_a_prompt_and_lists_and_resumes_sessions() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let mut client = Client::start(&workspace, &config).await;
+
+    let initialize = client.call("initialize", json!({})).await.unwrap();
+    assert_eq!(initialize["protocolVersion"], 1);
+    assert_eq!(initialize["agentCapabilities"]["loadSession"], false);
+    assert_eq!(
+        initialize["agentCapabilities"]["promptCapabilities"]["image"],
+        true
+    );
+    assert_eq!(
+        initialize["agentCapabilities"]["promptCapabilities"]["embeddedContext"],
+        true
+    );
+
+    let new = client
+        .call(
+            "session/new",
+            json!({"cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    let session = new["sessionId"].as_str().unwrap().to_string();
+    assert!(!session.is_empty());
+    assert_eq!(new["modes"]["currentModeId"], "default");
+    let mode = client
+        .call(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "plan"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mode["modeId"], "plan");
+
+    let prompt = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "hello ACP"}]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prompt["stopReason"], "end_turn");
+    assert!(client.notifications.iter().any(|value| {
+        value.get("params").is_some_and(|params| {
+            params.get("update").is_some_and(|update| {
+                update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+                    && update
+                        .get("content")
+                        .and_then(|content| content.get("text"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.contains("Mock reply: hello ACP"))
+            })
+        })
+    }));
+
+    let list = client
+        .call("session/list", json!({"cwd": workspace.path()}))
+        .await
+        .unwrap();
+    assert!(list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|summary| summary["sessionId"] == session));
+
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+
+    let resumed = client
+        .call(
+            "session/resume",
+            json!({"sessionId": session, "cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed["sessionId"], session);
+
+    let prompt = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "second turn"}]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prompt["stopReason"], "end_turn");
+
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    client.wait().await;
+}
+
+#[tokio::test]
+async fn acp_rejects_a_resume_from_another_workspace() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let other = TempDir::new().unwrap();
+    let mut client = Client::start(&workspace, &config).await;
+
+    client.call("initialize", json!({})).await.unwrap();
+    let new = client
+        .call(
+            "session/new",
+            json!({"cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    let session = new["sessionId"].as_str().unwrap().to_string();
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+
+    let error = client
+        .call(
+            "session/resume",
+            json!({"sessionId": session, "cwd": other.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+    assert_eq!(error["data"]["code"], "INVALID_INPUT");
+    assert_eq!(error["data"]["messageKey"], "error-invalid-input");
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("different workspace")));
+
+    let resumed = client
+        .call(
+            "session/resume",
+            json!({"sessionId": session, "cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed["sessionId"], session);
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    client.wait().await;
+}
+
+#[tokio::test]
+async fn acp_rejects_additional_directories() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let mut client = Client::start(&workspace, &config).await;
+    client.call("initialize", json!({})).await.unwrap();
+
+    let error = client
+        .call(
+            "session/new",
+            json!({
+                "cwd": workspace.path(),
+                "mcpServers": [],
+                "additionalDirectories": [workspace.path().join("extra")]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("additionalDirectories")));
+    client.wait().await;
+}
+
+#[tokio::test]
+async fn acp_rejects_unknown_sessions_and_unsupported_prompts() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let mut client = Client::start(&workspace, &config).await;
+
+    let error = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": "not-a-session", "prompt": []}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+
+    let error = client
+        .call(
+            "session/new",
+            json!({
+                "cwd": workspace.path(),
+                "mcpServers": [{"name": "relative", "command": "server.exe"}]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+    assert_eq!(error["data"]["code"], "INVALID_INPUT");
+    assert_eq!(error["data"]["messageKey"], "error-invalid-input");
+
+    let new = client
+        .call("session/new", json!({"cwd": workspace.path()}))
+        .await
+        .unwrap();
+    let session = new["sessionId"].as_str().unwrap().to_string();
+    let error = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "image", "data": "", "mimeType": "image/png"}]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    client.wait().await;
+}
+
+#[tokio::test]
+async fn acp_prompt_at_a_recovered_turn_limit_returns_an_error() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let root = workspace.path().join("sessions");
+    let session;
+    {
+        let mut client = Client::start(&workspace, &config).await;
+        client.call("initialize", json!({})).await.unwrap();
+        let new = client
+            .call(
+                "session/new",
+                json!({"cwd": workspace.path(), "mcpServers": []}),
+            )
+            .await
+            .unwrap();
+        session = new["sessionId"].as_str().unwrap().to_string();
+        client
+            .call(
+                "session/prompt",
+                json!({
+                    "sessionId": session,
+                    "prompt": [{"type": "text", "text": "seed"}]
+                }),
+            )
+            .await
+            .unwrap();
+        client
+            .call("session/close", json!({"sessionId": session}))
+            .await
+            .unwrap();
+        client.wait().await;
+    }
+
+    {
+        let store = JsonlSessionStore::new(&root);
+        let mut handle = store
+            .open(session.parse::<SessionId>().unwrap(), Access::Write)
+            .unwrap();
+        handle
+            .append(&[NewSessionEvent::new(SessionEventData::InboxSpliced {
+                target: InboxTarget::NextTurn,
+                start: 0,
+                removed: 0,
+                inserted: vec![aox_api::Message::user("one"), aox_api::Message::user("two")],
+                outcome: None,
+            })])
+            .unwrap();
+        handle.flush().unwrap();
+    }
+
+    let limited = workspace.path().join("limited.toml");
+    std::fs::write(
+        &limited,
+        format!(
+            "[provider]\nname = \"mock\"\nmodel = \"mock-1\"\n\n[session]\nroot = \"{}\"\n\n[agent]\nmax_turns = 1\n",
+            root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    let mut client = Client::start(&workspace, &limited).await;
+    client.call("initialize", json!({})).await.unwrap();
+    client
+        .call(
+            "session/resume",
+            json!({"sessionId": session, "cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    let error = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "blocked"}]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("TURN_LIMIT")),
+        "{error}"
+    );
+    assert_eq!(error["data"]["code"], "TURN_LIMIT");
+    assert_eq!(error["data"]["messageKey"], "error-turn-limit");
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    client.wait().await;
+}

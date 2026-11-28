@@ -1,0 +1,134 @@
+//! Permission rules, safety checks, and approval contracts.
+#![forbid(unsafe_code)]
+
+mod approval;
+mod classifier;
+mod engine;
+mod path;
+mod rules;
+mod shell;
+mod suggest;
+
+pub use aox_types::PermissionBehavior;
+pub use approval::{Answerer, ApprovalPolicy, ApprovalService, AutoAnswerer};
+pub use classifier::{
+    RiskAction, RiskAssessment, RiskCategory, RiskClassifier, RiskLevel, RiskRequest, RiskSignal,
+    ASK_THRESHOLD, DENY_THRESHOLD, RISK_CONTRACT_VERSION,
+};
+pub use engine::PolicyEngine;
+pub use path::{PathAccess, PathPolicy};
+pub use rules::{content_matches, PermissionRule, PermissionRuleSource, RuleParseError, RuleSet};
+pub use shell::ShellPolicy;
+pub use suggest::{session_rule, suggest_rule};
+
+use aox_types::PermissionDecision;
+use serde_json::Value;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SafetyVerdict {
+    Allow,
+    Ask(String),
+    AskProtected(String),
+    Deny(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PolicyToolCapabilities {
+    pub read_only: bool,
+    pub destructive: bool,
+    pub open_world: bool,
+}
+
+impl Default for PolicyToolCapabilities {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            destructive: true,
+            open_world: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolicyRequest {
+    pub tool_name: String,
+    pub input: Value,
+    pub cwd: String,
+    pub content: Option<String>,
+    pub self_check: PermissionDecision,
+    pub requires_interaction: bool,
+    pub safety: Option<SafetyVerdict>,
+    pub capabilities: PolicyToolCapabilities,
+}
+
+impl PolicyRequest {
+    #[must_use]
+    pub fn new(tool_name: impl Into<String>, input: Value, cwd: impl Into<String>) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            input,
+            cwd: cwd.into(),
+            content: None,
+            self_check: PermissionDecision::Passthrough,
+            requires_interaction: false,
+            safety: None,
+            capabilities: PolicyToolCapabilities::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_tool_capabilities(mut self, capabilities: PolicyToolCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    #[must_use]
+    pub fn with_content(mut self, content: impl Into<String>) -> Self {
+        self.content = Some(content.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_self_check(mut self, decision: PermissionDecision) -> Self {
+        self.self_check = decision;
+        self
+    }
+
+    #[must_use]
+    pub fn requires_interaction(mut self) -> Self {
+        self.requires_interaction = true;
+        self
+    }
+
+    #[must_use]
+    pub fn with_safety(mut self, safety: SafetyVerdict) -> Self {
+        self.safety = Some(safety);
+        self
+    }
+}
+
+pub trait Policy: Send + Sync {
+    fn check(&self, request: &PolicyRequest) -> PermissionDecision;
+
+    fn add_rule(&self, _rule: PermissionRule) {}
+
+    fn replace_policy_rules(&self, _rules: Vec<PermissionRule>) {}
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AllowAllPolicy;
+
+impl Policy for AllowAllPolicy {
+    fn check(&self, _request: &PolicyRequest) -> PermissionDecision {
+        PermissionDecision::allow()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DenyAllPolicy;
+
+impl Policy for DenyAllPolicy {
+    fn check(&self, _request: &PolicyRequest) -> PermissionDecision {
+        PermissionDecision::deny("denied by test policy")
+    }
+}

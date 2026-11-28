@@ -1,0 +1,475 @@
+# AOX 架构说明
+
+本文是 AOX 当前实现的架构概览，对应 P0–P5 已完成、P6 跳过、P7
+Windows-only 硬化完成、P8 自动化适配器和插件安全模型已实现的状态（P8-04 远程会话跳过）。英文的详细设计、清单和差异记录见
+[`docs/aox-implementation`](../aox-implementation/README.md)。
+
+## 1. 定位与边界
+
+AOX 是一个原生 Rust 本地编码代理。产品形态是 ratatui TUI（二进制
+`aox`），核心通过 `aox-api` 暴露给前端；没有 CLI 子命令、没有
+Node/Python 运行时、没有 Web 服务。v1 的目标是同时吸收 Claude Code 的
+安全与稳定性，以及 DeepSeek Harness 的组合性与可观察性。
+
+当前明确不做：
+
+- P6 的 egui GUI（骨架保留，不在 v1 关键路径）。
+- Linux/macOS 的 OS 沙箱后端。
+- 远程会话、跨进程 teammate、通用动态插件宿主、自动权限分类器（后续 P8）。
+- MCP 仅支持本地 stdio；HTTP/SSE、OAuth 与重连尚未实现。
+- `ask_user` 工具、图片/部分上下文卸载、会话记忆参与压缩。
+
+## 2. 分层与 crate 方向
+
+依赖方向从下到上，前端只依赖 `aox-api`、`aox-config`、`aox-i18n`：
+
+| 层 | crate | 职责 |
+|---|---|---|
+| 基础类型 | `aox-types` | ID、消息、内容块、错误、权限结果 |
+| 会话 | `aox-session`、`aox-session-jsonl` | 事件模型、surface、派生、JSONL 持久化、恢复 |
+| 配置与本地化 | `aox-config`、`aox-i18n` | 类型化配置、来源优先级、Fluent 语言包 |
+| 模型层 | `aox-llm`、`aox-llm-openai`、`aox-llm-anthropic` | 流协议、装配器、重试、两家适配器 |
+| 上下文 | `aox-prompt`、`aox-compact`、`aox-memory` | 提示词分段、压缩、项目指令与记忆 |
+| 执行 | `aox-agent`、`aox-tools`、`aox-tools-builtin` | turn/step 循环、工具管线、内置工具 |
+| 安全 | `aox-policy`、`aox-sandbox`、`aox-sandbox-win` | 规则与审批、沙箱契约、Windows shell/MCP 助手 |
+| 外部能力 | `aox-mcp` | MCP stdio 客户端、工具/资源适配与可选沙箱 |
+| 插件 | `aox-plugin` | 数据型 manifest、安装登记、能力授予与 MCP 宿主 |
+| 适配基础 | `aox-adapter` | 适配器共享配置加载与 JSON-RPC 分帧 |
+| 自动化适配 | `aox-acp`、`aox-sdk` | ACP v1 与 SDK JSON-RPC stdio 服务器（独立二进制） |
+| 子代理 | `aox-subagent` | 进程内子会话、任务注册表、通知 |
+| 前端接口 | `aox-api` | `CoreHandle`、`CoreEvent`、视图模型、信任存储 |
+| 前端 | `aox-tui` | ratatui 界面与 `aox` 二进制 |
+
+`aox-testkit` 只用于测试。除 `aox-sandbox-win` 外，所有 crate 都
+`#![forbid(unsafe_code)]`；`aox-sandbox-win` 是经过审查的 Win32
+restricted-token runner。
+
+## 3. 会话日志：唯一事实来源
+
+会话写在 `<session root>/<session id>/`：
+
+```text
+header.json
+events.jsonl
+artifacts/tool-results/<call_id>.txt
+memory/summary.md
+```
+
+格式 v1 使用 `events.jsonl`；vN（N > 1）的世代写入 `events.vN.jsonl`，因此
+v0→v1 迁移的目标是 `events.jsonl`。`header.json` 记录权威的 `version`。
+
+- 事件只追加，`seq` 必须从 0 开始逐条加一（未知但可忽略的事件也算）；
+  出现缺口或乱序即视为损坏并拒绝打开。读取只返回连续有效前缀，尾部撕裂
+  会被截断。写入句柄上的读取会先 flush 已接受的追加。
+- 写入或 flush 失败会使句柄进入 `Broken` 状态：后续追加不能复用序号，
+  读取被拒绝，close 仍会尝试落盘已接受的前缀。
+- `SurfaceOp::Append`/`Replace` 定义模型可见历史；`derive_messages()`
+  从日志重放，不维护第二份可变消息表。打开时会校验派生；无法派生的日志
+  直接打开失败，运行期派生失败上报 `SESSION_DERIVE` 且不发送空对话视图。
+- `SurfaceCache` 是派生的增量形式：追加只处理新事件，替换才定位端点、
+  拼接区间并递增 `replace_generation`/`content_generation`；追加不递增世代。
+  Agent 每 turn 持有一份缓存并按事件尾部同步；API observer 持有
+  `SessionView`（surface 加工具卡片）。工具卡片同样增量折叠，仅在替换时重建。
+  只有会改变会话视图的事件才物化并发送 `ConversationView`，纯日志事件只更新
+  投影表；turn 边界仍会为上下文、会话快照、observer 和 agent 读取并折叠日志，
+  F2-07 消除的是逐事件派生，而不是这些线性 turn 级读取。
+- 崩溃恢复为未闭合的 turn/step/tool/approval 追加或补全收尾事件；
+  只读打开不写恢复事件。
+- 一个会话同一时间只有一个写入者，跨进程由锁文件拒绝。
+- 旧版本会话只在写入打开时迁移：逐个 vN→vN+1 模块转换原始事件，写入新的
+  世代文件，用当前类型校验后再原子改名，最后原子替换 `header.json`；源事件
+  文件不被修改。只读打开旧版本返回 `MigrationRequired`；未来版本在解析
+  header 前拒绝并带上会话路径，未知旧版本没有完整迁移链也拒绝；未来版本
+  不会被列出或清理，未注册的旧版本会列出但不参与清理。迁移步骤必须保持事件
+  数量、顺序和 `seq`，因为 surface 区间与压缩摘要引用绝对序号。
+- 保留策略显式执行：`[session].retention_days` 默认 30，0 表示不设年龄上限；
+  最新持久事件时间（不早于 `created_at`）严格早于 `now - days*24h`
+  的会话才可清理；当前会话、子代理会话（含仅有 delegation depth 的旧子日志）、
+  非当前格式、被其他进程锁定的会话，以及本版本无法解析或派生的日志都不会
+  被选中。TUI 先展示 dry-run 预览，确认时会重新校验年龄、格式、可解析性和
+  写锁，只删除预览中的 id；没有后台自动删除。无法解析的日志只用文件时间
+  参与显示和排序，不能据此删除。
+- fork 复制前缀并写入 seeded 标记；resume 从日志重建投影，不修改源日志。
+- 模型可见对话按原样记录，便于逐字重放；诊断、错误、审批预览、
+  请求头参数和非对话事件做密钥脱敏。会话目录需要按敏感数据保护。
+
+默认根目录是工作区下的 `.aox/sessions`，可在配置 `[session] root`
+中改写。
+
+token 估算把 ASCII 按每 token 四个字符计算，其他文字按每字符一个 token
+计算，因此中文与混合会话的压缩时机基本正确。provider 结束流时的 replay
+元数据会作为非 surface 的 `AssistantReplayState` 事件持久化，并在恢复后保留。
+
+## 4. Agent 循环
+
+每个 turn 开始前，agent 组装分节系统提示：身份、工作规则、可见工具名、
+任务/todo 指引、安全、可选的嵌入 agent 约束，以及工作区/平台/shell/模型
+环境。环境段是动态段，其前面的各段构成字节稳定的前缀，Anthropic 适配器
+以 `cache_control` 标注；OpenAI 兼容提供方自动缓存并解析缓存 token 用量。
+`[agent].system_prompt` 会整体替换该提示；项目指令与记忆仍作为上下文
+消息注入。`ContextRegistry` 每回合刷新日期、工作目录、模型、git 状态与
+携带的 todo，逐 provider 超时且失败时降级为提示，只在文本变化时追加一条
+`aox.context.runtime` 用户快照。一个 `Agent` 负责一个会话，一次只运行一个 turn。turn 由零个或多个
+step 组成；每个 step 是一次模型请求加一批工具调用。重试发生在 step
+内的请求边界，不重跑 `pre_step` 或用户输入准入。
+
+关键语义：
+
+- LLM 流按 `StreamChunk` 装配为文本、推理、工具调用和 usage；工具参数
+  全程保持原始 JSON 字符串。
+- 可重试错误按 `Retry-After` 与有界指数退避处理；fallback 是控制信号，
+  不是普通错误；90 秒空闲看门狗关闭卡死的流。
+- 取消向下传播到工具和流；已有可见内容的取消记录为
+  `AssistantMessage { interrupted: true }`，否则记录 `AssistantAttempt`。
+- core 每回合只读取一次会话日志并把事件交给 agent；agent 由这些事件
+  折叠一次 surface，core 的常驻视图按已提交事件增量更新。上下文估算
+  复用逐行缓存，步骤恢复只扫描当前步骤。
+- core 以一次提交的活动为驱动：`max_turns` 限制一次活动可运行的排队
+  turn 数（0 为不限），达到上限时不再领取新 turn、保留队列并上报
+  `TURN_LIMIT` 通知，新提交会开启新预算；`max_steps` 限制单个 turn 内的
+  模型请求数，达到时以 `MaxSteps` 结束该 turn。
+- `cancel(reason, keep_inbox)` 在保留队列时只中止当前 turn，否则先持久地
+  取消 next-turn 与 next-step 输入再中止；首个取消原因生效。
+- 会话记忆写入期间状态为 `Maintenance`；关闭、core panic 或运行时失败
+  最终进入 `Disposed`，意外 panic 额外上报 `CORE_PANIC`。`when_idle()`
+  等待维护与所有排队的 next-turn turn，turn 上限暂停视为空闲，销毁后返回错误。
+- token 用量投影到会话状态并显示在 TUI 头部。
+- 压缩先执行无模型的微压缩：当前 surface 上超过 8192 个码点的工具结果
+  替换为 `ToolResultPruned`（保留前 4096、标记、后 1024 个码点），原始
+  事件仍完整保留在日志中。重新估算后若低于触发阈值，则不再请求摘要；
+  否则自动压缩或上下文溢出压缩写入 start/summary/end 事件，用基于已裁剪
+  前缀生成的用户检查点替换一段 surface，保留与工具配对的尾部。显式
+  `CoreHandle::compact()` 在空闲时执行同一维护流程，被阻塞的会话无需
+  丢失排队输入即可恢复；连续失败三次后本次会话停用自动压缩。
+- 模型预算来自 `aox_types::MODEL_CATALOG`，除非配置显式设置上下文窗口或
+  输出上限；回退切换模型后会重新计算当前模型的预算。推理强度是五值请求
+  选项，映射为 Anthropic thinking 预算或 OpenAI `reasoning_effort`。
+  provider 额外请求头和可选请求超时只来自配置且不写入日志；HTTP 错误
+  携带状态码与 request id。用量统计包含缓存读/写、推理 token 与压缩摘要
+  调用。默认最多五次尝试，采用带等量抖动的指数退避并以 30 秒封顶，
+  provider 的 `retry-after` 优先。配置的回退路由可以同时切换 provider 和
+  模型：先应用目标模型的目录预算与推理强度，并重新估算请求；放不下时
+  进入溢出压缩而不是发出超限请求。请求按 provider 路由到对应适配器。
+- 压缩成功后，agent 在同一 turn 内重建被遮蔽的上下文：先刷新运行时快照，
+  再通过 `PostCompactContext` 恢复项目指令、记忆索引、命中已触达路径的
+  条件规则和最近读取文件的当前内容；surface 上已有的消息不会重复追加。
+
+- todo 是会话级投影，模型运行时快照与 TUI 共用同一份数据；列表跨 turn
+  保留，仅当所有条目都完成时清空。终端宽度不少于 72 列时，右侧 Plan
+  侧栏显示该列表。
+
+## 5. 工具、权限与沙箱
+
+工具管线固定为：参数校验 → 预执行 → 审批（若需要）→ guard →
+执行 → 后处理 → 定稿 → 结果。guard 只能拒绝，不能放行；参数在策略
+检查前冻结，策略不能改写参数。
+
+权限检查顺序是 deny-first：工具级 deny → 工具级 ask → 工具自检 →
+工具 deny → `requires_interaction` → 内容级 ask → 安全检查 →
+bypass → 工具级 allow → 默认 ask。`BypassPermissions` 仍然不能跳过
+deny、内容级 ask、必须交互的工具和安全检查。审批结果是封闭枚举
+`AllowedOnce | Rejected | Cancelled | Unavailable`，只有
+`AllowedOnce` 放行；每次审批都写 `ApprovalAsked` 和
+`ApprovalDecided` 审计事件。
+
+路径安全覆盖规范化、symlink 链解析、工作区边界、UNC/设备名/ADS/
+环境变量展开、受保护路径（`.git`、`.aox`、编辑器与 shell 配置）。
+shell 安全区分精确、前缀和通配规则，剥离危险环境变量前缀，并拒绝
+已知危险模式。
+
+Windows 的 `aox-sandbox-win.exe` 是唯一允许 `unsafe` 的 crate：
+
+- 为每个工作区派生稳定的写入 SID（`S-1-4-<a>-<b>`），为每次运行派生
+  临时 SID（`...-1`）。
+- 在工作区和私有临时目录上授予可继承的写入 ACE，并拒绝 Everyone
+  的 `FILE_DELETE_CHILD`。
+- 用 `CreateRestrictedToken` 创建带
+  `WRITE_RESTRICTED | DISABLE_MAX_PRIVILEGE` 的 token，以
+  `CreateProcessAsUserW` 启动 PowerShell。
+- helper 从系统目录解析 PowerShell 绝对路径，并设置
+  `NoDefaultCurrentDirectoryInExePath`，避免工作区内的同名程序被优先执行。
+- shell 子进程只继承允许列表中的环境变量，不转发 API key、token、
+  数据库 URL、Docker 认证和 SSH agent 等变量。
+- 用 kill-on-close Job Object 管理整棵进程树。
+- 沙箱结果先检查拒绝/runner 失败标记，再判断退出码；本地化错误消息
+  仍可能无法识别。
+- 强制级别报告为 `Partial`：读文件、网络和部分 ambient 删除路径不受
+  限制；标准用户无法设置 Low 完整性标签；工作区 ACL 是常驻修改。
+  helper 必须与 `aox.exe` 同目录，否则 shell fail-closed。
+
+`aox-lsp` 提供可选的只读 `lsp` 工具（定义、引用、实现、悬停）。`[lsp]`
+默认关闭；启用后的服务器是受信任配置（`command`、`args`、`env`、
+`extensions`、`root`、`request_timeout_ms`）。文件按扩展名路由到第一个匹配
+的服务器，服务器按需通过 stdio 启动，使用 Content-Length 分帧的 JSON-RPC。
+工具只在内存中打开并同步文档，把 1-based 位置转换为 UTF-16，不修改文件；
+超时和服务器退出以工具错误返回。
+
+git 命令不再自动按只读放行：仓库的 `.git/config` 和 attributes 可以
+触发外部 diff、textconv、pager 或 fsmonitor 程序，因此 git 命令需要
+审批（除非显式启用 bypass）。
+
+工具边界支持声明式 `pre_tool_use`/`post_tool_use` hook：超时后按 JSON
+决策返回；policy 的拒绝始终优先，hook 的拒绝会短路，hook 的 ask 会强制
+进入审批，hook 的 allow 不能削弱拒绝或审批。每次执行记录为非 surface 的
+`hook_result` 事件。
+
+## 6. 上下文与记忆
+
+- 工作区默认不受信任。首次进入时 TUI 询问信任，`--trust-project`
+  可非交互授权，授权写入 `~/.config/aox/trust.json`。项目配置不能
+  自行授予信任；受信任的项目配置也只能增加拒绝规则和调整非能力
+  设置，不能增加 allow 规则、启用 bypass/accept-edits、定义或启用
+  MCP 服务器，也不能任意插值父进程密钥。
+- 未受信任的运行不使用项目 `.aox/config.toml`，避免仓库请求 bypass
+  权限或重定向 provider 凭据；只有受信任的工作区才加载项目配置、
+  `.git` 边界内的 `AGENTS.md` 链、`.aox/rules`（含 `paths:` 条件规则）
+  和 `.aox/memory` 索引。
+- 持久化的 always-allow 会话规则只在会话工作区和启动上下文都受信任时
+  重放；从不受信任目录打开工作区本地会话不会安装其中的规则。
+- deny 列表在用户、项目和 flag 来源之间取并集，低优先级来源不能清除
+  用户拒绝规则；项目插值只允许安全的系统变量列表。
+- `@path` include 有深度限制、环检测，并限制在指令根目录内。
+- 项目记忆按确定性关键词评分选取至多五个文件；会话记忆是日志的
+  分节确定性摘要，写入 `memory/summary.md`，带覆盖范围与摘要标记，
+  并省略空段、重复段和重复条目。摘要与标记一致时，手动压缩可直接把
+  它作为检查点而不调用模型；LLM 摘要失败时回退到该摘要。
+- 记忆写入前检查密钥；检测到疑似密钥时拒绝写入，并在注入前再次脱敏。
+- 系统提示包含有界的技能目录（用户 `~/.config/aox/skills` 与受信任工作区的
+  `.aox/skills`），完整 `SKILL.md` 正文只在模型调用 `skill` 工具时加载。
+- 受信任工作区的系统提示包含稳定的记忆段，并注册有界的 `memory_write`
+  工具：校验名称、描述、类型和正文，原子写入带 frontmatter 的记忆文件，
+  维护去重的 `MEMORY.md` 索引，并拒绝疑似密钥。不受信任的工作区和只读
+  子代理都没有该工具。
+
+## 7. 子代理与任务
+
+`aox-subagent` 提供进程内子代理：同步创建子会话，在专用 Tokio
+运行时上执行，子会话拥有自己的 JSONL 日志、取消 token 和受限工具集
+（`read_file`、`list_dir`、`glob`、`grep`、`todo_write`）。子代理
+默认不能写文件、运行 shell 或再派生 `task`。`AgentCatalog` 提供内置
+（`explore`、`review`、`plan`）、用户和受信任项目预设，`task.agent`
+选择预设；预设通常只能收窄只读工具集、选择模型、收紧权限模式或降低
+step 上限。声明 `write` 或 shell 前缀的预设可以增加工作区写入/编辑工具和
+按前缀受限的 shell；子代理策略只允许这些工具与匹配的命令前缀，父级 `task`
+调用的审批即覆盖该范围。
+
+`task` 工具有前台和后台两种模式。后台完成时向父会话投递一条
+`Plugin` 用户消息，父会话在 turn 边界消费并以新 turn 处理。任务注册表
+记录状态、输出、usage、工具次数和耗时；TUI F5 面板可查看并停止运行中
+的任务。子会话带有非 surface 的 `aox.subagent` 元数据（预设与名称），因此
+重启后可以从日志重建任务目录。共享 `TeamHandle` 通过 `team` 工具为父级和
+所有子级提供同一份 CAS 任务板（状态、owner、依赖、版本）与按 owner 隔离的
+邮箱；只有 owner 能完成任务，且依赖必须先完成。`send_message` 可续跑空闲
+子会话或先 fork；
+`list_agents`、`wait_agent`、`interrupt_agent` 操作同一份持久目录。所有子任务
+在核心关闭时取消并等待结束。`[subagent]` 可配置启用、
+深度、并发容量、默认模型和附加 prompt；provider 通过命名注册表管理，
+`task.provider` 选择，默认 `in-process`。
+
+## 8. API 与 TUI
+
+TUI 输入中的 `@path` 会变成图片块（读取、限制 5 MiB、base64 编码）或文件
+引用；ACP `session/prompt` 与 SDK `contentBlocks` 接受文本、图片和文件/
+资源链接，并共用同一套上限。两家 provider 都原生发送图片（Anthropic 的
+工具结果内也可携带，OpenAI 通过后续用户消息携带），单次请求最多 20 张，
+超出的图片用显式占位文本代替；仅文本的适配器以 `UNSUPPORTED_CONTENT`
+拒绝图片请求。
+
+`aox-api` 提供可克隆的 `CoreHandle`：
+
+- `submit`、带持久消息回执的 `submit_with_receipt`/`submit_message`、
+  `steer`、`queue`/`edit_queued`/`remove_queued`、
+  `cancel(reason, keep_inbox)`、`when_idle`、`turn_limited`、`status`
+  （`Idle`/`Running`/`Maintenance`/`Disposed`）、`respond_permission`、
+  `subscribe`；
+- `projections`、初始消息/usage/turn end/工具卡片/恢复报告、`diagnostics`、
+  任务视图与 `stop_task`；
+- 模块级 `list_sessions`/`check_session`/`session_workspace`/
+  `fork_session`/`prune_sessions`/`delete_session`；`when_idle` 会释放启动门，
+  因此恢复出的排队输入即使没有额外订阅者也能被等待者驱动；
+- `CoreEvent` 同时携带原始 `SessionEvent`、派生会话视图、流式增量、
+  状态、队列变化和审批请求；
+- 后端执行、信任、配置诊断和视图模型。
+
+前端只渲染 `aox-api` 的视图模型、发送命令，不折叠原始日志、不评估
+策略、不写会话状态。`[ui] notifications` 可选择 BEL、OSC 9 和/或窗口标题
+转义，用于首次审批和新的子代理通知；消息会去除控制字符并限长，首个
+transcript 快照只用于登记历史消息，恢复会话时不会重放旧通知。
+
+F4 设置面板可编辑 provider、model、API key 环境变量和权限模式，持久化
+locale/通知设置，并可撤销工作区信任；权限模式立即生效，provider 变更在
+新会话生效。TUI 的常驻界面是 header、transcript（assistant 文本按 markdown
+渲染、diff 带行号）、composer 和 footer；Ctrl+E 展开 diff，
+`NO_COLOR`/`AOX_THEME` 调整配色，小于 40x12 的终端显示稳定的最小尺寸提示；
+F1 帮助、
+F2 会话列表、F3 诊断、F4 设置、F5 任务、Ctrl+K 命令面板。F3 显示凭据是否存在、
+沙箱与磁盘状态、locale、运行指标和观测到的 provider 健康；`x` 导出脱敏报告，
+`AOX_DIAGNOSTICS_FILE` 开启 JSONL trace。命令面板由
+斜杠命令注册表生成：内置命令、用户 prompt 文件，以及工作区受信任时的
+项目 prompt 文件；composer 也直接执行 `/name args`。审批弹窗
+默认焦点是拒绝，`y` 允许一次，`a` 始终允许并显示会话规则预览，
+`n`/Esc 拒绝，Ctrl+C 取消整个 turn。终端在正常退出、错误和 panic 路径
+都会恢复；渲染是脏驱动并合并流式增量。
+
+### 错误与诊断
+
+每个用户可见的失败都带有稳定的 `ErrorCode`、Fluent 消息键和可选的脱敏
+detail。`aox-types::error` 用一张表定义这两个封闭集合，生成的
+`ErrorCode::ALL`/`parse`/`as_str` 与 `MessageKey::ALL`/`english` 不会彼此
+漂移。`AoxError`（以 `aox_api::Notice` 重导出）在构造和反序列化时脱敏
+detail，不序列化 source，格式为 `CODE: English (detail)`。
+
+分类只在理解该失败的层做一次：提供方适配器映射 HTTP 与流条件，内置工具
+直接产出枚举变体，`aox-session` 的 `StoreError::error_code` 提供会话条件码，ACP/SDK 在
+JSON-RPC error data 中报告 `{code, messageKey, detail}`，而格式错误的协议帧
+保留数字码和原文。任何消费者都不按消息文本或代码子串路由。TUI 在 footer、
+诊断、工具卡片和回合结束行本地化消息键；F6 打开错误详情浮层，显示代码、
+本地化消息和脱敏后的 detail。持久化的 `ToolErrorInfo.code` 与回合结束码
+保持字符串以兼容旧日志；生产者只能提供 `ErrorCode`，读取端对其他构建写入
+的未知值做回退。完整的代码到消息映射见 [errors.md](errors.md)。
+
+## 9. MCP 与外部进程
+
+`aox-mcp` 是本地 Model Context Protocol 客户端。它在专用运行时线程上启动
+配置的 stdio 服务器，完成 `initialize` 握手，发现工具和资源，并把每个
+服务器工具注册为 `mcp__<server>__<tool>`。支持资源的服务器还会获得
+`list_resources` 和 `read_resource` 两个工具。名称会规范化为
+`[A-Za-z0-9_-]`、限制 64 个字符，并在冲突时追加短哈希。
+
+服务器也可以是 Streamable HTTP 端点：客户端 POST JSON-RPC，声明
+`Accept: application/json, text/event-stream`，回放 `Mcp-Session-Id`，附加
+配置的 header 与从 `auth_token_env` 读取的可选 bearer token，并接受 JSON 或
+SSE 响应。重定向被禁用，URL 中禁止凭据，header/token 不进入 `Debug`。
+401/403 映射为 `MCP_AUTH`；已带 session 的 404 视为会话过期。安全的
+list/initialize 请求按指数退避重试网络与 5xx 错误，工具调用从不重试。
+GET SSE 流按退避重连并转发通知；`tools/list_changed` 会原子替换管理器中的
+工具快照。完整的交互式 OAuth 与 WebSocket 传输未实现。
+
+支持 prompts 的服务器会获得 `prompt` 工具：可列出 prompt 及其必填参数，并把
+选中的 prompt 渲染为带角色的内容块。支持 resources 的服务器获得列表、读取和
+订阅工具；资源模板以标记列出，文本和图片内容原样保留，其他二进制或音频内容
+会带着 MIME 和大小显式省略，不会静默丢失。
+
+MCP 工具按 fail-closed 处理：open-world、非只读，默认需要审批；规则可以
+用 `mcp__<server>` 覆盖整个服务器，或用 `mcp__<server>__*` 覆盖其工具；
+服务器名不能包含 `__` 或首尾 `_`，内容级 MCP 规则会被拒绝，annotations
+不参与授权。服务器 instructions 会转义、限长，并作为有边界的 Plugin
+上下文消息注入。单个服务器启动失败不会影响其他服务器；`fail_on_startup`
+可以让失败变为致命错误。
+
+stdio 使用一行一个 JSON-RPC 对象，入站帧上限 16 MiB 且增量检查；stderr
+只保留有界、已脱敏的尾部，不进入协议流。子进程只继承允许列表环境变量
+加上显式配置的环境。工具调用默认 60 秒超时，并响应 AOX 取消。Windows 上
+管理器会用 `taskkill /T /F` 终止整棵进程树。每个服务器默认使用
+`read-only` restricted-token 模式，`workspace-write` 还会授予工作区、预先
+创建 `.aox`，并对 `.aox` 与已存在的 `.git` 目录或 worktree 文件加拒绝写入
+ACE，`off` 必须显式选择。helper 以
+`--stdio` 直通三条标准流，创建私有临时目录，使用受限 token 和带内存/
+进程数限制的 kill-on-close Job Object；helper 缺失、批处理启动器、非 .exe
+或 cwd 逃逸时 fail-closed，不会回退到未沙箱进程。配置构建的 stdio 与 HTTP
+服务器都是受信任代码，但必须为其权威摘要取得当前工作区的批准后才会启动。
+批准文件只保存摘要；command、URL、args、env、headers、cwd、沙箱或启用面
+任一变化都会使批准失效，服务器显示为待批准。插件服务器由插件安装摘要与
+grant 绑定。批准不是签名；沙箱只是写入约束，不限制读和网络。
+插件机制选择记录在 [ADR-011](../adr/0011-dynamic-plugins.md)，威胁模型与
+测试语料在 [p8-plugin-security.md](../p8-plugin-security.md)。
+
+`aox-plugin` 在同一 MCP 传输之上增加数据型 `plugin.json`。插件按引用安装，
+默认禁用；启用时必须授予不宽于 manifest 的能力与沙箱。登记文件严格解析、
+失败关闭；每次加载都重新计算 manifest、入口可执行文件和受限目录树的
+SHA-256。`PluginHost` 只暴露被授予的工具/资源/instructions；TUI 启动时把
+已启用记录追加为普通 MCP 配置，因此插件工具仍走既有策略与审批管线。
+manifest v2 增加 `api_version` 协商，以及 commands、skills、agents、hooks、
+LSP 和 prompt 段的相对路径贡献；每种 contribution 都需要对应的 capability
+与 grant，纯贡献插件不需要可执行入口。`/plugin` 面板列出插件的校验状态、
+声明/授予面、贡献数量和 MCP 服务器状态；安装、启用、禁用、卸载和刷新都调用
+同一个登记 API，安装后默认保持禁用。没有 CLI 子命令、`[plugins]` 配置节、
+市场、签名或进程内加载。详见 [p8-plugin-host.md](../p8-plugin-host.md)。P8-06 的离线分类器
+评估见 [p8-classifier.md](../p8-classifier.md)，它尚未接入策略引擎。
+
+`aox-acp` 只声明实际执行的 prompt 能力：接受文本、图片和嵌入文件链接，
+不支持音频与 HTTP/SSE MCP。会话返回可用权限模式，
+`session/set_mode`/`session/set_config_option` 可在运行时切换模式。SDK 适配器
+实现 `session/query`（提交、等待、返回最后一条 assistant 文本），并流式发送
+所有会话事件，包括 Plugin 任务通知。ACP 不转发 user/Plugin 更新；两个适配器
+都未实现 `ask_user` 或运行中 cwd 修改。
+
+## 10. ACP 自动化适配器
+
+`aox-acp` 是独立二进制，不是 `aox` 的子命令。它通过 stdio 使用 ACP v1
+的换行分隔 JSON-RPC 2.0。控制器发送 `initialize`、`session/new`/
+`session/resume`、`session/prompt`、`session/cancel` 和 `session/close`；
+适配器发送 `session/update`（已提交的助手消息、推理、工具调用生命周期）
+以及 `session/request_permission`（允许一次、始终允许、拒绝）。
+
+每个会话持有一个 `CoreHandle`。每个会话同一时间只允许一个 prompt；
+事件泵串行发送更新，prompt 响应在最后一条已提交更新之后发出。prompt
+支持文本和 resource link；图片与 `session/set_config_option` 会被拒绝。
+`session/list`/`resume`/`close` 是 AOX 在标准自动化面之上的扩展。项目
+配置只在工作区受信任时加载；`--trust-project` 只信任进程目录；
+ACP 提供的 MCP 服务器必须使用绝对 stdio 命令。stdout 只包含协议帧，
+诊断写入 stderr。
+
+## 11. SDK 自动化适配器
+
+`aox-sdk` 是另一个独立 stdio 二进制，协议形状参考 DSH SDK。控制器先调用
+`initialize`，给出规范化工作目录、provider、model、可选的 `maxTokens` 和
+`approvalRequests` 开关；随后用 `session/prompt` 提交有序的文本/图片
+内容块。prompt 返回的是已入队用户消息的持久 ID，不是 turn 结果。
+`session/wait` 在根会话、托管子代理、队列输入和事件序列都稳定空闲后返回；
+`session/resume` 打开已持久化会话；`session/working-directory/get` 返回
+工作区；`shutdown` 关闭全部根会话。
+
+每条新提交的 `SessionEvent` 以 `session.event` 转发，整体状态变化以
+`session.status` 转发。启用审批时，适配器发送带工具名、调用 ID 和原因的
+`approval/request`，只接受 allowed-once、rejected 或 cancelled；未启用时
+所有 ask 按拒绝 fail-closed。未知 SDK 会话名会惰性创建根会话；UUID 名称
+直接作为持久会话 ID，其他名称派生稳定的 UUIDv5，因此进程重启后仍可
+`session/resume`。恢复的会话必须属于初始化工作区。项目配置仍只在信任后
+加载，`--trust-project` 只信任进程目录。
+
+SDK 面比 DSH 小：不支持 `session/query`（原生命令）、工作目录修改、
+用户提问和子代理通知；`timeZone`、`reasoningEffort`、`capabilities`
+只校验不生效；图片必须附带非空文本；审批只授予单次操作。stdout 只包含
+协议帧。`aox-adapter` 提供两个适配器共用的换行分帧、配置加载与 MCP
+配置校验。
+
+## 12. 配置与发布
+
+配置优先级：启动参数 > 环境变量 > 项目 `.aox/config.toml` > 用户
+`~/.config/aox/config.toml` > 默认值；项目配置文件只在工作区受信任时
+参与合并。只支持类型化值、`${ENV}` 插值，不执行任何配置代码。
+`[session].retention_days`（默认 30，0 表示不设年龄上限）只能来自用户配置或显式
+`--config`，项目配置不能设置。默认
+provider 是 `mock`，不会调用真实模型；
+OpenAI-compatible 与 Anthropic 通过环境变量提供密钥。
+
+发布使用：
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace --release
+```
+
+Windows 打包脚本 `scripts/package.ps1` 生成 `dist/aox-<version>-<host>.zip`，
+包含 `aox.exe`、`aox-sandbox-win.exe`、`aox-acp.exe`、`aox-sdk.exe`、
+文档、示例配置和 SHA-256。
+
+## 13. 性能与质量
+
+- `crates/aox-bench` 记录 `aox --version` 启动、10k 事件派生、缓存 surface
+  尾部追加（仅折叠与折叠加消息物化两项）、10k 事件会话打开、1k 事件追加和
+  一次工具调度的五轮中位数；`benchmarks/baseline.json` 是基线，回归超过
+  20% 失败，缓存尾追加两项另受 5 ms 上限约束。
+- TUI 首帧、按键和流式渲染延迟由 release 延迟测试覆盖。
+- 空闲与 100k token 上下文 RSS 由 `scripts/measure-rss.ps1` 测量。
+- `cargo bloat` 与 `cargo llvm-lines` 快照记录在
+  `benchmarks/size.md`。
+- `fuzz/` 提供 `cargo-fuzz` 目标，覆盖会话事件 JSON 和权限规则解析；
+  本机缺少 LLVM/ASan，使用稳定版 `mutation_runner` 完成每个目标
+  100,000 次固定预算变异（0 崩溃）。
+- 安全边界与报告方式见根目录 `SECURITY.md`；2026-11-26 的内部安全
+  审查、修复与残余风险见
+  [`security-review-2026-11-26.md`](../security-review-2026-11-26.md)。

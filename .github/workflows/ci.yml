@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      - name: Licenses and advisories
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Coverage threshold
+        run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info --fail-under-lines 60
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Deterministic fuzz runner
+        run: cargo run --release --locked --manifest-path fuzz/Cargo.toml --bin mutation_runner -- --iterations 200000
+
+  windows-gates:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build helper and test fixtures
+        run: cargo build --workspace --locked
+      - name: Test with the Windows helper
+        env:
+          AOX_SANDBOX_WIN: ${{ github.workspace }}\target\debug\aox-sandbox-win.exe
+        run: cargo test --workspace --locked
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      - name: Soak render loop
+        run: cargo test -p aox-tui --test soak -- --ignored
+
+  windows-quality:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release product and benchmark
+        run: cargo build --release --locked -p aox-tui -p aox-sandbox-win -p aox-bench
+      - name: Benchmark regression
+        run: cargo run --release --locked -p aox-bench -- --output target/bench.json --check benchmarks/baseline.json
+      - name: Console/ConPTY smoke and idle RSS
+        shell: pwsh
+        run: ./scripts/terminal-smoke.ps1 -MaxRSSMB 60 -OutputPath target/terminal-smoke.json
+      - name: Binary size budgets
+        shell: pwsh
+        run: ./scripts/check-size.ps1 -OutputPath target/size.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-quality-artifacts
+          path: |
+            target/bench.json
+            target/terminal-smoke.json
+            target/size.json
+
+  windows-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Build package
+        shell: pwsh
+        run: ./scripts/package.ps1
+      - name: Verify package integrity and startup
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          if (-not $zip) { throw "package zip was not created" }
+          $expected = (Get-Content "$($zip.FullName).sha256").Split(" ")[0]
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip.FullName).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "package checksum mismatch" }
+          $stage = Join-Path $env:RUNNER_TEMP "aox-package-smoke"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $stage
+          $root = Get-ChildItem $stage -Directory | Select-Object -First 1
+          if (-not $root) { throw "package has no top-level directory" }
+          foreach ($name in @("aox.exe", "aox-sandbox-win.exe", "aox-acp.exe", "aox-sdk.exe")) {
+            if (-not (Test-Path (Join-Path $root.FullName $name))) { throw "missing $name" }
+          }
+          & (Join-Path $root.FullName "aox.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "packaged aox --version failed" }
+          & (Join-Path $root.FullName "aox-acp.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "packaged aox-acp --version failed" }
+          & (Join-Path $root.FullName "aox-sdk.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "packaged aox-sdk --version failed" }
+
+  windows-checks-passed:
+    needs: [windows-gates, windows-quality, windows-package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require Windows gates and package
+        run: echo "Windows gates, quality, and package passed"

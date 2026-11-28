@@ -1,0 +1,46 @@
+[package]
+name = "aox-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "MCP stdio client and tool adapter for AOX"
+
+[dependencies]
+aox-sandbox.workspace = true
+aox-tools.workspace = true
+aox-types.workspace = true
+fs2.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+aox-agent.workspace = true
+aox-llm.workspace = true
+aox-policy.workspace = true
+aox-session.workspace = true
+aox-testkit.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "aox-mcp-fixture"
+path = "src/bin/mcp-fixture.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "aox-mcp-adversary"
+path = "src/bin/mcp-adversary.rs"
+test = false
+doc = false

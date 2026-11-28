@@ -1,0 +1,15 @@
+[package]
+name = "aox-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native egui GUI skeleton (P6)"
+
+[dependencies]
+aox-api.workspace = true
+aox-config.workspace = true
+aox-i18n.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,458 @@
+use std::process::Stdio;
+use std::time::Duration;
+
+use aox_session::{
+    Access, InboxTarget, NewSessionEvent, SessionEventData, SessionHandle, SessionStore,
+};
+use aox_session_jsonl::JsonlSessionStore;
+use aox_types::SessionId;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+    notifications: Vec<Value>,
+}
+
+impl Client {
+    async fn start(workspace: &TempDir, config: &std::path::Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aox-sdk"))
+            .arg("--config")
+            .arg(config)
+            .current_dir(workspace.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+            notifications: Vec::new(),
+        }
+    }
+
+    async fn send(&mut self, value: Value) {
+        let mut line = serde_json::to_vec(&value).unwrap();
+        line.push(b'\n');
+        self.stdin.write_all(&line).await.unwrap();
+        self.stdin.flush().await.unwrap();
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(15), self.readline())
+                .await
+                .expect("SDK response timed out");
+            let value: Value = serde_json::from_str(&line).expect("SDK emitted a non-JSON line");
+            if value.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = value.get("error") {
+                    return Err(error.clone());
+                }
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if value.get("method").is_some() {
+                self.notifications.push(value);
+            }
+        }
+    }
+
+    async fn readline(&mut self) -> String {
+        let mut line = String::new();
+        let read = self.stdout.read_line(&mut line).await.unwrap();
+        assert!(read > 0, "SDK server closed stdout");
+        line.trim_end().to_string()
+    }
+
+    async fn shutdown(mut self) {
+        self.call("shutdown", json!({})).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("SDK server did not exit")
+            .unwrap();
+        assert!(status.success(), "SDK server exited with {status}");
+    }
+}
+
+fn config(workspace: &TempDir) -> std::path::PathBuf {
+    config_with_root(workspace, &workspace.path().join("sessions"))
+}
+
+fn config_with_root(workspace: &TempDir, root: &std::path::Path) -> std::path::PathBuf {
+    let config = workspace.path().join("aox.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[provider]\nname = \"mock\"\nmodel = \"mock-1\"\n\n[session]\nroot = \"{}\"\n",
+            root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    config
+}
+
+fn session_id() -> String {
+    "018f4e2a-7b3c-7abc-8def-0123456789ab".to_string()
+}
+
+async fn initialize(client: &mut Client, workspace: &TempDir) {
+    let result = client
+        .call(
+            "initialize",
+            json!({
+                "cwd": workspace.path(),
+                "provider": "mock",
+                "model": "mock-1",
+                "approvalRequests": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["serverInfo"]["name"], "aox-sdk-runtime");
+}
+
+#[tokio::test]
+async fn sdk_query_returns_the_final_assistant_text() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let mut client = Client::start(&workspace, &config).await;
+    initialize(&mut client, &workspace).await;
+
+    let result = client
+        .call(
+            "session/query",
+            json!({
+                "sessionId": session_id(),
+                "contentBlocks": [{"type": "text", "text": "query me"}]
+            }),
+        )
+        .await
+        .unwrap();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Mock reply: query me"));
+}
+
+#[tokio::test]
+async fn sdk_runs_prompts_waits_and_reports_events() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let mut client = Client::start(&workspace, &config).await;
+    initialize(&mut client, &workspace).await;
+
+    let id = session_id();
+    let prompt = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [{"type": "text", "text": "hello SDK"}]
+            }),
+        )
+        .await
+        .unwrap();
+    let receipt = prompt["messageId"].as_str().unwrap().to_string();
+    assert!(!receipt.is_empty());
+
+    let waited = client
+        .call("session/wait", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert_eq!(waited, json!({}));
+
+    let user_messages = client
+        .notifications
+        .iter()
+        .filter_map(|value| {
+            let event = value.get("params")?.get("event")?;
+            let data = event.get("data")?;
+            (data.get("type").and_then(Value::as_str) == Some("user_message"))
+                .then(|| data.pointer("/data/message/id").and_then(Value::as_str))
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    assert!(user_messages.contains(&receipt.as_str()));
+
+    let events = client
+        .notifications
+        .iter()
+        .filter(|value| value.get("method").and_then(Value::as_str) == Some("session.event"))
+        .collect::<Vec<_>>();
+    assert!(events.iter().any(|value| serde_json::to_string(value)
+        .unwrap()
+        .contains("Mock reply: hello SDK")));
+    assert!(client.notifications.iter().any(|value| {
+        value.get("method").and_then(Value::as_str) == Some("session.status")
+            && value.pointer("/params/status").and_then(Value::as_str) == Some("running")
+    }));
+    assert!(client.notifications.iter().any(|value| {
+        value.get("method").and_then(Value::as_str) == Some("session.status")
+            && value.pointer("/params/status").and_then(Value::as_str) == Some("idle")
+    }));
+
+    let cwd = client
+        .call("session/working-directory/get", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::path::PathBuf::from(cwd["cwd"].as_str().unwrap()),
+        workspace.path().canonicalize().unwrap()
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_resumes_a_persisted_session() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let id = "arbitrary-sdk-session-name".to_string();
+    {
+        let mut client = Client::start(&workspace, &config).await;
+        initialize(&mut client, &workspace).await;
+        client
+            .call(
+                "session/prompt",
+                json!({
+                    "sessionId": id,
+                    "contentBlocks": [{"type": "text", "text": "first"}]
+                }),
+            )
+            .await
+            .unwrap();
+        client
+            .call("session/wait", json!({"sessionId": id}))
+            .await
+            .unwrap();
+        client.shutdown().await;
+    }
+
+    let mut client = Client::start(&workspace, &config).await;
+    initialize(&mut client, &workspace).await;
+    client
+        .call("session/resume", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(!client
+        .notifications
+        .iter()
+        .any(|value| value.get("method").and_then(Value::as_str) == Some("session.event")));
+    let prompt = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [{"type": "text", "text": "second"}]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(prompt["messageId"].as_str().is_some());
+    client
+        .call("session/wait", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(client
+        .notifications
+        .iter()
+        .any(|value| serde_json::to_string(value)
+            .unwrap()
+            .contains("Mock reply: second")));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_rejects_unknown_sessions_and_unsupported_methods() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let mut client = Client::start(&workspace, &config).await;
+    initialize(&mut client, &workspace).await;
+
+    let error = client
+        .call("session/wait", json!({"sessionId": "missing"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+    assert_eq!(error["data"]["code"], "SESSION_NOT_FOUND");
+    assert_eq!(error["data"]["messageKey"], "error-session-not-found");
+
+    let error = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": "missing", "contentBlocks": []}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+
+    let error = client
+        .call(
+            "session/query",
+            json!({"sessionId": "missing", "contentBlocks": []}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+
+    let error = client
+        .call(
+            "session/working-directory/set",
+            json!({"sessionId": "missing", "path": "."}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32601);
+
+    let error = client
+        .call(
+            "initialize",
+            json!({
+                "cwd": workspace.path(),
+                "provider": "mock",
+                "model": "mock-1"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+
+    let id = session_id();
+    let error = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [{"type": "image", "data": "AA==", "mimeType": "image/png"}]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_refuses_to_resume_a_session_from_another_workspace() {
+    let first = TempDir::new().unwrap();
+    let second = TempDir::new().unwrap();
+    let shared_root = first.path().join("shared-sessions");
+    let config = config_with_root(&first, &shared_root);
+    let id = session_id();
+    {
+        let mut client = Client::start(&first, &config).await;
+        initialize(&mut client, &first).await;
+        client
+            .call(
+                "session/prompt",
+                json!({
+                    "sessionId": id,
+                    "contentBlocks": [{"type": "text", "text": "first"}]
+                }),
+            )
+            .await
+            .unwrap();
+        client
+            .call("session/wait", json!({"sessionId": id}))
+            .await
+            .unwrap();
+        client.shutdown().await;
+    }
+
+    let second_config = config_with_root(&second, &shared_root);
+    let mut client = Client::start(&second, &second_config).await;
+    initialize(&mut client, &second).await;
+    let error = client
+        .call("session/resume", json!({"sessionId": id}))
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602);
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_wait_fails_at_a_recovered_turn_limit() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let id = session_id();
+    {
+        let mut client = Client::start(&workspace, &config).await;
+        initialize(&mut client, &workspace).await;
+        client
+            .call(
+                "session/prompt",
+                json!({
+                    "sessionId": id,
+                    "contentBlocks": [{"type": "text", "text": "seed"}]
+                }),
+            )
+            .await
+            .unwrap();
+        client
+            .call("session/wait", json!({"sessionId": id}))
+            .await
+            .unwrap();
+        client.shutdown().await;
+    }
+
+    let root = workspace.path().join("sessions");
+    {
+        let store = JsonlSessionStore::new(&root);
+        let mut handle = store
+            .open(id.parse::<SessionId>().unwrap(), Access::Write)
+            .unwrap();
+        handle
+            .append(&[NewSessionEvent::new(SessionEventData::InboxSpliced {
+                target: InboxTarget::NextTurn,
+                start: 0,
+                removed: 0,
+                inserted: vec![aox_api::Message::user("one"), aox_api::Message::user("two")],
+                outcome: None,
+            })])
+            .unwrap();
+        handle.flush().unwrap();
+    }
+
+    let limited = workspace.path().join("limited.toml");
+    std::fs::write(
+        &limited,
+        format!(
+            "[provider]\nname = \"mock\"\nmodel = \"mock-1\"\n\n[session]\nroot = \"{}\"\n\n[agent]\nmax_turns = 1\n",
+            root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    let mut client = Client::start(&workspace, &limited).await;
+    initialize(&mut client, &workspace).await;
+    client
+        .call("session/resume", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    let error = client
+        .call("session/wait", json!({"sessionId": id}))
+        .await
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("TURN_LIMIT")),
+        "{error}"
+    );
+    assert_eq!(error["data"]["code"], "TURN_LIMIT");
+    assert_eq!(error["data"]["messageKey"], "error-turn-limit");
+    client.shutdown().await;
+}
