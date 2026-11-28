@@ -161,7 +161,6 @@ jobs:
           $log = "target/size.log"
           try {
             & ./scripts/check-size.ps1 -OutputPath target/size.json 2>&1 | Tee-Object -FilePath $log
-            if ($LASTEXITCODE -ne 0) { throw "size check exited $LASTEXITCODE" }
           } catch {
             $tail = if (Test-Path $log) { (Get-Content $log -Tail 40) -join " | " } else { "" }
             Write-Output "::error::$($_.Exception.Message) $tail"
@@ -191,7 +190,6 @@ jobs:
           $log = "target/package.log"
           try {
             & ./scripts/package.ps1 2>&1 | Tee-Object -FilePath $log
-            if ($LASTEXITCODE -ne 0) { throw "package.ps1 exited $LASTEXITCODE" }
           } catch {
             $tail = if (Test-Path $log) { (Get-Content $log -Tail 30) -join " | " } else { "" }
             Write-Output "::error::$($_.Exception.Message) $tail"

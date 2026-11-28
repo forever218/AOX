@@ -1623,7 +1623,8 @@ the remote subset needed for a product session:
   limits instead of buffering the whole body first. The GET SSE parser accepts
   `
 `, `
-`, and bare `` separators, bounds pending bytes, uses a bounded
+`, and bare `
+` separators, bounds pending bytes, uses a bounded
   queue for backpressure, and coalesces `tools/list_changed` refreshes.
 - Bearer tokens and `Authorization`/`Proxy-Authorization`/`Cookie` headers
   require `https`/`wss` except for loopback hosts; plaintext remains usable for
@@ -2092,8 +2093,8 @@ leaving environment-dependent real-world checks to F6-07.
 - `.github/workflows/release.yml` runs on `v*` tags, builds with the GitHub SHA,
   verifies the packaged version/SBOM/notices, attests build provenance, and
   publishes ZIP/checksum/SBOM/notices.
-- Local artifact: `aox-0.1.0-x86_64-pc-windows-msvc.zip`, 19,122,138 bytes,
-  SHA-256 `35f3610a65e13d773639b73e2f0b57d3fbd50f1ad13bc165151a8a4052aa942b`.
+- Local artifact: `aox-0.1.0-x86_64-pc-windows-msvc.zip`, 19,128,296 bytes,
+  SHA-256 `4466edb6b82686ae5fdc611815ae4bb7b7e8b12b52a65b5c26a20a038f2c1554`.
   Commit is `unknown` locally because this checkout has no `.git`; CI supplies
   the tag commit.
 

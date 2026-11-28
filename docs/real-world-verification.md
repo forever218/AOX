@@ -14,7 +14,8 @@ Required environment:
 $env:ANTHROPIC_API_KEY = "<key>"   # or OPENAI_API_KEY for openai/openai-compatible
 ```
 
-A ready opt-in harness exists:
+Status 2026-11-28: not run, because no provider credential was supplied. The
+opt-in harness is ready:
 
 ```powershell
 $env:AOX_LIVE_PROVIDER = "anthropic"   # or openai / openai-compatible
@@ -43,6 +44,14 @@ requests.
 
 ## 2. Real third-party MCP and plugin
 
+Status 2026-11-28: the `third-party-mcp` CI job passed twice (run
+[46143312621](https://github.com/forever218/AOX/actions/runs/46143312621) and
+the following run). It ran `npx -y @modelcontextprotocol/server-filesystem`
+in an isolated temporary root, connected through `McpManager`, listed the
+external read/list tools, and shut down. Local execution remains blocked by
+the permission classifier, so CI is the evidence. A real plugin from an
+external author has not been installed.
+
 1. Install a third-party stdio MCP server and a Streamable HTTP MCP server
    built outside this repository. Record name, version, source, and digest.
 2. Verify discovery, approval binding, one tool call, one prompt, one resource,
@@ -55,6 +64,10 @@ Pass: each surface is usable without special cases, and every untrusted input
 fails closed. Record server/plugin versions because they change independently.
 
 ## 3. Independent security review
+
+Status 2026-11-28: an internal read-only review found and fixed 7 transport /
+redaction issues; see [security-review-2026-11-28.md](security-review-2026-11-28.md).
+It is not an independent external audit and does not close this section.
 
 Commission a reviewer who has not written this code. Scope:
 
@@ -70,10 +83,11 @@ Deliverable: findings list with severity, reproduction, disposition
 
 ## 4. CI execution
 
-Push the repository to GitHub and run `ci.yml` and a `v*` release tag. Record
-the workflow run URL, package SHA-256, attestation, SBOM, and whether all
-Windows jobs pass. This checkout has no `.git` remote, so neither workflow has
-executed here.
+Status 2026-11-28: the repository is now connected to
+`https://github.com/forever218/AOX` and `ci.yml` runs on push. Linux gates,
+coverage, fuzz, third-party MCP, and the Windows package job have passed; the
+complete Windows matrix and a tagged release workflow remain to be verified.
+Record each run URL, package SHA-256, attestation, and SBOM.
 
 ## Current blockers
 

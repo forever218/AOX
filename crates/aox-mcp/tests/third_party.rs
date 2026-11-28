@@ -7,7 +7,7 @@ use aox_mcp::{McpManager, ServerConfig};
 /// Opt-in smoke against a real external MCP package. CI runs this on Linux;
 /// it is ignored in the ordinary suite and never exposed to a workspace.
 #[test]
-#[ignore = "downloads and runs the external @modelcontextprotocol/server-filesystem"]
+#[ignore = "downloads and runs @modelcontextprotocol/server-filesystem@2.4.1"]
 fn third_party_filesystem_server_lists_read_only_tools() {
     if std::env::var("AOX_THIRD_PARTY_MCP").ok().as_deref() != Some("1") {
         return;
@@ -18,7 +18,7 @@ fn third_party_filesystem_server_lists_read_only_tools() {
     let config = ServerConfig::new("third-party", "npx")
         .with_args([
             "-y",
-            "@modelcontextprotocol/server-filesystem",
+            "@modelcontextprotocol/server-filesystem@2.4.1",
             root_arg.as_str(),
         ])
         .with_startup_timeout(Duration::from_secs(120))
