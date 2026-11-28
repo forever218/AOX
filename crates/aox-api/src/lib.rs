@@ -2425,20 +2425,28 @@ impl CoreHandle {
                     Ok(Err(error)) => {
                         let notice = Notice::new(ErrorCode::CoreRuntime, error.to_string());
                         let _ = after_events.send(CoreEvent::Error(notice.clone()));
-                        set_status(&after_status, AgentStatus::Disposed, &after_events);
+                        dispose(
+                            &after_status,
+                            &after_projections,
+                            &after_events,
+                            Some(notice),
+                        );
                         after_activity.end();
                         after_inbox.close();
-                        mark_disposed(&after_projections, &after_events, Some(notice));
                         return;
                     }
                     Err(payload) => {
                         let message = panic_message(payload.as_ref());
                         let notice = Notice::new(ErrorCode::CorePanic, message);
                         let _ = after_events.send(CoreEvent::Error(notice.clone()));
-                        set_status(&after_status, AgentStatus::Disposed, &after_events);
+                        dispose(
+                            &after_status,
+                            &after_projections,
+                            &after_events,
+                            Some(notice),
+                        );
                         after_activity.end();
                         after_inbox.close();
-                        mark_disposed(&after_projections, &after_events, Some(notice));
                         return;
                     }
                 };
@@ -2476,10 +2484,9 @@ impl CoreHandle {
                         Some(notice)
                     }
                 };
-                set_status(&after_status, AgentStatus::Disposed, &after_events);
+                dispose(&after_status, &after_projections, &after_events, failure);
                 after_activity.end();
                 after_inbox.close();
-                mark_disposed(&after_projections, &after_events, failure);
             })
             .map_err(|error| CoreError::Spawn(error.to_string()))?;
         Ok(Self {
@@ -3759,6 +3766,18 @@ fn set_projection_status(
         projection.set(status, projection.last_error().cloned());
     }
     let _ = events.send(CoreEvent::Projections(registry.snapshot()));
+}
+
+/// Observers treat `Status(Disposed)` as the terminal signal and may read
+/// projections immediately, so publish the disposed snapshot first.
+fn dispose(
+    status: &Arc<Mutex<AgentStatus>>,
+    projections: &Arc<Mutex<ProjectionRegistry>>,
+    events: &broadcast::Sender<CoreEvent>,
+    error: Option<Notice>,
+) {
+    mark_disposed(projections, events, error);
+    set_status(status, AgentStatus::Disposed, events);
 }
 
 fn mark_disposed(
