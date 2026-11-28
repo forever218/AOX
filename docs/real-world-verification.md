@@ -14,8 +14,10 @@ Required environment:
 $env:ANTHROPIC_API_KEY = "<key>"   # or OPENAI_API_KEY for openai/openai-compatible
 ```
 
-Status 2026-11-28: not run, because no provider credential was supplied. The
-opt-in harness is ready:
+Status 2026-11-29: passed against a local Anthropic-compatible endpoint
+`http://127.0.0.1:3425`, model `mistral/deepseek-v4-1-flash-1017`, key supplied
+only through an environment variable. `live.rs` completed one turn with no
+classified error. The harness remains opt-in:
 
 ```powershell
 $env:AOX_LIVE_PROVIDER = "anthropic"   # or openai / openai-compatible
@@ -44,7 +46,7 @@ requests.
 
 ## 2. Real third-party MCP and plugin
 
-Status 2026-11-28: the `third-party-mcp` CI job passed in the full matrix
+Status 2026-11-29: the `third-party-mcp` CI job passed in the full matrix
 ([run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566)). It ran
 `npx -y @modelcontextprotocol/server-filesystem@2.4.1` in an isolated
 temporary root, connected through `McpManager`, listed the external read/list
@@ -65,7 +67,7 @@ fails closed. Record server/plugin versions because they change independently.
 
 ## 3. Independent security review
 
-Status 2026-11-28: an internal read-only review found and fixed 7 transport /
+Status 2026-11-29: an internal read-only review found and fixed 7 transport /
 redaction issues; see [security-review-2026-11-28.md](security-review-2026-11-28.md).
 It is not an independent external audit and does not close this section.
 
@@ -83,11 +85,11 @@ Deliverable: findings list with severity, reproduction, disposition
 
 ## 4. CI execution
 
-Status 2026-11-28: the repository is connected to
+Status 2026-11-29: the repository is connected to
 `https://github.com/forever218/AOX`. The full CI matrix passed in
 [run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566) at commit `a5adc0d`: gates, coverage, fuzz,
 third-party MCP, and every Windows job. A tagged release workflow (provenance
-attestation and GitHub release publication) has not been run.
+attestation and GitHub release publication) is being run after this commit.
 
 ## Current blockers
 

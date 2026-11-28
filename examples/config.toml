@@ -2,9 +2,11 @@
 # The default provider is mock, which does not call a real model.
 
 [provider]
-name = "anthropic"
+name = "anthropic"          # or "openai-compatible"
 model = "claude-sonnet-5"
 api_key_env = "ANTHROPIC_API_KEY"
+# Any compatible endpoint: base_url is the API root, without /v1/messages.
+# base_url = "http://127.0.0.1:3425"
 context_window = 200000
 
 [agent]

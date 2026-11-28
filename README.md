@@ -39,8 +39,9 @@ Object owns the process tree. Enforcement is reported as partial because reads
 and network access are not confined and the backend does not use an integrity
 label. Other platforms stay fail-closed until P7 adds their backends. `ask_user`
 is not advertised until the interaction seam is implemented. A live provider
-smoke test has not been run in this environment because no API key is
-configured; the adapters are covered with wire-level HTTP/SSE fixtures.
+smoke passed on 2026-11-29 against an Anthropic-compatible local endpoint; the
+adapters are also covered with wire-level HTTP/SSE fixtures. Set
+`provider.base_url` to use any OpenAI- or Anthropic-compatible endpoint.
 
 P4 adds tool and diff cards, a height-cached virtual transcript with follow-tail
 and a stable scrollback anchor, a multiline composer with visual-row wrapping,
@@ -165,6 +166,7 @@ Example provider configuration:
 name = "anthropic"          # mock, openai, openai-compatible, anthropic
 model = "claude-sonnet-5"
 api_key_env = "ANTHROPIC_API_KEY"
+# base_url = "http://127.0.0.1:3425"
 context_window = 200000
 
 [compaction]
