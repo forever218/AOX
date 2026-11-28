@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aox_mcp::{McpManager, ServerConfig};
-use aox_sandbox::{SandboxMode, UnavailableSandbox};
 #[cfg(windows)]
 use aox_sandbox::{discover_helper, WindowsSandbox};
+use aox_sandbox::{SandboxMode, UnavailableSandbox};
 use aox_tools::{Tool, ToolContext};
 use aox_types::ToolCallId;
 use serde_json::{json, Value};

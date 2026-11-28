@@ -40,9 +40,16 @@ jobs:
         with:
           tool: cargo-llvm-cov
       - name: Coverage threshold
+        shell: bash
         run: |
+          set -o pipefail
           cargo llvm-cov --version
-          cargo llvm-cov --workspace --locked --lcov --output-path lcov.info --fail-under-lines 60
+          cargo llvm-cov --workspace --locked --lcov --output-path lcov.info --fail-under-lines 60 2>&1 | tee coverage.log
+          status=${PIPESTATUS[0]}
+          if [ $status -ne 0 ]; then
+            echo "::error::$(tail -30 coverage.log | paste -sd '|' -)"
+            exit $status
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-lcov
@@ -57,7 +64,15 @@ jobs:
           toolchain: 1.90.0
       - uses: Swatinem/rust-cache@v2
       - name: Deterministic fuzz runner
-        run: cargo run --release --locked --manifest-path fuzz/Cargo.toml --bin mutation_runner -- --iterations 200000
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo run --release --locked --manifest-path fuzz/Cargo.toml --bin mutation_runner -- --iterations 200000 2>&1 | tee fuzz.log
+          status=${PIPESTATUS[0]}
+          if [ $status -ne 0 ]; then
+            echo "::error::$(tail -30 fuzz.log | paste -sd '|' -)"
+            exit $status
+          fi
 
   windows-gates:
     runs-on: windows-latest
@@ -104,6 +119,7 @@ jobs:
       - name: Build release product and benchmark
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path target | Out-Null
           $log = "target/quality-build.log"
           cargo build --release --locked -p aox-tui -p aox-sandbox-win -p aox-bench 2>&1 | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) {
@@ -139,6 +155,7 @@ jobs:
       - name: Build package
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path target | Out-Null
           $log = "target/package.log"
           try {
             & ./scripts/package.ps1 2>&1 | Tee-Object -FilePath $log

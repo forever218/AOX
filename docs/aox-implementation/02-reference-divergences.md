@@ -2053,7 +2053,9 @@ repeated gate set:
   acp 15,144,448 B, sdk 15,221,760 B, helper 318,976 B; package smoke passed;
   `cargo deny check` reports advisories/bans/licenses/sources ok after updating
   webpki-roots to 1.0.12 and documenting the unmaintained `paste` advisory
-  inherited from ratatui.
+  inherited from ratatui. Linux (WSL) clippy and tests pass (661 tests;
+  Windows-only tests are cfg-gated), line coverage is 77.64% against the 60%
+  threshold, and the fuzz lock is refreshed so `--locked` works.
 
 - Divergences: the GitHub workflows were configured but not executed here; the
   console smoke launches a real native console but does not script ConPTY

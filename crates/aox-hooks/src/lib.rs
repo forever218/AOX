@@ -332,10 +332,7 @@ mod tests {
     fn deny_and_ask_decisions_are_reported() {
         let deny = json_command(r#"{"decision":"deny","reason":"blocked"}"#);
         let ask = json_command(r#"{"decision":"ask","reason":"check"}"#);
-        let registry = HookRegistry::new(vec![
-            hook(&deny, None, 10_000),
-            hook(&ask, None, 10_000),
-        ]);
+        let registry = HookRegistry::new(vec![hook(&deny, None, 10_000), hook(&ask, None, 10_000)]);
         let report = registry.run(HookEvent::PreToolUse, Some("shell"), &json!({}));
         assert_eq!(report.decision, Some(HookDecisionKind::Deny));
         assert_eq!(report.reason.as_deref(), Some("blocked"));
