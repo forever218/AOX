@@ -74,6 +74,19 @@ jobs:
             exit $status
           fi
 
+  third-party-mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Third-party MCP smoke
+        env:
+          AOX_THIRD_PARTY_MCP: "1"
+        run: cargo test -p aox-mcp --test third_party -- --ignored --nocapture
+
   windows-gates:
     runs-on: windows-latest
     steps:

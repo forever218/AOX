@@ -1,4 +1,7 @@
-/target
+/target/*
+!/target/tmp/
+/target/tmp/*
+!/target/tmp/.keep
 /claude-code
 /deepseek-harness
 .aox/
