@@ -1,9 +1,13 @@
+#![cfg_attr(not(windows), allow(unused_imports, dead_code))]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aox_mcp::{McpManager, ServerConfig};
-use aox_sandbox::{discover_helper, SandboxMode, UnavailableSandbox, WindowsSandbox};
+use aox_sandbox::{SandboxMode, UnavailableSandbox};
+#[cfg(windows)]
+use aox_sandbox::{discover_helper, WindowsSandbox};
 use aox_tools::{Tool, ToolContext};
 use aox_types::ToolCallId;
 use serde_json::{json, Value};
@@ -38,6 +42,7 @@ async fn run(
         .await
 }
 
+#[cfg(windows)]
 fn require_helper() -> bool {
     if discover_helper().is_none() {
         eprintln!("aox-sandbox-win helper is not built; skipping sandbox test");

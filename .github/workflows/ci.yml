@@ -36,9 +36,13 @@ jobs:
           toolchain: 1.90.0
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
       - name: Coverage threshold
-        run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info --fail-under-lines 60
+        run: |
+          cargo llvm-cov --version
+          cargo llvm-cov --workspace --locked --lcov --output-path lcov.info --fail-under-lines 60
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-lcov
@@ -71,9 +75,17 @@ jobs:
       - name: Build helper and test fixtures
         run: cargo build --workspace --locked
       - name: Test with the Windows helper
+        shell: pwsh
         env:
           AOX_SANDBOX_WIN: ${{ github.workspace }}\target\debug\aox-sandbox-win.exe
-        run: cargo test --workspace --locked
+        run: |
+          $log = "target/windows-test.log"
+          cargo test --workspace --locked 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content $log -Tail 30) -join " | "
+            Write-Output "::error::$tail"
+            exit 1
+          }
       - name: Docs
         env:
           RUSTDOCFLAGS: -D warnings
@@ -90,7 +102,15 @@ jobs:
           toolchain: 1.90.0
       - uses: Swatinem/rust-cache@v2
       - name: Build release product and benchmark
-        run: cargo build --release --locked -p aox-tui -p aox-sandbox-win -p aox-bench
+        shell: pwsh
+        run: |
+          $log = "target/quality-build.log"
+          cargo build --release --locked -p aox-tui -p aox-sandbox-win -p aox-bench 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content $log -Tail 30) -join " | "
+            Write-Output "::error::$tail"
+            exit 1
+          }
       - name: Benchmark regression
         run: cargo run --release --locked -p aox-bench -- --output target/bench.json --check benchmarks/baseline.json
       - name: Console/ConPTY smoke and idle RSS
@@ -118,7 +138,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build package
         shell: pwsh
-        run: ./scripts/package.ps1
+        run: |
+          $log = "target/package.log"
+          try {
+            & ./scripts/package.ps1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw "package.ps1 exited $LASTEXITCODE" }
+          } catch {
+            $tail = if (Test-Path $log) { (Get-Content $log -Tail 30) -join " | " } else { "" }
+            Write-Output "::error::$($_.Exception.Message) $tail"
+            exit 1
+          }
       - name: Verify package integrity and startup
         shell: pwsh
         run: |

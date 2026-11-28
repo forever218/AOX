@@ -151,6 +151,7 @@ fn retained_tool_results_are_not_restored() {
 fn recent_files_keep_the_five_most_recent_in_order() {
     let temp = tempfile::TempDir::new().unwrap();
     let workspace = temp.path();
+    fs::create_dir(workspace.join(".git")).unwrap();
     let names = (0..7)
         .map(|index| format!("f{index}.txt"))
         .collect::<Vec<_>>();
@@ -177,6 +178,7 @@ fn recent_files_keep_the_five_most_recent_in_order() {
 fn truncated_files_are_bounded() {
     let temp = tempfile::TempDir::new().unwrap();
     let workspace = temp.path();
+    fs::create_dir(workspace.join(".git")).unwrap();
     write(&workspace.join("big.txt"), &"x".repeat(25_000));
     let events = read_events(workspace, &["big.txt"]);
     let surface = SurfaceCache::from_events(&events[..2]).unwrap();

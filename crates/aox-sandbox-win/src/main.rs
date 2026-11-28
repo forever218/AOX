@@ -194,6 +194,7 @@ fn stdio_cwd(workspace: &Path) -> Result<PathBuf> {
     Ok(plain_path(&cwd))
 }
 
+#[cfg(windows)]
 fn child_cwd(workspace: &Path) -> PathBuf {
     std::env::current_dir()
         .ok()

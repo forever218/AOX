@@ -528,6 +528,14 @@ async fn provider_replay_state_is_persisted() {
     assert_eq!(state["responseId"], "resp-1");
 }
 
+fn hook_command(json: &str) -> String {
+    if cfg!(windows) {
+        format!("Write-Output '{json}'")
+    } else {
+        format!("printf '%s\n' '{json}'")
+    }
+}
+
 fn hook(event: HookEvent, matcher: Option<&str>, command: &str) -> HookConfig {
     HookConfig {
         event,
@@ -546,7 +554,7 @@ async fn a_pre_tool_hook_can_deny_and_is_audited() {
         hooks: vec![hook(
             HookEvent::PreToolUse,
             Some("echo"),
-            r#"Write-Output '{"decision":"deny","reason":"blocked by hook"}'"#,
+            &hook_command(r#"{"decision":"deny","reason":"blocked by hook"}"#),
         )],
         ..AgentConfig::default()
     };
@@ -596,7 +604,7 @@ async fn a_hook_allow_cannot_override_a_policy_deny() {
         hooks: vec![hook(
             HookEvent::PreToolUse,
             Some("echo"),
-            r#"Write-Output '{"decision":"allow"}'"#,
+            &hook_command(r#"{"decision":"allow"}"#),
         )],
         ..AgentConfig::default()
     };
@@ -643,7 +651,7 @@ async fn a_hook_ask_forces_approval() {
         hooks: vec![hook(
             HookEvent::PreToolUse,
             Some("echo"),
-            r#"Write-Output '{"decision":"ask"}'"#,
+            &hook_command(r#"{"decision":"ask"}"#),
         )],
         ..AgentConfig::default()
     };
@@ -694,7 +702,7 @@ async fn a_post_tool_hook_observes_the_result() {
         hooks: vec![hook(
             HookEvent::PostToolUse,
             Some("echo"),
-            r#"Write-Output '{"decision":"allow"}'"#,
+            &hook_command(r#"{"decision":"allow"}"#),
         )],
         ..AgentConfig::default()
     };

@@ -303,6 +303,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn json_command(json: &str) -> String {
+        if cfg!(windows) {
+            format!("Write-Output '{json}'")
+        } else {
+            format!("printf '%s\n' '{json}'")
+        }
+    }
+
+    fn sleep_command() -> &'static str {
+        if cfg!(windows) {
+            "Start-Sleep -Seconds 5"
+        } else {
+            "sleep 5"
+        }
+    }
+
     fn hook(command: &str, matcher: Option<&str>, timeout_ms: u64) -> HookConfig {
         HookConfig {
             event: HookEvent::PreToolUse,
@@ -314,17 +330,11 @@ mod tests {
 
     #[test]
     fn deny_and_ask_decisions_are_reported() {
+        let deny = json_command(r#"{"decision":"deny","reason":"blocked"}"#);
+        let ask = json_command(r#"{"decision":"ask","reason":"check"}"#);
         let registry = HookRegistry::new(vec![
-            hook(
-                "Write-Output '{\"decision\":\"deny\",\"reason\":\"blocked\"}'",
-                None,
-                10_000,
-            ),
-            hook(
-                "Write-Output '{\"decision\":\"ask\",\"reason\":\"check\"}'",
-                None,
-                10_000,
-            ),
+            hook(&deny, None, 10_000),
+            hook(&ask, None, 10_000),
         ]);
         let report = registry.run(HookEvent::PreToolUse, Some("shell"), &json!({}));
         assert_eq!(report.decision, Some(HookDecisionKind::Deny));
@@ -333,11 +343,8 @@ mod tests {
 
     #[test]
     fn matchers_limit_which_hooks_run() {
-        let registry = HookRegistry::new(vec![hook(
-            "Write-Output '{\"decision\":\"deny\"}'",
-            Some("mcp__*"),
-            10_000,
-        )]);
+        let deny = json_command(r#"{"decision":"deny"}"#);
+        let registry = HookRegistry::new(vec![hook(&deny, Some("mcp__*"), 10_000)]);
         let report = registry.run(HookEvent::PreToolUse, Some("shell"), &json!({}));
         assert!(report.runs.is_empty());
         let report = registry.run(
@@ -350,7 +357,7 @@ mod tests {
 
     #[test]
     fn a_timeout_is_an_advisory_warning() {
-        let registry = HookRegistry::new(vec![hook("Start-Sleep -Seconds 5", None, 100)]);
+        let registry = HookRegistry::new(vec![hook(sleep_command(), None, 100)]);
         let report = registry.run(HookEvent::PreToolUse, Some("shell"), &json!({}));
         assert_eq!(report.decision, None);
         assert_eq!(report.runs.len(), 1);
