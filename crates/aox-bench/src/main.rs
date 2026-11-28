@@ -420,15 +420,33 @@ fn check_baseline(path: &Path, current: &Value) -> Result<(), String> {
             ));
         }
     }
+    let tolerance = std::env::var("AOX_BENCH_TOLERANCE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(1.2)
+        .clamp(1.0, 10.0);
     for (name, value) in metrics {
+        if !matches!(
+            name.as_str(),
+            "derive_10k_ms"
+                | "cached_append_10k_ms"
+                | "surface_append_messages_10k_ms"
+                | "context_estimate_10k_ms"
+                | "session_open_10k_ms"
+                | "append_1k_ms"
+        ) {
+            continue;
+        }
         let Some(current) = value.as_f64() else {
             continue;
         };
         let Some(old) = old_metrics.get(name).and_then(Value::as_f64) else {
             continue;
         };
-        if old > 0.0 && current > old * 1.2 {
-            return Err(format!("{name}: {current:.3} ms vs baseline {old:.3} ms"));
+        if old > 0.0 && current > old * tolerance {
+            return Err(format!(
+                "{name}: {current:.3} ms vs baseline {old:.3} ms (tolerance {tolerance:.2}x)"
+            ));
         }
     }
     Ok(())

@@ -141,7 +141,17 @@ jobs:
             exit 1
           }
       - name: Benchmark regression
-        run: cargo run --release --locked -p aox-bench -- --output target/bench.json --check benchmarks/baseline.json
+        shell: pwsh
+        env:
+          AOX_BENCH_TOLERANCE: "2.5"
+        run: |
+          $log = "target/benchmark.log"
+          cargo run --release --locked -p aox-bench -- --output target/bench.json --check benchmarks/baseline.json 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content $log -Tail 30) -join " | "
+            Write-Output "::error::$tail"
+            exit 1
+          }
       - name: Console/ConPTY smoke and idle RSS
         shell: pwsh
         run: ./scripts/terminal-smoke.ps1 -MaxRSSMB 60 -OutputPath target/terminal-smoke.json

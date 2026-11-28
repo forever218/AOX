@@ -427,7 +427,7 @@ async fn refresh_loop(
     mut refresh_rx: async_mpsc::UnboundedReceiver<()>,
     shutdown: CancellationToken,
 ) {
-    let (change_tx, mut change_rx) = async_mpsc::unbounded_channel();
+    let (change_tx, mut change_rx) = async_mpsc::channel(1);
     let mut watchers = Vec::new();
     for client in clients.values() {
         let mut receiver = client.subscribe_list_changed();
@@ -439,12 +439,11 @@ async fn refresh_loop(
                     _ = stop.cancelled() => break,
                     changed = receiver.recv() => match changed {
                         Ok(()) => {
-                            if sender.send(()).is_err() {
-                                break;
-                            }
+                            // One pending rebuild is enough; a flood coalesces.
+                            let _ = sender.try_send(());
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let _ = sender.send(());
+                            let _ = sender.try_send(());
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }

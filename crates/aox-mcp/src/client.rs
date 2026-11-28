@@ -267,18 +267,22 @@ impl McpClient {
     ) -> Result<Value, McpError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = oneshot::channel();
-        self.inner
-            .tx
-            .send(Command::Request {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.inner.tx.send(Command::Request {
                 id,
                 value: request(id, method, params),
                 reply,
-            })
-            .await
-            .map_err(|_| McpError::Closed {
-                server: self.inner.server.clone(),
-                message: "connection task is not running".to_string(),
-            })?;
+            }),
+        )
+        .await
+        .map_err(|_| McpError::Timeout {
+            server: self.inner.server.clone(),
+        })?
+        .map_err(|_| McpError::Closed {
+            server: self.inner.server.clone(),
+            message: "connection task is not running".to_string(),
+        })?;
         tokio::select! {
             result = response => match result {
                 Ok(Ok(value)) => Ok(value),
@@ -293,7 +297,11 @@ impl McpClient {
                     "notifications/cancelled",
                     Some(json!({"requestId": id, "reason": "timed out"})),
                 )).await;
-                let _ = self.inner.tx.send(Command::Forget(id)).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.inner.tx.send(Command::Forget(id)),
+                )
+                .await;
                 Err(McpError::Timeout { server: self.inner.server.clone() })
             }
             _ = cancel.cancelled() => {
@@ -301,21 +309,29 @@ impl McpClient {
                     "notifications/cancelled",
                     Some(json!({"requestId": id, "reason": "cancelled by AOX"})),
                 )).await;
-                let _ = self.inner.tx.send(Command::Forget(id)).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.inner.tx.send(Command::Forget(id)),
+                )
+                .await;
                 Err(McpError::Cancelled { server: self.inner.server.clone() })
             }
         }
     }
 
     async fn notify(&self, value: Value) -> Result<(), McpError> {
-        self.inner
-            .tx
-            .send(Command::Notify(value))
-            .await
-            .map_err(|_| McpError::Closed {
-                server: self.inner.server.clone(),
-                message: "connection task is not running".to_string(),
-            })
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            self.inner.tx.send(Command::Notify(value)),
+        )
+        .await
+        .map_err(|_| McpError::Timeout {
+            server: self.inner.server.clone(),
+        })?
+        .map_err(|_| McpError::Closed {
+            server: self.inner.server.clone(),
+            message: "connection task is not running".to_string(),
+        })
     }
 
     pub async fn list_tools(

@@ -14,6 +14,7 @@ use crate::transport::TransportError;
 
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SSE_QUEUE: usize = 256;
 const MAX_SESSION_ID_BYTES: usize = 256;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 
@@ -24,7 +25,7 @@ pub(crate) struct HttpTransport {
     token: Option<String>,
     session: Option<String>,
     queue: VecDeque<Incoming>,
-    sse_rx: Option<mpsc::UnboundedReceiver<Incoming>>,
+    sse_rx: Option<mpsc::Receiver<Incoming>>,
     sse_task: Option<JoinHandle<()>>,
     sse_shutdown: CancellationToken,
     idle_rx: mpsc::UnboundedReceiver<()>,
@@ -250,7 +251,7 @@ impl HttpTransport {
         let Some(session) = self.session.clone() else {
             return;
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(MAX_SSE_QUEUE);
         self.sse_rx = Some(rx);
         let client = self.client.clone();
         let url = self.url.clone();
@@ -314,13 +315,17 @@ fn safe_to_retry(method: &str) -> bool {
     )
 }
 
-async fn bounded_text(response: Response, limit: usize) -> Result<String, TransportError> {
-    let bytes = response
-        .bytes()
+async fn bounded_text(mut response: Response, limit: usize) -> Result<String, TransportError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| TransportError::Network(sanitize_error(&error)))?;
-    if bytes.len() > limit {
-        return Err(TransportError::TooLarge);
+        .map_err(|error| TransportError::Network(sanitize_error(&error)))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(TransportError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -370,7 +375,7 @@ async fn sse_loop(
     token: Option<String>,
     headers: std::collections::BTreeMap<String, String>,
     session: String,
-    sender: mpsc::UnboundedSender<Incoming>,
+    sender: mpsc::Sender<Incoming>,
     shutdown: CancellationToken,
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -408,7 +413,6 @@ async fn sse_loop(
             continue;
         }
         backoff = Duration::from_secs(1);
-        let mut buffer = String::new();
         let mut parser = SseBuffer::default();
         loop {
             if shutdown.is_cancelled() {
@@ -420,14 +424,18 @@ async fn sse_loop(
             };
             match chunk {
                 Ok(Some(bytes)) => {
-                    if buffer.len() + bytes.len() > MAX_SSE_BUFFER_BYTES {
-                        break;
-                    }
-                    buffer.push_str(&String::from_utf8_lossy(&bytes));
-                    for data in parser.feed(&mut buffer) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let events = match parser.feed(&text) {
+                        Ok(events) => events,
+                        Err(_) => break,
+                    };
+                    for data in events {
                         if let Ok(value) = serde_json::from_str::<Value>(&data) {
                             if let Ok(incoming) = parse_incoming_value(value) {
-                                if sender.send(incoming).is_err() {
+                                if tokio::select! {
+                                    result = sender.send(incoming) => result.is_err(),
+                                    _ = shutdown.cancelled() => true,
+                                } {
                                     return;
                                 }
                             }
@@ -456,13 +464,15 @@ struct SseBuffer {
 }
 
 impl SseBuffer {
-    fn feed(&mut self, input: &mut String) -> Vec<String> {
+    fn feed(&mut self, input: &str) -> Result<Vec<String>, TransportError> {
+        if self.pending.len().saturating_add(input.len()) > MAX_SSE_BUFFER_BYTES {
+            return Err(TransportError::TooLarge);
+        }
         self.pending.push_str(input);
-        input.clear();
         let mut events = Vec::new();
-        while let Some(index) = self.pending.find("\n\n") {
+        while let Some((index, separator)) = event_end(&self.pending) {
             let block = self.pending[..index].to_string();
-            self.pending.drain(..index + 2);
+            self.pending.drain(..index + separator);
             let mut data = String::new();
             for line in block.lines() {
                 let line = line.trim_end_matches('\r');
@@ -477,13 +487,43 @@ impl SseBuffer {
                 events.push(data);
             }
         }
-        events
+        Ok(events)
     }
+}
+
+fn event_end(pending: &str) -> Option<(usize, usize)> {
+    ["\r\n\r\n", "\n\n", "\r\r"]
+        .iter()
+        .filter_map(|separator| {
+            pending
+                .find(separator)
+                .map(|index| (index, separator.len()))
+        })
+        .min_by_key(|(index, _)| *index)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_buffer_accepts_crlf_and_bounds_pending_data() {
+        let mut buffer = SseBuffer::default();
+        assert_eq!(
+            buffer
+                .feed(
+                    "data: one
+
+data: two
+
+"
+                )
+                .unwrap(),
+            ["one", "two"]
+        );
+        let oversized = "x".repeat(MAX_SSE_BUFFER_BYTES + 1);
+        assert!(buffer.feed(&oversized).is_err());
+    }
 
     #[test]
     fn sse_events_are_split_and_joined() {
@@ -494,11 +534,11 @@ mod tests {
     #[test]
     fn streaming_sse_buffer_handles_split_events() {
         let mut parser = SseBuffer::default();
-        let mut input = "data: {\"a\"".to_string();
-        assert!(parser.feed(&mut input).is_empty());
-        let mut input = ":1}\n\ndata: 2\n\n".to_string();
+        let input = "data: {\"a\"";
+        assert!(parser.feed(input).unwrap().is_empty());
+        let input = ":1}\n\ndata: 2\n\n";
         assert_eq!(
-            parser.feed(&mut input),
+            parser.feed(input).unwrap(),
             vec!["{\"a\":1}".to_string(), "2".to_string()]
         );
     }

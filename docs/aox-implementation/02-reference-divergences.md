@@ -1616,8 +1616,18 @@ the remote subset needed for a product session:
 - WebSocket servers use `ws://`/`wss://` in the same `url` field. The transport
   sends/receives one JSON-RPC message per text/binary frame, answers pings,
   honors configured headers and the bearer environment variable, bounds
-  messages, and closes on a close frame. A failed handshake is a typed network
-  failure; there is no replay buffer.
+  messages, and closes on a close frame. Sends and close are time-bounded so a
+  peer that stops reading cannot pin the connection task. A failed handshake
+  is a typed network failure; there is no replay buffer.
+- HTTP response bodies are consumed in chunks and abort at the 16 MiB/8 KiB
+  limits instead of buffering the whole body first. The GET SSE parser accepts
+  `
+`, `
+`, and bare `` separators, bounds pending bytes, uses a bounded
+  queue for backpressure, and coalesces `tools/list_changed` refreshes.
+- Bearer tokens and `Authorization`/`Proxy-Authorization`/`Cookie` headers
+  require `https`/`wss` except for loopback hosts; plaintext remains usable for
+  localhost development without credentials.
 - Divergences: no SSE-only variant, no OAuth browser flow, discovery,
   registration, refresh, or revocation; only tool list changes are consumed
   (resources and prompts are refreshed by F4-09); the manager snapshot changes,
@@ -1829,9 +1839,13 @@ contract:
 - SDK still streams every session event, including Plugin user messages that
   carry subagent task notifications, through `session.event`.
 - ACP emits `user_message_chunk` for injected user messages (steering/queued
-  input) and `agent_message_chunk` for Plugin messages, so subagent
+  input) and `agent_message_chunk` for `aox.subagent` messages, so subagent
   notifications reach an ACP client. The prompt message itself is suppressed to
   avoid echoing the client's own request; initial history is not replayed.
+  Internal `aox.context.*` and other plugin-authored rows are never exposed as
+  agent output.
+- ACP reads inbound frames incrementally and fails closed above 16 MiB; the
+  old `read_until` could allocate the entire line first.
 - Divergences: neither adapter implements `ask_user`; SDK
   `session/working-directory/set` remains an explicit METHOD_NOT_FOUND because
   a live core's workspace is immutable. ACP `loadSession` stays false (it
@@ -2022,7 +2036,8 @@ incident-oriented surface without a second durable message store:
   remain intentionally because they identify the incident. Nothing is uploaded
   automatically; review the file before sharing.
 - Tests cover JSONL shape/redaction, metrics after a mock turn, credential-free
-  export, and the TUI diagnostics snapshot.
+  export, and the TUI diagnostics snapshot. The trace contract is metadata
+  only; the redactor is defense in depth, not a replacement for field choice.
 
 - Divergences: no OpenTelemetry/remote sink, rotation/retention, active
   reachability probe, historical metrics, log-level filtering, or automatic
@@ -2053,7 +2068,7 @@ repeated gate set:
   acp 15,144,448 B, sdk 15,221,760 B, helper 318,976 B; package smoke passed;
   `cargo deny check` reports advisories/bans/licenses/sources ok after updating
   webpki-roots to 1.0.12 and documenting the unmaintained `paste` advisory
-  inherited from ratatui. Linux (WSL) clippy and tests pass (661 tests;
+  inherited from ratatui. Linux (WSL) clippy and tests pass (663 tests;
   Windows-only tests are cfg-gated), line coverage is 77.64% against the 60%
   threshold, and the fuzz lock is refreshed so `--locked` works.
 

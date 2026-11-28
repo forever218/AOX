@@ -158,6 +158,24 @@ impl ServerConfig {
                 "MCP server {name}: remote URL must use http, https, ws, or wss"
             )));
         }
+        let cleartext = matches!(parsed.scheme(), "http" | "ws");
+        let loopback = parsed.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        });
+        let sensitive_header = self.headers.keys().any(|key| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "authorization" | "proxy-authorization" | "cookie"
+            )
+        });
+        if cleartext && !loopback && (self.auth_token_env.is_some() || sensitive_header) {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: bearer tokens and sensitive headers require https or wss"
+            )));
+        }
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(ConfigError::Invalid(format!(
                 "MCP server {name}: HTTP URL must not contain credentials"

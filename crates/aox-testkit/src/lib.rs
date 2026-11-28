@@ -48,14 +48,24 @@ impl Answerer for ScriptedAnswerer {
     }
 }
 
-/// Create a temporary directory under the project's E: temp root.
+fn project_temp_root() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("CARGO_TARGET_TMPDIR") {
+        return std::path::PathBuf::from(path);
+    }
+    if let Some(path) = std::env::var_os("CARGO_TARGET_DIR") {
+        return std::path::PathBuf::from(path).join("tmp");
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("target")
+        .join("tmp")
+}
+
+/// Create a temporary directory under the project's `target/tmp` root.
 ///
-/// Falls back to `E:/AOX/target/tmp` when Cargo does not provide
-/// `CARGO_TARGET_TMPDIR`; never uses the OS temp directory.
+/// Never uses the OS temp directory.
 pub fn test_tempdir() -> tempfile::TempDir {
-    let root = std::env::var_os("CARGO_TARGET_TMPDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("E:/AOX/target/tmp"));
+    let root = project_temp_root();
     std::fs::create_dir_all(&root).expect("failed to create the project temp root");
     let canonical = root.canonicalize().unwrap_or(root);
     let directory = tempfile::Builder::new()
@@ -80,9 +90,7 @@ mod tests {
     fn test_tempdir_stays_under_the_project_temp_root() {
         let directory = super::test_tempdir();
         let path = directory.path().canonicalize().unwrap();
-        let root = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("E:/AOX/target/tmp"));
+        let root = super::project_temp_root();
         let root = root.canonicalize().unwrap_or(root);
         assert!(path.starts_with(&root));
     }

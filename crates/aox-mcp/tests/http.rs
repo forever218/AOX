@@ -355,6 +355,16 @@ fn http_config_validation_is_explicit() {
         .with_url("wss://example.com/mcp")
         .validate()
         .is_ok());
+    assert!(ServerConfig::new("remote", "")
+        .with_url("http://example.com/mcp")
+        .with_auth_token_env("MCP_TOKEN")
+        .validate()
+        .is_err());
+    assert!(ServerConfig::new("remote", "")
+        .with_url("http://127.0.0.1:9/mcp")
+        .with_auth_token_env("MCP_TOKEN")
+        .validate()
+        .is_ok());
 
     config = ServerConfig::new("remote", "").with_url("https://user:pass@example.com/mcp");
     assert!(config.validate().is_err());
@@ -368,4 +378,27 @@ fn http_config_validation_is_explicit() {
         .with_url("https://example.com/mcp")
         .with_header("Authorization", "Bearer secret");
     assert!(!format!("{secret:?}").contains("Bearer secret"));
+}
+
+#[tokio::test]
+async fn oversized_http_body_fails_without_buffering_it_all() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 17 * 1024 * 1024]))
+        .mount(&server)
+        .await;
+    let manager = McpManager::start(&[config(&server)], Path::new("E:/work")).unwrap();
+    let status = &manager.statuses()[0];
+    assert!(!status.connected);
+    assert!(
+        status
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("size"),
+        "{status:?}"
+    );
+    manager.shutdown();
 }

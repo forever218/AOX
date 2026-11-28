@@ -11,6 +11,7 @@ use crate::transport::{TransportError, MAX_MESSAGE_BYTES};
 
 pub(crate) struct WsTransport {
     stream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    send_timeout: std::time::Duration,
 }
 
 impl WsTransport {
@@ -55,7 +56,10 @@ impl WsTransport {
         .await
         .map_err(|_| TransportError::Network("WebSocket handshake timed out".to_string()))?
         .map_err(|error| TransportError::Network(error.to_string()))?;
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            send_timeout: config.tool_timeout.min(std::time::Duration::from_secs(30)),
+        })
     }
 
     pub(crate) async fn send(&mut self, value: &Value) -> Result<(), TransportError> {
@@ -65,10 +69,13 @@ impl WsTransport {
         if text.len() > MAX_MESSAGE_BYTES {
             return Err(TransportError::TooLarge);
         }
-        self.stream
-            .send(Message::Text(text.into()))
-            .await
-            .map_err(|error| TransportError::Network(error.to_string()))
+        tokio::time::timeout(
+            self.send_timeout,
+            self.stream.send(Message::Text(text.into())),
+        )
+        .await
+        .map_err(|_| TransportError::Network("WebSocket send timed out".to_string()))?
+        .map_err(|error| TransportError::Network(error.to_string()))
     }
 
     pub(crate) async fn recv(&mut self) -> Result<Incoming, TransportError> {
@@ -94,10 +101,13 @@ impl WsTransport {
                     return parse_incoming_bytes(&bytes).map_err(TransportError::Protocol);
                 }
                 Message::Ping(payload) => {
-                    self.stream
-                        .send(Message::Pong(payload))
-                        .await
-                        .map_err(|error| TransportError::Network(error.to_string()))?;
+                    tokio::time::timeout(
+                        self.send_timeout,
+                        self.stream.send(Message::Pong(payload)),
+                    )
+                    .await
+                    .map_err(|_| TransportError::Network("WebSocket pong timed out".to_string()))?
+                    .map_err(|error| TransportError::Network(error.to_string()))?;
                 }
                 Message::Pong(_) => {}
                 Message::Close(_) => return Err(TransportError::Closed),
@@ -115,7 +125,8 @@ impl WsTransport {
     }
 
     pub(crate) async fn close(&mut self) {
-        let _ = self.stream.close(None).await;
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.stream.close(None)).await;
     }
 }
 

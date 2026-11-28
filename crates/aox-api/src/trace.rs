@@ -1,9 +1,10 @@
 //! Opt-in JSONL diagnostics with span-like timing.
 //!
-//! Records never contain prompts, tool arguments/results, credentials, or
-//! paths. Values are still passed through the shared secret redactor so a
-//! caller cannot accidentally add one. A missing or unwritable file disables
-//! tracing instead of failing the session.
+//! Current call sites pass only session ids, tool names, booleans, error
+//! codes, and durations; they do not pass prompts, tool content, credentials,
+//! or paths. Every value still passes through the shared secret redactor as
+//! defense in depth. New callers must keep this metadata-only contract. A
+//! missing or unwritable file disables tracing instead of failing the session.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;

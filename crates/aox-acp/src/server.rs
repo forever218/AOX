@@ -58,12 +58,15 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let mut buffer = Vec::new();
     loop {
         buffer.clear();
-        let read = reader.read_until(b'\n', &mut buffer).await?;
+        let read = match read_limited(&mut reader, &mut buffer, MAX_LINE_BYTES).await {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                eprintln!("aox-acp: inbound frame exceeds the size limit");
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if read == 0 {
-            break;
-        }
-        if buffer.len() > MAX_LINE_BYTES {
-            eprintln!("aox-acp: inbound frame exceeds the size limit");
             break;
         }
         if buffer.last() == Some(&b'\n') {
@@ -613,7 +616,12 @@ async fn emit_messages(
 }
 
 fn message_updates(message: &Message, prompt_message: Option<MessageId>) -> Vec<Value> {
-    let plugin = matches!(message.source, MessageSource::Plugin { .. });
+    let plugin = match &message.source {
+        MessageSource::Plugin { name } if name == "aox.subagent" => true,
+        // Internal context and other plugin-authored rows are not agent output.
+        MessageSource::Plugin { .. } => return Vec::new(),
+        _ => false,
+    };
     if message.role == MessageRole::User && !plugin {
         if Some(message.id) == prompt_message {
             return Vec::new();
@@ -826,6 +834,35 @@ async fn handle_request(
             METHOD_NOT_FOUND,
             format!("unknown ACP method: {method}"),
         )),
+    }
+}
+
+async fn read_limited(
+    reader: &mut BufReader<tokio::io::Stdin>,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    loop {
+        let (take, newline) = {
+            let buf = reader.fill_buf().await?;
+            if buf.is_empty() {
+                return Ok(out.len());
+            }
+            let newline = buf.iter().position(|byte| *byte == b'\n');
+            let take = newline.map_or(buf.len(), |index| index + 1);
+            if out.len().saturating_add(take) > limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "inbound frame exceeds the size limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            (take, newline.is_some())
+        };
+        reader.consume(take);
+        if newline {
+            return Ok(out.len());
+        }
     }
 }
 
@@ -1287,6 +1324,15 @@ mod tests {
         );
         let updates = message_updates(&plugin, None);
         assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
+
+        let context = Message::new(
+            MessageRole::User,
+            MessageSource::Plugin {
+                name: "aox.context.instructions".to_string(),
+            },
+            vec![ContentBlock::text("private project instruction")],
+        );
+        assert!(message_updates(&context, None).is_empty());
 
         let injected = Message::user("steering note");
         let updates = message_updates(&injected, None);
