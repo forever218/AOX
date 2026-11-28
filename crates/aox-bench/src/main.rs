@@ -22,6 +22,7 @@ const SESSION_EVENTS: usize = 10_000;
 const APPEND_EVENTS: usize = 1_000;
 const TAIL_EVENTS: usize = 1_000;
 const ROUNDS: usize = 5;
+const RELATIVE_FLOOR_MS: f64 = 1.0;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -443,11 +444,54 @@ fn check_baseline(path: &Path, current: &Value) -> Result<(), String> {
         let Some(old) = old_metrics.get(name).and_then(Value::as_f64) else {
             continue;
         };
-        if old > 0.0 && current > old * tolerance {
+        // Sub-millisecond deltas are timer and scheduler noise; the absolute
+        // cached-derive budgets are the guard for those fast paths.
+        if old > 0.0 && current > old * tolerance && current > old + RELATIVE_FLOOR_MS {
             return Err(format!(
                 "{name}: {current:.3} ms vs baseline {old:.3} ms (tolerance {tolerance:.2}x)"
             ));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(extra: Value) -> Value {
+        let mut metrics = serde_json::Map::new();
+        metrics.insert("cached_append_10k_ms".to_string(), json!(0.000065));
+        metrics.insert("surface_append_messages_10k_ms".to_string(), json!(1.0));
+        metrics.insert("context_estimate_10k_ms".to_string(), json!(0.03));
+        metrics.insert("derive_10k_ms".to_string(), json!(1.0));
+        if let Some(extra) = extra.as_object() {
+            for (name, value) in extra {
+                metrics.insert(name.clone(), value.clone());
+            }
+        }
+        json!({"metrics": Value::Object(metrics)})
+    }
+
+    fn check(baseline: Value, current: Value) -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baseline.json");
+        std::fs::write(&path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+        check_baseline(&path, &current)
+    }
+
+    #[test]
+    fn relative_checks_ignore_sub_millisecond_jitter() {
+        let result = check(
+            report(json!({})),
+            report(json!({"cached_append_10k_ms": 0.0005})),
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn relative_checks_reject_millisecond_regressions() {
+        let result = check(report(json!({})), report(json!({"derive_10k_ms": 3.0})));
+        assert!(result.is_err());
+    }
 }

@@ -41,7 +41,9 @@ see [release.md](release.md).
 
 - `crates/aox-bench` records medians for startup, 10k-event derive/open/cached
   append, 1k append, context estimate, and tool scheduling. `--check
-  benchmarks/baseline.json` fails a metric more than 20% slower.
+  benchmarks/baseline.json` fails a metric more than 20% slower and at least
+  1 ms above baseline (CI uses a 2.5x tolerance); cached-derive metrics also
+  have a 5 ms absolute budget.
 - `scripts/terminal-smoke.ps1` starts the real TUI in a new native Windows
   console, requires it to survive three seconds, asserts a session was created,
   and fails above 60 MB idle RSS. Local result: 11.0 MB.
