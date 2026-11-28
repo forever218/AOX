@@ -57,9 +57,9 @@ see [release.md](release.md).
 - `generated_event_sequences_keep_contiguous_identity_and_message_count`
   generates seeded event sequences, round-trips them through JSONL, checks
   contiguous sequence ids, and compares derived message counts.
-- Local Linux evidence: WSL clippy/tests pass (663 tests; Windows-only tests
+- Local Linux evidence: WSL clippy/tests pass (665 tests; Windows-only tests
   are cfg-gated); `cargo llvm-cov` reports 77.64% line coverage against the 60%
-  threshold. The Windows suite is 688 tests.
+  threshold. The Windows suite is 690 tests.
 - `fuzz/` contains libFuzzer targets for `SessionEvent` JSON and policy rules,
   plus a stable deterministic mutation runner used by CI. The runner is
   reproducible from a seed and fails on a caught panic. `fuzz/Cargo.lock` is
