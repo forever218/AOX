@@ -31,8 +31,10 @@ ratatui is documented as an ignore with no safe upgrade.
 | `windows-quality` | release benchmark regression, idle RSS, binary size budgets |
 | `windows-package` | locked package build, SHA-256, ZIP startup smoke |
 
-`windows-checks-passed` depends on the Windows jobs. The tag release workflow
-is described in [release.md](release.md).
+`windows-checks-passed` depends on the Windows jobs. The full matrix passed on
+2026-11-28 in [CI run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566) at commit `a5adc0d`: gates, coverage,
+fuzz, third-party MCP, and all Windows jobs. The tag release workflow is
+described in [release.md](release.md).
 
 ## Benchmarks, memory, and size
 

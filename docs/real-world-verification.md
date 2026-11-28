@@ -44,12 +44,12 @@ requests.
 
 ## 2. Real third-party MCP and plugin
 
-Status 2026-11-28: the `third-party-mcp` CI job passed twice (run
-[46143312621](https://github.com/forever218/AOX/actions/runs/46143312621) and
-the following run). It ran `npx -y @modelcontextprotocol/server-filesystem`
-in an isolated temporary root, connected through `McpManager`, listed the
-external read/list tools, and shut down. Local execution remains blocked by
-the permission classifier, so CI is the evidence. A real plugin from an
+Status 2026-11-28: the `third-party-mcp` CI job passed in the full matrix
+([run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566)). It ran
+`npx -y @modelcontextprotocol/server-filesystem@2.4.1` in an isolated
+temporary root, connected through `McpManager`, listed the external read/list
+tools, and shut down. Local execution remains blocked by the permission
+classifier, so CI is the evidence. A real plugin from an
 external author has not been installed.
 
 1. Install a third-party stdio MCP server and a Streamable HTTP MCP server
@@ -83,11 +83,11 @@ Deliverable: findings list with severity, reproduction, disposition
 
 ## 4. CI execution
 
-Status 2026-11-28: the repository is now connected to
-`https://github.com/forever218/AOX` and `ci.yml` runs on push. Linux gates,
-coverage, fuzz, third-party MCP, and the Windows package job have passed; the
-complete Windows matrix and a tagged release workflow remain to be verified.
-Record each run URL, package SHA-256, attestation, and SBOM.
+Status 2026-11-28: the repository is connected to
+`https://github.com/forever218/AOX`. The full CI matrix passed in
+[run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566) at commit `a5adc0d`: gates, coverage, fuzz,
+third-party MCP, and every Windows job. A tagged release workflow (provenance
+attestation and GitHub release publication) has not been run.
 
 ## Current blockers
 

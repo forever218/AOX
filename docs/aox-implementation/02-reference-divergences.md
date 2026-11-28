@@ -2058,13 +2058,15 @@ repeated gate set:
   threshold and `lcov.info` artifact; a deterministic mutation runner at
   200,000 iterations; and Windows helper tests plus the ignored 2,000-frame
   render soak.
-- A Windows quality job builds release product+benchmark, runs the 20% baseline
-  regression check, starts the real TUI in a new native console for three
+- A Windows quality job builds release product+benchmark, runs the baseline regression check with a 2.5x CI tolerance
+  (local default 20%), starts the real TUI in a new native console for three
   seconds (requiring a created session and <=60 MB idle RSS), checks shipped
   binary budgets, and uploads bench/RSS/size JSON artifacts.
 - A seeded generated-event test round-trips sequences through JSONL, checks
   contiguous ids and derived message count. `aox-tui/tests/soak.rs` drives
   120 messages, markdown, and streaming deltas for 2,000 frames.
+- GitHub CI run https://github.com/forever218/AOX/actions/runs/46147230566 (commit `a5adc0d`) passed every Linux and Windows job,
+  including coverage, fuzz, and the external third-party MCP smoke.
 - Local evidence: benchmark check passed; idle RSS 11.0 MB; aox 15,741,952 B,
   acp 15,144,448 B, sdk 15,221,760 B, helper 318,976 B; package smoke passed;
   `cargo deny check` reports advisories/bans/licenses/sources ok after updating
@@ -2073,10 +2075,10 @@ repeated gate set:
   Windows-only tests are cfg-gated), line coverage is 77.64% against the 60%
   threshold, and the fuzz lock is refreshed so `--locked` works.
 
-- Divergences: the GitHub workflows were configured but not executed here; the
-  console smoke launches a real native console but does not script ConPTY
-  keyboard/screen assertions. Active 100k-token RSS remains a local script,
-  not a CI gate. Coverage was not run locally because cargo-llvm-cov is absent.
+- Divergences: the console smoke launches a real native console but does not
+  script ConPTY keyboard/screen assertions. Active 100k-token RSS remains a
+  local script, not a CI gate. The tagged release workflow and an
+  external-author plugin install remain unrun.
 
 Reason: repeatable local evidence plus CI artifacts catches regressions while
 leaving environment-dependent real-world checks to F6-07.
@@ -2095,6 +2097,8 @@ leaving environment-dependent real-world checks to F6-07.
   publishes ZIP/checksum/SBOM/notices.
 - Local artifact: `aox-0.1.0-x86_64-pc-windows-msvc.zip`, 19,128,296 bytes,
   SHA-256 `4466edb6b82686ae5fdc611815ae4bb7b7e8b12b52a65b5c26a20a038f2c1554`.
+  The GitHub CI package job passed in https://github.com/forever218/AOX/actions/runs/46147230566; tag-release attestation is still
+  unrun.
   Commit is `unknown` locally because this checkout has no `.git`; CI supplies
   the tag commit.
 
