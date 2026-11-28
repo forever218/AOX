@@ -134,7 +134,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path target | Out-Null
           $log = "target/quality-build.log"
-          cargo build --release --locked -p aox-tui -p aox-sandbox-win -p aox-bench 2>&1 | Tee-Object -FilePath $log
+          cargo build --release --locked -p aox-tui -p aox-acp -p aox-sdk -p aox-sandbox-win -p aox-bench 2>&1 | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) {
             $tail = (Get-Content $log -Tail 30) -join " | "
             Write-Output "::error::$tail"
@@ -157,7 +157,16 @@ jobs:
         run: ./scripts/terminal-smoke.ps1 -MaxRSSMB 60 -OutputPath target/terminal-smoke.json
       - name: Binary size budgets
         shell: pwsh
-        run: ./scripts/check-size.ps1 -OutputPath target/size.json
+        run: |
+          $log = "target/size.log"
+          try {
+            & ./scripts/check-size.ps1 -OutputPath target/size.json 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw "size check exited $LASTEXITCODE" }
+          } catch {
+            $tail = if (Test-Path $log) { (Get-Content $log -Tail 40) -join " | " } else { "" }
+            Write-Output "::error::$($_.Exception.Message) $tail"
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-quality-artifacts
