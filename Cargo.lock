@@ -25,7 +25,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "aox-acp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aox-adapter",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "aox-adapter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-api",
  "aox-config",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aox-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-compact",
  "aox-hooks",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "aox-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-agent",
  "aox-compact",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "aox-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-compact",
  "aox-session",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "aox-compact"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-llm",
  "aox-session",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "aox-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-hooks",
  "aox-types",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "aox-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-api",
  "aox-config",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "aox-hooks"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "aox-i18n"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-types",
  "fluent-bundle",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "aox-llm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-types",
  "async-stream",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "aox-llm-anthropic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-llm",
  "aox-types",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "aox-llm-openai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-llm",
  "aox-types",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "aox-lsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-llm",
  "aox-policy",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "aox-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-agent",
  "aox-llm",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "aox-memory"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-prompt",
  "aox-session",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "aox-plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-mcp",
  "aox-sandbox",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "aox-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-types",
  "serde",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "aox-prompt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-session",
  "aox-types",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "aox-sandbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-types",
  "tempfile",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "aox-sandbox-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aox-sandbox",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "aox-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aox-adapter",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "aox-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-types",
  "serde",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "aox-session-jsonl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-session",
  "aox-types",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "aox-skills"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-tools",
  "aox-types",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "aox-subagent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-agent",
  "aox-llm",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "aox-team"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-tools",
  "aox-types",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "aox-testkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-agent",
  "aox-llm",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "aox-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-policy",
  "aox-sandbox",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "aox-tools-builtin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aox-sandbox",
  "aox-tools",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "aox-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aox-agent",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "aox-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
