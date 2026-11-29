@@ -727,6 +727,8 @@ mod tests {
                     summary: vec![aox_types::ContentBlock::text("summary")],
                     shadowed: vec![EventSeq::new(0), EventSeq::new(1), EventSeq::new(2)],
                     tokens: 1,
+                    preserved_range: Vec::new(),
+                    discovered_tools: Vec::new(),
                 },
                 Some(SurfaceIntent::replace(EventSeq::new(0), EventSeq::new(2))),
             ),

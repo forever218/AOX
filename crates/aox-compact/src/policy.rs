@@ -6,6 +6,9 @@ use crate::estimate::{estimate_message, static_tokens};
 pub const AUTO_COMPACT_BUFFER_TOKENS: u64 = 13_000;
 pub const BLOCKING_BUFFER_TOKENS: u64 = 3_000;
 pub const OUTPUT_RESERVE_TOKENS: u64 = 20_000;
+/// Below this span size a summary's fixed overhead can dominate; the
+/// non-shrinking guard applies only to substantial spans.
+pub const MIN_SUMMARY_SHRINK_TOKENS: u64 = 64;
 pub const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 20_000;
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 

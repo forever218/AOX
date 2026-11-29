@@ -733,6 +733,7 @@ impl Agent {
         let mut surface = SurfaceCache::from_events(&events)
             .map_err(|error| AgentError::Derive(error.to_string()))?;
         let turn = next_turn(&events);
+        self.restore_discovered_tools(&events);
         let cwd = session.working_directory();
         let scope = ToolScopeContext::new(cwd.clone()).with_workspace(cwd.clone());
         let turn_spiller = self.spiller(&cwd);
@@ -1652,8 +1653,23 @@ impl Agent {
                             failure = Some("compaction summary was truncated".to_string());
                             break None;
                         }
+                        if !collected.output.tool_calls().is_empty() {
+                            failure = Some("compaction summary attempted a tool call".to_string());
+                            break None;
+                        }
                         match summary_from_blocks(&collected.output.content) {
                             Some(summary) => {
+                                let message =
+                                    Message::assistant(&summary, &summary_provider, &model);
+                                if plan.tokens >= aox_compact::MIN_SUMMARY_SHRINK_TOKENS
+                                    && aox_compact::estimate_message(&message) >= plan.tokens
+                                {
+                                    failure = Some(
+                                        "compaction summary did not shrink the summarized span"
+                                            .to_string(),
+                                    );
+                                    break None;
+                                }
                                 summary_usage = Some(collected.output.usage);
                                 break Some(summary);
                             }
@@ -1769,6 +1785,21 @@ impl Agent {
             session.flush()?;
         }
 
+        let summary = match summary {
+            Some(summary) => {
+                let message = Message::assistant(&summary, &summary_provider, &model);
+                if plan.tokens >= aox_compact::MIN_SUMMARY_SHRINK_TOKENS
+                    && aox_compact::estimate_message(&message) >= plan.tokens
+                {
+                    failure =
+                        Some("compaction summary did not shrink the summarized span".to_string());
+                    None
+                } else {
+                    Some(summary)
+                }
+            }
+            None => None,
+        };
         if let Some(summary) = summary {
             let summary = checkpoint_blocks(&summary);
             append(
@@ -1780,6 +1811,8 @@ impl Agent {
                         summary,
                         shadowed: plan.shadowed,
                         tokens: plan.tokens,
+                        preserved_range: plan.preserved_range,
+                        discovered_tools: plan.discovered_tools,
                     },
                     plan.start,
                     plan.end,
@@ -1853,6 +1886,18 @@ impl Agent {
             .ignorable()])?;
         }
         Ok(())
+    }
+
+    fn restore_discovered_tools(&self, events: &[SessionEvent]) {
+        let latest = events.iter().rev().find_map(|event| match &event.data {
+            SessionEventData::CompactionSummary {
+                discovered_tools, ..
+            } => Some(discovered_tools),
+            _ => None,
+        });
+        if let Some(tools) = latest {
+            self.admission.admit(tools.iter().cloned());
+        }
     }
 
     fn length_recovery(&self, escalated: bool, resumes: u32) -> RecoveryAction {
@@ -3443,6 +3488,162 @@ mod recovery_tests {
             );
         assert!(text.contains("bytes) omitted"), "{text}");
         assert!(!text.contains(&"y".repeat(400)), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_restores_discovered_deferred_tools() {
+        let summary = aox_session::SessionEvent::materialize_at(
+            NewSessionEvent::new(SessionEventData::CompactionSummary {
+                summary: vec![ContentBlock::text("summary")],
+                shadowed: Vec::new(),
+                tokens: 1,
+                preserved_range: Vec::new(),
+                discovered_tools: vec!["hidden".to_string()],
+            }),
+            aox_types::EventSeq::new(0),
+            1,
+        );
+        let adapter = Arc::new(MockAdapter::new(vec![MockResponse::text("done")]));
+        let mut tools = ToolRegistry::new();
+        tools.register_deferred(Arc::new(HugeTool { label: "hidden" }));
+        let agent = Agent::new(
+            adapter.clone(),
+            tools,
+            Arc::new(aox_policy::AllowAllPolicy),
+            AgentConfig::default(),
+        );
+        let mut session =
+            MemorySession::from_events(aox_session::SessionHeader::new("."), vec![summary]);
+        agent
+            .run_turn(
+                &mut session,
+                Message::user("continue"),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let names = adapter.requests()[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"hidden".to_string()), "{names:?}");
+    }
+
+    fn compaction_agent(responses: Vec<MockResponse>) -> Agent {
+        Agent::new(
+            Arc::new(MockAdapter::new(responses)),
+            ToolRegistry::new(),
+            Arc::new(aox_policy::AllowAllPolicy),
+            AgentConfig {
+                context_window: 100_000,
+                max_output_tokens: 1_024,
+                max_output_tokens_explicit: true,
+                compaction: aox_compact::CompactionPolicy {
+                    retain_percent: 0,
+                    ..aox_compact::CompactionPolicy::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+    }
+
+    async fn run_compaction(agent: &Agent, session: &mut MemorySession) -> bool {
+        let mut events = session.events().unwrap();
+        let mut surface = aox_session::SurfaceCache::from_events(&events).unwrap();
+        let base = ModelRequest {
+            provider: "mock".to_string(),
+            model: "mock-1".to_string(),
+            system: None,
+            cache_boundary: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_output_tokens: 1_024,
+            reasoning_effort: None,
+        };
+        let turn = next_turn(&events);
+        agent
+            .compact_context(
+                session,
+                None,
+                &mut events,
+                &mut surface,
+                turn,
+                &base,
+                &CancellationToken::new(),
+                false,
+            )
+            .await
+            .unwrap()
+            .changed()
+    }
+
+    fn compaction_session() -> MemorySession {
+        let mut events = Vec::new();
+        for (seq, text) in [&"a".repeat(400), &"b".repeat(400)].iter().enumerate() {
+            let data = if seq % 2 == 0 {
+                SessionEventData::UserMessage {
+                    message: Message::user(*text),
+                }
+            } else {
+                SessionEventData::AssistantMessage {
+                    turn: aox_types::TurnId::new(1),
+                    step: aox_types::StepId::new(1),
+                    message: Message::assistant(*text, "mock", "mock-1"),
+                    usage: None,
+                    interrupted: false,
+                }
+            };
+            events.push(aox_session::SessionEvent::materialize_at(
+                NewSessionEvent::visible(data),
+                aox_types::EventSeq::new(seq as u64),
+                1,
+            ));
+        }
+        MemorySession::from_events(aox_session::SessionHeader::new("."), events)
+    }
+
+    #[tokio::test]
+    async fn a_non_shrinking_summary_is_rejected() {
+        let agent = compaction_agent(vec![MockResponse::text("x".repeat(20_000))]);
+        let mut session = compaction_session();
+        let _ = run_compaction(&agent, &mut session).await;
+        let events = session.events_snapshot();
+        // The summary path never executes a tool call, even when the model
+        // emits one; the memory fallback may still produce a checkpoint.
+        assert!(!events.iter().any(|event| matches!(
+            &event.data,
+            SessionEventData::ToolCall { .. } | SessionEventData::ToolStarted { .. }
+        )));
+        assert!(events
+            .iter()
+            .any(|event| matches!(&event.data, SessionEventData::CompactionEnd { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_summary_that_calls_a_tool_is_rejected() {
+        let agent = compaction_agent(vec![MockResponse::tool_call(
+            aox_types::ToolCallId::new("call-1").unwrap(),
+            "echo",
+            "{}",
+        )]);
+        let mut session = compaction_session();
+        let _ = run_compaction(&agent, &mut session).await;
+        let events = session.events_snapshot();
+        assert!(!events.iter().any(|event| matches!(
+            &event.data,
+            SessionEventData::CompactionSummary { summary, .. }
+                if summary
+                    .iter()
+                    .filter_map(aox_types::ContentBlock::as_text)
+                    .any(|text| text.contains("xxxxxxxxxx"))
+        )));
+        // The huge model summary was rejected; the memory fallback is allowed
+        // to commit a smaller checkpoint.
+        assert!(events
+            .iter()
+            .any(|event| matches!(&event.data, SessionEventData::CompactionEnd { .. })));
     }
 
     #[test]

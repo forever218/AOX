@@ -201,6 +201,8 @@ mod tests {
                     summary: vec![ContentBlock::text("summary")],
                     shadowed: vec![EventSeq::new(1), EventSeq::new(3)],
                     tokens: 2,
+                    preserved_range: Vec::new(),
+                    discovered_tools: Vec::new(),
                 },
                 1,
                 3,

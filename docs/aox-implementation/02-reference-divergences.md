@@ -2230,3 +2230,28 @@ requires this fail-closed posture.
 Reason: the token estimator is provider-dependent, while result governance must
 be deterministic and replayable; byte-stable slices and character-counted
 budgets make the replacement identical on resume and fork.
+
+## D-78 Compaction summary reuses the main request prefix
+
+- The summary request keeps the main request's provider, model, system prompt,
+  tool schemas, and cache boundary, and appends exactly one instruction message.
+  CC's forked compaction agent does the same; DSH's summarizer also derives from
+  the routed request.
+- AOX has no provider-level tool-choice field, so tools remain in the schema for
+  cache reuse but are never executed by the summary path. A summary response that
+  contains a tool call is rejected rather than treated as text.
+- The checkpoint records the retained tail range (`preserved_range`) and the
+  tools discovered in the summarized span (`discovered_tools`). The tail is
+  preserved by the surface replacement, and discovered deferred tools are
+  re-admitted at the next turn so a checkpoint does not lose them.
+- A summary that does not shrink a substantial span (>=64 estimated tokens) is
+  rejected. The session-memory fallback is subject to the same guard; for tiny
+  spans the fixed summary overhead can dominate, so the guard does not apply.
+- A fallback model that would exceed its context surfaces as
+  `ContextWindowExceeded` before any request is sent to it; the step loop then
+  compacts and retries. The retry is gated on the compaction durably changing
+  the surface.
+
+Reason: sharing the cached prefix avoids a cold-cache summary request, while the
+shrink and pressure guards keep a checkpoint from growing the context or
+switching to a destination that cannot hold the request.

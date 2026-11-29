@@ -26,11 +26,14 @@ Do not mention compaction. Do not acknowledge this instruction. If a prior <comp
 pub fn summary_request(base: &ModelRequest, prefix: &[Message]) -> ModelRequest {
     let mut messages = prefix.to_vec();
     messages.push(Message::user(SUMMARY_INSTRUCTION));
+    // The system, tools, and cache boundary are byte-identical to the main
+    // request so the summary reuses its cached prefix; only the final
+    // instruction message is new. Tool calls are not executed by this path.
     ModelRequest {
         provider: base.provider.clone(),
         model: base.model.clone(),
-        system: Some(SUMMARY_SYSTEM.to_string()),
-        cache_boundary: None,
+        system: base.system.clone(),
+        cache_boundary: base.cache_boundary,
         messages,
         tools: base.tools.clone(),
         max_output_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
@@ -101,4 +104,36 @@ fn tag_bounds(text: &str, tag: &str) -> Option<(usize, usize)> {
     let inner_start = start + open.len();
     let inner_end = text[inner_start..].find(&close)? + inner_start;
     Some((start, inner_end + close.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aox_types::{Message, ToolSchema};
+
+    #[test]
+    fn the_summary_request_reuses_the_cached_prefix_contract() {
+        let tool = ToolSchema::new("echo", "echo", serde_json::json!({"type": "object"}));
+        let base = ModelRequest {
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            system: Some("system prompt".to_string()),
+            cache_boundary: Some(12),
+            messages: Vec::new(),
+            tools: vec![tool.clone()],
+            max_output_tokens: 1_234,
+            reasoning_effort: Some("high".to_string()),
+        };
+        let prefix = vec![Message::user("one"), Message::assistant("two", "p", "m")];
+        let request = summary_request(&base, &prefix);
+        assert_eq!(request.provider, base.provider);
+        assert_eq!(request.model, base.model);
+        assert_eq!(request.system, base.system);
+        assert_eq!(request.cache_boundary, base.cache_boundary);
+        assert_eq!(request.tools, base.tools);
+        assert_eq!(request.max_output_tokens, SUMMARY_MAX_OUTPUT_TOKENS);
+        assert_eq!(&request.messages[..2], prefix.as_slice());
+        assert_eq!(request.messages.len(), 3);
+        assert_eq!(request.messages[2].text(), SUMMARY_INSTRUCTION);
+    }
 }

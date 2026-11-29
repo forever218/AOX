@@ -13,6 +13,10 @@ pub struct CompactionPlan {
     pub shadowed: Vec<EventSeq>,
     pub prefix: Vec<Message>,
     pub tokens: u64,
+    /// `[first_kept, last_kept]` of the retained tail, when one exists.
+    pub preserved_range: Vec<EventSeq>,
+    /// Tool names used inside the summarized span, in first-use order.
+    pub discovered_tools: Vec<String>,
 }
 
 #[must_use]
@@ -40,12 +44,29 @@ pub fn plan_compaction(rows: &[SurfaceRow], retain_tokens: u64) -> Option<Compac
         .iter()
         .map(estimate_message)
         .fold(0, u64::saturating_add);
+    let tail = &rows[cut..];
+    let preserved_range = match (tail.first(), tail.last()) {
+        (Some(first), Some(last)) => vec![first.seq, last.seq],
+        _ => Vec::new(),
+    };
+    let mut discovered_tools = Vec::new();
+    for row in selected {
+        for block in &row.message.content {
+            if let ContentBlock::ToolCall { name, .. } = block {
+                if !discovered_tools.contains(name) {
+                    discovered_tools.push(name.clone());
+                }
+            }
+        }
+    }
     Some(CompactionPlan {
         start: selected.first()?.seq,
         end: selected.last()?.seq,
         shadowed: selected.iter().map(|row| row.seq).collect(),
         prefix,
         tokens,
+        preserved_range,
+        discovered_tools,
     })
 }
 
@@ -349,5 +370,50 @@ mod tests {
         for (index, message) in messages[7..].iter().enumerate() {
             assert_eq!(message.text(), format!("result {}", index + 7));
         }
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use aox_types::{Message, MessageRole, ToolCallId, ToolSchema};
+
+    fn row(seq: u64, message: Message) -> SurfaceRow {
+        SurfaceRow {
+            seq: EventSeq::new(seq),
+            message,
+        }
+    }
+
+    #[test]
+    fn the_plan_records_the_preserved_tail_and_discovered_tools() {
+        let call = ToolCallId::new("call-1").unwrap();
+        let mut assistant = Message::assistant("using a tool", "mock", "mock-1");
+        assistant.content.push(ContentBlock::ToolCall {
+            id: call.clone(),
+            name: "echo".to_string(),
+            arguments: "{}".to_string(),
+        });
+        let mut tool = Message::new(
+            MessageRole::Tool,
+            MessageSource::Tool { call_id: call },
+            vec![ContentBlock::text("result")],
+        );
+        tool.created_at = 1;
+        let rows = vec![
+            row(0, Message::user("start")),
+            row(1, assistant),
+            row(2, tool),
+            row(3, Message::user("tail")),
+        ];
+        let plan = plan_compaction(&rows, 0).expect("plan");
+        assert_eq!(plan.discovered_tools, vec!["echo".to_string()]);
+        assert_eq!(
+            plan.preserved_range,
+            vec![EventSeq::new(3), EventSeq::new(3)]
+        );
+        // The retained tail is not shadowed.
+        assert!(!plan.shadowed.contains(&EventSeq::new(3)));
+        let _ = ToolSchema::new("echo", "echo", serde_json::json!({}));
     }
 }

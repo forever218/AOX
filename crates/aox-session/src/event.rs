@@ -106,6 +106,13 @@ pub enum SessionEventData {
         summary: Vec<ContentBlock>,
         shadowed: Vec<EventSeq>,
         tokens: u64,
+        /// Retained tail boundaries, `[first_kept, last_kept]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preserved_range: Vec<EventSeq>,
+        /// Deferred tools discovered in the summarized span; re-admitted on
+        /// the next turn so a checkpoint does not lose them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        discovered_tools: Vec<String>,
     },
     CompactionEnd {
         turn: TurnId,

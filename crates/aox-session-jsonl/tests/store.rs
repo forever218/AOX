@@ -184,6 +184,8 @@ fn compaction_checkpoint_survives_reopen() {
                         summary: vec![ContentBlock::text("checkpoint")],
                         shadowed: vec![old_seq],
                         tokens: 1,
+                        preserved_range: Vec::new(),
+                        discovered_tools: Vec::new(),
                     },
                     old_seq,
                     old_seq,

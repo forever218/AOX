@@ -18,7 +18,7 @@ pub use plan::{
 pub use policy::{
     context_tokens, last_usage_anchor, CompactionPolicy, ContextEstimate, ContextEstimator,
     AUTO_COMPACT_BUFFER_TOKENS, BLOCKING_BUFFER_TOKENS, MAX_CONSECUTIVE_FAILURES,
-    OUTPUT_RESERVE_TOKENS, SUMMARY_MAX_OUTPUT_TOKENS,
+    MIN_SUMMARY_SHRINK_TOKENS, OUTPUT_RESERVE_TOKENS, SUMMARY_MAX_OUTPUT_TOKENS,
 };
 pub use prompt::{
     checkpoint_blocks, format_summary, summary_from_blocks, summary_request, COMPACT_PREAMBLE,

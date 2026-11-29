@@ -232,7 +232,19 @@ model-free microcompaction: each tool result over 8,192 code points on the
 current surface becomes a `ToolResultPruned` replacement keeping a 4,096-point
 head, a marker, and a 1,024-point tail, while the full original event stays in
 the log. If the remeasured request falls below the trigger, no summary is
-requested. Otherwise automatic or overflow-triggered compaction writes
+requested. The summary request reuses the main request's provider, model, system
+prompt, tool schemas, and cache boundary, adding one instruction message; it
+never executes tools, and a response that calls a tool is rejected. The
+checkpoint records the retained tail's range and the tools discovered in the
+summarized span, so deferred tools found before compaction are re-admitted on
+the next turn. A summary that would not shrink a substantial span (at least 64
+estimated tokens) is rejected, and the memory fallback is held to the same
+rule. Destination-model pressure at a fallback switch surfaces as
+`ContextWindowExceeded`, which the step loop converts into compaction before
+retrying; an overflow retry happens only after a compaction durably changed
+the surface.
+
+Otherwise automatic or overflow-triggered compaction writes
 `CompactionStart`, `CompactionSummary`, and `CompactionEnd`, replaces a surface
 range with a user checkpoint built from the pruned prefix, and retains a
 tool-paired tail. An explicit `CoreHandle::compact()` runs the same maintenance
