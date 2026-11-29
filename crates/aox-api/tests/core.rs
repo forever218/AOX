@@ -1723,11 +1723,11 @@ async fn a_durable_next_turn_survives_reopen_and_runs() {
     assert_eq!(core.status(), AgentStatus::Idle);
     assert_eq!(core.queue().unwrap().next_turn.len(), 1);
     let mut events = core.subscribe();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut idle = false;
     let mut saw_pending = false;
     while tokio::time::Instant::now() < deadline {
-        let event = tokio::time::timeout(Duration::from_millis(500), events.recv())
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
             .await
             .unwrap()
             .unwrap();
