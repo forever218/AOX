@@ -15,7 +15,7 @@ pub use classifier::{
     RiskAction, RiskAssessment, RiskCategory, RiskClassifier, RiskLevel, RiskRequest, RiskSignal,
     ASK_THRESHOLD, DENY_THRESHOLD, RISK_CONTRACT_VERSION,
 };
-pub use engine::PolicyEngine;
+pub use engine::{PolicyEngine, AUTO_MAX_CONSECUTIVE_DENIALS, AUTO_MAX_TOTAL_DENIALS};
 pub use path::{PathAccess, PathPolicy};
 pub use rules::{content_matches, PermissionRule, PermissionRuleSource, RuleParseError, RuleSet};
 pub use shell::ShellPolicy;
@@ -30,6 +30,16 @@ pub enum SafetyVerdict {
     Ask(String),
     AskProtected(String),
     Deny(String),
+}
+
+/// A decision made by the Auto gray-zone classifier. `signals` are stable
+/// `code:weight` strings; `fallback` marks a prompt caused by repeated
+/// classifier denials rather than this request's own signals.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AutoAudit {
+    pub behavior: PermissionBehavior,
+    pub signals: Vec<String>,
+    pub fallback: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,6 +119,15 @@ impl PolicyRequest {
 
 pub trait Policy: Send + Sync {
     fn check(&self, request: &PolicyRequest) -> PermissionDecision;
+
+    /// Returns the decision together with an Auto audit when the engine made
+    /// a gray-zone decision itself.
+    fn decision_with_audit(
+        &self,
+        request: &PolicyRequest,
+    ) -> (PermissionDecision, Option<AutoAudit>) {
+        (self.check(request), None)
+    }
 
     fn add_rule(&self, _rule: PermissionRule) {}
 

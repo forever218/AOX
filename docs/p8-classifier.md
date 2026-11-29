@@ -1,7 +1,8 @@
 # P8-06 Permission Classifier Evaluation
 
-Date: 2026-11-27. Status: offline evaluation baseline. No model call, auto
-permission mode, or policy-pipeline integration is enabled by this slice.
+Date: 2026-11-27, updated 2026-11-29. Status: live in Auto mode as a
+deterministic gray-zone gate. The offline corpus and thresholds below are
+unchanged; the live mapping ignores baseline signals.
 
 ## Scope
 
@@ -62,6 +63,31 @@ Run it with:
 ```sh
 cargo test -p aox-policy --test classifier -- --nocapture
 ```
+
+## Live Auto integration
+
+V2-06 consults the classifier only after every deny-first rule, self-check,
+content rule, and safety check has passed, and only in `auto` mode. The live
+mapping keeps the v1 assessment but does not reuse its score thresholds:
+
+- baseline signals `tool.read_only`, `tool.workspace_mutation`,
+  `tool.process`, `path.in_workspace`, `shell.read_only`, and
+  `tool.annotations_ignored` never force a prompt;
+- path escalations, shell escalations, `tool.unknown`, `path.missing`, and
+  `mcp.open_world` ask;
+- a weight-100 signal or a v1 `deny` action denies;
+- three consecutive or twenty total denials switch Auto to asking for the rest
+  of the session; a successful auto-allow resets the consecutive streak;
+- every gray-zone allow/deny appends `PolicyDecided` with `code:weight` signals
+  and updates the `policy_audit` projection; the TUI shows the counts in its
+  diagnostics panel and an `auto` badge in the header;
+- `[permissions.auto] enabled = false` or `AOX_AUTO_MODE=off` forces manual
+  mode at settings construction.
+
+Reason for the separate mapping: the v1 baseline is an offline ranking where
+every shell and every workspace write scores at least medium; asking on those
+would defeat Auto. The live gate therefore reacts only to signals the earlier
+deny-first checks could not already see.
 
 ## Security limits
 

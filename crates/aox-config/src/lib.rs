@@ -200,6 +200,8 @@ pub struct PermissionSettings {
     pub allow: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+    #[serde(default)]
+    pub auto: AutoSettings,
 }
 
 impl Default for PermissionSettings {
@@ -208,8 +210,31 @@ impl Default for PermissionSettings {
             mode: default_permission_mode(),
             allow: Vec::new(),
             deny: Vec::new(),
+            auto: AutoSettings::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AutoSettings {
+    /// Kill switch. False forces the manual mode even when `mode = "auto"`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for AutoSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// `AOX_AUTO_MODE=off|0|false` is a deployment kill switch for Auto.
+#[must_use]
+pub fn auto_mode_enabled(settings: &AutoSettings) -> bool {
+    settings.enabled
+        && !std::env::var("AOX_AUTO_MODE")
+            .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "false"))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

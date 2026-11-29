@@ -30,8 +30,8 @@ use aox_policy::{
 pub use aox_sandbox::SandboxMode;
 use aox_session::{
     Access, InboxProjection, InboxState, InboxTarget, NewSessionEvent, PermissionProjection,
-    ProjectionRegistry, RequestProjection, SessionHandle, SessionHeader, SessionStore,
-    SurfaceCache, SurfaceRow, TodoProjection, TurnProjection, UsageProjection,
+    PolicyAuditProjection, ProjectionRegistry, RequestProjection, SessionHandle, SessionHeader,
+    SessionStore, SurfaceCache, SurfaceRow, TodoProjection, TurnProjection, UsageProjection,
     WorkingDirectoryProjection,
 };
 use aox_session_jsonl::{JsonlSessionHandle, JsonlSessionStore, StoreError};
@@ -432,7 +432,13 @@ impl CoreSettings {
             };
         let mut settings = Self {
             workspace,
-            permission_mode: config.permissions.mode,
+            permission_mode: if config.permissions.mode == PermissionMode::Auto
+                && !aox_config::auto_mode_enabled(&config.permissions.auto)
+            {
+                PermissionMode::Default
+            } else {
+                config.permissions.mode
+            },
             allow,
             deny,
             provider: config.provider.name.clone(),
@@ -2390,6 +2396,7 @@ impl CoreHandle {
         projections.register(Box::new(RequestProjection::default()));
         projections.register(Box::new(TurnProjection::default()));
         projections.register(Box::new(ApprovalProjection::default()));
+        projections.register(Box::new(PolicyAuditProjection::default()));
         projections.register(Box::new(PermissionProjection::new(
             configured_mode.unwrap_or(PermissionMode::Auto),
         )));

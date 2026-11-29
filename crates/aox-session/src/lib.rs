@@ -19,8 +19,9 @@ pub use event::{
 };
 pub use projection::{
     EventCountProjection, InboxProjection, InboxState, MessageCountProjection,
-    PermissionProjection, Projection, ProjectionRegistry, ProjectionSnapshot, RequestProjection,
-    TodoProjection, TurnProjection, UsageProjection, WorkingDirectoryProjection,
+    PermissionProjection, PolicyAuditProjection, Projection, ProjectionRegistry,
+    ProjectionSnapshot, RequestProjection, TodoProjection, TurnProjection, UsageProjection,
+    WorkingDirectoryProjection,
 };
 pub use store::{
     Access, PrunePreview, SessionHandle, SessionHeader, SessionOrigin, SessionStore,

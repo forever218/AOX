@@ -1,13 +1,40 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use aox_types::{redact_secrets, PermissionBehavior, PermissionDecision, PermissionMode};
 use serde_json::Value;
 
+use crate::classifier::{RiskAction, RiskClassifier, RiskRequest};
 use crate::path::PathPolicy;
 use crate::rules::{content_matches, PermissionRule, RuleSet};
 use crate::shell::ShellPolicy;
-use crate::{Policy, PolicyRequest, SafetyVerdict};
+use crate::{AutoAudit, Policy, PolicyRequest, SafetyVerdict};
+
+pub const AUTO_MAX_CONSECUTIVE_DENIALS: u32 = 3;
+pub const AUTO_MAX_TOTAL_DENIALS: u32 = 20;
+
+#[derive(Debug, Default)]
+struct AutoState {
+    consecutive_denials: u32,
+    total_denials: u32,
+    fallback: bool,
+}
+
+impl AutoState {
+    fn allow(&mut self) {
+        self.consecutive_denials = 0;
+    }
+
+    fn deny(&mut self) {
+        self.consecutive_denials = self.consecutive_denials.saturating_add(1);
+        self.total_denials = self.total_denials.saturating_add(1);
+        if self.consecutive_denials >= AUTO_MAX_CONSECUTIVE_DENIALS
+            || self.total_denials >= AUTO_MAX_TOTAL_DENIALS
+        {
+            self.fallback = true;
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PolicyEngine {
@@ -15,6 +42,8 @@ pub struct PolicyEngine {
     rules: Arc<RwLock<RuleSet>>,
     path: PathPolicy,
     shell: ShellPolicy,
+    auto: Arc<Mutex<AutoState>>,
+    last_audit: Arc<Mutex<Option<AutoAudit>>>,
 }
 
 impl Default for PolicyEngine {
@@ -31,6 +60,8 @@ impl PolicyEngine {
             rules: Arc::new(RwLock::new(rules)),
             path: PathPolicy::new(workspace),
             shell: ShellPolicy,
+            auto: Arc::new(Mutex::new(AutoState::default())),
+            last_audit: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -163,8 +194,22 @@ impl PolicyEngine {
     }
 }
 
-impl Policy for PolicyEngine {
-    fn check(&self, request: &PolicyRequest) -> PermissionDecision {
+impl PolicyEngine {
+    fn evaluate(&self, request: &PolicyRequest) -> (PermissionDecision, Option<AutoAudit>) {
+        *self
+            .last_audit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let decision = self.decide(request);
+        let audit = self
+            .last_audit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        (decision, audit)
+    }
+
+    fn decide(&self, request: &PolicyRequest) -> PermissionDecision {
         let mode = self.mode();
         let content = request.content.as_deref();
         let rules = self
@@ -279,10 +324,103 @@ impl Policy for PolicyEngine {
                     "destructive tool requires approval",
                 ));
             }
-            return PermissionDecision::allow();
+            return self.auto_decision(request);
         }
 
         self.finalize(PermissionDecision::ask("no rule allows this tool"))
+    }
+
+    /// The Auto gray zone: deny-first rules and the safety policy already
+    /// passed, so the classifier only escalates signals those checks could
+    /// not see. Baseline signals (`tool.process`, `tool.workspace_mutation`,
+    /// `path.in_workspace`) never force a prompt.
+    fn auto_decision(&self, request: &PolicyRequest) -> PermissionDecision {
+        let mut state = self
+            .auto
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.fallback {
+            drop(state);
+            self.store_audit(PermissionBehavior::Ask, Vec::new(), true);
+            return PermissionDecision::ask(
+                "auto mode is prompting after repeated classifier denials",
+            );
+        }
+        let workspace = self.path.workspace();
+        let assessment = RiskClassifier.classify(&RiskRequest {
+            tool_name: &request.tool_name,
+            input: &request.input,
+            cwd: Path::new(&request.cwd),
+            workspace: &workspace,
+        });
+        let signals = assessment
+            .signals
+            .iter()
+            .map(|signal| format!("{}:{}", signal.code, signal.weight))
+            .collect::<Vec<_>>();
+        let critical = assessment.signals.iter().any(|signal| signal.weight >= 100);
+        let decision = if critical || assessment.action == RiskAction::Deny {
+            state.deny();
+            PermissionDecision::deny("auto mode: the classifier rated this call critical")
+        } else if auto_needs_review(&signals) {
+            PermissionDecision::ask("auto mode: this call needs human review")
+        } else {
+            state.allow();
+            PermissionDecision::allow()
+        };
+        let behavior = decision.behavior();
+        drop(state);
+        self.store_audit(behavior, signals, false);
+        decision
+    }
+
+    fn store_audit(&self, behavior: PermissionBehavior, signals: Vec<String>, fallback: bool) {
+        *self
+            .last_audit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(AutoAudit {
+            behavior,
+            signals,
+            fallback,
+        });
+    }
+}
+
+fn auto_needs_review(signals: &[String]) -> bool {
+    const REVIEW: &[&str] = &[
+        "path.denied",
+        "path.protected",
+        "path.outside_workspace",
+        "path.missing",
+        "shell.denied",
+        "shell.protected",
+        "shell.requires_approval",
+        "shell.destructive",
+        "shell.privilege",
+        "shell.encoded",
+        "shell.network",
+        "shell.package_install",
+        "shell.remote_git",
+        "tool.unknown",
+        "mcp.open_world",
+    ];
+    signals.iter().any(|signal| {
+        REVIEW
+            .iter()
+            .any(|code| signal == code || signal.starts_with(&format!("{code}:")))
+    })
+}
+
+impl Policy for PolicyEngine {
+    fn check(&self, request: &PolicyRequest) -> PermissionDecision {
+        self.evaluate(request).0
+    }
+
+    fn decision_with_audit(
+        &self,
+        request: &PolicyRequest,
+    ) -> (PermissionDecision, Option<AutoAudit>) {
+        self.evaluate(request)
     }
 
     fn add_rule(&self, rule: PermissionRule) {
@@ -664,4 +802,141 @@ fn path_argument(input: &Value) -> Option<&str> {
         .get("file_path")
         .or_else(|| input.get("path"))
         .and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PolicyToolCapabilities;
+    use aox_types::PermissionDecision;
+    use tempfile::TempDir;
+
+    fn setup() -> (TempDir, PathBuf, PolicyEngine) {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let engine = PolicyEngine::new(PermissionMode::Auto, RuleSet::default(), &workspace);
+        (temp, workspace, engine)
+    }
+
+    fn request(workspace: &Path, tool: &str, input: Value) -> PolicyRequest {
+        PolicyRequest::new(tool, input, workspace.to_string_lossy())
+            .with_safety(SafetyVerdict::Allow)
+    }
+
+    #[test]
+    fn auto_allows_a_workspace_write_with_an_audit() {
+        let (_temp, workspace, engine) = setup();
+        let path = workspace.join("src/lib.rs");
+        let (decision, audit) = engine.decision_with_audit(&request(
+            &workspace,
+            "write_file",
+            serde_json::json!({"file_path": path.to_string_lossy(), "content": "x"}),
+        ));
+        assert!(
+            matches!(decision, PermissionDecision::Allow { .. }),
+            "{decision:?}"
+        );
+        let audit = audit.expect("auto audit");
+        assert_eq!(audit.behavior, PermissionBehavior::Allow);
+        assert!(!audit.fallback);
+        assert!(
+            audit
+                .signals
+                .iter()
+                .any(|signal| signal.starts_with("path.in_workspace")),
+            "{:?}",
+            audit.signals
+        );
+    }
+
+    #[test]
+    fn auto_asks_for_an_unknown_tool() {
+        let (_temp, workspace, engine) = setup();
+        let request = request(&workspace, "mystery", serde_json::json!({})).with_tool_capabilities(
+            PolicyToolCapabilities {
+                read_only: false,
+                destructive: false,
+                open_world: false,
+            },
+        );
+        let (decision, audit) = engine.decision_with_audit(&request);
+        assert!(
+            matches!(decision, PermissionDecision::Ask { .. }),
+            "{decision:?}"
+        );
+        let audit = audit.expect("auto audit");
+        assert_eq!(audit.behavior, PermissionBehavior::Ask);
+        assert!(
+            audit
+                .signals
+                .iter()
+                .any(|signal| signal.starts_with("tool.unknown")),
+            "{:?}",
+            audit.signals
+        );
+    }
+
+    #[test]
+    fn auto_denials_switch_to_prompting() {
+        let (temp, workspace, engine) = setup();
+        let outside = temp.path().join("elsewhere/x.txt");
+        for _ in 0..AUTO_MAX_CONSECUTIVE_DENIALS {
+            let (decision, audit) = engine.decision_with_audit(&request(
+                &workspace,
+                "write_file",
+                serde_json::json!({"file_path": outside.to_string_lossy(), "content": "x"}),
+            ));
+            assert!(
+                matches!(decision, PermissionDecision::Deny { .. }),
+                "{decision:?}"
+            );
+            assert_eq!(
+                audit.expect("auto audit").behavior,
+                PermissionBehavior::Deny
+            );
+        }
+        let inside = workspace.join("src/lib.rs");
+        let (decision, audit) = engine.decision_with_audit(&request(
+            &workspace,
+            "write_file",
+            serde_json::json!({"file_path": inside.to_string_lossy(), "content": "x"}),
+        ));
+        assert!(
+            matches!(decision, PermissionDecision::Ask { .. }),
+            "{decision:?}"
+        );
+        assert!(audit.expect("auto audit").fallback);
+    }
+
+    #[test]
+    fn a_successful_auto_allow_resets_the_consecutive_streak() {
+        let (temp, workspace, engine) = setup();
+        let outside = temp.path().join("elsewhere/x.txt");
+        let inside = workspace.join("src/lib.rs");
+        let outside_request = request(
+            &workspace,
+            "write_file",
+            serde_json::json!({"file_path": outside.to_string_lossy(), "content": "x"}),
+        );
+        let inside_request = request(
+            &workspace,
+            "write_file",
+            serde_json::json!({"file_path": inside.to_string_lossy(), "content": "x"}),
+        );
+        for _ in 0..2 {
+            let _ = engine.decision_with_audit(&outside_request);
+        }
+        assert!(matches!(
+            engine.decision_with_audit(&inside_request).0,
+            PermissionDecision::Allow { .. }
+        ));
+        for _ in 0..2 {
+            let _ = engine.decision_with_audit(&outside_request);
+        }
+        assert!(matches!(
+            engine.decision_with_audit(&inside_request).0,
+            PermissionDecision::Allow { .. }
+        ));
+    }
 }

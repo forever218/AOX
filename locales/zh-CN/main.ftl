@@ -326,3 +326,5 @@ diagnostics-runtime-values = { $turns } 回合 · { $tools } 工具（{ $failed 
 diagnostics-disk-values = { $free } · { $locale }
 diagnostics-free = { $gib } GiB 可用
 diagnostics-free-unknown = 可用空间未知
+diagnostics-auto = 自动决策
+diagnostics-auto-decisions = { $allows } 允许 · { $asks } 复核 · { $denies } 拒绝

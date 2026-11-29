@@ -261,8 +261,16 @@ session artifacts directory with a locator.
 Policy is deny-first: tool deny, tool ask, policy self-check, tool deny,
 interaction requirement, content ask, safety check, bypass, tool allow, then
 the mode fallback. `auto` (the V2 default) allows ordinary workspace-bounded
-calls but asks for open-world or unknown destructive tools; `default` is the
-explicit manual mode and asks for unlisted tools. `AllowedOnce` is the only approving outcome; every approval writes
+calls, asks for open-world or unknown destructive tools, and runs the
+deterministic risk classifier over the remaining gray zone. The classifier's
+baseline signals (`tool.process`, `tool.workspace_mutation`,
+`path.in_workspace`) do not force a prompt; path/shell escalations, unknown
+tools, and critical scores do, and a critical score denies. Every gray-zone
+allow and deny appends `PolicyDecided` with its signals; three consecutive or
+twenty total auto denials make Auto ask for the rest of the session. `default`
+is the explicit manual mode and asks for unlisted tools; `[permissions.auto]
+enabled = false` or `AOX_AUTO_MODE=off` is the kill switch and forces manual
+mode. `AllowedOnce` is the only approving outcome; every approval writes
 audit events. Path checks canonicalize and resolve symlinks, enforce the
 workspace boundary, and reject UNC, device, ADS, environment-expansion, and
 protected paths. Shell rules distinguish exact, prefix, and wildcard forms and

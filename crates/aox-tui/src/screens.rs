@@ -110,6 +110,9 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else if !app.diagnostics.workspace.is_empty() {
         parts.push(app.diagnostics.workspace.clone());
     }
+    if app.diagnostics.permission_mode.eq_ignore_ascii_case("auto") {
+        parts.push("auto".to_string());
+    }
     if app.diagnostics.read_only {
         parts.push(app.i18n.text("read-only"));
     }
@@ -1150,6 +1153,31 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
+fn auto_decision_line(app: &App) -> Line<'static> {
+    let audit = app
+        .projections
+        .as_ref()
+        .and_then(|projections| projections.values.get("policy_audit"));
+    let count = |key: &str| {
+        audit
+            .and_then(|audit| audit.get(key))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .to_string()
+    };
+    setting_line(
+        app.i18n.text("diagnostics-auto"),
+        &app.i18n.text_args(
+            "diagnostics-auto-decisions",
+            &[
+                ("allows", &count("allows")),
+                ("asks", &count("asks")),
+                ("denies", &count("denies")),
+            ],
+        ),
+    )
+}
+
 fn setting_line(label: String, value: &str) -> Line<'static> {
     Line::from(vec![
         Span::styled(
@@ -1525,6 +1553,7 @@ fn render_diagnostics(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 ],
             ),
         ),
+        auto_decision_line(app),
         setting_line(
             app.i18n.text("diagnostics-provider"),
             &format!(

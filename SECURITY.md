@@ -89,13 +89,14 @@ include live API keys or private session logs in the report.
   `--trust-project` trusts only the process directory. With `approvalRequests`
   off, every ask fails closed as rejected; with it on, only an allowed-once
   response permits an operation. Resumed sessions must belong to the
-  initialized workspace. Images require non-empty text, working-directory
-  mutation is unsupported (`session/query` is supported), and stdout carries
-  only protocol frames.
+  initialized workspace. Images require non-empty text; a working-directory
+  change follows the same inside-project and durable-trust rules as the TUI
+  (`session/working-directory/set` with an explicit `trust` flag); stdout
+  carries only protocol frames.
 - Linux and macOS shell backends are not implemented; shell fails closed there.
 - P6 GUI, remote sessions, cross-process teammates, and a TUI plugin installer
   are not part of the current Windows-only build. MCP stdio, the data-only
-  plugin host, the offline classifier evaluation, and the ACP/SDK automation
+  plugin host, the deterministic Auto classifier, and the ACP/SDK automation
   adapters are implemented with the trust and residual risks above.
 
 ## Review status

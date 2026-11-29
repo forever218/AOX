@@ -34,6 +34,15 @@ fn core_settings_copy_the_turn_budget() {
 }
 
 #[test]
+fn the_auto_kill_switch_forces_manual_mode() {
+    let mut config = aox_config::AoxConfig::default();
+    config.permissions.mode = PermissionMode::Auto;
+    config.permissions.auto.enabled = false;
+    let settings = CoreSettings::from_config(&config, std::path::PathBuf::from("E:/work"));
+    assert_eq!(settings.permission_mode, PermissionMode::Default);
+}
+
+#[test]
 fn core_settings_resolve_catalog_limits_and_explicit_overrides() {
     let mut config = aox_config::AoxConfig::default();
     config.provider.model = "claude-sonnet-5-5".to_string();
@@ -680,6 +689,71 @@ async fn approval_round_trips_through_the_core() {
         .iter()
         .any(|message| message.text().contains("ok") && !message.is_error));
     core.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn auto_mode_records_the_classifier_decision() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().to_path_buf();
+    let root = temp.path().join("sessions");
+    let store = JsonlSessionStore::new(&root);
+    let mut handle = store
+        .create(SessionHeader::new(workspace.to_string_lossy()))
+        .unwrap();
+    handle.flush().unwrap();
+    let id = handle.header().id;
+    handle.close().unwrap();
+
+    let mut tools = ToolRegistry::new();
+    register_builtins(&mut tools, Arc::new(LocalSandbox));
+    let policy = Arc::new(PolicyEngine::new(
+        PermissionMode::Auto,
+        RuleSet::default(),
+        &workspace,
+    ));
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![
+            MockResponse::tool_call(
+                ToolCallId::new("call-1").unwrap(),
+                "write_file",
+                r#"{"file_path":"note.txt","content":"hello"}"#,
+            ),
+            MockResponse::text("done"),
+        ])),
+        tools,
+        policy,
+        AgentConfig::default(),
+    );
+    let core = CoreHandle::open_jsonl(store.clone(), id, agent).unwrap();
+    let mut events = core.subscribe();
+    core.submit("write").unwrap();
+    let view = wait_idle(&mut events).await;
+    assert_eq!(view.messages.last().unwrap().text(), "done");
+    core.shutdown().unwrap();
+
+    let mut handle = store.open(id, Access::Read).unwrap();
+    let events = handle.read_all().unwrap();
+    let decision = events.iter().find_map(|event| match &event.data {
+        SessionEventData::PolicyDecided {
+            tool,
+            outcome,
+            mode,
+            signals,
+            ..
+        } => Some((tool.clone(), *outcome, *mode, signals.clone())),
+        _ => None,
+    });
+    let (tool, outcome, mode, signals) = decision.expect("policy decision");
+    assert_eq!(tool, "write_file");
+    assert_eq!(outcome, aox_session::PolicyOutcome::Allow);
+    assert_eq!(mode, PermissionMode::Auto);
+    assert!(
+        signals
+            .iter()
+            .any(|signal| signal.starts_with("path.in_workspace")),
+        "{signals:?}"
+    );
+    handle.close().unwrap();
 }
 
 #[tokio::test]
@@ -2155,6 +2229,7 @@ async fn projections_match_a_replay_and_drive_the_view() {
     replay.register(Box::new(TurnProjection::default()));
     replay.register(Box::new(ApprovalProjection::default()));
     replay.register(Box::new(PermissionProjection::new(PermissionMode::Auto)));
+    replay.register(Box::new(aox_session::PolicyAuditProjection::default()));
     replay.register(Box::new(WorkingDirectoryProjection::new("E:/work")));
     replay.register(Box::new(StatusProjection::default()));
     replay.replay(&session_events);

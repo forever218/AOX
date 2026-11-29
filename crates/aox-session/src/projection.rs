@@ -688,6 +688,81 @@ impl Projection for PermissionProjection {
     }
 }
 
+/// Counts automatic policy decisions and keeps the latest one for the
+/// diagnostics surface.
+#[derive(Default)]
+pub struct PolicyAuditProjection {
+    allows: u64,
+    asks: u64,
+    denies: u64,
+    last: Option<Value>,
+}
+
+impl PolicyAuditProjection {
+    #[must_use]
+    pub fn allows(&self) -> u64 {
+        self.allows
+    }
+
+    #[must_use]
+    pub fn asks(&self) -> u64 {
+        self.asks
+    }
+
+    #[must_use]
+    pub fn denies(&self) -> u64 {
+        self.denies
+    }
+}
+
+impl Projection for PolicyAuditProjection {
+    fn key(&self) -> &str {
+        "policy_audit"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn apply(&mut self, event: &SessionEvent) {
+        let SessionEventData::PolicyDecided {
+            tool,
+            outcome,
+            mode,
+            rule,
+            signals,
+        } = &event.data
+        else {
+            return;
+        };
+        match outcome {
+            crate::event::PolicyOutcome::Allow => self.allows = self.allows.saturating_add(1),
+            crate::event::PolicyOutcome::Ask => self.asks = self.asks.saturating_add(1),
+            crate::event::PolicyOutcome::Deny => self.denies = self.denies.saturating_add(1),
+        }
+        self.last = Some(json!({
+            "tool": tool,
+            "outcome": outcome,
+            "mode": mode,
+            "rule": rule,
+            "signals": signals,
+        }));
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({
+            "allows": self.allows,
+            "asks": self.asks,
+            "denies": self.denies,
+            "last": self.last,
+        })
+    }
+}
+
 /// Folds the live working directory from durable change events. The project
 /// origin stays in the session header.
 pub struct WorkingDirectoryProjection {

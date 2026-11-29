@@ -1948,7 +1948,28 @@ impl Agent {
             request = request.requires_interaction();
         }
 
-        let mut decision = self.policy.check(&request);
+        let (mut decision, audit) = self.policy.decision_with_audit(&request);
+        if let Some(audit) = audit {
+            let outcome = match audit.behavior {
+                aox_types::PermissionBehavior::Allow => aox_session::PolicyOutcome::Allow,
+                aox_types::PermissionBehavior::Ask => aox_session::PolicyOutcome::Ask,
+                aox_types::PermissionBehavior::Deny => aox_session::PolicyOutcome::Deny,
+            };
+            sink.append(vec![NewSessionEvent::new(
+                SessionEventData::PolicyDecided {
+                    tool: call.name.clone(),
+                    outcome,
+                    mode: self
+                        .permission_mode()
+                        .unwrap_or(aox_types::PermissionMode::Auto),
+                    rule: None,
+                    signals: audit.signals,
+                },
+            )])
+            .map_err(|error| {
+                PrepareFailure::new(&call_id, error.error_code(), error.detail_text())
+            })?;
+        }
         if matches!(
             decision,
             PermissionDecision::Allow { .. } | PermissionDecision::Passthrough

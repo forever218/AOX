@@ -30,6 +30,11 @@ mode = "auto"
 allow = []
 deny = []
 
+[permissions.auto]
+# Kill switch: false forces the manual mode even when mode = "auto".
+# AOX_AUTO_MODE=off has the same effect for the environment.
+enabled = true
+
 [session]
 root = ".aox/sessions"
 # Days after a session's last event before an explicit prune may delete it.

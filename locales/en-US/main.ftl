@@ -326,3 +326,5 @@ diagnostics-runtime-values = { $turns } turns · { $tools } tools ({ $failed } f
 diagnostics-disk-values = { $free } · { $locale }
 diagnostics-free = { $gib } GiB free
 diagnostics-free-unknown = free space unknown
+diagnostics-auto = Auto decisions
+diagnostics-auto-decisions = { $allows } allowed · { $asks } review · { $denies } denied
