@@ -1,6 +1,7 @@
 //! Windows restricted-token shell and stdio runner. This is the only AOX crate
-//! that uses Win32 unsafe; callers pass a workspace and mode, and the helper
-//! confines writes to that workspace plus a private temp directory.
+//! that uses Win32 unsafe; callers pass a workspace, optional additional roots,
+//! and a mode, and the helper confines writes to those roots plus a private
+//! temp directory.
 
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
@@ -53,6 +54,7 @@ enum Mode {
 #[cfg(windows)]
 struct Args {
     workspace: PathBuf,
+    roots: Vec<PathBuf>,
     mode: Mode,
     stdio: bool,
     argv: Vec<String>,
@@ -70,6 +72,16 @@ fn run() -> Result<i32> {
             "workspace is not a directory: {}",
             workspace.display()
         ));
+    }
+    let mut roots = Vec::new();
+    for root in &args.roots {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("failed to resolve root {}", root.display()))?;
+        if !root.is_dir() {
+            return Err(anyhow!("root is not a directory: {}", root.display()));
+        }
+        roots.push(root);
     }
     let cwd = if args.stdio {
         stdio_cwd(&workspace)?
@@ -113,6 +125,27 @@ fn run() -> Result<i32> {
                     acl::deny_write(&path, workspace_sid)?;
                 }
                 sids.insert(0, workspace_sid);
+                for root in &roots {
+                    let root_sid = sid::from_string(&sid::write_sid(root))?;
+                    owned.push(root_sid);
+                    acl::grant_write(root, root_sid, world)?;
+                    for path in [root.join(".aox"), root.join(".git")] {
+                        if !path.exists() {
+                            continue;
+                        }
+                        let metadata = std::fs::symlink_metadata(&path).with_context(|| {
+                            format!("failed to inspect protected path {}", path.display())
+                        })?;
+                        if is_reparse(&metadata) {
+                            return Err(anyhow!(
+                                "protected path {} is a reparse point",
+                                path.display()
+                            ));
+                        }
+                        acl::deny_write(&path, root_sid)?;
+                    }
+                    sids.insert(0, root_sid);
+                }
             }
             owned.push(temp_sid);
             acl::grant_write(&temp, temp_sid, world)?;
@@ -138,6 +171,7 @@ fn run() -> Result<i32> {
 #[cfg(windows)]
 fn parse_args() -> Result<Args> {
     let mut workspace = None;
+    let mut roots = Vec::new();
     let mut mode = None;
     let mut stdio = false;
     let mut argv = Vec::new();
@@ -146,6 +180,11 @@ fn parse_args() -> Result<Args> {
         match arg.as_str() {
             "--stdio" => {
                 stdio = true;
+            }
+            "--root" => {
+                roots.push(PathBuf::from(
+                    iter.next().context("--root requires a path")?,
+                ));
             }
             "--workspace" => {
                 workspace = Some(PathBuf::from(
@@ -172,6 +211,7 @@ fn parse_args() -> Result<Args> {
     }
     Ok(Args {
         workspace: workspace.context("--workspace is required")?,
+        roots,
         mode: mode.context("--mode is required")?,
         stdio,
         argv,

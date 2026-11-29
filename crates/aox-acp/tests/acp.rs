@@ -199,8 +199,15 @@ async fn acp_outside_working_directory_requires_trust() {
 #[tokio::test]
 async fn acp_runs_a_prompt_and_lists_and_resumes_sessions() {
     let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
     let config = config(&workspace);
-    let mut client = Client::start(&workspace, &config).await;
+    let home_text = home.path().to_string_lossy().to_string();
+    let mut client = Client::start_with_env(
+        &workspace,
+        &config,
+        &[("HOME", &home_text), ("USERPROFILE", &home_text)],
+    )
+    .await;
 
     let initialize = client.call("initialize", json!({})).await.unwrap();
     assert_eq!(initialize["protocolVersion"], 1);
@@ -351,7 +358,74 @@ async fn acp_rejects_a_resume_from_another_workspace() {
 }
 
 #[tokio::test]
-async fn acp_rejects_additional_directories() {
+async fn acp_grants_additional_directories_and_keeps_them_across_resume() {
+    let workspace = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let extra = workspace.path().join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    let extra = extra.canonicalize().unwrap();
+    let mut client = Client::start(&workspace, &config).await;
+    client.call("initialize", json!({})).await.unwrap();
+
+    let new = client
+        .call(
+            "session/new",
+            json!({
+                "cwd": workspace.path(),
+                "mcpServers": [],
+                "additionalDirectories": [extra.to_string_lossy()]
+            }),
+        )
+        .await
+        .unwrap();
+    let session = new["sessionId"].as_str().unwrap().to_string();
+    let id = session.parse::<SessionId>().unwrap();
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+
+    let store = JsonlSessionStore::new(workspace.path().join("sessions"));
+    let recorded = |store: &JsonlSessionStore| {
+        store
+            .open(id, Access::Read)
+            .unwrap()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.data {
+                SessionEventData::AdditionalDirectoriesChanged { roots } => Some(roots),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        recorded(&store),
+        vec![vec![extra.to_string_lossy().to_string()]]
+    );
+
+    let resumed = client
+        .call(
+            "session/resume",
+            json!({"sessionId": session, "cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed["sessionId"], session);
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    // Resume restores the recorded roots and does not append a duplicate.
+    assert_eq!(
+        recorded(&store),
+        vec![vec![extra.to_string_lossy().to_string()]]
+    );
+    client.wait().await;
+}
+
+#[tokio::test]
+async fn acp_rejects_invalid_additional_directories() {
     let workspace = TempDir::new().unwrap();
     let config = config(&workspace);
     let mut client = Client::start(&workspace, &config).await;
@@ -363,15 +437,28 @@ async fn acp_rejects_additional_directories() {
             json!({
                 "cwd": workspace.path(),
                 "mcpServers": [],
-                "additionalDirectories": [workspace.path().join("extra")]
+                "additionalDirectories": [workspace.path().join("missing")]
             }),
         )
         .await
         .unwrap_err();
-    assert_eq!(error["code"], -32602);
+    assert_eq!(error["data"]["code"], "WORKING_DIRECTORY_NOT_FOUND");
+
+    let error = client
+        .call(
+            "session/new",
+            json!({
+                "cwd": workspace.path(),
+                "mcpServers": [],
+                "additionalDirectories": ["relative"]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["data"]["code"], "INVALID_INPUT");
     assert!(error["message"]
         .as_str()
-        .is_some_and(|message| message.contains("additionalDirectories")));
+        .is_some_and(|message| message.contains("not absolute")));
     client.wait().await;
 }
 

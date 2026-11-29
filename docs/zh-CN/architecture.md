@@ -59,8 +59,9 @@ memory/summary.md
 因此 v1→v2 迁移的目标是 `events.v2.jsonl`。`header.json` 记录权威的
 `version`。
 
-格式 v2 增加运行状态事件：`WorkingDirectoryChanged`、`PermissionModeChanged`
-与 `PolicyDecided`。它们不携带模型内容，也不进入 surface。已发布的 v1
+格式 v2 增加运行状态事件：`WorkingDirectoryChanged`、
+`AdditionalDirectoriesChanged`、`PermissionModeChanged` 与 `PolicyDecided`。
+它们不携带模型内容，也不进入 surface。已发布的 v1
 日志经恒等迁移（事件数量、顺序与序号不变）升级；折叠目录回退到 header
 原点，权限模式回退到配置值。v1 二进制会把 v2 世代视为未来格式拒绝，
 而不是在未知事件上解析失败。
@@ -115,7 +116,8 @@ token 估算把 ASCII 按每 token 四个字符计算，其他文字按每字符
 回合边界应用变更：一次写入同时追加事件与一条模型可见的
 `source: working_directory` 通知（引用旧、新路径的 JSON 字符串），更新策略
 工作区以及工具、shell、沙箱使用的目录，且从不调用进程级 `chdir`。重复路径
-是无操作；回合进行中的变更返回 Busy。TUI 提供 `/cd`，SDK 提供
+是无操作；回合进行中的变更返回 Busy。相对路径按实时目录解析，而不是进程工作
+目录。TUI 提供 `/cd`，SDK 提供
 `session/working-directory/get|set`，ACP 提供 `session/set_working_directory`
 扩展。`RuntimeContext` 携带项目原点、实时目录、权限模式、审批策略与沙箱
 模式。项目原点内的变更无需额外信任；原点之外必须先写入信任存储，
@@ -125,6 +127,16 @@ token 估算把 ASCII 按每 token 四个字符计算，其他文字按每字符
 技能、项目指令与记忆仍锚定原点：外部移动只改变执行范围，不改变项目身份
 （D-73）。记忆与压缩中的历史相对路径按调用发生时的目录解析。记录的目录
 消失时，下一次写入打开会提交回原点的恢复事件；只读打开只折叠回退值而不写。
+
+附加目录是会话级根目录。`AdditionalDirectoriesChanged` 记录完整列表，折叠时
+后写覆盖先写，清空时写入空列表。根目录会扩大 `PathPolicy`（读与写）、shell
+读检查、Auto 分类器的 in-workspace 信号以及沙箱写入 SID 的范围；受保护路径
+在每个根目录内仍然受保护。TUI 的 `/add-dir` 与目录选择器、
+`CoreHandle::set_additional_directories`、ACP `session/new`/`session/resume`
+的 `additionalDirectories` 共用同一服务。原点之外的根目录需要持久信任；缺失
+或非目录的根目录返回类型化 `WORKING_DIRECTORY_*` 错误；文件系统根被拒绝；
+回合进行中的变更返回 Busy。记录的根目录消失时，打开会话会将其移除，写入打开
+会记录保留后的列表。模型可在运行上下文快照中看到该列表；子代理不继承（D-79）。
 
 权限模式同样是持久的：模式变化追加 `PermissionModeChanged`，恢复时最后
 记录的模式覆盖配置。回合进行中的模式变更立即生效，并在回合结束时记录。

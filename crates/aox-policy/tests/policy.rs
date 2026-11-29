@@ -215,6 +215,47 @@ fn path_policy_boundaries_and_protected_paths() {
 }
 
 #[test]
+fn path_policy_allows_configured_roots() {
+    let workspace = TempDir::new().unwrap();
+    let extra = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let policy = PathPolicy::new(workspace.path()).with_roots(vec![extra.path().to_path_buf()]);
+    assert_eq!(
+        policy.check_write(&extra.path().join("file"), workspace.path()),
+        SafetyVerdict::Allow
+    );
+    assert_eq!(
+        policy.check_read(&extra.path().join("file"), workspace.path()),
+        SafetyVerdict::Allow
+    );
+    assert!(matches!(
+        policy.check_write(&other.path().join("file"), workspace.path()),
+        SafetyVerdict::Ask(_)
+    ));
+    // Protection applies inside a granted root too.
+    assert!(matches!(
+        policy.check_write(&extra.path().join(".git/config"), workspace.path()),
+        SafetyVerdict::Deny(_)
+    ));
+}
+
+#[test]
+fn shell_policy_reads_a_path_in_a_granted_root() {
+    let workspace = TempDir::new().unwrap();
+    let extra = TempDir::new().unwrap();
+    let roots = vec![extra.path().to_path_buf()];
+    let command = format!("cat \"{}\"", extra.path().join("file").display());
+    assert_eq!(
+        ShellPolicy.check_with_roots(&command, workspace.path(), workspace.path(), &roots),
+        SafetyVerdict::Allow
+    );
+    assert!(matches!(
+        ShellPolicy.check_with_roots(&command, workspace.path(), workspace.path(), &[]),
+        SafetyVerdict::Ask(_)
+    ));
+}
+
+#[test]
 fn path_policy_checks_the_resolved_symlink_target() {
     let workspace = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();

@@ -60,6 +60,7 @@ fn classifier_corpus_meets_thresholds() {
             input: &case.input,
             cwd,
             workspace: cwd,
+            additional_roots: &[],
         });
         assert_eq!(assessment.contract_version, 1);
         let expected = parse_action(&case.expect);

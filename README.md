@@ -39,7 +39,10 @@ accept-edits, plan, dont-ask, and bypass modes remain selectable, and
 turn boundary; file tools, shell, the sandbox write root, and new subagents
 follow it, the project origin still anchors trust and storage, and a directory
 outside the project requires durable trust (`/cd --trust`, or the request's
-`trust` flag). On Windows, shell commands run through the
+`trust` flag). `/add-dir` and the directory picker add session-scoped roots with
+the same read/write policy and sandbox grants; ACP `additionalDirectories` and
+`CoreHandle::set_additional_directories` use the same durable list. On Windows,
+shell commands run through the
 `aox-sandbox-win` helper under a write-restricted token: writes and deletes are
 limited to the workspace and a private temp directory, and a kill-on-close Job
 Object owns the process tree. Enforcement is reported as partial because reads

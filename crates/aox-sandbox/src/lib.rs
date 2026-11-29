@@ -23,6 +23,8 @@ pub enum NetworkPolicy {
 pub struct SandboxPolicy {
     pub mode: SandboxMode,
     pub workspace: PathBuf,
+    /// Additional roots granted the same write access as the workspace.
+    pub additional_roots: Vec<PathBuf>,
     pub network: NetworkPolicy,
 }
 
@@ -32,8 +34,15 @@ impl SandboxPolicy {
         Self {
             mode,
             workspace: workspace.into(),
+            additional_roots: Vec::new(),
             network: NetworkPolicy::Deny,
         }
+    }
+
+    #[must_use]
+    pub fn with_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.additional_roots = roots;
+        self
     }
 }
 
@@ -269,10 +278,15 @@ impl SandboxProvider for WindowsSandbox {
             helper.to_string_lossy().to_string(),
             "--workspace".to_string(),
             workspace.to_string_lossy().to_string(),
-            "--mode".to_string(),
-            mode.to_string(),
-            "--".to_string(),
         ];
+        for root in &policy.additional_roots {
+            let root = root.canonicalize().map_err(|_| SandboxError::Unavailable)?;
+            wrapped.push("--root".to_string());
+            wrapped.push(root.to_string_lossy().to_string());
+        }
+        wrapped.push("--mode".to_string());
+        wrapped.push(mode.to_string());
+        wrapped.push("--".to_string());
         wrapped.extend(argv.iter().cloned());
         Ok(ConfinedArgv {
             argv: wrapped,
@@ -330,10 +344,15 @@ impl SandboxProvider for WindowsSandbox {
             "--stdio".to_string(),
             "--workspace".to_string(),
             workspace.to_string_lossy().to_string(),
-            "--mode".to_string(),
-            mode.to_string(),
-            "--".to_string(),
         ];
+        for root in &policy.additional_roots {
+            let root = root.canonicalize().map_err(|_| SandboxError::Unavailable)?;
+            wrapped.push("--root".to_string());
+            wrapped.push(root.to_string_lossy().to_string());
+        }
+        wrapped.push("--mode".to_string());
+        wrapped.push(mode.to_string());
+        wrapped.push("--".to_string());
         wrapped.extend(argv.iter().cloned());
         Ok(ConfinedArgv {
             argv: wrapped,
@@ -423,6 +442,37 @@ mod tests {
         assert!(wrapped.argv.contains(&"workspace-write".to_string()));
         assert_eq!(wrapped.argv.last().unwrap(), "echo hi");
         assert_eq!(wrapped.enforcement, Enforcement::Partial);
+    }
+
+    #[test]
+    fn windows_provider_wraps_additional_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("aox-sandbox-win.exe");
+        std::fs::write(&helper, b"stub").unwrap();
+        let workspace = temp.path().join("workspace");
+        let extra = temp.path().join("extra");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let sandbox = WindowsSandbox::new(&helper);
+        let policy = SandboxPolicy::new(SandboxMode::WorkspaceWrite, &workspace)
+            .with_roots(vec![extra.clone()]);
+        let wrapped = sandbox
+            .confine(&["powershell.exe".to_string()], &policy)
+            .unwrap();
+        let root_index = wrapped
+            .argv
+            .iter()
+            .position(|arg| arg == "--root")
+            .expect("--root flag");
+        assert_eq!(
+            wrapped.argv[root_index + 1],
+            extra.canonicalize().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            wrapped.argv[root_index + 2],
+            "--mode",
+            "roots precede the mode flag"
+        );
     }
 
     #[test]

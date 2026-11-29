@@ -397,9 +397,10 @@ reasoning updates, tool lifecycle updates, cancellation, and reverse permission
 requests with allow-once, always-allow, and reject. Permission responses must
 use ACP v1's nested `{outcome:{outcome:"selected",optionId}}` shape; a flat
 response, an unknown option id, or a client error/timeout maps to unavailable
-or rejected and never grants. `additionalDirectories` is rejected because the
-subset has one workspace. Updates are serialized and settle before the prompt
-response; stdout is protocol-only.
+or rejected and never grants. `additionalDirectories` on `session/new` and
+`session/resume` becomes session-scoped roots; the host is trusted, so the list
+is granted durable trust before the session starts (D-79). Updates are
+serialized and settle before the prompt response; stdout is protocol-only.
 
 The subset omits image prompts, modes, plans, terminals, commands, session
 configuration options, prompt replay, and the full ACP client filesystem or
@@ -2136,8 +2137,8 @@ artifact traceable without claiming byte-identical rebuilds.
   gate because only Host operations may select a directory.
 - A recorded directory that disappeared is recovered to the origin at the next
   write open, and read-only opens fold the same fallback without writing.
-- `additionalDirectories` is still rejected until multi-root policy and
-  sandbox grants exist (tracked as V2-05b).
+- `additionalDirectories` widens execution through session-scoped roots and
+  the Windows sandbox grants them too (D-79).
 
 Reason: one execution directory keeps the path policy and sandbox boundary
 auditable; durable trust makes an outside move explicit instead of silently
@@ -2255,3 +2256,25 @@ budgets make the replacement identical on resume and fork.
 Reason: sharing the cached prefix avoids a cold-cache summary request, while the
 shrink and pressure guards keep a checkpoint from growing the context or
 switching to a destination that cannot hold the request.
+
+## D-79 Additional directories are session-scoped roots
+
+- CC's `additionalDirectories` widens file permissions and can persist the
+  grant in settings. AOX records a session-scoped, durable full list
+  (`AdditionalDirectoriesChanged`) instead; resume restores it, and project
+  configuration is never rewritten.
+- A root widens the path policy (read and write), the shell read check, the
+  Auto classifier's in-workspace signal, and the Windows sandbox write SIDs.
+  Protected paths (`.git`, `.aox`, editor settings, shell rc files) remain
+  protected inside every root.
+- A root outside the project origin needs durable trust, exactly like a move;
+  the ACP host is trusted by definition and the TUI exposes `/add-dir` and a
+  directory picker. A missing or non-directory root is a typed
+  `WORKING_DIRECTORY_*` error, and the filesystem root is refused.
+- Subagents start at the live directory but do not inherit the parent's
+  additional roots; each child policy is built from its own workspace. DSH has
+  no equivalent multi-root concept.
+
+Reason: the user asked for freely selectable working directories; a durable
+session list keeps the widened write scope explicit and auditable without
+making it a project-wide setting.

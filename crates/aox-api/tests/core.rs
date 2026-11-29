@@ -3144,6 +3144,166 @@ async fn a_directory_outside_the_project_needs_durable_trust() {
 }
 
 #[tokio::test]
+async fn additional_directories_are_durable_and_trusted() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let extra = project.join("extra");
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let sessions = root.path().join("sessions");
+    let trust = aox_api::TrustStore::new(root.path().join("trust.json"));
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: project.clone(),
+        trust_store: Some(trust.clone()),
+        ..CoreSettings::default()
+    };
+    let core =
+        CoreHandle::open_local(&sessions, None, project.to_string_lossy(), &settings).unwrap();
+    let id = core.session_id();
+    assert!(core.additional_directories().is_empty());
+
+    let extra_canonical = extra.canonicalize().unwrap();
+    let roots = core
+        .set_additional_directories(std::slice::from_ref(&extra))
+        .expect("inside the project");
+    assert_eq!(roots, vec![extra_canonical.to_string_lossy().to_string()]);
+    assert_eq!(core.additional_directories(), roots);
+
+    let error = core
+        .set_additional_directories(std::slice::from_ref(&outside))
+        .expect_err("untrusted outside root");
+    assert_eq!(
+        error.notice().code(),
+        aox_api::ErrorCode::WorkingDirectoryUntrusted
+    );
+    assert_eq!(core.additional_directories(), roots);
+
+    let roots = core
+        .set_additional_directories_trusted(&[extra.clone(), outside.clone()])
+        .expect("trusted outside root");
+    assert_eq!(roots.len(), 2);
+    assert!(trust.is_trusted(&outside));
+    assert_eq!(core.additional_directories(), roots);
+    core.shutdown().unwrap();
+
+    let reopened =
+        CoreHandle::open_local(&sessions, Some(id), project.to_string_lossy(), &settings).unwrap();
+    assert_eq!(reopened.additional_directories(), roots);
+    reopened.shutdown().unwrap();
+
+    let mut handle = JsonlSessionStore::new(&sessions)
+        .open(id, Access::Read)
+        .unwrap();
+    let recorded = handle
+        .read_all()
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.data {
+            SessionEventData::AdditionalDirectoriesChanged { roots } => Some(roots),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0],
+        vec![extra_canonical.to_string_lossy().to_string()]
+    );
+    assert_eq!(recorded[1], roots);
+}
+
+#[tokio::test]
+async fn a_missing_recorded_root_is_dropped_on_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let extra = project.join("extra");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&extra).unwrap();
+    let sessions = root.path().join("sessions");
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: project.clone(),
+        ..CoreSettings::default()
+    };
+    let core =
+        CoreHandle::open_local(&sessions, None, project.to_string_lossy(), &settings).unwrap();
+    let id = core.session_id();
+    core.set_additional_directories(std::slice::from_ref(&extra))
+        .expect("existing root");
+    core.shutdown().unwrap();
+    std::fs::remove_dir(&extra).unwrap();
+
+    let reopened =
+        CoreHandle::open_local(&sessions, Some(id), project.to_string_lossy(), &settings).unwrap();
+    assert!(reopened.additional_directories().is_empty());
+    reopened.shutdown().unwrap();
+    let mut handle = JsonlSessionStore::new(&sessions)
+        .open(id, Access::Read)
+        .unwrap();
+    let last = handle
+        .read_all()
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.data {
+            SessionEventData::AdditionalDirectoriesChanged { roots } => Some(roots),
+            _ => None,
+        })
+        .next_back();
+    assert_eq!(last, Some(Vec::new()));
+}
+
+#[tokio::test]
+async fn additional_directories_validate_and_can_be_cleared() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let file = project.join("file.txt");
+    std::fs::write(&file, "x").unwrap();
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: project.clone(),
+        ..CoreSettings::default()
+    };
+    let core = CoreHandle::open_local(
+        root.path().join("sessions"),
+        None,
+        project.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let error = core
+        .set_additional_directories(&[project.join("missing")])
+        .expect_err("missing directory");
+    assert_eq!(
+        error.notice().code(),
+        aox_api::ErrorCode::WorkingDirectoryNotFound
+    );
+    let error = core
+        .set_additional_directories(&[file])
+        .expect_err("a file is not a directory");
+    assert_eq!(
+        error.notice().code(),
+        aox_api::ErrorCode::WorkingDirectoryNotDirectory
+    );
+    let error = core
+        .set_additional_directories_trusted(&[project.join("nested")])
+        .expect_err("missing trusted directory");
+    assert_eq!(
+        error.notice().code(),
+        aox_api::ErrorCode::WorkingDirectoryNotFound
+    );
+    core.set_additional_directories(&[])
+        .expect("clear the list");
+    assert!(core.additional_directories().is_empty());
+    core.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn a_missing_recorded_directory_recovers_to_the_origin() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
@@ -3179,6 +3339,81 @@ async fn a_missing_recorded_directory_recovers_to_the_origin() {
         _ => None,
     });
     assert_eq!(last.as_deref(), Some(origin.as_str()));
+}
+
+#[tokio::test]
+async fn a_resumed_session_applies_the_recorded_directory_to_policy() {
+    let root = TempDir::new().unwrap();
+    let project = root.path().join("project");
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(
+        outside.join("notes.txt"),
+        "alpha
+beta
+",
+    )
+    .unwrap();
+    let sessions = root.path().join("sessions");
+    let store = JsonlSessionStore::new(&sessions);
+    let mut handle = store
+        .create(SessionHeader::new(project.to_string_lossy()))
+        .unwrap();
+    handle.flush().unwrap();
+    let id = handle.header().id;
+    handle.close().unwrap();
+    let trust = aox_api::TrustStore::new(root.path().join("trust.json"));
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: project.clone(),
+        trust_store: Some(trust),
+        permission_mode: PermissionMode::Auto,
+        ..CoreSettings::default()
+    };
+    {
+        let adapter = Arc::new(MockAdapter::new(Vec::new()));
+        let agent = local_agent(adapter, &settings).unwrap();
+        let core = CoreHandle::open_jsonl(JsonlSessionStore::new(&sessions), id, agent)
+            .unwrap()
+            .with_trust_store(aox_api::TrustStore::new(root.path().join("trust.json")));
+        core.set_working_directory_trusted(&outside)
+            .expect("trusted move");
+        core.shutdown().unwrap();
+    }
+
+    let adapter = Arc::new(MockAdapter::new(vec![
+        MockResponse::tool_call(
+            ToolCallId::new("call-1").unwrap(),
+            "read_file",
+            serde_json::json!({"file_path": "notes.txt"}).to_string(),
+        ),
+        MockResponse::text("finished"),
+    ]));
+    let agent = local_agent(adapter, &settings).unwrap();
+    let core = CoreHandle::open_jsonl(JsonlSessionStore::new(&sessions), id, agent).unwrap();
+    let mut events = core.subscribe();
+    core.submit("read notes").unwrap();
+    let mut read = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let event = tokio::time::timeout(Duration::from_millis(500), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let CoreEvent::Conversation(view) = event {
+            read = view
+                .messages
+                .iter()
+                .any(|message| message.text().contains("alpha"));
+            if read && view.status == AgentStatus::Idle {
+                break;
+            }
+        }
+    }
+    assert!(read, "the resumed live directory did not reach the policy");
+    core.shutdown().unwrap();
 }
 
 #[tokio::test]

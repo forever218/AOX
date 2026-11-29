@@ -32,9 +32,12 @@ include live API keys or private session logs in the report.
   only the redacted detail. A core panic is re-reported as a redacted `CORE_PANIC` notice, but the
   process panic hook still writes the raw payload to stderr before that guard
   runs; captured stderr is not secret-free.
-- The Windows shell sandbox is partial: workspace and a private temp directory
-  are write-restricted and the process tree is owned by a Job Object, but reads
-  and network access are not confined, and the workspace ACL grant is standing.
+- The Windows shell sandbox is partial: the workspace, each additional root the
+  session was explicitly granted, and a private temp directory are
+  write-restricted, and the process tree is owned by a Job Object, but reads and
+  network access are not confined, and workspace/root ACL grants are standing.
+  Additional roots outside the project origin require durable trust and are
+  never granted implicitly.
   A standard user cannot set the Low mandatory-integrity label. The helper
   launches the absolute System32 PowerShell path and does not search the
   workspace for the executable. Shell children receive an allowlisted

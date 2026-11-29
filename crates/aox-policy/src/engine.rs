@@ -105,7 +105,9 @@ impl PolicyEngine {
             "shell" => {
                 let command = request.content.as_deref().unwrap_or_default();
                 let workspace = self.path.workspace();
-                self.shell.check(command, cwd, &workspace)
+                let roots = self.path.roots();
+                self.shell
+                    .check_with_roots(command, cwd, &workspace, &roots)
             }
             "read_file" | "list_dir" => {
                 let Some(path) = path_argument(&request.input) else {
@@ -347,11 +349,13 @@ impl PolicyEngine {
             );
         }
         let workspace = self.path.workspace();
+        let roots = self.path.roots();
         let assessment = RiskClassifier.classify(&RiskRequest {
             tool_name: &request.tool_name,
             input: &request.input,
             cwd: Path::new(&request.cwd),
             workspace: &workspace,
+            additional_roots: &roots,
         });
         let signals = assessment
             .signals
@@ -443,6 +447,14 @@ impl Policy for PolicyEngine {
 
     fn set_working_directory(&self, workspace: &std::path::Path) {
         self.path.set_workspace(workspace);
+    }
+
+    fn set_additional_directories(&self, roots: &[std::path::PathBuf]) {
+        self.path.set_roots(roots.to_vec());
+    }
+
+    fn additional_directories(&self) -> Vec<std::path::PathBuf> {
+        self.path.roots()
     }
 
     fn mode(&self) -> Option<PermissionMode> {
@@ -845,6 +857,41 @@ mod tests {
                 .signals
                 .iter()
                 .any(|signal| signal.starts_with("path.in_workspace")),
+            "{:?}",
+            audit.signals
+        );
+    }
+
+    #[test]
+    fn auto_allows_a_write_in_an_additional_directory() {
+        let (temp, workspace, engine) = setup();
+        let extra = temp.path().join("extra");
+        std::fs::create_dir(&extra).unwrap();
+        engine.set_additional_directories(std::slice::from_ref(&extra));
+        let request = PolicyRequest::new(
+            "write_file",
+            serde_json::json!({"file_path": extra.join("note.md"), "content": "x"}),
+            workspace.to_string_lossy(),
+        );
+        let (decision, audit) = engine.decision_with_audit(&request);
+        assert!(
+            matches!(decision, PermissionDecision::Allow { .. }),
+            "{decision:?}"
+        );
+        let audit = audit.expect("auto audit");
+        assert!(
+            audit
+                .signals
+                .iter()
+                .any(|signal| signal.starts_with("path.in_workspace")),
+            "{:?}",
+            audit.signals
+        );
+        assert!(
+            !audit
+                .signals
+                .iter()
+                .any(|signal| signal.starts_with("path.outside_workspace")),
             "{:?}",
             audit.signals
         );

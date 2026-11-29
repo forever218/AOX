@@ -1288,7 +1288,8 @@ impl Tool for ShellTool {
                     .unwrap_or(120_000)
                     .clamp(1, 600_000),
             );
-            let policy = SandboxPolicy::new(context.sandbox_mode, &context.workspace);
+            let policy = SandboxPolicy::new(context.sandbox_mode, &context.workspace)
+                .with_roots(context.additional_roots.clone());
             let argv = if cfg!(windows) {
                 let wrapped = format!(
                     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding

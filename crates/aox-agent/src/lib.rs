@@ -57,6 +57,17 @@ pub trait AgentSession: Send {
         self.header().cwd.clone()
     }
 
+    fn additional_directories(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn set_additional_directories(&mut self, roots: Vec<String>) -> Result<(), AgentError> {
+        self.append(&[NewSessionEvent::new(
+            SessionEventData::AdditionalDirectoriesChanged { roots },
+        )])
+        .map(|_| ())
+    }
+
     fn set_working_directory(&mut self, cwd: String) -> Result<(), AgentError> {
         self.append(&[NewSessionEvent::new(
             SessionEventData::WorkingDirectoryChanged { cwd },
@@ -337,6 +348,15 @@ impl Agent {
 
     pub fn set_working_directory(&self, workspace: &std::path::Path) {
         self.policy.set_working_directory(workspace);
+    }
+
+    pub fn set_additional_directories(&self, roots: &[std::path::PathBuf]) {
+        self.policy.set_additional_directories(roots);
+    }
+
+    #[must_use]
+    pub fn additional_directories(&self) -> Vec<std::path::PathBuf> {
+        self.policy.additional_directories()
     }
 
     #[must_use]
@@ -634,6 +654,7 @@ impl Agent {
         };
         let input = ContextInput {
             workspace: cwd.to_string(),
+            additional_directories: session.additional_directories(),
             provider: self.config.provider.clone(),
             model: self.config.model.clone(),
             todo: todo.to_string(),
@@ -2162,6 +2183,7 @@ impl Agent {
         }
         let context = ToolContext::new(call_id.clone(), cwd)
             .with_workspace(cwd)
+            .with_additional_roots(self.policy.additional_directories())
             .with_sandbox_mode(self.config.sandbox_mode)
             .with_cancel(cancel.clone())
             .with_file_state(self.file_state.clone());

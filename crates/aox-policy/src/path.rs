@@ -12,6 +12,7 @@ pub enum PathAccess {
 #[derive(Clone, Debug)]
 pub struct PathPolicy {
     workspace: Arc<RwLock<PathBuf>>,
+    roots: Arc<RwLock<Vec<PathBuf>>>,
 }
 
 impl PathPolicy {
@@ -19,7 +20,33 @@ impl PathPolicy {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: Arc::new(RwLock::new(workspace.into())),
+            roots: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    /// Additional directories granted the same access as the workspace.
+    #[must_use]
+    pub fn with_roots(self, roots: Vec<PathBuf>) -> Self {
+        *self
+            .roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = roots;
+        self
+    }
+
+    #[must_use]
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_roots(&self, roots: Vec<PathBuf>) {
+        *self
+            .roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = roots;
     }
 
     #[must_use]
@@ -77,10 +104,15 @@ impl PathPolicy {
         }
 
         if within(&resolved, &workspace) {
-            SafetyVerdict::Allow
-        } else {
-            SafetyVerdict::Ask("path is outside the workspace".to_string())
+            return SafetyVerdict::Allow;
         }
+        if self.roots().iter().any(|root| {
+            let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            within(&resolved, &root)
+        }) {
+            return SafetyVerdict::Allow;
+        }
+        SafetyVerdict::Ask("path is outside the workspace".to_string())
     }
 }
 

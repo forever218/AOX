@@ -61,6 +61,9 @@
 | `WORKING_DIRECTORY_NOT_DIRECTORY` | `error-working-directory-not-directory` | 工作目录不是目录。 |
 | `WORKING_DIRECTORY_UNTRUSTED` | `error-working-directory-untrusted` | 工作目录位于项目之外，且未受信任。 |
 | `WORKING_DIRECTORY_BUSY` | `error-working-directory-busy` | 回合进行中无法更改工作目录。 |
+
+`WORKING_DIRECTORY_*` 也用于附加目录：同一组错误码表示根目录缺失、不是目录、
+未受信任或回合进行中。
 | `ABORTED` | `error-aborted` | 回合已中止。 |
 | `ABORTED_BEFORE_DISPATCH` | `error-aborted-before-dispatch` | 工具调用在启动前已中止。 |
 | `INVALID_ARGUMENTS` | `error-invalid-arguments` | 工具参数无效。 |

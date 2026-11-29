@@ -47,7 +47,8 @@ intent, and an ignorable flag. `derive_messages()` replays the surface to the
 model-visible history; replacements rebuild it deterministically.
 
 Format v2 adds runtime-state events (`WorkingDirectoryChanged`,
-`PermissionModeChanged`, `PolicyDecided`) that carry no model content and never
+`AdditionalDirectoriesChanged`, `PermissionModeChanged`, `PolicyDecided`) that
+carry no model content and never
 enter the surface, plus `ToolResultReplaced`, which carries a model-visible
 replacement and a surface replacement of the original result event. A released
 v1 log migrates through an identity step that preserves every event and
@@ -143,7 +144,8 @@ change at a turn boundary, appends the event and a model-visible
 `source: working_directory` notice quoting the old and new paths in one write,
 updates the policy workspace and the cwd used by tools, shell, and the sandbox,
 and never calls process-wide `chdir`. A repeated path is a no-op; a change
-during a running turn returns Busy. The TUI exposes `/cd`, the SDK exposes
+during a running turn returns Busy. A relative path resolves against the live
+directory, not the process working directory. The TUI exposes `/cd`, the SDK exposes
 `session/working-directory/get|set`, and ACP exposes the
 `session/set_working_directory` extension. `RuntimeContext` carries the
 project origin, live directory, permission mode, approval policy, and sandbox
@@ -159,6 +161,19 @@ Historical relative tool paths in memory and compaction resolve against the
 directory recorded when the call ran. If a recorded directory disappears, the
 next write open commits a recovery back to the origin; a read-only open folds
 the same fallback without writing.
+
+Additional directories are session-scoped roots. `AdditionalDirectoriesChanged`
+records the full list, so folding is last-write-wins and clearing writes an
+empty list. A root widens `PathPolicy` (read and write), the shell read check,
+the Auto classifier's in-workspace signal, and the sandbox write SIDs; protected
+paths stay protected inside every root. `/add-dir` and the directory picker in
+the TUI, `CoreHandle::set_additional_directories`, and ACP
+`additionalDirectories` on `session/new`/`session/resume` all use one service.
+A root outside the origin needs durable trust, a missing or non-directory root
+is a typed `WORKING_DIRECTORY_*` error, the filesystem root is refused, and a
+change during a running turn returns Busy. A recorded root that disappeared is
+dropped at open, and a write open records the retained list. The model sees the
+list in the runtime-context snapshot, and subagents do not inherit it (D-79).
 
 The permission mode is durable too: `PermissionModeChanged` is appended when
 the mode changes, and on resume the last recorded mode overrides the configured

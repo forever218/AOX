@@ -43,6 +43,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_footer(frame, chunks[3], app);
     if app.pending_approval.is_some() {
         render_approval(frame, area, app);
+    } else if app.directory_picker.is_some() {
+        render_directory_picker(frame, area, app);
     } else if app.picker.is_some() {
         render_sessions(frame, area, app);
     } else if app.palette.is_some() {
@@ -993,6 +995,57 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &App) {
         "sessions-prune-title"
     } else {
         "sessions-title"
+    };
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text(title)))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn render_directory_picker(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(picker) = &app.directory_picker else {
+        return;
+    };
+    let popup = centered_rect(70, 70, area);
+    frame.render_widget(Clear, popup);
+    let mut labels = vec!["..".to_string()];
+    labels.extend(picker.entries.iter().map(|entry| {
+        entry
+            .file_name()
+            .map(|name| format!("{}/", name.to_string_lossy()))
+            .unwrap_or_default()
+    }));
+    let mut lines = vec![
+        Line::from(picker.current.display().to_string()),
+        Line::from(""),
+    ];
+    let visible = popup.height.saturating_sub(7) as usize;
+    for (index, label) in labels.iter().enumerate().take(visible) {
+        let style = if index == picker.selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let marker = if index == picker.selected { ">" } else { " " };
+        lines.push(Line::from(Span::styled(format!("{marker} {label}"), style)));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("directory-picker-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    if picker.trust {
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("directory-picker-trust"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    let title = match picker.purpose {
+        crate::app::DirectoryPurpose::WorkingDirectory => "directory-picker-title",
+        crate::app::DirectoryPurpose::AdditionalRoot => "directory-picker-add-title",
     };
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text(title)))

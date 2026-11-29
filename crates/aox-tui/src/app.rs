@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use aox_api::{
     AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
@@ -26,6 +26,66 @@ pub(crate) struct TranscriptCache {
 pub struct PaletteState {
     pub selected: usize,
     pub filter: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DirectoryPurpose {
+    #[default]
+    WorkingDirectory,
+    AdditionalRoot,
+}
+
+/// A modal browser over directories. `selected == 0` is the parent row;
+/// `1..=entries.len()` addresses `entries`.
+#[derive(Clone, Debug)]
+pub struct DirectoryPicker {
+    pub current: PathBuf,
+    pub entries: Vec<PathBuf>,
+    pub selected: usize,
+    pub trust: bool,
+    pub purpose: DirectoryPurpose,
+}
+
+impl DirectoryPicker {
+    #[must_use]
+    pub fn new(current: PathBuf, purpose: DirectoryPurpose, trust: bool) -> Self {
+        let mut picker = Self {
+            current,
+            entries: Vec::new(),
+            selected: 0,
+            trust,
+            purpose,
+        };
+        picker.reload();
+        picker
+    }
+
+    fn reload(&mut self) {
+        self.current = self
+            .current
+            .canonicalize()
+            .unwrap_or_else(|_| self.current.clone());
+        let mut entries = std::fs::read_dir(&self.current)
+            .map(|read| {
+                read.filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        entries.sort_by_key(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        });
+        self.entries = entries;
+        self.selected = 0;
+    }
+
+    fn move_to(&mut self, path: PathBuf) {
+        self.current = path;
+        self.reload();
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -74,6 +134,7 @@ pub struct App {
     pub diagnostics: DiagnosticsView,
     /// Live session directory; the origin stays in `diagnostics.workspace`.
     pub working_directory: String,
+    pub directory_picker: Option<DirectoryPicker>,
     pub palette: Option<PaletteState>,
     pub settings_open: bool,
     pub settings_selected: usize,
@@ -152,6 +213,7 @@ impl App {
             switch_to: None,
             diagnostics: DiagnosticsView::default(),
             working_directory: String::new(),
+            directory_picker: None,
             palette: None,
             settings_open: false,
             settings_selected: 0,
@@ -290,6 +352,10 @@ impl App {
                 Action::Quit => self.should_quit = true,
                 _ => {}
             }
+            return;
+        }
+        if self.pending_approval.is_none() && self.directory_picker.is_some() {
+            self.handle_directory_picker_action(action);
             return;
         }
         if self.pending_approval.is_none() && self.picker.is_some() {
@@ -458,6 +524,12 @@ impl App {
                 self.remember_input(&input);
                 self.clear_composer();
                 self.change_directory(&path);
+                return;
+            }
+            ParsedCommand::AddDir(args) => {
+                self.remember_input(&input);
+                self.clear_composer();
+                self.add_directory(&args);
                 return;
             }
             ParsedCommand::Prompt(text) => message_text = text,
@@ -759,6 +831,7 @@ impl App {
         match self.commands.parse(&format!("/{name}")) {
             ParsedCommand::Builtin(builtin) => self.run_builtin(builtin),
             ParsedCommand::Cd(path) => self.change_directory(&path),
+            ParsedCommand::AddDir(args) => self.add_directory(&args),
             ParsedCommand::Prompt(text) => {
                 self.set_input(text);
                 self.submit();
@@ -777,6 +850,7 @@ impl App {
         match builtin {
             Builtin::New => self.switch_to = Some(None),
             Builtin::Cd => self.change_directory(""),
+            Builtin::AddDir => self.open_directory_picker(DirectoryPurpose::AdditionalRoot, false),
             Builtin::Sessions => {
                 self.help_open = false;
                 self.open_sessions();
@@ -798,18 +872,10 @@ impl App {
         }
     }
 
-    fn change_directory(&mut self, path: &str) {
-        let mut input = path.trim();
-        let mut trust = false;
-        if let Some(rest) = input.strip_prefix("--trust ") {
-            trust = true;
-            input = rest.trim();
-        }
+    fn change_directory(&mut self, args: &str) {
+        let (trust, input) = parse_directory_args(args);
         if input.is_empty() {
-            self.error = Some(Notice::new(
-                aox_api::ErrorCode::InvalidInput,
-                "usage: /cd [--trust] <directory>".to_string(),
-            ));
+            self.open_directory_picker(DirectoryPurpose::WorkingDirectory, trust);
             return;
         }
         let Some(core) = &self.core else {
@@ -827,6 +893,118 @@ impl App {
                 self.error = None;
             }
             Err(error) => self.error = Some(error.notice()),
+        }
+    }
+
+    fn add_directory(&mut self, args: &str) {
+        let (trust, input) = parse_directory_args(args);
+        if input.is_empty() {
+            self.open_directory_picker(DirectoryPurpose::AdditionalRoot, trust);
+            return;
+        }
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        let mut roots = core
+            .additional_directories()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        roots.push(PathBuf::from(input));
+        let result = if trust {
+            core.set_additional_directories_trusted(&roots)
+        } else {
+            core.set_additional_directories(&roots)
+        };
+        match result {
+            Ok(_) => self.error = None,
+            Err(error) => self.error = Some(error.notice()),
+        }
+    }
+
+    fn open_directory_picker(&mut self, purpose: DirectoryPurpose, trust: bool) {
+        let start = if self.working_directory.is_empty() {
+            std::env::current_dir().unwrap_or_default()
+        } else {
+            PathBuf::from(&self.working_directory)
+        };
+        self.directory_picker = Some(DirectoryPicker::new(start, purpose, trust));
+    }
+
+    fn handle_directory_picker_action(&mut self, action: Action) {
+        let Some(picker) = &mut self.directory_picker else {
+            return;
+        };
+        match action {
+            Action::Up => picker.selected = picker.selected.saturating_sub(1),
+            Action::Down => {
+                picker.selected = (picker.selected + 1).min(picker.entries.len());
+            }
+            Action::Submit => {
+                let target = if picker.selected == 0 {
+                    picker.current.parent().map(Path::to_path_buf)
+                } else {
+                    picker.entries.get(picker.selected - 1).cloned()
+                };
+                if let Some(target) = target {
+                    picker.move_to(target);
+                }
+            }
+            Action::Backspace => {
+                if let Some(parent) = picker.current.parent().map(Path::to_path_buf) {
+                    picker.move_to(parent);
+                }
+            }
+            Action::Escape | Action::CloseHelp => self.directory_picker = None,
+            Action::Char(' ') => {
+                let path = picker.current.clone();
+                let trust = picker.trust;
+                let purpose = picker.purpose;
+                self.directory_picker = None;
+                self.apply_directory(&path, trust, purpose);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_directory(&mut self, path: &Path, trust: bool, purpose: DirectoryPurpose) {
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        match purpose {
+            DirectoryPurpose::WorkingDirectory => {
+                let result = if trust {
+                    core.set_working_directory_trusted(path)
+                } else {
+                    core.set_working_directory(path)
+                };
+                match result {
+                    Ok(cwd) => {
+                        self.working_directory = cwd;
+                        self.error = None;
+                    }
+                    Err(error) => self.error = Some(error.notice()),
+                }
+            }
+            DirectoryPurpose::AdditionalRoot => {
+                let mut roots = core
+                    .additional_directories()
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>();
+                roots.push(path.to_path_buf());
+                let result = if trust {
+                    core.set_additional_directories_trusted(&roots)
+                } else {
+                    core.set_additional_directories(&roots)
+                };
+                match result {
+                    Ok(_) => self.error = None,
+                    Err(error) => self.error = Some(error.notice()),
+                }
+            }
         }
     }
 
@@ -1772,6 +1950,17 @@ impl App {
     }
 }
 
+fn parse_directory_args(args: &str) -> (bool, &str) {
+    let input = args.trim();
+    if input == "--trust" {
+        return (true, "");
+    }
+    if let Some(rest) = input.strip_prefix("--trust ") {
+        return (true, rest.trim());
+    }
+    (false, input)
+}
+
 fn sanitize_text(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut output = String::with_capacity(normalized.len());
@@ -1806,5 +1995,104 @@ impl Drop for App {
         if let Some(core) = &self.core {
             let _ = core.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aox_i18n::{I18n, Locale};
+
+    fn app() -> App {
+        App::new(I18n::new(Locale::EnUs).unwrap())
+    }
+
+    #[test]
+    fn directory_args_split_the_trust_flag() {
+        assert_eq!(parse_directory_args("--trust /tmp/x"), (true, "/tmp/x"));
+        assert_eq!(parse_directory_args("--trust"), (true, ""));
+        assert_eq!(parse_directory_args("  /tmp/x  "), (false, "/tmp/x"));
+        assert_eq!(parse_directory_args(""), (false, ""));
+    }
+
+    #[test]
+    fn directory_picker_browses_and_uses_the_current_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let mut app = app();
+        app.working_directory = temp.path().to_string_lossy().to_string();
+        app.open_directory_picker(DirectoryPurpose::AdditionalRoot, false);
+        let picker = app.directory_picker.as_ref().unwrap();
+        assert_eq!(picker.entries.len(), 1);
+        assert_eq!(picker.selected, 0);
+        app.handle_action(Action::Down);
+        app.handle_action(Action::Submit);
+        assert_eq!(
+            app.directory_picker.as_ref().unwrap().current,
+            child.canonicalize().unwrap()
+        );
+        app.handle_action(Action::Backspace);
+        assert_eq!(
+            app.directory_picker.as_ref().unwrap().current,
+            temp.path().canonicalize().unwrap()
+        );
+        app.handle_action(Action::Escape);
+        assert!(app.directory_picker.is_none());
+    }
+
+    #[test]
+    fn add_dir_without_a_core_reports_unavailable() {
+        let mut app = app();
+        app.input = "/add-dir some-dir".to_string();
+        app.submit();
+        assert_eq!(
+            app.error.as_ref().map(Notice::code),
+            Some(aox_api::ErrorCode::CoreUnavailable)
+        );
+    }
+
+    #[test]
+    fn cd_and_add_dir_reach_the_session_service() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let nested = project.join("nested");
+        let sibling = project.join("sibling");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let settings = aox_api::CoreSettings {
+            provider: "mock".to_string(),
+            model: "mock-1".to_string(),
+            workspace: project.clone(),
+            ..aox_api::CoreSettings::default()
+        };
+        let core = CoreHandle::open_local(
+            root.path().join("sessions"),
+            None,
+            project.to_string_lossy(),
+            &settings,
+        )
+        .unwrap();
+        let mut app = app().with_core(core);
+
+        app.input = "/cd nested".to_string();
+        app.submit();
+        assert_eq!(
+            app.working_directory,
+            nested.canonicalize().unwrap().to_string_lossy()
+        );
+
+        app.input = format!("/add-dir {}", sibling.display());
+        app.submit();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(
+            app.core.as_ref().unwrap().additional_directories(),
+            vec![sibling
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()]
+        );
     }
 }

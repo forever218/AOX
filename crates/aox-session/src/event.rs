@@ -148,6 +148,12 @@ pub enum SessionEventData {
     WorkingDirectoryChanged {
         cwd: String,
     },
+    /// Additional directories granted workspace access. The full list is
+    /// recorded, so folding takes the latest event rather than replaying edits.
+    AdditionalDirectoriesChanged {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        roots: Vec<String>,
+    },
     /// The durable permission mode. On resume this overrides the configured
     /// mode, so a runtime switch survives a restart.
     PermissionModeChanged {
@@ -404,6 +410,7 @@ fn redact_event_data(data: &mut SessionEventData) {
         | Data::InboxSpliced { .. }
         | Data::CompactionSummary { .. }
         | Data::WorkingDirectoryChanged { .. }
+        | Data::AdditionalDirectoriesChanged { .. }
         | Data::PermissionModeChanged { .. } => {}
     }
 }

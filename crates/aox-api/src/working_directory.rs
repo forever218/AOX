@@ -26,6 +26,64 @@ pub(crate) fn notice(previous: &str, cwd: &str) -> Message {
 
 /// Commits a validated move at a turn boundary. `allow_outside` is set only
 /// after the trust store accepted the target.
+/// Commits a validated additional-directory list at a turn boundary. The
+/// event records the full list, so folding is last-write-wins.
+pub(crate) fn apply_additional_directories(
+    session: &mut dyn AgentSession,
+    agent: &Agent,
+    io: &CoreIO<'_>,
+    roots: &[PathBuf],
+    allow_outside: bool,
+) -> Result<Vec<String>, WorkingDirectoryError> {
+    let origin = Path::new(&session.header().cwd)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&session.header().cwd));
+    let mut canonical = Vec::new();
+    for root in roots {
+        let root = root
+            .canonicalize()
+            .map_err(|_| WorkingDirectoryError::NotFound)?;
+        if !root.is_dir() {
+            return Err(WorkingDirectoryError::NotDirectory);
+        }
+        if root.parent().is_none() {
+            return Err(WorkingDirectoryError::Invalid(
+                "an additional directory cannot be a filesystem root".to_string(),
+            ));
+        }
+        if !root.starts_with(&origin) && !allow_outside {
+            return Err(WorkingDirectoryError::Untrusted);
+        }
+        if !canonical.contains(&root) {
+            canonical.push(root);
+        }
+    }
+    let roots = canonical
+        .iter()
+        .map(|root| root.to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    if session.additional_directories() != roots {
+        let appended = session
+            .append(&[NewSessionEvent::new(
+                SessionEventData::AdditionalDirectoriesChanged {
+                    roots: roots.clone(),
+                },
+            )])
+            .map_err(|error| WorkingDirectoryError::Invalid(error.to_string()))?;
+        session
+            .flush()
+            .map_err(|error| WorkingDirectoryError::Invalid(error.to_string()))?;
+        publish_appended(io, &appended);
+    }
+    agent.set_additional_directories(&canonical);
+    io.state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .additional_roots
+        .clone_from(&roots);
+    Ok(roots)
+}
+
 pub(crate) fn apply(
     session: &mut dyn AgentSession,
     agent: &Agent,

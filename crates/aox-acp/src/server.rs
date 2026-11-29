@@ -886,7 +886,7 @@ fn initialize_result() -> Value {
 }
 
 async fn session_new(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
-    reject_additional_directories(&params)?;
+    let additional = additional_directories(&params)?;
     let cwd = required_cwd(&params)?;
     let (config, trusted) = shared.loader.load(&cwd).map_err(|error| {
         RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error.to_string()))
@@ -903,7 +903,14 @@ async fn session_new(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcEr
     .await
     .map_err(|error| RpcError::internal_error(error.to_string()))?
     .map_err(|error| RpcError::core_failure(&error))?;
-    let session = Session::start(shared.clone(), core);
+    // Subscribe before the durable grant so its events reach the pump, and
+    // close the session if the grant fails so no half-configured session
+    // remains reachable.
+    let session = Session::start(shared.clone(), core.clone());
+    if let Err(error) = apply_additional_directories(&core, &additional) {
+        session.close().await;
+        return Err(error);
+    }
     let id = session.id.clone();
     shared
         .sessions
@@ -988,21 +995,46 @@ fn modes_response(current: aox_types::PermissionMode) -> Value {
     })
 }
 
-fn reject_additional_directories(params: &Value) -> Result<(), RpcError> {
-    let unsupported = params
-        .get("additionalDirectories")
-        .and_then(Value::as_array)
-        .is_some_and(|directories| !directories.is_empty());
-    if unsupported {
+/// Host-supplied additional roots. ACP hosts are trusted clients, so these
+/// are granted durable trust the same way the session cwd is.
+fn additional_directories(params: &Value) -> Result<Vec<PathBuf>, RpcError> {
+    let Some(directories) = params.get("additionalDirectories") else {
+        return Ok(Vec::new());
+    };
+    let Some(directories) = directories.as_array() else {
         return Err(RpcError::invalid_input(
-            "additionalDirectories is not supported",
+            "additionalDirectories must be an array",
         ));
+    };
+    let mut roots = Vec::new();
+    for directory in directories {
+        let Some(directory) = directory.as_str() else {
+            return Err(RpcError::invalid_input(
+                "additionalDirectories entries must be strings",
+            ));
+        };
+        let path = PathBuf::from(directory);
+        if !path.is_absolute() {
+            return Err(RpcError::invalid_input(format!(
+                "additional directory is not absolute: {directory}"
+            )));
+        }
+        roots.push(path);
     }
+    Ok(roots)
+}
+
+fn apply_additional_directories(core: &CoreHandle, roots: &[PathBuf]) -> Result<(), RpcError> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    core.set_additional_directories_trusted(roots)
+        .map_err(|error| RpcError::notice_invalid(&error.notice()))?;
     Ok(())
 }
 
 async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
-    reject_additional_directories(&params)?;
+    let additional = additional_directories(&params)?;
     let raw_id = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -1037,7 +1069,14 @@ async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
     .await
     .map_err(|error| RpcError::internal_error(error.to_string()))?
     .map_err(|error| RpcError::core_failure(&error))?;
-    let session = Session::start(shared.clone(), core);
+    // Subscribe before the durable grant so its events reach the pump, and
+    // close the session if the grant fails so no half-configured session
+    // remains reachable.
+    let session = Session::start(shared.clone(), core.clone());
+    if let Err(error) = apply_additional_directories(&core, &additional) {
+        session.close().await;
+        return Err(error);
+    }
     let id = session.id.clone();
     shared
         .sessions

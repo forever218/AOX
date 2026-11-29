@@ -16,6 +16,9 @@ const GIT_MAX_CHARS: usize = 2_000;
 #[derive(Clone, Debug, Default)]
 pub struct ContextInput {
     pub workspace: String,
+    /// Additional roots granted workspace access, shown so the model knows
+    /// they are writable.
+    pub additional_directories: Vec<String>,
     pub provider: String,
     pub model: String,
     /// Pre-rendered todo summary; empty when no todos are active.
@@ -197,7 +200,15 @@ impl ContextProvider for WorkspaceProvider {
     }
 
     fn collect(&self, input: &ContextInput) -> Result<Option<String>, String> {
-        Ok(Some(format!("Working directory: {}", input.workspace)))
+        let mut text = format!("Working directory: {}", input.workspace);
+        if !input.additional_directories.is_empty() {
+            text.push_str(&format!(
+                "
+Additional working directories: {}",
+                input.additional_directories.join(", ")
+            ));
+        }
+        Ok(Some(text))
     }
 }
 
@@ -387,6 +398,7 @@ mod tests {
     fn input() -> ContextInput {
         ContextInput {
             workspace: "E:/work".to_string(),
+            additional_directories: Vec::new(),
             provider: "anthropic".to_string(),
             model: "claude-sonnet-5-5".to_string(),
             todo: "1 in_progress, 2 pending".to_string(),

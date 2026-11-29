@@ -2048,6 +2048,11 @@ enum Command {
         allow_outside: bool,
         reply: std::sync::mpsc::SyncSender<Result<String, WorkingDirectoryError>>,
     },
+    SetAdditionalDirectories {
+        roots: Vec<PathBuf>,
+        allow_outside: bool,
+        reply: std::sync::mpsc::SyncSender<Result<Vec<String>, WorkingDirectoryError>>,
+    },
     Cancel {
         reason: AbortReason,
         keep_inbox: bool,
@@ -2070,6 +2075,7 @@ enum SessionSpec {
 pub struct RuntimeContext {
     pub project_origin: String,
     pub working_directory: String,
+    pub additional_roots: Vec<String>,
     pub permission_mode: PermissionMode,
     pub approval_policy: ApprovalPolicy,
     pub sandbox_mode: SandboxMode,
@@ -2116,6 +2122,14 @@ impl CoreHandle {
     ) -> Result<Self, CoreError> {
         let handle = store.open(id, Access::Write).map_err(CoreError::Store)?;
         Self::from_jsonl_handle(handle, agent)
+    }
+
+    /// Sets the trust store consulted by later directory grants. A handle
+    /// opened with `open_local` already receives it from the settings.
+    #[must_use]
+    pub fn with_trust_store(mut self, store: TrustStore) -> Self {
+        self.trust_store = Some(store);
+        self
     }
 
     pub fn open_local(
@@ -2434,6 +2448,14 @@ impl CoreHandle {
         if Some(recorded_mode) != configured_mode {
             agent.set_permission_mode(recorded_mode);
         }
+        let recorded_roots = aox_session::session_additional_directories(&initial_events)
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|root| root.is_dir())
+            .collect::<Vec<_>>();
+        agent.set_additional_directories(&recorded_roots);
+        // The policy follows the recorded live directory, not the header origin.
+        agent.set_working_directory(Path::new(&initial_cwd));
         if let Some(provider) = &subagents {
             provider.set_working_directory(initial_cwd.clone());
         }
@@ -2441,6 +2463,10 @@ impl CoreHandle {
         let runtime_state = Arc::new(Mutex::new(RuntimeContext {
             project_origin,
             working_directory: initial_cwd.clone(),
+            additional_roots: recorded_roots
+                .iter()
+                .map(|root| root.to_string_lossy().to_string())
+                .collect(),
             permission_mode: recorded_mode,
             approval_policy: approval_policy_for(recorded_mode),
             sandbox_mode: agent.config().sandbox_mode,
@@ -2864,7 +2890,12 @@ impl CoreHandle {
         if self.read_only {
             return Err(CoreError::InvalidInput("session is read-only".to_string()));
         }
-        let canonical = path
+        let target = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            Path::new(&self.working_directory()).join(path)
+        };
+        let canonical = target
             .canonicalize()
             .map_err(|_| WorkingDirectoryError::NotFound)?;
         if !canonical.is_dir() {
@@ -2912,6 +2943,113 @@ impl CoreHandle {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .working_directory = cwd.clone();
                 Ok(cwd)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Directories granted workspace access in this session.
+    #[must_use]
+    pub fn additional_directories(&self) -> Vec<String> {
+        self.runtime_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .additional_roots
+            .clone()
+    }
+
+    /// Replaces the additional directories at a turn boundary. A directory
+    /// outside the project is refused unless it was trusted previously.
+    pub fn set_additional_directories(&self, roots: &[PathBuf]) -> Result<Vec<String>, CoreError> {
+        self.change_additional_directories(roots, false)
+    }
+
+    /// Grants durable trust to each outside directory, then grants access.
+    pub fn set_additional_directories_trusted(
+        &self,
+        roots: &[PathBuf],
+    ) -> Result<Vec<String>, CoreError> {
+        self.change_additional_directories(roots, true)
+    }
+
+    fn change_additional_directories(
+        &self,
+        roots: &[PathBuf],
+        trust_outside: bool,
+    ) -> Result<Vec<String>, CoreError> {
+        if self.read_only {
+            return Err(CoreError::InvalidInput("session is read-only".to_string()));
+        }
+        // Validate the whole list before granting trust, so a later invalid
+        // root never leaves an earlier grant behind.
+        let mut canonical = Vec::new();
+        for root in roots {
+            let target = if root.is_absolute() {
+                root.clone()
+            } else {
+                Path::new(&self.working_directory()).join(root)
+            };
+            let root = target
+                .canonicalize()
+                .map_err(|_| WorkingDirectoryError::NotFound)?;
+            if !root.is_dir() {
+                return Err(WorkingDirectoryError::NotDirectory.into());
+            }
+            if root.parent().is_none() {
+                return Err(WorkingDirectoryError::Invalid(
+                    "an additional directory cannot be a filesystem root".to_string(),
+                )
+                .into());
+            }
+            if !canonical.contains(&root) {
+                canonical.push(root);
+            }
+        }
+        let untrusted = canonical
+            .iter()
+            .filter(|root| {
+                !self.is_inside_project(root)
+                    && !self
+                        .trust_store
+                        .as_ref()
+                        .is_some_and(|store| store.is_trusted(root))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !untrusted.is_empty() {
+            if !trust_outside {
+                return Err(WorkingDirectoryError::Untrusted.into());
+            }
+            let store = self
+                .trust_store
+                .as_ref()
+                .ok_or(WorkingDirectoryError::Untrusted)?;
+            for root in &untrusted {
+                store.grant(root)?;
+            }
+        }
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.commands
+            .send(Command::SetAdditionalDirectories {
+                roots: canonical,
+                allow_outside: true,
+                reply,
+            })
+            .map_err(|_| CoreError::Closed)?;
+        let result = answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| {
+                WorkingDirectoryError::Invalid(
+                    "the additional directories change timed out".to_string(),
+                )
+            })?;
+        match result {
+            Ok(roots) => {
+                self.runtime_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .additional_roots = roots.clone();
+                Ok(roots)
             }
             Err(error) => Err(error.into()),
         }
@@ -3083,6 +3221,7 @@ pub(crate) struct JsonlAgentSession {
     handle: Arc<Mutex<JsonlSessionHandle>>,
     header: SessionHeader,
     working_directory: String,
+    additional_directories: Vec<String>,
     read_only: bool,
 }
 
@@ -3097,10 +3236,10 @@ impl JsonlAgentSession {
 
     fn with_access(mut handle: JsonlSessionHandle, read_only: bool) -> Self {
         let header = handle.header().clone();
-        let recorded = handle
-            .read_all()
-            .map(|events| aox_session::session_working_directory(&header, &events))
-            .unwrap_or_else(|_| header.cwd.clone());
+        let recorded_events = handle.read_all().unwrap_or_default();
+        let recorded = aox_session::session_working_directory(&header, &recorded_events);
+        let mut additional_directories =
+            aox_session::session_additional_directories(&recorded_events);
         let mut working_directory = recorded.clone();
         if !Path::new(&working_directory).is_dir() && Path::new(&header.cwd).is_dir() {
             working_directory.clone_from(&header.cwd);
@@ -3115,10 +3254,29 @@ impl JsonlAgentSession {
                 let _ = handle.flush();
             }
         }
+        // A root that disappeared is dropped like a missing cwd; a write open
+        // records the retained list so a reopen folds the same state.
+        let retained = additional_directories
+            .iter()
+            .filter(|root| Path::new(root).is_dir())
+            .cloned()
+            .collect::<Vec<_>>();
+        if retained != additional_directories {
+            if !read_only {
+                let _ = handle.append(&[NewSessionEvent::new(
+                    SessionEventData::AdditionalDirectoriesChanged {
+                        roots: retained.clone(),
+                    },
+                )]);
+                let _ = handle.flush();
+            }
+            additional_directories = retained;
+        }
         Self {
             handle: Arc::new(Mutex::new(handle)),
             header,
             working_directory,
+            additional_directories,
             read_only,
         }
     }
@@ -3159,6 +3317,10 @@ impl AgentSession for JsonlAgentSession {
         self.working_directory.clone()
     }
 
+    fn additional_directories(&self) -> Vec<String> {
+        self.additional_directories.clone()
+    }
+
     fn append(
         &mut self,
         events: &[aox_session::NewSessionEvent],
@@ -3169,6 +3331,14 @@ impl AgentSession for JsonlAgentSession {
             _ => None,
         }) {
             self.working_directory = cwd;
+        }
+        if let Some(roots) = events.iter().rev().find_map(|event| match &event.data {
+            aox_session::SessionEventData::AdditionalDirectoriesChanged { roots } => {
+                Some(roots.clone())
+            }
+            _ => None,
+        }) {
+            self.additional_directories = roots;
         }
         Ok(appended)
     }
@@ -3454,6 +3624,20 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         );
                         let _ = reply.send(result);
                     }
+                    Some(Command::SetAdditionalDirectories {
+                        roots,
+                        allow_outside,
+                        reply,
+                    }) => {
+                        let result = working_directory::apply_additional_directories(
+                            &mut *session,
+                            &agent,
+                            &io,
+                            &roots,
+                            allow_outside,
+                        );
+                        let _ = reply.send(result);
+                    }
                 }
             }
         }
@@ -3599,6 +3783,21 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                 &agent,
                                 &io,
                                 &path,
+                                allow_outside,
+                            );
+                            let _ = reply.send(result);
+                            continue;
+                        }
+                        Some(Command::SetAdditionalDirectories {
+                            roots,
+                            allow_outside,
+                            reply,
+                        }) => {
+                            let result = working_directory::apply_additional_directories(
+                                &mut *session,
+                                &agent,
+                                &io,
+                                &roots,
                                 allow_outside,
                             );
                             let _ = reply.send(result);
@@ -3754,6 +3953,9 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                 pending_mode = Some(mode);
                             }
                             Some(Command::SetWorkingDirectory { reply, .. }) => {
+                                let _ = reply.send(Err(WorkingDirectoryError::Busy));
+                            }
+                            Some(Command::SetAdditionalDirectories { reply, .. }) => {
                                 let _ = reply.send(Err(WorkingDirectoryError::Busy));
                             }
                             #[cfg(test)]
@@ -4083,6 +4285,20 @@ fn drain_idle_commands(
                 reply,
             }) => {
                 let result = working_directory::apply(session, agent, io, &path, allow_outside);
+                let _ = reply.send(result);
+            }
+            Ok(Command::SetAdditionalDirectories {
+                roots,
+                allow_outside,
+                reply,
+            }) => {
+                let result = working_directory::apply_additional_directories(
+                    session,
+                    agent,
+                    io,
+                    &roots,
+                    allow_outside,
+                );
                 let _ = reply.send(result);
             }
             Ok(Command::Cancel { keep_inbox, .. }) => {

@@ -12,6 +12,7 @@ pub const MAX_BODY_BYTES: usize = 32_000;
 pub enum Builtin {
     New,
     Cd,
+    AddDir,
     Sessions,
     Settings,
     Model,
@@ -30,6 +31,7 @@ impl Builtin {
         match self {
             Self::New => "new",
             Self::Cd => "cd",
+            Self::AddDir => "add-dir",
             Self::Sessions => "sessions",
             Self::Settings => "settings",
             Self::Model => "model",
@@ -48,6 +50,7 @@ impl Builtin {
         match self {
             Self::New => "Start a new session",
             Self::Cd => "Change the working directory",
+            Self::AddDir => "Add a directory granted workspace access",
             Self::Sessions => "Open the session picker",
             Self::Settings => "Open settings",
             Self::Model => "Show the provider and model settings",
@@ -84,6 +87,7 @@ pub struct CommandRegistry {
 pub enum ParsedCommand {
     Builtin(Builtin),
     Cd(String),
+    AddDir(String),
     Prompt(String),
     Unknown(String),
     None,
@@ -95,6 +99,7 @@ impl CommandRegistry {
         let commands = [
             Builtin::New,
             Builtin::Cd,
+            Builtin::AddDir,
             Builtin::Sessions,
             Builtin::Settings,
             Builtin::Model,
@@ -173,6 +178,9 @@ impl CommandRegistry {
         let args = rest[name.len()..].trim();
         if name.eq_ignore_ascii_case("cd") {
             return ParsedCommand::Cd(args.to_string());
+        }
+        if name.eq_ignore_ascii_case("add-dir") {
+            return ParsedCommand::AddDir(args.to_string());
         }
         let Some(command) = self
             .commands
@@ -361,7 +369,7 @@ mod tests {
                 body: "shadow".to_string(),
             },
         });
-        assert_eq!(registry.commands().len(), 12);
+        assert_eq!(registry.commands().len(), 13);
         registry.push(CommandSpec {
             name: "deploy".to_string(),
             description: "Deploy the service".to_string(),
@@ -380,6 +388,10 @@ mod tests {
         assert_eq!(
             CommandRegistry::builtins().parse("/cd nested"),
             ParsedCommand::Cd("nested".to_string())
+        );
+        assert_eq!(
+            CommandRegistry::builtins().parse("/add-dir --trust nested"),
+            ParsedCommand::AddDir("--trust nested".to_string())
         );
     }
 

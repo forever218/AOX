@@ -141,6 +141,13 @@ pub trait Policy: Send + Sync {
     }
 
     fn set_working_directory(&self, _workspace: &std::path::Path) {}
+
+    /// Replaces the additional directories granted workspace access.
+    fn set_additional_directories(&self, _roots: &[std::path::PathBuf]) {}
+
+    fn additional_directories(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

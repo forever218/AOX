@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::path::{PathAccess, PathPolicy};
 use crate::SafetyVerdict;
@@ -26,6 +26,19 @@ pub struct ShellPolicy;
 impl ShellPolicy {
     #[must_use]
     pub fn check(&self, command: &str, cwd: &Path, workspace: &Path) -> SafetyVerdict {
+        self.check_with_roots(command, cwd, workspace, &[])
+    }
+
+    /// Checks a command with additional directory roots granted the same
+    /// read access as the workspace.
+    #[must_use]
+    pub fn check_with_roots(
+        &self,
+        command: &str,
+        cwd: &Path,
+        workspace: &Path,
+        additional_roots: &[PathBuf],
+    ) -> SafetyVerdict {
         let command = command.trim();
         if command.is_empty() {
             return SafetyVerdict::Deny("command is empty".to_string());
@@ -68,7 +81,7 @@ impl ShellPolicy {
             return SafetyVerdict::Deny("read-only command uses an unsafe flag".to_string());
         }
 
-        let path_policy = PathPolicy::new(workspace);
+        let path_policy = PathPolicy::new(workspace).with_roots(additional_roots.to_vec());
         let mut verdict = SafetyVerdict::Allow;
         for token in tokens
             .iter()

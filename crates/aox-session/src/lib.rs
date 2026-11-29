@@ -41,3 +41,16 @@ pub fn session_working_directory(header: &SessionHeader, events: &[SessionEvent]
         })
         .unwrap_or_else(|| header.cwd.clone())
 }
+
+/// Returns the latest durable additional-directory list.
+#[must_use]
+pub fn session_additional_directories(events: &[SessionEvent]) -> Vec<String> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.data {
+            SessionEventData::AdditionalDirectoriesChanged { roots } => Some(roots.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}

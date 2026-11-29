@@ -41,6 +41,10 @@ impl AgentSession for MemorySession {
         aox_session::session_working_directory(&self.header, &self.events)
     }
 
+    fn additional_directories(&self) -> Vec<String> {
+        aox_session::session_additional_directories(&self.events)
+    }
+
     fn append(&mut self, events: &[NewSessionEvent]) -> Result<Vec<SessionEvent>, AgentError> {
         let mut next = self
             .events

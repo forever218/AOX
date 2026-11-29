@@ -131,6 +131,8 @@ pub struct ToolContext {
     pub call_id: ToolCallId,
     pub cwd: PathBuf,
     pub workspace: PathBuf,
+    /// Extra directories granted the same access as the workspace.
+    pub additional_roots: Vec<PathBuf>,
     pub sandbox_mode: SandboxMode,
     pub cancel: CancellationToken,
     pub file_state: SharedFileState,
@@ -145,6 +147,7 @@ impl ToolContext {
             call_id,
             workspace: cwd.clone(),
             cwd,
+            additional_roots: Vec::new(),
             sandbox_mode: SandboxMode::WorkspaceWrite,
             cancel: CancellationToken::new(),
             file_state: Arc::new(std::sync::Mutex::new(FileState::new())),
@@ -154,6 +157,12 @@ impl ToolContext {
     #[must_use]
     pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
         self.workspace = workspace.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_additional_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.additional_roots = roots;
         self
     }
 

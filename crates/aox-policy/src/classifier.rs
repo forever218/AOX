@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,6 +61,7 @@ pub struct RiskRequest<'a> {
     pub input: &'a Value,
     pub cwd: &'a Path,
     pub workspace: &'a Path,
+    pub additional_roots: &'a [PathBuf],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -70,7 +71,8 @@ impl RiskClassifier {
     #[must_use]
     pub fn classify(&self, request: &RiskRequest<'_>) -> RiskAssessment {
         let mut signals = Vec::new();
-        let path_policy = PathPolicy::new(request.workspace);
+        let path_policy =
+            PathPolicy::new(request.workspace).with_roots(request.additional_roots.to_vec());
         let category = match request.tool_name {
             "read_file" | "list_dir" | "glob" | "grep" | "todo_write" => {
                 add(&mut signals, "tool.read_only", 5, "read-only built-in");
@@ -134,7 +136,12 @@ impl RiskClassifier {
                     .get("command")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                match ShellPolicy.check(command, request.cwd, request.workspace) {
+                match ShellPolicy.check_with_roots(
+                    command,
+                    request.cwd,
+                    request.workspace,
+                    request.additional_roots,
+                ) {
                     SafetyVerdict::Deny(reason) => {
                         add(&mut signals, "shell.denied", 100, reason);
                     }
