@@ -191,6 +191,12 @@ one token per character, so CJK and mixed sessions compact at roughly the right
 size. Provider finish replay metadata is appended as a non-surface
 `AssistantReplayState` event and survives resume.
 
+Before every provider request the surface messages pass through a repair
+step: a missing tool result for an assistant tool call becomes a synthetic
+unknown-outcome tool message, orphan tool results are dropped, and
+whitespace-only user/assistant messages are removed. The repair is request-only
+and never rewrites the durable log.
+
 A closed `RecoveryAction` state machine drives recovery. A prompt overflow
 compacts reactively before the error can surface; a length finish at the
 implicit output budget retries the same request at 64k, and further length

@@ -921,7 +921,7 @@ impl Agent {
             surface
                 .sync(&events)
                 .map_err(|error| AgentError::Derive(error.to_string()))?;
-            let messages = surface.messages();
+            let messages = repair_tool_pairs(surface.messages());
             let request = ModelRequest {
                 provider: active_provider.clone(),
                 model: active_model.clone(),
@@ -1506,7 +1506,7 @@ impl Agent {
             session.flush()?;
         }
 
-        let mut prefix = plan.prefix.clone();
+        let mut prefix = repair_tool_pairs(plan.prefix.clone());
         let mut model = surface
             .rows()
             .iter()
@@ -2554,6 +2554,70 @@ fn assistant_message(
     ))
 }
 
+/// Repairs the message list sent to a provider without changing the log:
+/// every assistant tool call gets a synthetic unknown-outcome result when its
+/// result is missing, orphan tool results are dropped, and whitespace-only
+/// user/assistant messages are removed.
+fn repair_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
+    use std::collections::BTreeSet;
+
+    fn empty(message: &Message) -> bool {
+        message.content.is_empty()
+            || message
+                .content
+                .iter()
+                .all(|block| block.as_text().is_some_and(|text| text.trim().is_empty()))
+    }
+
+    fn flush(out: &mut Vec<Message>, pending: &mut BTreeSet<ToolCallId>) {
+        for id in std::mem::take(pending) {
+            out.push(Message::new(
+                MessageRole::Tool,
+                MessageSource::Tool { call_id: id.clone() },
+                vec![ContentBlock::text(format!(
+                    "No result was recorded for tool call {id} before the next request.                      Its outcome is unknown; verify external state before retrying a                      non-idempotent operation."
+                ))],
+            ));
+        }
+    }
+
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending = BTreeSet::new();
+    for message in messages {
+        match message.role {
+            MessageRole::Assistant => {
+                flush(&mut out, &mut pending);
+                for block in &message.content {
+                    if let ContentBlock::ToolCall { id, .. } = block {
+                        pending.insert(id.clone());
+                    }
+                }
+                if !empty(&message) {
+                    out.push(message);
+                }
+            }
+            MessageRole::Tool => {
+                if let MessageSource::Tool { call_id } = &message.source {
+                    if pending.remove(call_id) {
+                        out.push(message);
+                    }
+                } else if !empty(&message) {
+                    out.push(message);
+                }
+            }
+            _ => {
+                flush(&mut out, &mut pending);
+                if message.role == MessageRole::User && empty(&message) {
+                    continue;
+                }
+                out.push(message);
+            }
+        }
+    }
+    flush(&mut out, &mut pending);
+    out
+}
+
 fn record_recovery(
     session: &mut dyn AgentSession,
     observer: Option<&EventObserver>,
@@ -2956,6 +3020,45 @@ mod recovery_tests {
                 ..AgentConfig::default()
             },
         )
+    }
+
+    #[test]
+    fn repair_fills_missing_results_and_drops_orphans() {
+        let kept = ToolCallId::new("kept").unwrap();
+        let orphan = ToolCallId::new("orphan").unwrap();
+        let mut assistant = Message::assistant("", "mock", "mock-1");
+        assistant.content.push(ContentBlock::ToolCall {
+            id: kept.clone(),
+            name: "echo".to_string(),
+            arguments: "{}".to_string(),
+        });
+        let orphan_result = Message::new(
+            MessageRole::Tool,
+            MessageSource::Tool { call_id: orphan },
+            vec![ContentBlock::text("orphan result")],
+        );
+        let repaired = repair_tool_pairs(vec![assistant, orphan_result]);
+        assert_eq!(repaired.len(), 2);
+        assert!(matches!(
+            &repaired[1].source,
+            MessageSource::Tool { call_id } if *call_id == kept
+        ));
+        assert!(repaired[1].text().contains("outcome is unknown"));
+        assert!(!repaired
+            .iter()
+            .any(|message| message.text().contains("orphan result")));
+    }
+
+    #[test]
+    fn repair_drops_whitespace_only_user_messages() {
+        let blank = Message::user(
+            "   
+  ",
+        );
+        let kept = Message::user("hello");
+        let repaired = repair_tool_pairs(vec![blank, kept]);
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0].text(), "hello");
     }
 
     #[tokio::test]
