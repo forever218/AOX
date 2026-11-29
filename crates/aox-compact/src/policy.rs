@@ -140,8 +140,14 @@ impl ContextEstimator {
         let usage = usage.filter(|usage| usage.total_tokens() > 0);
         match (usage, anchor) {
             (Some(usage), Some(anchor)) => {
-                let index = rows.partition_point(|row| row.seq <= anchor);
-                let trailing = self.row_tokens[index..].iter().sum::<u64>();
+                // A surface replacement keeps the original position but gets
+                // the replacement event's seq, so rows are not seq-sorted.
+                let trailing = rows
+                    .iter()
+                    .zip(&self.row_tokens)
+                    .filter(|(row, _)| row.seq > anchor)
+                    .map(|(_, tokens)| *tokens)
+                    .sum::<u64>();
                 ContextEstimate {
                     tokens: usage.total_tokens().saturating_add(trailing),
                 }
@@ -155,12 +161,28 @@ impl ContextEstimator {
 
 #[must_use]
 pub fn last_usage_anchor(events: &[SessionEvent]) -> Option<(EventSeq, TokenUsage)> {
-    events.iter().rev().find_map(|event| match &event.data {
+    let index = events.iter().rposition(|event| {
+        matches!(
+            &event.data,
+            SessionEventData::AssistantMessage { usage: Some(_), .. }
+        )
+    })?;
+    // The usage measured a request before any later replacement; reusing it
+    // would count both the original and its replacement.
+    if events[index + 1..].iter().any(|event| {
+        matches!(
+            event.data,
+            SessionEventData::ToolResultReplaced { .. } | SessionEventData::ToolResultPruned { .. }
+        )
+    }) {
+        return None;
+    }
+    match &events[index].data {
         SessionEventData::AssistantMessage {
             usage: Some(usage), ..
-        } => Some((event.seq, *usage)),
+        } => Some((events[index].seq, *usage)),
         _ => None,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -215,6 +237,71 @@ mod tests {
         assert_eq!(
             estimate,
             context_tokens(&rows, None, None, Some("sys"), tools)
+        );
+    }
+
+    #[test]
+    fn a_replacement_after_the_usage_invalidates_the_anchor() {
+        use aox_types::{Message, ToolCallId, ToolResult};
+
+        let usage = TokenUsage {
+            input_tokens: 100,
+            ..TokenUsage::default()
+        };
+        let assistant = SessionEvent::materialize_at(
+            aox_session::NewSessionEvent::new(SessionEventData::AssistantMessage {
+                turn: aox_types::TurnId::new(1),
+                step: aox_types::StepId::new(1),
+                message: Message::assistant("done", "mock", "mock-1"),
+                usage: Some(usage),
+                interrupted: false,
+            }),
+            EventSeq::new(0),
+            1,
+        );
+        let result = ToolResult::text(ToolCallId::new("call-1").unwrap(), "text", false);
+        let replacement = SessionEvent::materialize_at(
+            aox_session::NewSessionEvent::new(SessionEventData::ToolResultReplaced {
+                turn: aox_types::TurnId::new(1),
+                step: aox_types::StepId::new(1),
+                result,
+                reason: None,
+            }),
+            EventSeq::new(1),
+            1,
+        );
+        assert_eq!(
+            last_usage_anchor(std::slice::from_ref(&assistant)),
+            Some((EventSeq::new(0), usage))
+        );
+        assert_eq!(last_usage_anchor(&[assistant, replacement]), None);
+    }
+
+    #[test]
+    fn the_anchored_estimate_tolerates_non_monotonic_replacement_rows() {
+        use aox_types::{Message, ToolSchema};
+
+        fn row(seq: u64, text: &str) -> SurfaceRow {
+            SurfaceRow {
+                seq: EventSeq::new(seq),
+                message: Message::user(text),
+            }
+        }
+
+        // A surface replacement keeps its old position but carries the new
+        // replacement event's seq, so rows are not seq-sorted.
+        let rows = vec![row(5, "replacement"), row(1, "old"), row(6, "after")];
+        let usage = Some(TokenUsage {
+            input_tokens: 100,
+            ..TokenUsage::default()
+        });
+        let tools: &[ToolSchema] = &[];
+        let anchor = Some(EventSeq::new(4));
+        let mut estimator = ContextEstimator::new();
+        let estimate = estimator.estimate(&rows, usage, anchor, Some("sys"), tools);
+        assert_eq!(
+            estimate,
+            context_tokens(&rows, usage, anchor, Some("sys"), tools)
         );
     }
 

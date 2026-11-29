@@ -699,3 +699,55 @@ fn failed_attempt_error_records_are_redacted_but_text_is_not() {
         other => panic!("unexpected event: {other:?}"),
     }
 }
+
+#[test]
+fn a_tool_result_replacement_replays_byte_identically() {
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let turn = TurnId::new(1);
+    let step = StepId::new(1);
+    let original = ToolResult::text(call_id.clone(), "original text", false);
+    let pruned = ToolResult::text(call_id, "head ... omitted ... tail", false);
+    let events = vec![
+        event(
+            0,
+            SessionEventData::ToolResult {
+                turn,
+                step,
+                result: original,
+            },
+            Some(SurfaceIntent::append()),
+        ),
+        event(
+            1,
+            SessionEventData::ToolResultReplaced {
+                turn,
+                step,
+                result: pruned.clone(),
+                reason: Some("aggregate result budget".to_string()),
+            },
+            Some(SurfaceIntent::replace(EventSeq::new(0), EventSeq::new(0))),
+        ),
+    ];
+    let first = try_derive_messages(&events).unwrap();
+    let second = try_derive_messages(&events).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].text(), pruned.text_content());
+    let wire = serde_json::to_string(&events[1]).unwrap();
+    let parsed: SessionEvent = serde_json::from_str(&wire).unwrap();
+    assert_eq!(parsed.data, events[1].data);
+
+    // A JSONL round trip is the resume/fork boundary: derivation from the
+    // parsed rows must equal the in-memory surface byte for byte.
+    let lines = events
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let replayed = lines
+        .iter()
+        .map(|line| serde_json::from_str::<SessionEvent>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(replayed, events);
+    assert_eq!(try_derive_messages(&replayed).unwrap(), first);
+}

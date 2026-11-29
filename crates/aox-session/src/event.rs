@@ -80,6 +80,15 @@ pub enum SessionEventData {
         step: StepId,
         result: ToolResult,
     },
+    /// A durable aggregate-budget replacement of an already logged tool
+    /// result. The surface intent names the replaced event.
+    ToolResultReplaced {
+        turn: TurnId,
+        step: StepId,
+        result: ToolResult,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     TodoWrite {
         todos: Vec<TodoItem>,
     },
@@ -383,6 +392,7 @@ fn redact_event_data(data: &mut SessionEventData) {
         | Data::ToolStarted { .. }
         | Data::ToolResult { .. }
         | Data::ToolResultPruned { .. }
+        | Data::ToolResultReplaced { .. }
         | Data::TodoWrite { .. }
         | Data::InboxSpliced { .. }
         | Data::CompactionSummary { .. }

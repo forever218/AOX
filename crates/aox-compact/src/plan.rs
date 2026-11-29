@@ -2,6 +2,7 @@ use aox_session::{SessionEvent, SessionEventData, SurfaceRow};
 use aox_types::{
     ContentBlock, EventSeq, Message, MessageRole, MessageSource, StepId, ToolResult, TurnId,
 };
+use serde_json::{json, Value};
 
 use crate::estimate::estimate_message;
 
@@ -109,6 +110,13 @@ pub fn prune_candidates(events: &[SessionEvent], rows: &[SurfaceRow]) -> Vec<Pru
         };
         let mut result = result.clone();
         result.content = content;
+        let mut meta = result.meta.take().unwrap_or_else(|| json!({}));
+        if let Some(object) = meta.as_object_mut() {
+            object.insert("pruned".to_string(), Value::Bool(true));
+        } else {
+            meta = json!({"pruned": true});
+        }
+        result.meta = Some(meta);
         candidates.push(PrunedToolResult {
             seq: row.seq,
             turn: *turn,

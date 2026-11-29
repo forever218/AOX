@@ -431,6 +431,81 @@ impl Agent {
         self
     }
 
+    fn spiller(&self, cwd: &str) -> Arc<ToolResultSpiller> {
+        self.spiller.clone().unwrap_or_else(|| {
+            Arc::new(ToolResultSpiller::with_defaults(
+                Path::new(cwd).join("artifacts").join("tool-results"),
+            ))
+        })
+    }
+
+    /// Enforces the aggregate result budget over the current surface before a
+    /// request is built. Running here (not only after appending a batch) means
+    /// a crash that lost the replacements is repaired before the next request,
+    /// and the whole request, not just the newest batch, stays bounded.
+    fn enforce_result_budget(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        surface: &mut SurfaceCache,
+        spiller: &ToolResultSpiller,
+    ) -> Result<bool, AgentError> {
+        let results = events
+            .iter()
+            .filter_map(|event| match &event.data {
+                SessionEventData::ToolResult { turn, step, result }
+                | SessionEventData::ToolResultPruned { turn, step, result }
+                | SessionEventData::ToolResultReplaced {
+                    turn, step, result, ..
+                } => Some((event.seq, (*turn, *step, result.clone()))),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let rows = surface
+            .rows()
+            .iter()
+            .filter_map(|row| {
+                results
+                    .get(&row.seq)
+                    .map(|(turn, step, result)| (row.seq, *turn, *step, result.clone()))
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let candidates = rows
+            .iter()
+            .map(|(_, _, _, result)| result.clone())
+            .collect::<Vec<_>>();
+        let replacements = spiller.plan_batch(&candidates);
+        if replacements.is_empty() {
+            return Ok(false);
+        }
+        let batch = replacements
+            .into_iter()
+            .map(|(index, replacement)| {
+                let (seq, turn, step, _) = &rows[index];
+                NewSessionEvent::replace(
+                    SessionEventData::ToolResultReplaced {
+                        turn: *turn,
+                        step: *step,
+                        result: replacement,
+                        reason: Some("aggregate result budget".to_string()),
+                    },
+                    *seq,
+                    *seq,
+                )
+            })
+            .collect::<Vec<_>>();
+        append(session, observer, events, batch)?;
+        session.flush()?;
+        surface
+            .sync(events)
+            .map_err(|error| AgentError::Derive(error.to_string()))?;
+        Ok(true)
+    }
+
     #[must_use]
     pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
         self.config.sandbox_mode = mode;
@@ -660,6 +735,7 @@ impl Agent {
         let turn = next_turn(&events);
         let cwd = session.working_directory();
         let scope = ToolScopeContext::new(cwd.clone()).with_workspace(cwd.clone());
+        let turn_spiller = self.spiller(&cwd);
         // Runtime context is refreshed before the turn; the todo projection
         // clears on TurnStart, so capture the carried list first.
         let carried_todos = projection_todos(&events);
@@ -794,6 +870,21 @@ impl Agent {
                 )?;
             }
 
+            surface
+                .sync(&events)
+                .map_err(|error| AgentError::Derive(error.to_string()))?;
+            if self.enforce_result_budget(
+                session,
+                observer.as_ref(),
+                &mut events,
+                &mut surface,
+                &turn_spiller,
+            )? {
+                // The request was rewritten after the last measured response;
+                // a usage-anchored estimate would double-count it.
+                last_usage = None;
+                usage_anchor = None;
+            }
             let (context_window, model_max_output) = self.model_limits(&active_model);
             let max_output_tokens = max_output_override.unwrap_or(model_max_output);
             let effort = self.reasoning_effort(&active_model);
@@ -2254,11 +2345,7 @@ impl Agent {
         cwd: &str,
         cancel: &CancellationToken,
     ) -> Vec<ToolResult> {
-        let spiller = self.spiller.clone().unwrap_or_else(|| {
-            Arc::new(ToolResultSpiller::with_defaults(
-                Path::new(cwd).join("artifacts").join("tool-results"),
-            ))
-        });
+        let spiller = self.spiller(cwd);
         let call_ids = prepared
             .iter()
             .map(|item| match item {
@@ -2290,7 +2377,7 @@ impl Agent {
                 slots[index] = Some(finish_tool(&self.pipeline, &spiller, &tool, outcome));
             }
         }
-        let mut results = slots
+        slots
             .into_iter()
             .enumerate()
             .map(|(index, slot)| {
@@ -2302,9 +2389,7 @@ impl Agent {
                     )
                 })
             })
-            .collect::<Vec<_>>();
-        spiller.govern_batch(&mut results);
-        results
+            .collect::<Vec<_>>()
     }
 
     fn end_turn(
@@ -3162,6 +3247,202 @@ mod recovery_tests {
             "tool body ran before the ToolStarted flush: {}",
             results[0]
         );
+    }
+
+    struct HugeTool {
+        label: &'static str,
+    }
+
+    impl aox_tools::Tool for HugeTool {
+        fn spec(&self) -> aox_tools::ToolSpec {
+            aox_tools::ToolSpec::new(
+                aox_types::ToolSchema::new(
+                    self.label,
+                    "returns a large result",
+                    json!({"type": "object"}),
+                ),
+                false,
+            )
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            context: aox_tools::ToolContext,
+        ) -> futures_util::future::BoxFuture<'a, Result<ToolResult, aox_tools::ToolError>> {
+            Box::pin(async move { Ok(ToolResult::text(context.call_id, "x".repeat(400), false)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_aggregate_budget_records_a_durable_replacement() {
+        let call_a = aox_types::ToolCallId::new("call-a").unwrap();
+        let call_b = aox_types::ToolCallId::new("call-b").unwrap();
+        let response = MockResponse::from_chunks(vec![
+            StreamChunk::BlockStart {
+                index: 0,
+                block_type: BlockType::ToolCall,
+            },
+            StreamChunk::ToolCallDelta {
+                index: 0,
+                id: Some(call_a),
+                name: Some("huge_a".to_string()),
+                arguments_delta: "{}".to_string(),
+            },
+            StreamChunk::BlockStart {
+                index: 1,
+                block_type: BlockType::ToolCall,
+            },
+            StreamChunk::ToolCallDelta {
+                index: 1,
+                id: Some(call_b),
+                name: Some("huge_b".to_string()),
+                arguments_delta: "{}".to_string(),
+            },
+            StreamChunk::Usage(TokenUsage::default()),
+            StreamChunk::Finish {
+                reason: FinishReason::ToolCalls,
+                replay_state: None,
+            },
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(HugeTool { label: "huge_a" }));
+        tools.register(Arc::new(HugeTool { label: "huge_b" }));
+        let spill_dir = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(MockAdapter::new(vec![response, MockResponse::text("done")]));
+        let agent = Agent::new(
+            adapter.clone(),
+            tools,
+            Arc::new(aox_policy::AllowAllPolicy),
+            AgentConfig::default(),
+        )
+        .with_spiller(Arc::new(ToolResultSpiller::new(
+            spill_dir.path(),
+            aox_tools::SpillPolicy {
+                threshold_chars: 1_000,
+                preview_bytes: 10,
+                tail_bytes: 5,
+                aggregate_chars: 300,
+            },
+        )));
+        let mut session = MemorySession::new(".");
+        agent
+            .run_turn(
+                &mut session,
+                Message::user("go"),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let events = session.events_snapshot();
+        assert!(events
+            .iter()
+            .any(|event| matches!(&event.data, SessionEventData::ToolResultReplaced { .. })));
+        let messages = aox_session::derive_messages(events);
+        let tool_text = messages
+            .iter()
+            .filter(|message| message.role == MessageRole::Tool)
+            .map(Message::text)
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        assert!(tool_text.contains("bytes) omitted"), "{tool_text}");
+        assert!(tool_text.contains("[full result:"), "{tool_text}");
+
+        let requests = adapter.requests();
+        let second = requests.get(1).expect("second provider request");
+        let request_text = second
+            .messages
+            .iter()
+            .map(Message::text)
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        assert!(request_text.contains("bytes) omitted"), "{request_text}");
+        assert!(
+            !request_text.contains(&"x".repeat(400)),
+            "the second request still carries the ungoverned result"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_surface_is_regoverned_before_the_request() {
+        let call_id = aox_types::ToolCallId::new("call-old").unwrap();
+        let mut assistant = Message::assistant("", "mock", "mock-1");
+        assistant.content.push(ContentBlock::ToolCall {
+            id: call_id.clone(),
+            name: "old_tool".to_string(),
+            arguments: "{}".to_string(),
+        });
+        let call = aox_session::SessionEvent::materialize_at(
+            NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                turn: aox_types::TurnId::new(1),
+                step: aox_types::StepId::new(1),
+                message: assistant,
+                usage: None,
+                interrupted: false,
+            }),
+            aox_types::EventSeq::new(0),
+            1,
+        );
+        let old = aox_session::SessionEvent::materialize_at(
+            NewSessionEvent::visible(SessionEventData::ToolResult {
+                turn: aox_types::TurnId::new(1),
+                step: aox_types::StepId::new(1),
+                result: ToolResult::text(call_id, "y".repeat(400), false),
+            }),
+            aox_types::EventSeq::new(1),
+            1,
+        );
+        let adapter = Arc::new(MockAdapter::new(vec![MockResponse::text("done")]));
+        let spill_dir = tempfile::tempdir().unwrap();
+        let agent = Agent::new(
+            adapter.clone(),
+            ToolRegistry::new(),
+            Arc::new(aox_policy::AllowAllPolicy),
+            AgentConfig::default(),
+        )
+        .with_spiller(Arc::new(ToolResultSpiller::new(
+            spill_dir.path(),
+            aox_tools::SpillPolicy {
+                threshold_chars: 1_000,
+                preview_bytes: 10,
+                tail_bytes: 5,
+                aggregate_chars: 100,
+            },
+        )));
+        let mut session =
+            MemorySession::from_events(aox_session::SessionHeader::new("."), vec![call, old]);
+        agent
+            .run_turn(
+                &mut session,
+                Message::user("continue"),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(session
+            .events_snapshot()
+            .iter()
+            .any(|event| matches!(&event.data, SessionEventData::ToolResultReplaced { .. })));
+        let request = &adapter.requests()[0];
+        let text = request
+            .messages
+            .iter()
+            .map(Message::text)
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        assert!(text.contains("bytes) omitted"), "{text}");
+        assert!(!text.contains(&"y".repeat(400)), "{text}");
     }
 
     #[test]

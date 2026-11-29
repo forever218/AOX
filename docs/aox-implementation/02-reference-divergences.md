@@ -2192,3 +2192,41 @@ Reason: annotations are peer-supplied and can be wrong or malicious; letting
 them lower the destructive or read-only classification would widen Auto and
 the scheduler based on untrusted metadata. The P8 MCP security review already
 requires this fail-closed posture.
+
+## D-77 Tool-result budgets mix byte retention with character thresholds
+
+- The per-tool threshold and the aggregate budget count Unicode scalar values
+  (characters), while retained head and tail sizes are UTF-8 byte budgets
+  (2,000 + 512 bytes). The exact omitted-character and omitted-byte counts are
+  both reported. DSH's tool-result pruner counts code points for every budget;
+  CC uses character caps. None of them is a token budget.
+- Under aggregate pressure, a replacement tries the default retention and then
+  half, quarter, and a 256/64 floor until the model-visible text strictly
+  shrinks. A result is never replaced by something larger, and the locator plus
+  notice count against the shrink.
+- The aggregate budget is enforced over the current surface before every
+  provider request, not only after a batch is appended. A crash that lost a
+  replacement is therefore repaired before the next dispatch, and the request
+  as a whole stays bounded. Replacements are durable `ToolResultReplaced`
+  events with a surface replacement of the original result. The pass counts
+  `ToolResult`, `ToolResultPruned`, and `ToolResultReplaced` rows.
+- When a replacement changes a surface row, the agent discards the
+  usage-anchored token estimate and recomputes from the full surface; the
+  estimator also tolerates the non-monotonic seq order a replacement creates,
+  and a later turn does not reuse a usage measured before a replacement.
+- A `ToolResultPruned` row is already an excerpt with no artifact, so the
+  aggregate pass shrinks it in place with a plain omission notice and no
+  locator; it never advertises a "full result" file that does not exist. Other
+  replacements use the canonical artifact path in their size estimate.
+- If no retention down to the 1/0 floor can bring the request under the
+  budget, the pass still shrinks the largest results and records them; the
+  remaining excess is best effort, not a silent no-op.
+- An aggregate pass only touches results not already spilled by the per-tool
+  threshold; the full text of a per-tool spill stays in the session artifact
+  and is never overwritten.
+- The token meter remains the authority for context pressure; these budgets
+  only bound model-visible result size.
+
+Reason: the token estimator is provider-dependent, while result governance must
+be deterministic and replayable; byte-stable slices and character-counted
+budgets make the replacement identical on resume and fork.

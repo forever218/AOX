@@ -193,7 +193,8 @@ fn message_for_event(event: &SessionEvent) -> Option<Message> {
             }
         }
         SessionEventData::ToolResult { result, .. }
-        | SessionEventData::ToolResultPruned { result, .. } => {
+        | SessionEventData::ToolResultPruned { result, .. }
+        | SessionEventData::ToolResultReplaced { result, .. } => {
             let mut message = Message::tool_result(result.clone());
             message.id = MessageId::from_seed(format!("tool-result:{}", event.seq));
             message.created_at = event.time;

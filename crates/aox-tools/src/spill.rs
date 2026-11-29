@@ -7,12 +7,16 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_RESULT_THRESHOLD: usize = 50_000;
 pub const DEFAULT_PREVIEW_BYTES: usize = 2_000;
+pub const DEFAULT_TAIL_BYTES: usize = 512;
 pub const DEFAULT_AGGREGATE_BUDGET: usize = 200_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpillPolicy {
     pub threshold_chars: usize,
+    /// Leading bytes retained in the model-visible replacement.
     pub preview_bytes: usize,
+    /// Trailing bytes retained in the model-visible replacement.
+    pub tail_bytes: usize,
     pub aggregate_chars: usize,
 }
 
@@ -21,6 +25,7 @@ impl Default for SpillPolicy {
         Self {
             threshold_chars: DEFAULT_RESULT_THRESHOLD,
             preview_bytes: DEFAULT_PREVIEW_BYTES,
+            tail_bytes: DEFAULT_TAIL_BYTES,
             aggregate_chars: DEFAULT_AGGREGATE_BUDGET,
         }
     }
@@ -65,6 +70,21 @@ impl ToolResultSpiller {
     }
 
     pub fn spill(&self, call_id: &ToolCallId, content: &str) -> Result<SpillOutcome, SpillError> {
+        self.spill_retained(
+            call_id,
+            content,
+            self.policy.preview_bytes,
+            self.policy.tail_bytes,
+        )
+    }
+
+    fn spill_retained(
+        &self,
+        call_id: &ToolCallId,
+        content: &str,
+        head_bytes: usize,
+        tail_bytes: usize,
+    ) -> Result<SpillOutcome, SpillError> {
         let file_name = safe_file_name(call_id)?;
         fs::create_dir_all(&self.root).map_err(io_error)?;
         let root = fs::canonicalize(&self.root).map_err(io_error)?;
@@ -83,7 +103,7 @@ impl ToolResultSpiller {
         fs::write(&target, content).map_err(io_error)?;
         Ok(SpillOutcome {
             locator: target.to_string_lossy().to_string(),
-            preview: preview(content, self.policy.preview_bytes),
+            preview: preview(content, head_bytes, tail_bytes),
             spilled: true,
         })
     }
@@ -106,34 +126,128 @@ impl ToolResultSpiller {
         self.spill_result(result).is_ok()
     }
 
-    /// Best-effort aggregate budget. Result order is preserved.
-    pub fn govern_batch(&self, results: &mut [ToolResult]) {
-        let mut total: usize = results.iter().map(result_text_chars).sum();
+    /// Plans aggregate-budget replacements without mutating the inputs. Each
+    /// returned result is the spilled replacement for the logged result at
+    /// that index, so the agent can record a durable replacement event.
+    #[must_use]
+    pub fn plan_batch(&self, results: &[ToolResult]) -> Vec<(usize, ToolResult)> {
+        let total: usize = results.iter().map(result_text_chars).sum();
         if total <= self.policy.aggregate_chars {
-            return;
+            return Vec::new();
         }
-        let mut order = (0..results.len()).collect::<Vec<_>>();
-        order.sort_by_key(|&index| std::cmp::Reverse(result_text_chars(&results[index])));
-        for index in order {
-            if total <= self.policy.aggregate_chars {
-                break;
-            }
-            if is_spilled(&results[index])
-                || result_text_chars(&results[index]) <= self.policy.preview_bytes
-            {
+        let excess = total - self.policy.aggregate_chars;
+        let mut rungs = vec![
+            (self.policy.preview_bytes, self.policy.tail_bytes),
+            (self.policy.preview_bytes / 2, self.policy.tail_bytes / 2),
+            (self.policy.preview_bytes / 4, self.policy.tail_bytes / 4),
+            (self.policy.preview_bytes / 8, self.policy.tail_bytes / 8),
+            (1, 0),
+        ];
+        rungs.dedup();
+        let mut candidates = Vec::new();
+        for (index, result) in results.iter().enumerate() {
+            if is_spilled(result) || is_aggregate_replacement(result) {
                 continue;
             }
-            let before = result_text_chars(&results[index]);
-            if self.spill_result(&mut results[index]).is_ok() {
-                let after = result_text_chars(&results[index]);
-                total = total.saturating_sub(before).saturating_add(after);
+            let before = result_text_chars(result);
+            let text = result_text(result);
+            let file_name = safe_file_name(&result.call_id).map_or(40, |name| name.len());
+            // A pruned result has no artifact to point at, so it shrinks in
+            // place without a locator. Otherwise estimate the wrapper with the
+            // canonical root the spiller will actually write.
+            let wrapper = if is_pruned(result) {
+                0
+            } else {
+                let canonical = std::fs::canonicalize(&self.root)
+                    .map(|path| path.to_string_lossy().chars().count())
+                    .unwrap_or_else(|_| self.root.to_string_lossy().chars().count() + 8);
+                18 + canonical + 1 + file_name
+            };
+            let sizes = rungs
+                .iter()
+                .map(|(head, tail)| preview(&text, *head, *tail).chars().count() + wrapper)
+                .collect::<Vec<_>>();
+            if sizes.iter().all(|size| *size >= before) {
+                continue;
             }
+            candidates.push((index, before, sizes));
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        // Choose the least aggressive retention that can cover the excess,
+        // then replace the largest results until the excess is covered.
+        let mut rung = rungs.len() - 1;
+        for (level, _) in rungs.iter().enumerate() {
+            let saved: usize = candidates
+                .iter()
+                .map(|(_, before, sizes)| before.saturating_sub(sizes[level]))
+                .sum();
+            if saved >= excess {
+                rung = level;
+                break;
+            }
+        }
+        candidates.sort_by_key(|(_, before, _)| std::cmp::Reverse(*before));
+        let (head, tail) = rungs[rung];
+        let mut replacements = Vec::new();
+        let mut saved = 0usize;
+        for (index, before, sizes) in &candidates {
+            if saved >= excess {
+                break;
+            }
+            if sizes[rung] >= *before {
+                continue;
+            }
+            let mut replacement = results[*index].clone();
+            let shrunk = if is_pruned(&results[*index]) {
+                let text = result_text(&results[*index]);
+                replacement.content = vec![ContentBlock::text(preview(&text, head, tail))];
+                replacement.content.extend(
+                    results[*index]
+                        .content
+                        .iter()
+                        .filter(|block| !block.is_text())
+                        .cloned(),
+                );
+                merge_meta(&mut replacement, json!({"aggregate": true}));
+                true
+            } else {
+                self.spill_result_retained(&mut replacement, head, tail)
+                    .is_ok()
+            };
+            if !shrunk {
+                continue;
+            }
+            let after = result_text_chars(&replacement);
+            if after >= *before {
+                continue;
+            }
+            saved += before - after;
+            replacements.push((*index, replacement));
+        }
+        replacements
+    }
+
+    /// Applies the aggregate plan in place. Result order is preserved.
+    pub fn govern_batch(&self, results: &mut [ToolResult]) {
+        for (index, replacement) in self.plan_batch(results) {
+            results[index] = replacement;
         }
     }
 
     fn spill_result(&self, result: &mut ToolResult) -> Result<SpillOutcome, SpillError> {
+        self.spill_result_retained(result, self.policy.preview_bytes, self.policy.tail_bytes)
+    }
+
+    fn spill_result_retained(
+        &self,
+        result: &mut ToolResult,
+        head_bytes: usize,
+        tail_bytes: usize,
+    ) -> Result<SpillOutcome, SpillError> {
         let text = result_text(result);
-        let outcome = self.spill(&result.call_id, &text)?;
+        let outcome = self.spill_retained(&result.call_id, &text, head_bytes, tail_bytes)?;
         let mut content = vec![ContentBlock::text(format!(
             "{}\n\n[full result: {}]",
             outcome.preview, outcome.locator
@@ -241,6 +355,24 @@ fn result_text_chars(result: &ToolResult) -> usize {
     result_text(result).chars().count()
 }
 
+fn is_pruned(result: &ToolResult) -> bool {
+    result
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("pruned"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn is_aggregate_replacement(result: &ToolResult) -> bool {
+    result
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("aggregate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn is_spilled(result: &ToolResult) -> bool {
     result
         .meta
@@ -250,14 +382,17 @@ fn is_spilled(result: &ToolResult) -> bool {
         .unwrap_or(false)
 }
 
-fn preview(content: &str, limit: usize) -> String {
-    if content.len() <= limit {
+fn preview(content: &str, head_bytes: usize, tail_bytes: usize) -> String {
+    if content.len() <= head_bytes.saturating_add(tail_bytes) {
         return content.to_string();
     }
-    let half = limit / 2;
-    let head = char_prefix(content, half);
-    let tail = char_suffix(content, half);
-    format!("{head}\n\n[...]\n\n{tail}")
+    let head = char_prefix(content, head_bytes);
+    let tail = char_suffix(content, tail_bytes);
+    let omitted_bytes = content.len() - head.len() - tail.len();
+    let omitted_chars = content.chars().count() - head.chars().count() - tail.chars().count();
+    format!(
+        "{head}\n\n[... {omitted_chars} characters ({omitted_bytes} bytes) omitted ...]\n\n{tail}"
+    )
 }
 
 fn char_prefix(content: &str, mut end: usize) -> &str {

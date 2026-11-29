@@ -46,13 +46,14 @@ and `memory/summary.md`. Events carry a contiguous `seq`, a timestamp, surface
 intent, and an ignorable flag. `derive_messages()` replays the surface to the
 model-visible history; replacements rebuild it deterministically.
 
-Format v2 adds runtime-state events: `WorkingDirectoryChanged`,
-`PermissionModeChanged`, and `PolicyDecided`. They carry no model content and
-never enter the surface. A released v1 log migrates through an identity step
-that preserves every event and sequence, so the folded directory falls back to
-the header origin and the permission mode to the configured value. A v1 binary
-refuses a v2 generation as a future format instead of failing on an unknown
-event.
+Format v2 adds runtime-state events (`WorkingDirectoryChanged`,
+`PermissionModeChanged`, `PolicyDecided`) that carry no model content and never
+enter the surface, plus `ToolResultReplaced`, which carries a model-visible
+replacement and a surface replacement of the original result event. A released
+v1 log migrates through an identity step that preserves every event and
+sequence, so the folded directory falls back to the header origin and the
+permission mode to the configured value. A v1 binary refuses a v2 generation as
+a future format instead of failing on an unknown event.
 
 The store returns only a contiguous valid prefix, truncates a torn tail before
 the next append, and appends synthetic closers for an open turn, step, tool
@@ -281,7 +282,13 @@ bounded semaphore; concurrency-safe tools may overlap, everything else is an
 exclusive barrier, and results are emitted in model order. A tool declares
 `max_result_size` and an interrupt behavior: `Cancel` aborts with the turn,
 `Wait` finishes after an interrupt. Oversized results spill under the session
-artifacts directory with a locator. A tool marked deferred, or an MCP catalog
+artifacts directory with a locator; the replacement keeps a bounded head and
+tail with an exact omitted-byte notice. Before every provider request an
+aggregate budget over the current surface appends a durable
+`ToolResultReplaced` for each result it shrinks, trying smaller retention until
+the text strictly shrinks; derivation applies the recorded surface
+replacement, so a crash-lost replacement is recreated before the next dispatch. A tool
+marked deferred, or an MCP catalog
 over 20 tools, stays out of the request schema until `tool_search` matches it
 and admits it for later steps; the admitted set is rebuilt per step and checked
 again at dispatch.

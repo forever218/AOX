@@ -1344,13 +1344,23 @@ async fn pruning_relieves_context_pressure_without_a_summary() {
         compaction: CompactionPolicy::default(),
         ..AgentConfig::default()
     };
+    let spill_dir = tempfile::tempdir().unwrap();
     let agent = Agent::new(
         Arc::new(MockAdapter::new(vec![MockResponse::text("done")])),
         tools,
         Arc::new(aox_policy::AllowAllPolicy),
         config,
     )
-    .with_context_providers(ContextRegistry::new(vec![Arc::new(FixedContext)]));
+    .with_context_providers(ContextRegistry::new(vec![Arc::new(FixedContext)]))
+    // This test targets compaction pruning; keep the aggregate result budget
+    // out of the way so the oversized historical result reaches it.
+    .with_spiller(Arc::new(aox_tools::ToolResultSpiller::new(
+        spill_dir.path(),
+        aox_tools::SpillPolicy {
+            aggregate_chars: 10_000_000,
+            ..aox_tools::SpillPolicy::default()
+        },
+    )));
     let mut assistant = Message::assistant("m", "mock", "mock-1");
     assistant.content.push(ContentBlock::ToolCall {
         id: call_id.clone(),

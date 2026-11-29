@@ -289,6 +289,7 @@ fn a_declared_result_maximum_spills_below_the_global_threshold() {
         aox_tools::SpillPolicy {
             threshold_chars: 1_000,
             preview_bytes: 20,
+            tail_bytes: 5,
             aggregate_chars: 1_000,
         },
     );
@@ -442,4 +443,126 @@ fn a_registry_deferred_register_marks_its_specs() {
     assert!(registry
         .get_admitted_for("hidden", &scope, &admission)
         .is_none());
+}
+
+#[test]
+fn aggregate_plan_replaces_the_largest_results() {
+    let temp = TempDir::new().unwrap();
+    let spiller = ToolResultSpiller::new(
+        temp.path(),
+        aox_tools::SpillPolicy {
+            threshold_chars: 1_000,
+            preview_bytes: 10,
+            tail_bytes: 5,
+            aggregate_chars: 300,
+        },
+    );
+    let first = ToolResult::text(ToolCallId::new("call-a").unwrap(), "a".repeat(400), false);
+    let second = ToolResult::text(ToolCallId::new("call-b").unwrap(), "b".repeat(100), false);
+    let results = vec![first, second];
+    let replacements = spiller.plan_batch(&results);
+    assert_eq!(replacements.len(), 1, "only the largest result was needed");
+    assert_eq!(replacements[0].0, 0, "the planner must pick the largest");
+    let mut total: usize = results
+        .iter()
+        .map(|result| result.text_content().chars().count())
+        .sum();
+    for (index, replacement) in &replacements {
+        total = total
+            .saturating_sub(results[*index].text_content().chars().count())
+            .saturating_add(replacement.text_content().chars().count());
+        assert!(replacement.text_content().contains("bytes) omitted"));
+        assert!(replacement.text_content().contains("[full result:"));
+    }
+    assert!(total <= 300, "aggregate budget still exceeded: {total}");
+}
+
+#[test]
+fn aggregate_plan_bounds_medium_and_multibyte_results() {
+    let temp = TempDir::new().unwrap();
+    let spiller = ToolResultSpiller::new(temp.path(), aox_tools::SpillPolicy::default());
+    let apply = |results: &[ToolResult]| {
+        let mut total: usize = results
+            .iter()
+            .map(|result| result.text_content().chars().count())
+            .sum();
+        let replacements = spiller.plan_batch(results);
+        assert!(!replacements.is_empty(), "medium batch had no plan");
+        for (index, replacement) in &replacements {
+            total = total
+                .saturating_sub(results[*index].text_content().chars().count())
+                .saturating_add(replacement.text_content().chars().count());
+        }
+        assert!(total <= 200_000, "aggregate budget still exceeded: {total}");
+    };
+
+    let medium = (0..90)
+        .map(|index| {
+            ToolResult::text(
+                ToolCallId::new(format!("medium-{index}")).unwrap(),
+                "x".repeat(2_500),
+                false,
+            )
+        })
+        .collect::<Vec<_>>();
+    apply(&medium);
+
+    let three_thousand = (0..100)
+        .map(|index| {
+            ToolResult::text(
+                ToolCallId::new(format!("three-k-{index}")).unwrap(),
+                "z".repeat(3_000),
+                false,
+            )
+        })
+        .collect::<Vec<_>>();
+    apply(&three_thousand);
+
+    let multibyte = (0..84)
+        .map(|index| {
+            ToolResult::text(
+                ToolCallId::new(format!("wide-{index}")).unwrap(),
+                "中".repeat(2_400),
+                false,
+            )
+        })
+        .collect::<Vec<_>>();
+    apply(&multibyte);
+}
+
+#[test]
+fn a_pruned_result_shrinks_in_place_without_a_locator() {
+    let temp = TempDir::new().unwrap();
+    let spiller = ToolResultSpiller::new(
+        temp.path(),
+        aox_tools::SpillPolicy {
+            threshold_chars: 100_000,
+            preview_bytes: 200,
+            tail_bytes: 50,
+            aggregate_chars: 1_000,
+        },
+    );
+    let mut pruned = ToolResult::text(
+        ToolCallId::new("pruned-call").unwrap(),
+        "p".repeat(5_000),
+        false,
+    );
+    pruned.meta = Some(json!({"pruned": true}));
+    let results = vec![pruned];
+    let replacements = spiller.plan_batch(&results);
+    assert_eq!(replacements.len(), 1);
+    let replacement = &replacements[0].1;
+    assert!(replacement.text_content().contains("omitted"));
+    assert!(!replacement.text_content().contains("[full result:"));
+    assert_eq!(
+        replacement
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("aggregate")),
+        Some(&json!(true))
+    );
+    assert!(
+        std::fs::read_dir(temp.path()).unwrap().next().is_none(),
+        "an in-place replacement must not write an artifact"
+    );
 }
