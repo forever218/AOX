@@ -2925,7 +2925,7 @@ fn diagnostics_export_redacts_credentials() {
 async fn working_directory_changes_and_survives_reopen() {
     let root = tempfile::tempdir().unwrap();
     let first = root.path().join("first");
-    let second = root.path().join("second");
+    let second = first.join("second");
     std::fs::create_dir(&first).unwrap();
     std::fs::create_dir(&second).unwrap();
     let sessions = root.path().join("sessions");

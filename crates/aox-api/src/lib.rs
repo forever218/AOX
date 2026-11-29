@@ -2727,6 +2727,14 @@ impl CoreHandle {
                 "working directory cannot be a filesystem root".to_string(),
             ));
         }
+        let origin = Path::new(&self.diagnostics.workspace)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(&self.diagnostics.workspace));
+        if !canonical.starts_with(&origin) {
+            return Err(CoreError::InvalidInput(
+                "working directory must stay inside the project".to_string(),
+            ));
+        }
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         self.commands
             .send(Command::SetWorkingDirectory {
@@ -3865,6 +3873,12 @@ fn apply_working_directory(
     }
     if canonical.parent().is_none() {
         return Err("working directory cannot be a filesystem root".to_string());
+    }
+    let origin = Path::new(&session.header().cwd)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&session.header().cwd));
+    if !canonical.starts_with(&origin) {
+        return Err("working directory must stay inside the project".to_string());
     }
     let cwd = canonical.to_string_lossy().to_string();
     if session.working_directory() == cwd {

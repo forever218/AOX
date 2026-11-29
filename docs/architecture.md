@@ -133,9 +133,10 @@ stored as a `WorkingDirectoryChanged` event and folded by the session reader.
 the policy workspace and the cwd used by tools, shell, and the sandbox, and
 never calls process-wide `chdir`. The TUI exposes `/cd`, the SDK exposes
 `session/working-directory/get|set`, and ACP exposes the
-`session/set_working_directory` extension. Existing shells, MCP/LSP children,
-memory, and project trust remain anchored to the origin until a later task
-migrates them.
+`session/set_working_directory` extension. A change must stay inside the
+project origin; moving outside requires the V2-05 trust flow. Existing shells,
+MCP/LSP children, memory, and project trust remain anchored to the origin until
+a later task migrates them.
 
 ## Agent loop
 
