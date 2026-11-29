@@ -181,7 +181,7 @@ async fn acp_runs_a_prompt_and_lists_and_resumes_sessions() {
         .unwrap();
     let session = new["sessionId"].as_str().unwrap().to_string();
     assert!(!session.is_empty());
-    assert_eq!(new["modes"]["currentModeId"], "default");
+    assert_eq!(new["modes"]["currentModeId"], "auto");
     let mode = client
         .call(
             "session/set_mode",
@@ -520,7 +520,7 @@ async fn acp_permission_round_trip_executes_the_tool() {
     std::fs::write(
         &config,
         format!(
-            "[provider]\nname = \"openai-compatible\"\nmodel = \"mock-1\"\nbase_url = \"{}/v1\"\napi_key_env = \"AOX_ACP_TEST_KEY\"\n\n[session]\nroot = \"{}\"\n",
+            "[provider]\nname = \"openai-compatible\"\nmodel = \"mock-1\"\nbase_url = \"{}/v1\"\napi_key_env = \"AOX_ACP_TEST_KEY\"\n\n[session]\nroot = \"{}\"\n\n[permissions]\nmode = \"default\"\n",
             server.uri(),
             root.to_string_lossy().replace('\\', "/")
         ),

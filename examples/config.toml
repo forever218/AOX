@@ -25,7 +25,8 @@ retain_percent = 16
 max_summary_tokens = 20000
 
 [permissions]
-mode = "default"
+# auto (default) approves ordinary workspace-bounded work; default is manual.
+mode = "auto"
 allow = []
 deny = []
 

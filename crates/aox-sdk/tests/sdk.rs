@@ -551,7 +551,7 @@ async fn sdk_reverse_approval_allows_the_tool() {
     std::fs::write(
         &config,
         format!(
-            "[provider]\nname = \"openai-compatible\"\nmodel = \"mock-1\"\nbase_url = \"{}/v1\"\napi_key_env = \"AOX_SDK_TEST_KEY\"\n\n[session]\nroot = \"{}\"\n",
+            "[provider]\nname = \"openai-compatible\"\nmodel = \"mock-1\"\nbase_url = \"{}/v1\"\napi_key_env = \"AOX_SDK_TEST_KEY\"\n\n[session]\nroot = \"{}\"\n\n[permissions]\nmode = \"default\"\n",
             server.uri(),
             root.to_string_lossy().replace('\\', "/")
         ),

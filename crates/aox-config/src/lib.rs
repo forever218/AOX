@@ -401,7 +401,7 @@ fn default_summary_tokens() -> u32 {
 }
 
 fn default_permission_mode() -> PermissionMode {
-    PermissionMode::Default
+    PermissionMode::Auto
 }
 
 fn default_session_root() -> String {
@@ -863,7 +863,7 @@ fn reject_project_widening(table: &toml::Table, path: &Path) -> Result<(), Confi
         .and_then(|permissions| permissions.get("mode"))
         .and_then(toml::Value::as_str)
     {
-        if matches!(mode, "bypass_permissions" | "accept_edits") {
+        if matches!(mode, "bypass_permissions" | "accept_edits" | "auto") {
             return Err(project_error(
                 "permissions.mode",
                 "project config cannot relax the permission mode",

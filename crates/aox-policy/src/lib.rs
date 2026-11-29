@@ -21,7 +21,7 @@ pub use rules::{content_matches, PermissionRule, PermissionRuleSource, RuleParse
 pub use shell::ShellPolicy;
 pub use suggest::{session_rule, suggest_rule};
 
-use aox_types::PermissionDecision;
+use aox_types::{PermissionDecision, PermissionMode};
 use serde_json::Value;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,6 +113,8 @@ pub trait Policy: Send + Sync {
     fn add_rule(&self, _rule: PermissionRule) {}
 
     fn replace_policy_rules(&self, _rules: Vec<PermissionRule>) {}
+
+    fn set_mode(&self, _mode: PermissionMode) {}
 }
 
 #[derive(Clone, Copy, Debug, Default)]

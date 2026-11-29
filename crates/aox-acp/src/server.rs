@@ -935,6 +935,7 @@ async fn set_session_mode(shared: &Arc<Shared>, params: Value) -> Result<Value, 
 fn modes_response(current: aox_types::PermissionMode) -> Value {
     use aox_types::PermissionMode;
     let modes = [
+        PermissionMode::Auto,
         PermissionMode::Default,
         PermissionMode::AcceptEdits,
         PermissionMode::Plan,

@@ -220,7 +220,9 @@ session artifacts directory with a locator.
 
 Policy is deny-first: tool deny, tool ask, policy self-check, tool deny,
 interaction requirement, content ask, safety check, bypass, tool allow, then
-default ask. `AllowedOnce` is the only approving outcome; every approval writes
+the mode fallback. `auto` (the V2 default) allows ordinary workspace-bounded
+calls but asks for open-world or unknown destructive tools; `default` is the
+explicit manual mode and asks for unlisted tools. `AllowedOnce` is the only approving outcome; every approval writes
 audit events. Path checks canonicalize and resolve symlinks, enforce the
 workspace boundary, and reject UNC, device, ADS, environment-expansion, and
 protected paths. Shell rules distinguish exact, prefix, and wildcard forms and

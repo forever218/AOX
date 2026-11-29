@@ -1108,6 +1108,7 @@ fn prompt_content(value: Option<&Value>) -> Result<Vec<ContentBlock>, RpcError> 
 
 fn parse_permission_mode(value: &str) -> Result<PermissionMode, RpcError> {
     match value {
+        "auto" => Ok(PermissionMode::Auto),
         "default" => Ok(PermissionMode::Default),
         "accept_edits" | "acceptEdits" | "accept-edits" => Ok(PermissionMode::AcceptEdits),
         "plan" => Ok(PermissionMode::Plan),

@@ -331,7 +331,7 @@ impl Default for CoreSettings {
         let agent = AgentConfig::default();
         Self {
             workspace: PathBuf::from("."),
-            permission_mode: PermissionMode::Default,
+            permission_mode: PermissionMode::Auto,
             allow: Vec::new(),
             deny: Vec::new(),
             provider: agent.provider,
@@ -1984,6 +1984,7 @@ impl StepInbox for DurableStepInbox {
 enum Command {
     Wake,
     ReloadPolicy(Vec<PermissionRule>),
+    SetPermissionMode(PermissionMode),
     Cancel {
         reason: AbortReason,
         keep_inbox: bool,
@@ -2691,8 +2692,9 @@ impl CoreHandle {
             .snapshot()
     }
 
-    /// Updates the permission-mode projection and publishes the new table.
+    /// Applies a permission mode to the live policy and publishes it.
     pub fn set_permission_mode(&self, mode: PermissionMode) {
+        let _ = self.commands.send(Command::SetPermissionMode(mode));
         let snapshot = {
             let mut registry = self
                 .projections
@@ -3156,6 +3158,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     Some(Command::Panic) => panic!("test core panic"),
                     Some(Command::Wake) => {}
                     Some(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
+                    Some(Command::SetPermissionMode(mode)) => agent.set_permission_mode(mode),
                 }
             }
         }
@@ -3284,6 +3287,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         }
                         Some(Command::ReloadPolicy(rules)) => {
                             agent.replace_policy_rules(rules);
+                            continue;
+                        }
+                        Some(Command::SetPermissionMode(mode)) => {
+                            agent.set_permission_mode(mode);
                             continue;
                         }
                         Some(Command::Cancel { keep_inbox, .. }) => {
@@ -3423,6 +3430,9 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             }
                             Some(Command::ReloadPolicy(rules)) => {
                                 pending_policy_rules = Some(rules);
+                            }
+                            Some(Command::SetPermissionMode(mode)) => {
+                                agent.set_permission_mode(mode);
                             }
                             #[cfg(test)]
                             Some(Command::Panic) => panic!("test core panic"),
@@ -3730,6 +3740,7 @@ fn drain_idle_commands(
                 activity.clear_limit();
             }
             Ok(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
+            Ok(Command::SetPermissionMode(mode)) => agent.set_permission_mode(mode),
             Ok(Command::Cancel { keep_inbox, .. }) => {
                 if !keep_inbox {
                     clear_inbox(inbox, events);

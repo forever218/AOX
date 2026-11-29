@@ -64,7 +64,8 @@ started, but it is not trusted to grant itself authority:
   concurrency-safe, destructive, and open-world. Server annotations are
   ignored.
 - Every call enters the normal deny-first policy pipeline and asks by default.
-  A server-scoped rule is the only way to suppress per-call approval.
+  Auto mode does not auto-approve open-world plugin tools. A server-scoped rule
+  is the only way to suppress per-call approval.
 - Content-scoped `mcp__...(...)` rules are rejected because AOX has no
   declared content-argument mapping for MCP tools.
 - Server instructions, descriptions, schemas, resources, and results are

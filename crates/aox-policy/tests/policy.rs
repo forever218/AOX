@@ -536,3 +536,95 @@ fn mcp_content_scopes_are_rejected() {
     )
     .is_ok());
 }
+
+#[test]
+fn auto_allows_unlisted_workspace_work_but_keeps_deny_ask_and_open_world() {
+    use aox_policy::PolicyToolCapabilities;
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    std::fs::create_dir(workspace.join(".aox")).unwrap();
+    let engine = PolicyEngine::new(PermissionMode::Auto, RuleSet::default(), workspace);
+    let write = |path: &Path| {
+        PolicyRequest::new(
+            "write_file",
+            json!({"file_path": path, "content": "x"}),
+            workspace.to_string_lossy(),
+        )
+        .with_tool_capabilities(PolicyToolCapabilities {
+            read_only: false,
+            destructive: true,
+            open_world: false,
+        })
+    };
+    assert_eq!(
+        engine.check(&write(&workspace.join("note.txt"))).behavior(),
+        PermissionBehavior::Allow
+    );
+    assert_eq!(
+        engine
+            .check(&write(&workspace.join(".aox/state")))
+            .behavior(),
+        PermissionBehavior::Deny
+    );
+    assert_eq!(
+        engine
+            .check(&write(&temp.path().parent().unwrap().join("outside.txt")))
+            .behavior(),
+        PermissionBehavior::Ask
+    );
+
+    let mcp = PolicyRequest::new("mcp__server__tool", json!({}), workspace.to_string_lossy())
+        .with_tool_capabilities(PolicyToolCapabilities {
+            read_only: false,
+            destructive: true,
+            open_world: true,
+        });
+    assert_eq!(engine.check(&mcp).behavior(), PermissionBehavior::Ask);
+
+    let mut rules = RuleSet::default();
+    rules.add(rule(
+        PermissionRuleSource::User,
+        PermissionBehavior::Deny,
+        "write_file",
+    ));
+    let denied = PolicyEngine::new(PermissionMode::Auto, rules, workspace);
+    assert_eq!(
+        denied.check(&write(&workspace.join("note.txt"))).behavior(),
+        PermissionBehavior::Deny
+    );
+
+    let mut rules = RuleSet::default();
+    rules.add(rule(
+        PermissionRuleSource::User,
+        PermissionBehavior::Ask,
+        "write_file",
+    ));
+    let asked = PolicyEngine::new(PermissionMode::Auto, rules, workspace);
+    assert_eq!(
+        asked.check(&write(&workspace.join("note.txt"))).behavior(),
+        PermissionBehavior::Ask
+    );
+}
+
+#[test]
+fn mode_can_change_at_runtime() {
+    use aox_policy::PolicyToolCapabilities;
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    let engine = PolicyEngine::new(PermissionMode::Default, RuleSet::default(), workspace);
+    let request = PolicyRequest::new(
+        "write_file",
+        json!({"file_path": workspace.join("note.txt"), "content": "x"}),
+        workspace.to_string_lossy(),
+    )
+    .with_tool_capabilities(PolicyToolCapabilities {
+        read_only: false,
+        destructive: true,
+        open_world: false,
+    });
+    assert_eq!(engine.check(&request).behavior(), PermissionBehavior::Ask);
+    engine.set_mode(PermissionMode::Auto);
+    assert_eq!(engine.check(&request).behavior(), PermissionBehavior::Allow);
+    engine.set_mode(PermissionMode::Default);
+    assert_eq!(engine.check(&request).behavior(), PermissionBehavior::Ask);
+}

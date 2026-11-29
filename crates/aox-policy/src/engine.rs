@@ -11,7 +11,7 @@ use crate::{Policy, PolicyRequest, SafetyVerdict};
 
 #[derive(Clone, Debug)]
 pub struct PolicyEngine {
-    mode: PermissionMode,
+    mode: Arc<RwLock<PermissionMode>>,
     rules: Arc<RwLock<RuleSet>>,
     path: PathPolicy,
     shell: ShellPolicy,
@@ -19,7 +19,7 @@ pub struct PolicyEngine {
 
 impl Default for PolicyEngine {
     fn default() -> Self {
-        Self::new(PermissionMode::Default, RuleSet::default(), ".")
+        Self::new(PermissionMode::Auto, RuleSet::default(), ".")
     }
 }
 
@@ -27,7 +27,7 @@ impl PolicyEngine {
     #[must_use]
     pub fn new(mode: PermissionMode, rules: RuleSet, workspace: impl Into<PathBuf>) -> Self {
         Self {
-            mode,
+            mode: Arc::new(RwLock::new(mode)),
             rules: Arc::new(RwLock::new(rules)),
             path: PathPolicy::new(workspace),
             shell: ShellPolicy,
@@ -36,7 +36,10 @@ impl PolicyEngine {
 
     #[must_use]
     pub fn mode(&self) -> PermissionMode {
-        self.mode
+        *self
+            .mode
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[must_use]
@@ -150,7 +153,7 @@ impl PolicyEngine {
     }
 
     fn finalize(&self, decision: PermissionDecision) -> PermissionDecision {
-        if self.mode == PermissionMode::DontAsk {
+        if self.mode() == PermissionMode::DontAsk {
             if let PermissionDecision::Ask { reason } = decision {
                 return PermissionDecision::deny(reason);
             }
@@ -161,6 +164,7 @@ impl PolicyEngine {
 
 impl Policy for PolicyEngine {
     fn check(&self, request: &PolicyRequest) -> PermissionDecision {
+        let mode = self.mode();
         let content = request.content.as_deref();
         let rules = self
             .rules
@@ -182,7 +186,7 @@ impl Policy for PolicyEngine {
         }
 
         let write_tool = matches!(request.tool_name.as_str(), "write_file" | "edit_file");
-        if self.mode == PermissionMode::Plan
+        if mode == PermissionMode::Plan
             && (write_tool
                 || request.tool_name == "memory_write"
                 || request.tool_name == "shell"
@@ -196,7 +200,7 @@ impl Policy for PolicyEngine {
             .iter()
             .chain(restricted.iter())
             .any(|rule| rule.behavior == PermissionBehavior::Ask && rule.content.is_none());
-        if tool_ask && self.mode != PermissionMode::BypassPermissions {
+        if tool_ask && mode != PermissionMode::BypassPermissions {
             return self.finalize(PermissionDecision::ask("tool requires approval"));
         }
 
@@ -229,7 +233,7 @@ impl Policy for PolicyEngine {
                 return self.finalize(PermissionDecision::ask(reason.clone()));
             }
             SafetyVerdict::Ask(reason) => {
-                if self.mode != PermissionMode::BypassPermissions {
+                if mode != PermissionMode::BypassPermissions {
                     return self.finalize(PermissionDecision::ask(reason.clone()));
                 }
             }
@@ -246,10 +250,10 @@ impl Policy for PolicyEngine {
             return PermissionDecision::allow();
         }
 
-        if self.mode == PermissionMode::BypassPermissions {
+        if mode == PermissionMode::BypassPermissions {
             return PermissionDecision::allow();
         }
-        if self.mode == PermissionMode::AcceptEdits && write_tool {
+        if mode == PermissionMode::AcceptEdits && write_tool {
             return PermissionDecision::allow();
         }
 
@@ -257,6 +261,23 @@ impl Policy for PolicyEngine {
             .iter()
             .any(|rule| rule.behavior == PermissionBehavior::Allow)
         {
+            return PermissionDecision::allow();
+        }
+
+        if mode == PermissionMode::Auto {
+            if request.capabilities.open_world {
+                return self.finalize(PermissionDecision::ask("open-world tool requires approval"));
+            }
+            if request.capabilities.destructive
+                && !matches!(
+                    request.tool_name.as_str(),
+                    "write_file" | "edit_file" | "shell"
+                )
+            {
+                return self.finalize(PermissionDecision::ask(
+                    "destructive tool requires approval",
+                ));
+            }
             return PermissionDecision::allow();
         }
 
@@ -272,6 +293,13 @@ impl Policy for PolicyEngine {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .replace_source(crate::PermissionRuleSource::Policy, rules);
+    }
+
+    fn set_mode(&self, mode: PermissionMode) {
+        *self
+            .mode
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
     }
 }
 

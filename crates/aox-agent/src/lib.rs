@@ -291,6 +291,10 @@ impl Agent {
         self.policy.replace_policy_rules(rules);
     }
 
+    pub fn set_permission_mode(&self, mode: aox_types::PermissionMode) {
+        self.policy.set_mode(mode);
+    }
+
     #[must_use]
     pub fn new(
         llm: Arc<dyn LlmAdapter>,

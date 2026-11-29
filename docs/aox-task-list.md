@@ -30,12 +30,21 @@ contains useful contracts but its checkboxes are no longer a status source.
 
 Verification baseline on 2026-11-29: `cargo fmt --all --check` clean, `cargo
 clippy --workspace --all-targets -- -D warnings` clean, `cargo test
---workspace` (696 passed on Windows; 667 on Linux WSL), `RUSTDOCFLAGS="-D
+--workspace` (698 passed on Windows; 669 on Linux WSL), `RUSTDOCFLAGS="-D
 warnings" cargo doc --workspace --no-deps` clean, line coverage 77.64%. The
 live provider turn passed against a local Anthropic-compatible endpoint, the
 third-party MCP job passed, the full GitHub CI matrix passed in run 46209774287
 at commit `98564d8`, and tag `v0.1.0` published a ZIP with SBOM, notices,
 SHA-256, and build provenance attestation in run 46163626890.
+
+## V1 closure and V2
+
+V1 is closed as a product baseline on 2026-11-29 by user decision. BASE-06
+remains PARTIAL (read/network confinement is outside the V1 write boundary) and
+F6-07 remains BLOCKED (external human audit and external-author plugin); both
+are carried into V2-18 and V2-46. V2 work is tracked in
+[v2-task-list.md](v2-task-list.md) with the design in
+[v2-analysis.md](v2-analysis.md).
 
 ## 1. Verified baseline
 

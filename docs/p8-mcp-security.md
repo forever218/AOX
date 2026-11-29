@@ -27,7 +27,8 @@ slice; the general P8-05 model is in [p8-plugin-security.md](p8-plugin-security.
 
 - Every discovered tool is registered as `mcp__<server>__<tool>` with
   fail-closed capabilities: not read-only, not concurrency-safe, destructive,
-  and open-world. It enters the normal deny-first pipeline and asks by default.
+  and open-world. It enters the normal deny-first pipeline and asks by default,
+  including in `auto` mode, because Auto never auto-approves open-world tools.
 - Rules may target `mcp__<server>` for a whole server or `mcp__<server>__*` for
   all tools from that server. A prefix such as `mcp__git` does not match a
   different server named `github`.

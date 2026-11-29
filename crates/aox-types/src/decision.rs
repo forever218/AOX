@@ -6,6 +6,9 @@ use crate::id::{ApprovalId, ToolCallId};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
+    /// Auto-approves ordinary, workspace-bounded calls. This is the V2 default.
+    Auto,
+    /// Manual mode: unlisted tools ask. Kept as an explicit opt-in.
     Default,
     AcceptEdits,
     Plan,
@@ -17,6 +20,7 @@ impl PermissionMode {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Default => "default",
             Self::AcceptEdits => "accept_edits",
             Self::Plan => "plan",
@@ -30,7 +34,8 @@ impl PermissionMode {
     pub fn parse(value: &str) -> Option<Self> {
         let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
         match normalized.as_str() {
-            "default" => Some(Self::Default),
+            "auto" => Some(Self::Auto),
+            "default" | "manual" | "ask" => Some(Self::Default),
             "accept_edits" | "acceptedits" => Some(Self::AcceptEdits),
             "plan" => Some(Self::Plan),
             "bypass_permissions" | "bypasspermissions" => Some(Self::BypassPermissions),
@@ -45,10 +50,11 @@ impl PermissionMode {
     pub fn strictness(self) -> u8 {
         match self {
             Self::BypassPermissions => 1,
-            Self::AcceptEdits => 2,
-            Self::Default => 3,
-            Self::DontAsk => 4,
-            Self::Plan => 5,
+            Self::Auto => 2,
+            Self::AcceptEdits => 3,
+            Self::Default => 4,
+            Self::DontAsk => 5,
+            Self::Plan => 6,
         }
     }
 }
