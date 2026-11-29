@@ -15,7 +15,7 @@ Node/Python 运行时、没有 Web 服务。v1 的目标是同时吸收 Claude C
 
 - P6 的 egui GUI（骨架保留，不在 v1 关键路径）。
 - Linux/macOS 的 OS 沙箱后端。
-- 远程会话、跨进程 teammate、通用动态插件宿主、自动权限分类器（后续 P8）。
+- 远程会话、跨进程 teammate、通用动态插件宿主；自动权限分类器已在 V2 接入 auto 模式。
 - MCP 仅支持本地 stdio；HTTP/SSE、OAuth 与重连尚未实现。
 - `ask_user` 工具、图片/部分上下文卸载、会话记忆参与压缩。
 
@@ -55,8 +55,15 @@ artifacts/tool-results/<call_id>.txt
 memory/summary.md
 ```
 
-格式 v1 使用 `events.jsonl`；vN（N > 1）的世代写入 `events.vN.jsonl`，因此
-v0→v1 迁移的目标是 `events.jsonl`。`header.json` 记录权威的 `version`。
+已发布的格式 v1 使用 `events.jsonl`；vN（N > 1）的世代写入 `events.vN.jsonl`，
+因此 v1→v2 迁移的目标是 `events.v2.jsonl`。`header.json` 记录权威的
+`version`。
+
+格式 v2 增加运行状态事件：`WorkingDirectoryChanged`、`PermissionModeChanged`
+与 `PolicyDecided`。它们不携带模型内容，也不进入 surface。已发布的 v1
+日志经恒等迁移（事件数量、顺序与序号不变）升级；折叠目录回退到 header
+原点，权限模式回退到配置值。v1 二进制会把 v2 世代视为未来格式拒绝，
+而不是在未知事件上解析失败。
 
 - 事件只追加，`seq` 必须从 0 开始逐条加一（未知但可忽略的事件也算）；
   出现缺口或乱序即视为损坏并拒绝打开。读取只返回连续有效前缀，尾部撕裂
@@ -99,6 +106,28 @@ v0→v1 迁移的目标是 `events.jsonl`。`header.json` 记录权威的 `versi
 token 估算把 ASCII 按每 token 四个字符计算，其他文字按每字符一个 token
 计算，因此中文与混合会话的压缩时机基本正确。provider 结束流时的 replay
 元数据会作为非 surface 的 `AssistantReplayState` 事件持久化，并在恢复后保留。
+
+## 工作目录
+
+`header.cwd` 是不可变的项目原点：信任、项目规则、会话存储与审批历史都锚定
+在这里。实时目录作为 `WorkingDirectoryChanged` 事件写入日志，并由
+`WorkingDirectoryProjection` 折叠。`CoreHandle::set_working_directory` 在
+回合边界应用变更：一次写入同时追加事件与一条模型可见的
+`source: working_directory` 通知（引用旧、新路径的 JSON 字符串），更新策略
+工作区以及工具、shell、沙箱使用的目录，且从不调用进程级 `chdir`。重复路径
+是无操作；回合进行中的变更返回 Busy。TUI 提供 `/cd`，SDK 提供
+`session/working-directory/get|set`，ACP 提供 `session/set_working_directory`
+扩展。`RuntimeContext` 携带项目原点、实时目录、权限模式、审批策略与沙箱
+模式。项目原点内的变更无需额外信任；原点之外必须先写入信任存储，
+`/cd --trust`、`set_working_directory_trusted` 或 SDK/ACP 请求的
+`"trust": true` 会先授予信任。文件工具、shell、沙箱写入根、上下文 provider
+以及新创建的子代理跟随实时目录；信任、会话存储、MCP 审批历史、LSP 启动、
+技能、项目指令与记忆仍锚定原点：外部移动只改变执行范围，不改变项目身份
+（D-73）。记忆与压缩中的历史相对路径按调用发生时的目录解析。记录的目录
+消失时，下一次写入打开会提交回原点的恢复事件；只读打开只折叠回退值而不写。
+
+权限模式同样是持久的：模式变化追加 `PermissionModeChanged`，恢复时最后
+记录的模式覆盖配置。回合进行中的模式变更立即生效，并在回合结束时记录。
 
 ## 4. Agent 循环
 
@@ -166,7 +195,13 @@ step 组成；每个 step 是一次模型请求加一批工具调用。重试发
 
 权限检查顺序是 deny-first：工具级 deny → 工具级 ask → 工具自检 →
 工具 deny → `requires_interaction` → 内容级 ask → 安全检查 →
-bypass → 工具级 allow → 默认 ask。`BypassPermissions` 仍然不能跳过
+bypass → 工具级 allow → 模式回退。`auto`（V2 默认）放行工作区内普通
+调用，对开放世界或未知破坏性工具询问，并在剩余灰区运行确定性风险
+分类器；基线信号不触发提示，路径/shell 升级、未知工具与 critical 分数
+触发提示，critical 分数直接拒绝。灰区的每次放行与拒绝都追加
+`PolicyDecided` 及信号；连续 3 次或累计 20 次自动拒绝后，本会话 Auto
+改为询问。`[permissions.auto] enabled = false` 或 `AOX_AUTO_MODE=off`
+是强制手动的 kill switch。`BypassPermissions` 仍然不能跳过
 deny、内容级 ask、必须交互的工具和安全检查。审批结果是封闭枚举
 `AllowedOnce | Rejected | Cancelled | Unavailable`，只有
 `AllowedOnce` 放行；每次审批都写 `ApprovalAsked` 和
@@ -425,10 +460,12 @@ ACP 提供的 MCP 服务器必须使用绝对 stdio 命令。stdout 只包含协
 `approval/request`，只接受 allowed-once、rejected 或 cancelled；未启用时
 所有 ask 按拒绝 fail-closed。未知 SDK 会话名会惰性创建根会话；UUID 名称
 直接作为持久会话 ID，其他名称派生稳定的 UUIDv5，因此进程重启后仍可
-`session/resume`。恢复的会话必须属于初始化工作区。项目配置仍只在信任后
+`session/resume`。恢复的会话必须属于初始化工作区。
+`session/working-directory/set` 接受相对路径、在回合边界切换，并对项目
+原点之外的目录要求 `trust: true` 或既有信任。项目配置仍只在信任后
 加载，`--trust-project` 只信任进程目录。
 
-SDK 面比 DSH 小：不支持工作目录修改和用户提问；`session/query` 与
+SDK 面比 DSH 小：不支持结构化用户提问；`session/query` 与
 子代理通知已实现；`timeZone`、`reasoningEffort`、`capabilities`
 只校验不生效；图片必须附带非空文本；审批只授予单次操作。stdout 只包含
 协议帧。`aox-adapter` 提供两个适配器共用的换行分帧、配置加载与 MCP

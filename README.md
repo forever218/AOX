@@ -32,7 +32,14 @@ surface. Token usage is projected into the TUI header.
 
 The approval modal now resolves `ask` decisions with deny-by-default, allow
 once, or always allow with a session rule preview; approved writes and edits run
-through workspace path checks. On Windows, shell commands run through the
+through workspace path checks. Auto permission mode is the default; the manual,
+accept-edits, plan, dont-ask, and bypass modes remain selectable, and
+`[permissions.auto] enabled = false` or `AOX_AUTO_MODE=off` forces manual mode.
+`/cd` (or SDK/ACP `session/working-directory/set`) moves the live directory at a
+turn boundary; file tools, shell, the sandbox write root, and new subagents
+follow it, the project origin still anchors trust and storage, and a directory
+outside the project requires durable trust (`/cd --trust`, or the request's
+`trust` flag). On Windows, shell commands run through the
 `aox-sandbox-win` helper under a write-restricted token: writes and deletes are
 limited to the workspace and a private temp directory, and a kill-on-close Job
 Object owns the process tree. Enforcement is reported as partial because reads
@@ -124,10 +131,11 @@ API. There is no CLI install flag, `[plugins]` config section, marketplace,
 signature, or in-process code loading. See
 [the plugin host model](docs/p8-plugin-host.md).
 
-P8-06 is an offline, evaluation-only risk classifier in `crates/aox-policy`:
-a deterministic signal score with `allow`/`ask`/`deny` actions tested against a
-versioned corpus and fixed accuracy/deny-recall/critical-false-allow gates. It
-is not consulted by the policy engine or any auto mode. See
+P8-06 is a deterministic risk classifier in `crates/aox-policy`: versioned
+signal scores tested against a corpus with fixed accuracy, deny-recall, and
+critical-false-allow gates. Since V2 it is live in `auto` mode only after every
+deny-first rule and safety check has passed; gray-zone decisions are recorded as
+`PolicyDecided`, and repeated classifier denials switch Auto to prompting. See
 [the classifier evaluation](docs/p8-classifier.md).
 
 The separate `aox-acp` binary is an ACP v1 automation server over JSON-RPC

@@ -520,6 +520,120 @@ async fn acp_prompt_at_a_recovered_turn_limit_returns_an_error() {
 }
 
 #[tokio::test]
+async fn acp_set_mode_changes_the_next_tool_decision() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tool_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"file_path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"ok\\\"}\"}}]},\"finish_reason\":null}]}
+
+",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}
+
+",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}
+
+",
+        "data: [DONE]
+
+",
+    );
+    let final_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}
+
+",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2}}
+
+",
+        "data: [DONE]
+
+",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(tool_body),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(final_body),
+        )
+        .mount(&server)
+        .await;
+
+    let workspace = TempDir::new().unwrap();
+    let root = workspace.path().join("sessions");
+    let config = workspace.path().join("aox.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[provider]
+name = \"openai-compatible\"
+model = \"mock-1\"
+base_url = \"{}/v1\"
+api_key_env = \"AOX_ACP_TEST_KEY\"
+
+[session]
+root = \"{}\"
+",
+            server.uri(),
+            root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    let mut client =
+        Client::start_with_env(&workspace, &config, &[("AOX_ACP_TEST_KEY", "test")]).await;
+    client.call("initialize", json!({})).await.unwrap();
+    let new = client
+        .call(
+            "session/new",
+            json!({"cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    let session = new["sessionId"].as_str().unwrap().to_string();
+    let mode = client
+        .call(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "plan"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mode["modeId"], "plan");
+
+    let prompt = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "write a note"}]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prompt["stopReason"], "end_turn");
+    assert!(
+        !workspace.path().join("note.txt").exists(),
+        "plan mode must block the write"
+    );
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    client.wait().await;
+}
+
+#[tokio::test]
 async fn acp_permission_round_trip_executes_the_tool() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

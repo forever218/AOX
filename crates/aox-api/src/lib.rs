@@ -2422,7 +2422,7 @@ impl CoreHandle {
             project_origin,
             working_directory: initial_cwd.clone(),
             permission_mode: recorded_mode,
-            approval_policy: ApprovalPolicy::Ask,
+            approval_policy: approval_policy_for(recorded_mode),
             sandbox_mode: agent.config().sandbox_mode,
         }));
         let initial_usage = projections
@@ -4080,6 +4080,13 @@ fn drain_idle_commands(
     }
 }
 
+fn approval_policy_for(mode: PermissionMode) -> ApprovalPolicy {
+    match mode {
+        PermissionMode::DontAsk => ApprovalPolicy::Never,
+        _ => ApprovalPolicy::Ask,
+    }
+}
+
 fn apply_permission_mode(
     session: &mut dyn AgentSession,
     agent: &Agent,
@@ -4087,10 +4094,14 @@ fn apply_permission_mode(
     mode: PermissionMode,
 ) {
     agent.set_permission_mode(mode);
-    io.state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .permission_mode = mode;
+    {
+        let mut state = io
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.permission_mode = mode;
+        state.approval_policy = approval_policy_for(mode);
+    }
     let appended = session.append(&[NewSessionEvent::new(
         SessionEventData::PermissionModeChanged { mode },
     )]);

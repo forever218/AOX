@@ -2142,3 +2142,21 @@ artifact traceable without claiming byte-identical rebuilds.
 Reason: one execution directory keeps the path policy and sandbox boundary
 auditable; durable trust makes an outside move explicit instead of silently
 widening the write scope.
+
+## D-74 Auto permission mode is the V2 default
+
+- CC and DSH require an explicit opt-in for automated approval. AOX ships
+  `auto` as the default permission mode; manual approval is
+  `mode = "default"`, and `[permissions.auto] enabled = false` or
+  `AOX_AUTO_MODE=off` is the kill switch.
+- Auto is not bypass: deny rules, protected paths, plan mode, self-checks,
+  content rules, safety checks, open-world tools, and the gray-zone classifier
+  all run first. Only the remaining workspace-bounded work is auto-approved.
+- The classifier is deterministic rather than model-assisted, so malformed or
+  unavailable classifier output cannot occur; if it ever were, the fallback
+  remains ask.
+- Repeated Auto denials (3 consecutive or 20 total) switch to human prompting
+  for the session, matching CC's denial tracking.
+
+Reason: the user asked for tools to stop defaulting to `ask`; keeping the
+deny-first pipeline ahead of Auto preserves the security posture.

@@ -3051,6 +3051,58 @@ async fn working_directory_changes_and_survives_reopen() {
 }
 
 #[tokio::test]
+async fn a_working_directory_change_during_a_turn_is_busy() {
+    let root = TempDir::new().unwrap();
+    let project = root.path().join("project");
+    let nested = project.join("nested");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    let store = JsonlSessionStore::new(root.path().join("sessions"));
+    let mut handle = store
+        .create(SessionHeader::new(project.to_string_lossy()))
+        .unwrap();
+    handle.flush().unwrap();
+    let id = handle.header().id;
+    handle.close().unwrap();
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: project.clone(),
+        ..CoreSettings::default()
+    };
+    let adapter = Arc::new(
+        MockAdapter::new(vec![MockResponse::text("late")]).with_delay(Duration::from_secs(2)),
+    );
+    let agent = local_agent(adapter, &settings).unwrap();
+    let core = CoreHandle::open_jsonl(store, id, agent).unwrap();
+    let mut events = core.subscribe();
+    core.submit("start").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let event = tokio::time::timeout(Duration::from_millis(500), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(event, CoreEvent::Status(AgentStatus::Running)) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the turn did not start"
+        );
+    }
+    let error = core
+        .set_working_directory(&nested)
+        .expect_err("a running turn must reject the move");
+    assert_eq!(
+        error.notice().code(),
+        aox_api::ErrorCode::WorkingDirectoryBusy
+    );
+    core.cancel(aox_api::AbortReason::UserCancel, true).unwrap();
+    core.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn a_directory_outside_the_project_needs_durable_trust() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
