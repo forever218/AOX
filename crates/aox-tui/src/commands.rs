@@ -11,6 +11,7 @@ pub const MAX_BODY_BYTES: usize = 32_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Builtin {
     New,
+    Cd,
     Sessions,
     Settings,
     Model,
@@ -28,6 +29,7 @@ impl Builtin {
     pub fn name(self) -> &'static str {
         match self {
             Self::New => "new",
+            Self::Cd => "cd",
             Self::Sessions => "sessions",
             Self::Settings => "settings",
             Self::Model => "model",
@@ -45,6 +47,7 @@ impl Builtin {
     pub fn description(self) -> &'static str {
         match self {
             Self::New => "Start a new session",
+            Self::Cd => "Change the working directory",
             Self::Sessions => "Open the session picker",
             Self::Settings => "Open settings",
             Self::Model => "Show the provider and model settings",
@@ -80,6 +83,7 @@ pub struct CommandRegistry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ParsedCommand {
     Builtin(Builtin),
+    Cd(String),
     Prompt(String),
     Unknown(String),
     None,
@@ -90,6 +94,7 @@ impl CommandRegistry {
     pub fn builtins() -> Self {
         let commands = [
             Builtin::New,
+            Builtin::Cd,
             Builtin::Sessions,
             Builtin::Settings,
             Builtin::Model,
@@ -166,6 +171,9 @@ impl CommandRegistry {
             return ParsedCommand::None;
         }
         let args = rest[name.len()..].trim();
+        if name.eq_ignore_ascii_case("cd") {
+            return ParsedCommand::Cd(args.to_string());
+        }
         let Some(command) = self
             .commands
             .iter()
@@ -353,7 +361,7 @@ mod tests {
                 body: "shadow".to_string(),
             },
         });
-        assert_eq!(registry.commands().len(), 11);
+        assert_eq!(registry.commands().len(), 12);
         registry.push(CommandSpec {
             name: "deploy".to_string(),
             description: "Deploy the service".to_string(),
@@ -364,6 +372,14 @@ mod tests {
         assert_eq!(
             registry.parse("/deploy staging"),
             ParsedCommand::Prompt("Deploy staging".to_string())
+        );
+    }
+
+    #[test]
+    fn cd_keeps_its_argument() {
+        assert_eq!(
+            CommandRegistry::builtins().parse("/cd nested"),
+            ParsedCommand::Cd("nested".to_string())
         );
     }
 

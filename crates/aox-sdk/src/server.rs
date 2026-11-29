@@ -439,7 +439,7 @@ impl Session {
     }
 
     fn cwd(&self) -> String {
-        self.core.diagnostics().workspace
+        self.core.working_directory()
     }
 
     async fn close(&self) {
@@ -677,10 +677,7 @@ async fn handle_request(
         "session/resume" => session_resume(shared, params).await,
         "session/wait" => session_wait(shared, params).await,
         "session/working-directory/get" => working_directory(shared, params).await,
-        "session/working-directory/set" => Err(RpcError::new(
-            METHOD_NOT_FOUND,
-            "session working-directory changes are not supported",
-        )),
+        "session/working-directory/set" => set_working_directory(shared, params).await,
         "session/query" => session_query(shared, params).await,
         "shutdown" => {
             shared.shutting_down.store(true, Ordering::SeqCst);
@@ -905,6 +902,24 @@ async fn working_directory(shared: &Arc<Shared>, params: Value) -> Result<Value,
     let session_id = session_id(&params)?;
     let session = get_or_create_session(shared, &factory, &session_id).await?;
     Ok(json!({"cwd": session.cwd()}))
+}
+
+async fn set_working_directory(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let session_id = session_id(&params)?;
+    let path = required_string(&params, "path")?;
+    let session = get_or_create_session(shared, &factory, &session_id).await?;
+    let path = std::path::Path::new(&path);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::Path::new(&session.cwd()).join(path)
+    };
+    let cwd = session
+        .core
+        .set_working_directory(path)
+        .map_err(|error| RpcError::invalid_input(error.to_string()))?;
+    Ok(json!({"cwd": cwd}))
 }
 
 async fn get_or_create_session(

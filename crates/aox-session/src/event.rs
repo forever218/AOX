@@ -127,6 +127,10 @@ pub enum SessionEventData {
     SessionEndSeed {
         inherited: bool,
     },
+    /// The live working directory. The session header keeps the project origin.
+    WorkingDirectoryChanged {
+        cwd: String,
+    },
     Custom {
         type_name: String,
         payload: Value,
@@ -347,7 +351,8 @@ fn redact_event_data(data: &mut SessionEventData) {
         | Data::ToolResultPruned { .. }
         | Data::TodoWrite { .. }
         | Data::InboxSpliced { .. }
-        | Data::CompactionSummary { .. } => {}
+        | Data::CompactionSummary { .. }
+        | Data::WorkingDirectoryChanged { .. } => {}
     }
 }
 

@@ -115,6 +115,8 @@ pub trait Policy: Send + Sync {
     fn replace_policy_rules(&self, _rules: Vec<PermissionRule>) {}
 
     fn set_mode(&self, _mode: PermissionMode) {}
+
+    fn set_working_directory(&self, _workspace: &std::path::Path) {}
 }
 
 #[derive(Clone, Copy, Debug, Default)]

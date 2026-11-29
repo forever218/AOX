@@ -358,14 +358,14 @@ async fn sdk_rejects_unknown_sessions_and_unsupported_methods() {
         .unwrap_err();
     assert_eq!(error["code"], -32602);
 
-    let error = client
+    let changed = client
         .call(
             "session/working-directory/set",
             json!({"sessionId": "missing", "path": "."}),
         )
         .await
-        .unwrap_err();
-    assert_eq!(error["code"], -32601);
+        .unwrap();
+    assert!(changed["cwd"].as_str().is_some_and(|cwd| !cwd.is_empty()));
 
     let error = client
         .call(
@@ -606,5 +606,33 @@ async fn sdk_reverse_approval_allows_the_tool() {
         "ok"
     );
 
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_changes_the_working_directory() {
+    let workspace = TempDir::new().unwrap();
+    let nested = workspace.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let config = config(&workspace);
+    let mut client = Client::start(&workspace, &config).await;
+    initialize(&mut client, &workspace).await;
+    let id = session_id();
+    let changed = client
+        .call(
+            "session/working-directory/set",
+            json!({"sessionId": id, "path": "nested"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        changed["cwd"].as_str().unwrap(),
+        nested.canonicalize().unwrap().to_string_lossy()
+    );
+    let read = client
+        .call("session/working-directory/get", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert_eq!(read["cwd"], changed["cwd"]);
     client.shutdown().await;
 }

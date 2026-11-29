@@ -26,3 +26,16 @@ pub use store::{
     SessionSummary, StoreError, CURRENT_FORMAT_VERSION,
 };
 pub use surface::{SurfaceIntent, SurfaceOp};
+
+/// Returns the latest durable working directory, falling back to the origin.
+#[must_use]
+pub fn session_working_directory(header: &SessionHeader, events: &[SessionEvent]) -> String {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.data {
+            SessionEventData::WorkingDirectoryChanged { cwd } => Some(cwd.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| header.cwd.clone())
+}

@@ -30,7 +30,7 @@ contains useful contracts but its checkboxes are no longer a status source.
 
 Verification baseline on 2026-11-29: `cargo fmt --all --check` clean, `cargo
 clippy --workspace --all-targets -- -D warnings` clean, `cargo test
---workspace` (698 passed on Windows; 669 on Linux WSL), `RUSTDOCFLAGS="-D
+--workspace` (701 passed on Windows; 672 on Linux WSL), `RUSTDOCFLAGS="-D
 warnings" cargo doc --workspace --no-deps` clean, line coverage 77.64%. The
 live provider turn passed against a local Anthropic-compatible endpoint, the
 third-party MCP job passed, the full GitHub CI matrix passed in run 46209774287

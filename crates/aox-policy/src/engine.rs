@@ -73,7 +73,8 @@ impl PolicyEngine {
         match request.tool_name.as_str() {
             "shell" => {
                 let command = request.content.as_deref().unwrap_or_default();
-                self.shell.check(command, cwd, self.path.workspace())
+                let workspace = self.path.workspace();
+                self.shell.check(command, cwd, &workspace)
             }
             "read_file" | "list_dir" => {
                 let Some(path) = path_argument(&request.input) else {
@@ -102,7 +103,7 @@ impl PolicyEngine {
     ) -> Vec<&'a PermissionRule> {
         if is_path_tool(&request.tool_name) {
             if let Some(content) = request.content.as_deref() {
-                let workspace = absolute_workspace(self.path.workspace(), &request.cwd);
+                let workspace = absolute_workspace(&self.path.workspace(), &request.cwd);
                 let values = path_values(&request.cwd, &workspace, content);
                 return rules
                     .rules()
@@ -243,7 +244,7 @@ impl Policy for PolicyEngine {
             return PermissionDecision::allow();
         }
 
-        if request.tool_name == "memory_write" || is_memory_write(request, self.path.workspace()) {
+        if request.tool_name == "memory_write" || is_memory_write(request, &self.path.workspace()) {
             if memory_write_contains_secret(request) {
                 return PermissionDecision::deny("memory content contains a secret");
             }
@@ -300,6 +301,10 @@ impl Policy for PolicyEngine {
             .mode
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+    }
+
+    fn set_working_directory(&self, workspace: &std::path::Path) {
+        self.path.set_workspace(workspace);
     }
 }
 

@@ -124,6 +124,19 @@ memory use the view; only the turn's shared event read touches disk.
 `aox-bench` records the fold-only append, append-plus-message materialization,
 and one-step context estimation.
 
+## Working directory
+
+`header.cwd` is the immutable project origin: it anchors trust, project rules,
+session storage, and approval history. The live directory is a session value
+stored as a `WorkingDirectoryChanged` event and folded by the session reader.
+`CoreHandle::set_working_directory` applies a change at a turn boundary, updates
+the policy workspace and the cwd used by tools, shell, and the sandbox, and
+never calls process-wide `chdir`. The TUI exposes `/cd`, the SDK exposes
+`session/working-directory/get|set`, and ACP exposes the
+`session/set_working_directory` extension. Existing shells, MCP/LSP children,
+memory, and project trust remain anchored to the origin until a later task
+migrates them.
+
 ## Agent loop
 
 Before each turn the agent builds a sectioned system prompt: identity,

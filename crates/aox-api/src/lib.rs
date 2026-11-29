@@ -1985,6 +1985,10 @@ enum Command {
     Wake,
     ReloadPolicy(Vec<PermissionRule>),
     SetPermissionMode(PermissionMode),
+    SetWorkingDirectory {
+        path: PathBuf,
+        reply: std::sync::mpsc::SyncSender<Result<String, String>>,
+    },
     Cancel {
         reason: AbortReason,
         keep_inbox: bool,
@@ -2016,6 +2020,7 @@ pub struct CoreHandle {
     initial_tool_cards: std::sync::Arc<Vec<ToolCardView>>,
     initial_recovery: RecoveryReport,
     diagnostics: DiagnosticsView,
+    working_directory: Arc<Mutex<String>>,
     approval_gate: Arc<CoreApprovalGate>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
@@ -2309,6 +2314,7 @@ impl CoreHandle {
         replay_rules: bool,
     ) -> Result<Self, CoreError> {
         let session_id = session.header().id;
+        let initial_cwd = session.working_directory();
         let initial_events = session.events().map_err(|error| match error {
             AgentError::Store(error) => CoreError::Store(error),
             AgentError::Derive(message) => CoreError::Derive(message),
@@ -2505,6 +2511,7 @@ impl CoreHandle {
             initial_tool_cards,
             initial_recovery: RecoveryReport::default(),
             diagnostics: DiagnosticsView::default(),
+            working_directory: Arc::new(Mutex::new(initial_cwd)),
             approval_gate,
             subagents: subagent_handle,
             mcp: None,
@@ -2692,6 +2699,58 @@ impl CoreHandle {
             .snapshot()
     }
 
+    #[must_use]
+    pub fn working_directory(&self) -> String {
+        self.working_directory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Changes the live directory at a turn boundary. The project origin in
+    /// the session header is unchanged.
+    pub fn set_working_directory(&self, path: impl AsRef<Path>) -> Result<String, CoreError> {
+        if self.read_only {
+            return Err(CoreError::InvalidInput("session is read-only".to_string()));
+        }
+        let path = path.as_ref();
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| CoreError::InvalidInput(format!("invalid directory: {error}")))?;
+        if !canonical.is_dir() {
+            return Err(CoreError::InvalidInput(
+                "working directory is not a directory".to_string(),
+            ));
+        }
+        if canonical.parent().is_none() {
+            return Err(CoreError::InvalidInput(
+                "working directory cannot be a filesystem root".to_string(),
+            ));
+        }
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.commands
+            .send(Command::SetWorkingDirectory {
+                path: canonical,
+                reply,
+            })
+            .map_err(|_| CoreError::Closed)?;
+        let result = answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| {
+                CoreError::InvalidInput("working directory change timed out".to_string())
+            })?;
+        match result {
+            Ok(cwd) => {
+                *self
+                    .working_directory
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = cwd.clone();
+                Ok(cwd)
+            }
+            Err(error) => Err(CoreError::InvalidInput(error)),
+        }
+    }
+
     /// Applies a permission mode to the live policy and publishes it.
     pub fn set_permission_mode(&self, mode: PermissionMode) {
         let _ = self.commands.send(Command::SetPermissionMode(mode));
@@ -2843,6 +2902,7 @@ impl CoreHandle {
 pub(crate) struct JsonlAgentSession {
     handle: Arc<Mutex<JsonlSessionHandle>>,
     header: SessionHeader,
+    working_directory: String,
     read_only: bool,
 }
 
@@ -2855,11 +2915,16 @@ impl JsonlAgentSession {
         Self::with_access(handle, true)
     }
 
-    fn with_access(handle: JsonlSessionHandle, read_only: bool) -> Self {
+    fn with_access(mut handle: JsonlSessionHandle, read_only: bool) -> Self {
         let header = handle.header().clone();
+        let working_directory = handle
+            .read_all()
+            .map(|events| aox_session::session_working_directory(&header, &events))
+            .unwrap_or_else(|_| header.cwd.clone());
         Self {
             handle: Arc::new(Mutex::new(handle)),
             header,
+            working_directory,
             read_only,
         }
     }
@@ -2896,11 +2961,22 @@ impl AgentSession for JsonlAgentSession {
         self.lock().read_all().map_err(AgentError::Store)
     }
 
+    fn working_directory(&self) -> String {
+        self.working_directory.clone()
+    }
+
     fn append(
         &mut self,
         events: &[aox_session::NewSessionEvent],
     ) -> Result<Vec<SessionEvent>, AgentError> {
-        self.lock().append(events).map_err(AgentError::Store)
+        let appended = self.lock().append(events).map_err(AgentError::Store)?;
+        if let Some(cwd) = events.iter().rev().find_map(|event| match &event.data {
+            aox_session::SessionEventData::WorkingDirectoryChanged { cwd } => Some(cwd.clone()),
+            _ => None,
+        }) {
+            self.working_directory = cwd;
+        }
+        Ok(appended)
     }
 
     fn flush(&mut self) -> Result<(), AgentError> {
@@ -3159,6 +3235,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     Some(Command::Wake) => {}
                     Some(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
                     Some(Command::SetPermissionMode(mode)) => agent.set_permission_mode(mode),
+                    Some(Command::SetWorkingDirectory { path, reply }) => {
+                        let result = apply_working_directory(&mut *session, &agent, &path);
+                        let _ = reply.send(result);
+                    }
                 }
             }
         }
@@ -3197,6 +3277,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             &events,
             &activity,
             &mut activity_turns,
+            &mut *session,
             &agent,
         ) {
             break;
@@ -3291,6 +3372,11 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         }
                         Some(Command::SetPermissionMode(mode)) => {
                             agent.set_permission_mode(mode);
+                            continue;
+                        }
+                        Some(Command::SetWorkingDirectory { path, reply }) => {
+                            let result = apply_working_directory(&mut *session, &agent, &path);
+                            let _ = reply.send(result);
                             continue;
                         }
                         Some(Command::Cancel { keep_inbox, .. }) => {
@@ -3433,6 +3519,11 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             }
                             Some(Command::SetPermissionMode(mode)) => {
                                 agent.set_permission_mode(mode);
+                            }
+                            Some(Command::SetWorkingDirectory { reply, .. }) => {
+                                let _ = reply.send(Err(
+                                    "cannot change working directory during a turn".to_string(),
+                                ));
                             }
                             #[cfg(test)]
                             Some(Command::Panic) => panic!("test core panic"),
@@ -3731,6 +3822,7 @@ fn drain_idle_commands(
     events: &broadcast::Sender<CoreEvent>,
     activity: &ActivityFlags,
     activity_turns: &mut u32,
+    session: &mut dyn AgentSession,
     agent: &Agent,
 ) -> bool {
     loop {
@@ -3741,6 +3833,10 @@ fn drain_idle_commands(
             }
             Ok(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
             Ok(Command::SetPermissionMode(mode)) => agent.set_permission_mode(mode),
+            Ok(Command::SetWorkingDirectory { path, reply }) => {
+                let result = apply_working_directory(session, agent, &path);
+                let _ = reply.send(result);
+            }
             Ok(Command::Cancel { keep_inbox, .. }) => {
                 if !keep_inbox {
                     clear_inbox(inbox, events);
@@ -3754,6 +3850,34 @@ fn drain_idle_commands(
             Err(mpsc::error::TryRecvError::Disconnected) => return true,
         }
     }
+}
+
+fn apply_working_directory(
+    session: &mut dyn AgentSession,
+    agent: &Agent,
+    path: &Path,
+) -> Result<String, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("invalid directory: {error}"))?;
+    if !canonical.is_dir() {
+        return Err("working directory is not a directory".to_string());
+    }
+    if canonical.parent().is_none() {
+        return Err("working directory cannot be a filesystem root".to_string());
+    }
+    let cwd = canonical.to_string_lossy().to_string();
+    if session.working_directory() == cwd {
+        return Ok(cwd);
+    }
+    session
+        .append(&[NewSessionEvent::new(
+            SessionEventData::WorkingDirectoryChanged { cwd: cwd.clone() },
+        )])
+        .map_err(|error| error.to_string())?;
+    session.flush().map_err(|error| error.to_string())?;
+    agent.set_working_directory(&canonical);
+    Ok(cwd)
 }
 
 fn clear_inbox(inbox: &InboxWriter, events: &broadcast::Sender<CoreEvent>) {

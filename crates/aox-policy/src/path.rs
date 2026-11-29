@@ -1,4 +1,5 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use crate::SafetyVerdict;
 
@@ -10,20 +11,30 @@ pub enum PathAccess {
 
 #[derive(Clone, Debug)]
 pub struct PathPolicy {
-    workspace: PathBuf,
+    workspace: Arc<RwLock<PathBuf>>,
 }
 
 impl PathPolicy {
     #[must_use]
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
-            workspace: workspace.into(),
+            workspace: Arc::new(RwLock::new(workspace.into())),
         }
     }
 
     #[must_use]
-    pub fn workspace(&self) -> &Path {
-        &self.workspace
+    pub fn workspace(&self) -> PathBuf {
+        self.workspace
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_workspace(&self, workspace: impl Into<PathBuf>) {
+        *self
+            .workspace
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = workspace.into();
     }
 
     #[must_use]
@@ -50,9 +61,9 @@ impl PathPolicy {
             return SafetyVerdict::Deny("path cannot be resolved".to_string());
         };
         let workspace = self
-            .workspace
+            .workspace()
             .canonicalize()
-            .unwrap_or_else(|_| self.workspace.clone());
+            .unwrap_or_else(|_| self.workspace());
 
         if protected(&resolved) {
             return match access {

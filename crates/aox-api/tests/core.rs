@@ -2920,3 +2920,32 @@ fn diagnostics_export_redacts_credentials() {
     assert!(!export.contains("sk-test-secret-value"));
     core.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn working_directory_changes_and_survives_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let sessions = root.path().join("sessions");
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: first.clone(),
+        ..CoreSettings::default()
+    };
+    let core = CoreHandle::open_local(&sessions, None, first.to_string_lossy(), &settings).unwrap();
+    let id = core.session_id();
+    let changed = core
+        .set_working_directory(&second)
+        .expect("change working directory");
+    assert_eq!(changed, second.canonicalize().unwrap().to_string_lossy());
+    assert_eq!(core.working_directory(), changed);
+    core.shutdown().unwrap();
+
+    let reopened =
+        CoreHandle::open_local(&sessions, Some(id), first.to_string_lossy(), &settings).unwrap();
+    assert_eq!(reopened.working_directory(), changed);
+    reopened.shutdown().unwrap();
+}

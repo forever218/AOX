@@ -830,6 +830,7 @@ async fn handle_request(
         }
         "$/cancel_request" => Ok(json!({})),
         "session/set_mode" | "session/set_config_option" => set_session_mode(shared, params).await,
+        "session/set_working_directory" => set_working_directory(shared, params).await,
         _ => Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("unknown ACP method: {method}"),
@@ -930,6 +931,33 @@ async fn set_session_mode(shared: &Arc<Shared>, params: Value) -> Result<Value, 
         .ok_or_else(|| RpcError::invalid_input(format!("unknown permission mode: {value}")))?;
     session.core.set_permission_mode(mode);
     Ok(json!({"modeId": mode.as_str()}))
+}
+
+async fn set_working_directory(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_input("sessionId is required"))?;
+    let session = shared
+        .session(session_id)
+        .ok_or_else(|| RpcError::invalid_input("unknown sessionId"))?;
+    let path = params
+        .get("cwd")
+        .or_else(|| params.get("path"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| RpcError::invalid_input("cwd is required"))?;
+    let path = std::path::Path::new(path);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::Path::new(&session.core.working_directory()).join(path)
+    };
+    let cwd = session
+        .core
+        .set_working_directory(path)
+        .map_err(|error| RpcError::invalid_input(error.to_string()))?;
+    Ok(json!({"cwd": cwd}))
 }
 
 fn modes_response(current: aox_types::PermissionMode) -> Value {

@@ -53,6 +53,17 @@ pub trait AgentSession: Send {
     fn append(&mut self, events: &[NewSessionEvent]) -> Result<Vec<SessionEvent>, AgentError>;
     fn flush(&mut self) -> Result<(), AgentError>;
 
+    fn working_directory(&self) -> String {
+        self.header().cwd.clone()
+    }
+
+    fn set_working_directory(&mut self, cwd: String) -> Result<(), AgentError> {
+        self.append(&[NewSessionEvent::new(
+            SessionEventData::WorkingDirectoryChanged { cwd },
+        )])
+        .map(|_| ())
+    }
+
     fn session_dir(&self) -> Option<PathBuf> {
         None
     }
@@ -293,6 +304,10 @@ impl Agent {
 
     pub fn set_permission_mode(&self, mode: aox_types::PermissionMode) {
         self.policy.set_mode(mode);
+    }
+
+    pub fn set_working_directory(&self, workspace: &std::path::Path) {
+        self.policy.set_working_directory(workspace);
     }
 
     #[must_use]
@@ -555,7 +570,7 @@ impl Agent {
         surface
             .sync(events)
             .map_err(|error| AgentError::Derive(error.to_string()))?;
-        let cwd = session.header().cwd.clone();
+        let cwd = session.working_directory();
         self.append_runtime_context(
             session,
             observer,
@@ -604,7 +619,7 @@ impl Agent {
         let mut surface = SurfaceCache::from_events(&events)
             .map_err(|error| AgentError::Derive(error.to_string()))?;
         let turn = next_turn(&events);
-        let cwd = session.header().cwd.clone();
+        let cwd = session.working_directory();
         let scope = ToolScopeContext::new(cwd.clone()).with_workspace(cwd.clone());
         // Runtime context is refreshed before the turn; the todo projection
         // clears on TurnStart, so capture the carried list first.
@@ -1220,7 +1235,7 @@ impl Agent {
         let mut surface = SurfaceCache::from_events(&events)
             .map_err(|error| AgentError::Derive(error.to_string()))?;
         let turn = next_turn(&events);
-        let cwd = session.header().cwd.clone();
+        let cwd = session.working_directory();
         let scope = ToolScopeContext::new(cwd.clone()).with_workspace(cwd.clone());
         let tool_specs = self.tools.specs_for(&scope);
         let tool_names = tool_specs

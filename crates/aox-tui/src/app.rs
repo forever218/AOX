@@ -450,6 +450,12 @@ impl App {
                 self.run_builtin(builtin);
                 return;
             }
+            ParsedCommand::Cd(path) => {
+                self.remember_input(&input);
+                self.clear_composer();
+                self.change_directory(&path);
+                return;
+            }
             ParsedCommand::Prompt(text) => message_text = text,
             ParsedCommand::Unknown(name) => {
                 self.error = Some(Notice::new(
@@ -748,6 +754,7 @@ impl App {
     fn run_command(&mut self, name: &str) {
         match self.commands.parse(&format!("/{name}")) {
             ParsedCommand::Builtin(builtin) => self.run_builtin(builtin),
+            ParsedCommand::Cd(path) => self.change_directory(&path),
             ParsedCommand::Prompt(text) => {
                 self.set_input(text);
                 self.submit();
@@ -765,6 +772,7 @@ impl App {
     fn run_builtin(&mut self, builtin: Builtin) {
         match builtin {
             Builtin::New => self.switch_to = Some(None),
+            Builtin::Cd => self.change_directory(""),
             Builtin::Sessions => {
                 self.help_open = false;
                 self.open_sessions();
@@ -783,6 +791,27 @@ impl App {
             Builtin::Help => self.help_open = !self.help_open,
             Builtin::Cancel => self.cancel_turn(),
             Builtin::Quit => self.should_quit = true,
+        }
+    }
+
+    fn change_directory(&mut self, path: &str) {
+        if path.trim().is_empty() {
+            self.error = Some(Notice::new(
+                aox_api::ErrorCode::InvalidInput,
+                "usage: /cd <directory>".to_string(),
+            ));
+            return;
+        }
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        match core.set_working_directory(path.trim()) {
+            Ok(cwd) => {
+                self.diagnostics.workspace = cwd;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.notice()),
         }
     }
 
