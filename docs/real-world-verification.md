@@ -69,9 +69,12 @@ fails closed. Record server/plugin versions because they change independently.
 
 ## 3. Independent security review
 
-Status 2026-11-29: an internal read-only review found and fixed 7 transport /
-redaction issues; see [security-review-2026-11-28.md](security-review-2026-11-28.md).
-It is not an independent external audit and does not close this section.
+Status 2026-11-29: internal reviews found and fixed transport/redaction and
+sandbox delete/Low-integrity issues; see
+[security-review-2026-11-28.md](security-review-2026-11-28.md) and
+[security-review-2026-11-29-sandbox.md](security-review-2026-11-29-sandbox.md).
+The audit handoff package is [external-audit-kit.md](external-audit-kit.md).
+None of this is an independent external audit, so this section remains open.
 
 Commission a reviewer who has not written this code. Scope:
 
