@@ -93,7 +93,7 @@ Deliverable: findings list with severity, reproduction, disposition
 Status 2026-11-29: the repository is connected to
 `https://github.com/forever218/AOX`. The full CI matrix passed in
 [run 46147575926](https://github.com/forever218/AOX/actions/runs/46147575926) at commit `602b5c7` and again in
-[run 46207293040](https://github.com/forever218/AOX/actions/runs/46207293040) at commit `f8dcc6b`: gates, coverage, fuzz,
+[run 46209774287](https://github.com/forever218/AOX/actions/runs/46209774287) at commit `98564d8`: gates, coverage, fuzz,
 third-party MCP, and every Windows job. Tag `v0.1.0` at commit `2eae1e2` then
 passed [release run 46163626890](https://github.com/forever218/AOX/actions/runs/46163626890):
 locked build/package, artifact verification, build-provenance attestation, and

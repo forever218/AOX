@@ -33,7 +33,7 @@ ratatui is documented as an ignore with no safe upgrade.
 
 `windows-checks-passed` depends on the Windows jobs. The full matrix passed in
 [CI run 46147575926](https://github.com/forever218/AOX/actions/runs/46147575926) at commit `602b5c7` and again in
-[run 46207293040](https://github.com/forever218/AOX/actions/runs/46207293040) at commit `f8dcc6b`: gates, coverage, fuzz,
+[run 46209774287](https://github.com/forever218/AOX/actions/runs/46209774287) at commit `98564d8`: gates, coverage, fuzz,
 third-party MCP, and all Windows jobs. Tag `v0.1.0` then passed the release
 workflow in [run 46163626890](https://github.com/forever218/AOX/actions/runs/46163626890);
 see [release.md](release.md).

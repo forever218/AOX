@@ -33,8 +33,8 @@ clippy --workspace --all-targets -- -D warnings` clean, `cargo test
 --workspace` (696 passed on Windows; 667 on Linux WSL), `RUSTDOCFLAGS="-D
 warnings" cargo doc --workspace --no-deps` clean, line coverage 77.64%. The
 live provider turn passed against a local Anthropic-compatible endpoint, the
-third-party MCP job passed, the full GitHub CI matrix passed in run 46207293040
-at commit `f8dcc6b`, and tag `v0.1.0` published a ZIP with SBOM, notices,
+third-party MCP job passed, the full GitHub CI matrix passed in run 46209774287
+at commit `98564d8`, and tag `v0.1.0` published a ZIP with SBOM, notices,
 SHA-256, and build provenance attestation in run 46163626890.
 
 ## 1. Verified baseline

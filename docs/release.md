@@ -38,6 +38,13 @@ format. SBOM and notices are also copied beside the ZIP for release assets.
 `ci.yml` continues to run format, clippy, tests, docs, cargo-deny, the Windows
 helper test matrix, and the package smoke.
 
+## v0.1.1 (prepared)
+
+The `0.1.1` patch release at commit `98564d8` carries the disposed-projection
+ordering fix, the benchmark sub-millisecond floor, and the Windows sandbox
+protected-path hardening. The tag is created locally; publication is pending
+repository-owner approval of the public release.
+
 ## Published release
 
 `v0.1.0` was published from commit `2eae1e2` by
