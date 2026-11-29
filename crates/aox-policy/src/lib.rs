@@ -116,6 +116,11 @@ pub trait Policy: Send + Sync {
 
     fn set_mode(&self, _mode: PermissionMode) {}
 
+    /// The mode this policy enforces, when it exposes one.
+    fn mode(&self) -> Option<PermissionMode> {
+        None
+    }
+
     fn set_working_directory(&self, _workspace: &std::path::Path) {}
 }
 

@@ -39,12 +39,20 @@ aox-types
 ## Session log
 
 The append-only JSONL event log is the only message store. A session directory
-contains `header.json`, the current event generation (`events.jsonl` for a v1
-generation; a generation at vN where N > 1 uses `events.vN.jsonl`, so a
-v0 -> v1 migration targets `events.jsonl`), `artifacts/tool-results/`, and
-`memory/summary.md`. Events carry a contiguous `seq`, a timestamp, surface
+contains `header.json`, the current event generation (`events.jsonl` for the
+released v1 generation; a generation at vN where N > 1 uses `events.vN.jsonl`,
+so a v1 -> v2 migration targets `events.v2.jsonl`), `artifacts/tool-results/`,
+and `memory/summary.md`. Events carry a contiguous `seq`, a timestamp, surface
 intent, and an ignorable flag. `derive_messages()` replays the surface to the
 model-visible history; replacements rebuild it deterministically.
+
+Format v2 adds runtime-state events: `WorkingDirectoryChanged`,
+`PermissionModeChanged`, and `PolicyDecided`. They carry no model content and
+never enter the surface. A released v1 log migrates through an identity step
+that preserves every event and sequence, so the folded directory falls back to
+the header origin and the permission mode to the configured value. A v1 binary
+refuses a v2 generation as a future format instead of failing on an unknown
+event.
 
 The store returns only a contiguous valid prefix, truncates a torn tail before
 the next append, and appends synthetic closers for an open turn, step, tool
@@ -128,15 +136,24 @@ and one-step context estimation.
 
 `header.cwd` is the immutable project origin: it anchors trust, project rules,
 session storage, and approval history. The live directory is a session value
-stored as a `WorkingDirectoryChanged` event and folded by the session reader.
-`CoreHandle::set_working_directory` applies a change at a turn boundary, updates
-the policy workspace and the cwd used by tools, shell, and the sandbox, and
-never calls process-wide `chdir`. The TUI exposes `/cd`, the SDK exposes
+stored as a `WorkingDirectoryChanged` event and folded by
+`WorkingDirectoryProjection`. `CoreHandle::set_working_directory` applies a
+change at a turn boundary, appends the event and a model-visible
+`source: working_directory` notice quoting the old and new paths in one write,
+updates the policy workspace and the cwd used by tools, shell, and the sandbox,
+and never calls process-wide `chdir`. A repeated path is a no-op; a change
+during a running turn returns Busy. The TUI exposes `/cd`, the SDK exposes
 `session/working-directory/get|set`, and ACP exposes the
-`session/set_working_directory` extension. A change must stay inside the
-project origin; moving outside requires the V2-05 trust flow. Existing shells,
-MCP/LSP children, memory, and project trust remain anchored to the origin until
-a later task migrates them.
+`session/set_working_directory` extension. `RuntimeContext` carries the
+project origin, live directory, permission mode, approval policy, and sandbox
+mode. A change must stay inside the project origin; moving outside requires the
+V2-05 trust flow. Existing shells, MCP/LSP children, memory, and project trust
+remain anchored to the origin until a later task migrates them.
+
+The permission mode is durable too: `PermissionModeChanged` is appended when
+the mode changes, and on resume the last recorded mode overrides the configured
+one. A change during a turn is enforced immediately and recorded when the turn
+ends.
 
 ## Agent loop
 

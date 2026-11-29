@@ -13,6 +13,10 @@ use aox_types::{
 };
 use tempfile::TempDir;
 
+fn events_file() -> String {
+    format!("events.v{CURRENT_FORMAT_VERSION}.jsonl")
+}
+
 fn setup() -> (TempDir, JsonlSessionStore) {
     let temp = TempDir::new().unwrap();
     let store = JsonlSessionStore::new(temp.path().join("sessions"));
@@ -555,7 +559,7 @@ fn unreadable_logs_fall_back_to_their_file_time() {
         serde_json::from_str(&std::fs::read_to_string(&header_path).unwrap()).unwrap();
     header["created_at"] = serde_json::json!(1_000_000);
     std::fs::write(&header_path, serde_json::to_string_pretty(&header).unwrap()).unwrap();
-    let path = store.session_dir(id).join("events.jsonl");
+    let path = store.session_dir(id).join(events_file());
     std::fs::write(
         &path,
         "not json
@@ -594,7 +598,7 @@ fn an_ignorable_row_without_a_newline_is_repaired_before_append() {
         handle.close().unwrap();
         id
     };
-    let path = store.session_dir(id).join("events.jsonl");
+    let path = store.session_dir(id).join(events_file());
     std::fs::write(
         &path,
         "{\"seq\":0,\"time\":1,\"ignorable\":true,\"data\":{\"type\":\"future_event\",\"data\":{}}}",
@@ -626,7 +630,7 @@ fn ignorable_rows_advance_activity_time() {
     header["created_at"] = serde_json::json!(1);
     std::fs::write(&header_path, serde_json::to_string_pretty(&header).unwrap()).unwrap();
     std::fs::write(
-        store.session_dir(id).join("events.jsonl"),
+        store.session_dir(id).join(events_file()),
         concat!(
             "{\"seq\":0,\"time\":10,\"data\":{\"type\":\"turn_start\",\"data\":{\"turn\":1}}}
 ",
@@ -652,7 +656,7 @@ fn a_missing_declared_generation_is_refused() {
     let id = handle.header().id;
     handle.close().unwrap();
     let dir = store.session_dir(id);
-    std::fs::remove_file(dir.join("events.jsonl")).unwrap();
+    std::fs::remove_file(dir.join(events_file())).unwrap();
     std::fs::write(dir.join("events.v0.jsonl"), b"").unwrap();
     assert!(matches!(
         store.open(id, Access::Read),
@@ -833,7 +837,7 @@ fn old_versions_without_a_migration_path_fail_closed() {
     handle.close().unwrap();
     rewrite_header_version(&store, id, 0);
     let dir = store.session_dir(id);
-    std::fs::rename(dir.join("events.jsonl"), dir.join("events.v0.jsonl")).unwrap();
+    std::fs::rename(dir.join(events_file()), dir.join("events.v0.jsonl")).unwrap();
 
     let error = match store.open(id, Access::Write) {
         Ok(_) => panic!("unknown old format unexpectedly opened"),
@@ -842,7 +846,11 @@ fn old_versions_without_a_migration_path_fail_closed() {
     assert!(
         matches!(
             &error,
-            StoreError::NoMigrationPath { version: 0, current: 1, path }
+            StoreError::NoMigrationPath {
+                version: 0,
+                current: CURRENT_FORMAT_VERSION,
+                path,
+            }
                 if path == &dir
         ),
         "{error}"
@@ -892,10 +900,10 @@ fn open_creates_a_missing_events_file() {
     let id = handle.header().id;
     handle.flush().unwrap();
     handle.close().unwrap();
-    std::fs::remove_file(store.session_dir(id).join("events.jsonl")).unwrap();
+    std::fs::remove_file(store.session_dir(id).join(events_file())).unwrap();
     assert!(store.check_session(id).is_ok());
     let mut reopened = store.open(id, Access::Write).unwrap();
-    assert!(store.session_dir(id).join("events.jsonl").exists());
+    assert!(store.session_dir(id).join(events_file()).exists());
     reopened.close().unwrap();
 }
 
@@ -914,7 +922,7 @@ fn recovery_reports_the_discarded_byte_count() {
         handle.close().unwrap();
         id
     };
-    let path = store.session_dir(id).join("events.jsonl");
+    let path = store.session_dir(id).join(events_file());
     let torn = b"{\"torn\":";
     let mut file = std::fs::OpenOptions::new()
         .append(true)
@@ -1173,7 +1181,7 @@ fn read_only_open_tolerates_a_missing_events_file() {
         .unwrap()
         .header()
         .id;
-    std::fs::remove_file(store.session_dir(id).join("events.jsonl")).unwrap();
+    std::fs::remove_file(store.session_dir(id).join(events_file())).unwrap();
     let mut handle = store.open(id, Access::Read).unwrap();
     assert!(handle.read_all().unwrap().is_empty());
     handle.close().unwrap();
@@ -1196,7 +1204,7 @@ fn fork_refuses_a_torn_tail() {
         handle.flush().unwrap();
         handle.header().id
     };
-    let path = store.session_dir(id).join("events.jsonl");
+    let path = store.session_dir(id).join(events_file());
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
@@ -1298,14 +1306,14 @@ fn fork_copies_the_raw_prefix_and_continues_sequences() {
             .unwrap();
         handle.flush().unwrap();
         let events = handle.read_all().unwrap();
-        let bytes = std::fs::read(store.session_dir(id).join("events.jsonl")).unwrap();
+        let bytes = std::fs::read(store.session_dir(id).join(events_file())).unwrap();
         (id, events, bytes)
     };
     let mut fork = store.fork(id).unwrap();
     let fork_id = fork.header().id;
     fork.close().unwrap();
 
-    let fork_bytes = std::fs::read(store.session_dir(fork_id).join("events.jsonl")).unwrap();
+    let fork_bytes = std::fs::read(store.session_dir(fork_id).join(events_file())).unwrap();
     assert!(
         fork_bytes.starts_with(&source_bytes),
         "the copied prefix is not byte-identical"

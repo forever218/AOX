@@ -9,6 +9,7 @@ use serde_json::Value;
 
 #[cfg(test)]
 mod v0_to_v1;
+mod v1_to_v2;
 
 /// One migration edge. A step must preserve the event count, order, and
 /// sequence numbers because surface ranges reference them.
@@ -38,8 +39,8 @@ pub(crate) struct Migrations {
 
 impl Migrations {
     pub(crate) fn production() -> Self {
-        // No released AOX format is older than v1 yet.
-        Self::new(Vec::new())
+        // v0_to_v1 stays test-only: v0 was never released.
+        Self::new(vec![v1_to_v2::step()])
     }
 
     fn new(steps: Vec<MigrationStep>) -> Self {
@@ -69,7 +70,7 @@ impl Migrations {
 
     #[cfg(test)]
     pub(crate) fn test_only() -> Self {
-        Self::new(vec![v0_to_v1::step()])
+        Self::new(vec![v0_to_v1::step(), v1_to_v2::step()])
     }
 
     /// Refuses a future format and an older format without a complete adjacent
@@ -181,6 +182,10 @@ mod tests {
     const HEADER: &str = include_str!("../../tests/fixtures/migrations/v0_to_v1/header.json");
     const EVENTS: &str = include_str!("../../tests/fixtures/migrations/v0_to_v1/events.v0.jsonl");
 
+    fn current_events_file() -> String {
+        crate::events_filename(CURRENT_FORMAT_VERSION)
+    }
+
     fn fixture_store() -> (
         tempfile::TempDir,
         JsonlSessionStore,
@@ -209,9 +214,10 @@ mod tests {
         assert_eq!(store.header(id).unwrap().version, 0);
         let mut handle = store.open(id, Access::Write).unwrap();
         assert_eq!(handle.header().version, CURRENT_FORMAT_VERSION);
+        let expected = current_events_file();
         assert_eq!(
             handle.path().file_name().and_then(|name| name.to_str()),
-            Some("events.jsonl")
+            Some(expected.as_str())
         );
         let events = handle.read_all().unwrap();
         assert_eq!(events.len(), 3);
@@ -235,12 +241,62 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(dir.join("header.json")).unwrap()).unwrap();
         assert_eq!(header.version, CURRENT_FORMAT_VERSION);
         assert!(!dir.join("header.json.tmp").exists());
-        assert!(!dir.join("events.jsonl.tmp").exists());
+        assert!(!dir.join(format!("{}.tmp", current_events_file())).exists());
 
         let mut reopened = store.open(id, Access::Write).unwrap();
         assert_eq!(reopened.read_all().unwrap().len(), 4);
         reopened.close().unwrap();
         assert_eq!(fs::read(dir.join("events.v0.jsonl")).unwrap(), source);
+    }
+
+    #[test]
+    fn released_v1_session_migrates_to_v2_with_its_events_unchanged() {
+        const V1_HEADER: &str =
+            include_str!("../../tests/fixtures/migrations/v1_to_v2/header.json");
+        const V1_EVENTS: &str =
+            include_str!("../../tests/fixtures/migrations/v1_to_v2/events.v1.jsonl");
+        const V1_ID: &str = "0190a5c2-0000-7000-8000-000000000011";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let id = V1_ID.parse::<SessionId>().unwrap();
+        let dir = root.join(V1_ID);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("header.json"), V1_HEADER).unwrap();
+        fs::write(dir.join("events.jsonl"), V1_EVENTS).unwrap();
+        let store = JsonlSessionStore::with_migrations(&root, Migrations::production());
+
+        assert!(matches!(
+            store.open(id, Access::Read),
+            Err(StoreError::MigrationRequired { version: 1, .. })
+        ));
+        let mut handle = store.open(id, Access::Write).unwrap();
+        assert_eq!(handle.header().version, CURRENT_FORMAT_VERSION);
+        let events = handle.read_all().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.seq.get())
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(matches!(
+            &events[1].data,
+            SessionEventData::UserMessage { message } if message.text() == "v1 hello"
+        ));
+        assert_eq!(
+            aox_session::session_working_directory(handle.header(), &events),
+            "E:/fixture"
+        );
+        assert_eq!(
+            handle.path().file_name().and_then(|name| name.to_str()),
+            Some(current_events_file().as_str())
+        );
+        handle.close().unwrap();
+        assert_eq!(
+            fs::read(dir.join("events.jsonl")).unwrap(),
+            V1_EVENTS.as_bytes()
+        );
     }
 
     #[test]
@@ -272,7 +328,7 @@ mod tests {
         let header: SessionHeader =
             serde_json::from_str(&fs::read_to_string(dir.join("header.json")).unwrap()).unwrap();
         assert_eq!(header.version, 0);
-        assert!(!dir.join("events.jsonl").exists());
+        assert!(!dir.join(current_events_file()).exists());
     }
 
     #[test]
@@ -286,7 +342,7 @@ mod tests {
         assert_eq!(handle.read_all().unwrap().len(), 3);
         handle.close().unwrap();
         assert_eq!(fs::read(dir.join("events.v0.jsonl")).unwrap(), source);
-        let target = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let target = fs::read_to_string(dir.join(current_events_file())).unwrap();
         assert!(!target.contains("\"seq\":3"));
     }
 
@@ -311,16 +367,17 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                StoreError::Migration { from: 0, to: 1, message, .. }
-                    if message.contains("migrated events are invalid")
+                StoreError::Migration { from: 0, to, message, .. }
+                    if *to == CURRENT_FORMAT_VERSION
+                        && message.contains("migrated events are invalid")
             ),
             "{error}"
         );
         let header: SessionHeader =
             serde_json::from_str(&fs::read_to_string(dir.join("header.json")).unwrap()).unwrap();
         assert_eq!(header.version, 0);
-        assert!(!dir.join("events.jsonl").exists());
-        assert!(!dir.join("events.jsonl.tmp").exists());
+        assert!(!dir.join(current_events_file()).exists());
+        assert!(!dir.join(format!("{}.tmp", current_events_file())).exists());
     }
 
     #[test]
@@ -332,7 +389,7 @@ mod tests {
         assert!(fork.read_all().unwrap().len() >= 3);
         fork.close().unwrap();
         assert_eq!(fs::read(dir.join("events.v0.jsonl")).unwrap(), source);
-        assert!(dir.join("events.jsonl").exists());
+        assert!(dir.join(current_events_file()).exists());
         let summary = store
             .list()
             .unwrap()
@@ -378,7 +435,7 @@ mod tests {
         let mut handle = store.open(id, Access::Write).unwrap();
         assert_eq!(handle.read_all().unwrap().len(), 3);
         handle.close().unwrap();
-        let target = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let target = fs::read_to_string(dir.join(current_events_file())).unwrap();
         assert!(target.contains("\"type\":\"future_event\""));
         assert!(target.contains("\"seq\":3"));
         assert_eq!(
@@ -472,18 +529,19 @@ mod tests {
             production.ensure_supported(0, path),
             Err(StoreError::NoMigrationPath {
                 version: 0,
-                current: 1,
+                current: 2,
                 ..
             })
         ));
         assert!(matches!(
-            production.ensure_supported(2, path),
+            production.ensure_supported(3, path),
             Err(StoreError::FutureFormat {
-                version: 2,
-                current: 1,
+                version: 3,
+                current: 2,
                 ..
             })
         ));
         assert!(production.ensure_supported(1, path).is_ok());
+        assert!(production.ensure_supported(2, path).is_ok());
     }
 }

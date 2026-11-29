@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{NewSessionEvent, SessionEvent};
 
-pub const CURRENT_FORMAT_VERSION: u32 = 1;
+/// v2 adds runtime-state events (`WorkingDirectoryChanged`,
+/// `PermissionModeChanged`, `PolicyDecided`) that a v1 reader cannot decode.
+pub const CURRENT_FORMAT_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

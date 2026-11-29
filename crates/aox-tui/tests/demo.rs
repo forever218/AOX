@@ -12,6 +12,7 @@ use aox_policy::{
 use aox_sandbox::LocalSandbox;
 use aox_session::{
     Access, NewSessionEvent, SessionEventData, SessionHandle, SessionHeader, SessionStore,
+    CURRENT_FORMAT_VERSION,
 };
 use aox_session_jsonl::JsonlSessionStore;
 use aox_tools::ToolRegistry;
@@ -180,7 +181,9 @@ async fn crash_recovery_demo_reopens_and_continues() {
         handle.close().unwrap();
         id
     };
-    let events_path = store.session_dir(id).join("events.jsonl");
+    let events_path = store
+        .session_dir(id)
+        .join(format!("events.v{CURRENT_FORMAT_VERSION}.jsonl"));
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&events_path)

@@ -306,6 +306,10 @@ impl Policy for PolicyEngine {
     fn set_working_directory(&self, workspace: &std::path::Path) {
         self.path.set_workspace(workspace);
     }
+
+    fn mode(&self) -> Option<PermissionMode> {
+        Some(self.mode())
+    }
 }
 
 fn is_memory_write(request: &PolicyRequest, workspace: &Path) -> bool {

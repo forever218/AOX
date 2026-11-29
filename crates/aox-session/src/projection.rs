@@ -677,9 +677,55 @@ impl Projection for PermissionProjection {
         self
     }
 
-    fn apply(&mut self, _event: &SessionEvent) {}
+    fn apply(&mut self, event: &SessionEvent) {
+        if let SessionEventData::PermissionModeChanged { mode } = &event.data {
+            self.mode = *mode;
+        }
+    }
 
     fn snapshot(&self) -> Value {
         json!({"mode": self.mode})
+    }
+}
+
+/// Folds the live working directory from durable change events. The project
+/// origin stays in the session header.
+pub struct WorkingDirectoryProjection {
+    cwd: String,
+}
+
+impl WorkingDirectoryProjection {
+    #[must_use]
+    pub fn new(cwd: impl Into<String>) -> Self {
+        Self { cwd: cwd.into() }
+    }
+
+    #[must_use]
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+}
+
+impl Projection for WorkingDirectoryProjection {
+    fn key(&self) -> &str {
+        "working_directory"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn apply(&mut self, event: &SessionEvent) {
+        if let SessionEventData::WorkingDirectoryChanged { cwd } = &event.data {
+            self.cwd.clone_from(cwd);
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({"cwd": self.cwd})
     }
 }

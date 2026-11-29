@@ -306,6 +306,11 @@ impl Agent {
         self.policy.set_mode(mode);
     }
 
+    #[must_use]
+    pub fn permission_mode(&self) -> Option<aox_types::PermissionMode> {
+        self.policy.mode()
+    }
+
     pub fn set_working_directory(&self, workspace: &std::path::Path) {
         self.policy.set_working_directory(workspace);
     }

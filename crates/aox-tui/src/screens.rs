@@ -234,8 +234,11 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
             MessageSource::Plugin { name } if name == "aox.subagent" => true,
             _ => false,
         };
+        let runtime_notice = matches!(message.source, MessageSource::WorkingDirectory);
         let role = if plugin_source {
             app.i18n.text("role-subagent")
+        } else if runtime_notice {
+            app.i18n.text("role-system")
         } else {
             match message.role {
                 MessageRole::User => app.i18n.text("role-user"),

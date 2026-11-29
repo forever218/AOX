@@ -17,11 +17,21 @@ pub enum MessageRole {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MessageSource {
     User,
-    Model { provider: String, model: String },
-    Tool { call_id: ToolCallId },
+    Model {
+        provider: String,
+        model: String,
+    },
+    Tool {
+        call_id: ToolCallId,
+    },
     System,
-    Plugin { name: String },
+    Plugin {
+        name: String,
+    },
     CompactCheckpoint,
+    /// A model-visible notice about a committed runtime change, such as a
+    /// working-directory move.
+    WorkingDirectory,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

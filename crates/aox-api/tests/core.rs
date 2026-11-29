@@ -15,7 +15,7 @@ use aox_sandbox::LocalSandbox;
 use aox_session::{
     Access, InboxTarget, NewSessionEvent, PermissionProjection, ProjectionRegistry,
     RequestProjection, SessionEventData, SessionHandle, SessionHeader, SessionStore,
-    TodoProjection, TurnProjection, UsageProjection,
+    TodoProjection, TurnProjection, UsageProjection, WorkingDirectoryProjection,
 };
 use aox_session_jsonl::JsonlSessionStore;
 use aox_tools::{EchoTool, ToolRegistry};
@@ -2141,7 +2141,7 @@ async fn projections_match_a_replay_and_drive_the_view() {
     assert_eq!(live.values["todos"][0]["content"], "task");
     assert_eq!(live.values["turn"]["ended"], 1);
     assert_eq!(live.values["status"]["status"], "idle");
-    assert_eq!(live.values["permission"]["mode"], "default");
+    assert_eq!(live.values["permission"]["mode"], "auto");
     assert!(live.values["request"]["model"].is_string());
     core.shutdown().unwrap();
 
@@ -2154,7 +2154,8 @@ async fn projections_match_a_replay_and_drive_the_view() {
     replay.register(Box::new(RequestProjection::default()));
     replay.register(Box::new(TurnProjection::default()));
     replay.register(Box::new(ApprovalProjection::default()));
-    replay.register(Box::new(PermissionProjection::default()));
+    replay.register(Box::new(PermissionProjection::new(PermissionMode::Auto)));
+    replay.register(Box::new(WorkingDirectoryProjection::new("E:/work")));
     replay.register(Box::new(StatusProjection::default()));
     replay.replay(&session_events);
     assert_eq!(live, replay.snapshot());
@@ -2947,5 +2948,61 @@ async fn working_directory_changes_and_survives_reopen() {
     let reopened =
         CoreHandle::open_local(&sessions, Some(id), first.to_string_lossy(), &settings).unwrap();
     assert_eq!(reopened.working_directory(), changed);
+    let projections = reopened.projections();
+    assert_eq!(
+        projections.values["working_directory"]["cwd"],
+        serde_json::Value::from(changed.as_str())
+    );
+    reopened.shutdown().unwrap();
+
+    let mut handle = JsonlSessionStore::new(&sessions)
+        .open(id, Access::Read)
+        .unwrap();
+    let events = handle.read_all().unwrap();
+    let notice = events
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::UserMessage { message }
+                if message.source == aox_types::MessageSource::WorkingDirectory =>
+            {
+                Some(message.text())
+            }
+            _ => None,
+        })
+        .expect("working-directory notice");
+    let quoted = serde_json::to_string(&changed).unwrap();
+    assert!(notice.contains(&quoted), "{notice}");
+    assert!(notice.contains("first"), "{notice}");
+}
+
+#[tokio::test]
+async fn permission_mode_change_is_durable_and_wins_on_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let sessions = root.path().join("sessions");
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: workspace.clone(),
+        permission_mode: PermissionMode::Auto,
+        ..CoreSettings::default()
+    };
+    let core =
+        CoreHandle::open_local(&sessions, None, workspace.to_string_lossy(), &settings).unwrap();
+    let id = core.session_id();
+    assert_eq!(core.permission_mode(), PermissionMode::Auto);
+    core.set_permission_mode(PermissionMode::Default);
+    assert_eq!(core.permission_mode(), PermissionMode::Default);
+    core.shutdown().unwrap();
+
+    let reopened =
+        CoreHandle::open_local(&sessions, Some(id), workspace.to_string_lossy(), &settings)
+            .unwrap();
+    assert_eq!(reopened.permission_mode(), PermissionMode::Default);
+    assert_eq!(
+        reopened.projections().values["permission"]["mode"],
+        serde_json::Value::from("default")
+    );
     reopened.shutdown().unwrap();
 }

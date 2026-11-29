@@ -31,6 +31,7 @@ use aox_session::{
     Access, InboxProjection, InboxState, InboxTarget, NewSessionEvent, PermissionProjection,
     ProjectionRegistry, RequestProjection, SessionHandle, SessionHeader, SessionStore,
     SurfaceCache, SurfaceRow, TodoProjection, TurnProjection, UsageProjection,
+    WorkingDirectoryProjection,
 };
 use aox_session_jsonl::{JsonlSessionHandle, JsonlSessionStore, StoreError};
 use aox_subagent::{
@@ -2004,6 +2005,18 @@ enum SessionSpec {
     Create(SessionId),
 }
 
+/// Live session state shared by the core loop and the handle. The project
+/// origin is the immutable header cwd; the working directory and permission
+/// mode follow durable runtime-state events.
+#[derive(Clone, Debug)]
+pub struct RuntimeContext {
+    pub project_origin: String,
+    pub working_directory: String,
+    pub permission_mode: PermissionMode,
+    pub approval_policy: ApprovalPolicy,
+    pub sandbox_mode: SandboxMode,
+}
+
 #[derive(Clone)]
 pub struct CoreHandle {
     commands: mpsc::UnboundedSender<Command>,
@@ -2020,7 +2033,7 @@ pub struct CoreHandle {
     initial_tool_cards: std::sync::Arc<Vec<ToolCardView>>,
     initial_recovery: RecoveryReport,
     diagnostics: DiagnosticsView,
-    working_directory: Arc<Mutex<String>>,
+    runtime_state: Arc<Mutex<RuntimeContext>>,
     approval_gate: Arc<CoreApprovalGate>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
@@ -2239,7 +2252,7 @@ impl CoreHandle {
             replay_rules,
             read_only,
         )?;
-        core.set_permission_mode(settings.permission_mode);
+        // A recorded mode from the log wins over the configured one on resume.
         core.read_only = read_only;
         core.mcp = mcp;
         core.diagnostics = DiagnosticsView {
@@ -2249,8 +2262,8 @@ impl CoreHandle {
             base_url: settings.base_url.as_deref().map(redact_url_userinfo),
             workspace: settings.workspace.to_string_lossy().to_string(),
             session_root: session_root.to_string_lossy().to_string(),
-            permission_mode: format!("{:?}", settings.permission_mode),
-            sandbox_mode: format!("{:?}", settings.sandbox_mode),
+            permission_mode: format!("{:?}", core.permission_mode()),
+            sandbox_mode: format!("{:?}", core.runtime_context().sandbox_mode),
             workspace_trusted: settings.trust_project,
             read_only,
             api_key_env: settings.api_key_env.clone(),
@@ -2336,15 +2349,38 @@ impl CoreHandle {
             events.clone(),
         ));
         let start_gate = Arc::new(StartGate::new(initial_inbox.state().is_empty()));
+        let configured_mode = agent.permission_mode();
         let mut projections = ProjectionRegistry::new();
         projections.register(Box::new(UsageProjection::default()));
         projections.register(Box::new(TodoProjection::default()));
         projections.register(Box::new(RequestProjection::default()));
         projections.register(Box::new(TurnProjection::default()));
         projections.register(Box::new(ApprovalProjection::default()));
-        projections.register(Box::new(PermissionProjection::default()));
+        projections.register(Box::new(PermissionProjection::new(
+            configured_mode.unwrap_or(PermissionMode::Auto),
+        )));
+        projections.register(Box::new(WorkingDirectoryProjection::new(
+            initial_cwd.clone(),
+        )));
         projections.register(Box::new(StatusProjection::default()));
         projections.replay(&initial_events);
+        let recorded_mode = projections
+            .projection::<PermissionProjection>("permission")
+            .map_or_else(
+                || configured_mode.unwrap_or(PermissionMode::Auto),
+                PermissionProjection::mode,
+            );
+        if Some(recorded_mode) != configured_mode {
+            agent.set_permission_mode(recorded_mode);
+        }
+        let project_origin = session.header().cwd.clone();
+        let runtime_state = Arc::new(Mutex::new(RuntimeContext {
+            project_origin,
+            working_directory: initial_cwd.clone(),
+            permission_mode: recorded_mode,
+            approval_policy: ApprovalPolicy::Ask,
+            sandbox_mode: agent.config().sandbox_mode,
+        }));
         let initial_usage = projections
             .projection::<UsageProjection>("usage")
             .map_or_else(TokenUsage::default, UsageProjection::total);
@@ -2419,6 +2455,7 @@ impl CoreHandle {
         let after_activity = activity.clone();
         let after_projections = projections.clone();
         let after_inbox = inbox.clone();
+        let thread_state = runtime_state.clone();
         let thread = std::thread::Builder::new()
             .name("aox-core".to_string())
             .spawn(move || {
@@ -2475,6 +2512,7 @@ impl CoreHandle {
                                 memory_workspace,
                                 subagents,
                             },
+                            state: thread_state,
                             view,
                             compact_requested: thread_compact,
                             metrics: thread_metrics,
@@ -2511,7 +2549,7 @@ impl CoreHandle {
             initial_tool_cards,
             initial_recovery: RecoveryReport::default(),
             diagnostics: DiagnosticsView::default(),
-            working_directory: Arc::new(Mutex::new(initial_cwd)),
+            runtime_state,
             approval_gate,
             subagents: subagent_handle,
             mcp: None,
@@ -2700,11 +2738,28 @@ impl CoreHandle {
     }
 
     #[must_use]
-    pub fn working_directory(&self) -> String {
-        self.working_directory
+    pub fn runtime_context(&self) -> RuntimeContext {
+        self.runtime_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    #[must_use]
+    pub fn working_directory(&self) -> String {
+        self.runtime_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .working_directory
+            .clone()
+    }
+
+    #[must_use]
+    pub fn permission_mode(&self) -> PermissionMode {
+        self.runtime_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .permission_mode
     }
 
     /// Changes the live directory at a turn boundary. The project origin in
@@ -2727,9 +2782,10 @@ impl CoreHandle {
                 "working directory cannot be a filesystem root".to_string(),
             ));
         }
-        let origin = Path::new(&self.diagnostics.workspace)
+        let project_origin = self.runtime_context().project_origin;
+        let origin = Path::new(&project_origin)
             .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(&self.diagnostics.workspace));
+            .unwrap_or_else(|_| PathBuf::from(&project_origin));
         if !canonical.starts_with(&origin) {
             return Err(CoreError::InvalidInput(
                 "working directory must stay inside the project".to_string(),
@@ -2749,19 +2805,25 @@ impl CoreHandle {
             })?;
         match result {
             Ok(cwd) => {
-                *self
-                    .working_directory
+                self.runtime_state
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = cwd.clone();
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .working_directory = cwd.clone();
                 Ok(cwd)
             }
             Err(error) => Err(CoreError::InvalidInput(error)),
         }
     }
 
-    /// Applies a permission mode to the live policy and publishes it.
+    /// Applies a permission mode to the live policy and publishes it. The
+    /// core loop appends the durable `PermissionModeChanged` event at its
+    /// next command boundary.
     pub fn set_permission_mode(&self, mode: PermissionMode) {
         let _ = self.commands.send(Command::SetPermissionMode(mode));
+        self.runtime_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .permission_mode = mode;
         let snapshot = {
             let mut registry = self
                 .projections
@@ -3195,6 +3257,7 @@ struct CoreLoop {
     max_turns: u32,
     session_id: SessionId,
     runtime: CoreRuntime,
+    state: Arc<Mutex<RuntimeContext>>,
     view: SharedView,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
     metrics: Metrics,
@@ -3213,6 +3276,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         max_turns,
         session_id,
         runtime,
+        state,
         view,
         compact_requested,
         metrics,
@@ -3226,6 +3290,12 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         memory_workspace,
         subagents,
     } = runtime;
+    let io = CoreIO {
+        events: &events,
+        state: &state,
+        view: &view,
+        projections: &projections,
+    };
     loop {
         tokio::select! {
             _ = start_gate.wait() => break,
@@ -3242,9 +3312,11 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     Some(Command::Panic) => panic!("test core panic"),
                     Some(Command::Wake) => {}
                     Some(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
-                    Some(Command::SetPermissionMode(mode)) => agent.set_permission_mode(mode),
+                    Some(Command::SetPermissionMode(mode)) => {
+                        apply_permission_mode(&mut *session, &agent, &io, mode);
+                    }
                     Some(Command::SetWorkingDirectory { path, reply }) => {
-                        let result = apply_working_directory(&mut *session, &agent, &path);
+                        let result = apply_working_directory(&mut *session, &agent, &io, &path);
                         let _ = reply.send(result);
                     }
                 }
@@ -3282,11 +3354,11 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         if drain_idle_commands(
             &mut commands,
             &inbox,
-            &events,
             &activity,
             &mut activity_turns,
             &mut *session,
             &agent,
+            &io,
         ) {
             break;
         }
@@ -3379,11 +3451,11 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             continue;
                         }
                         Some(Command::SetPermissionMode(mode)) => {
-                            agent.set_permission_mode(mode);
+                            apply_permission_mode(&mut *session, &agent, &io, mode);
                             continue;
                         }
                         Some(Command::SetWorkingDirectory { path, reply }) => {
-                            let result = apply_working_directory(&mut *session, &agent, &path);
+                            let result = apply_working_directory(&mut *session, &agent, &io, &path);
                             let _ = reply.send(result);
                             continue;
                         }
@@ -3490,6 +3562,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         let cancel = CancellationToken::new();
         let abort_reason = Arc::new(Mutex::new(AbortReason::UserCancel));
         let mut pending_policy_rules: Option<Vec<PermissionRule>> = None;
+        let mut pending_mode: Option<PermissionMode> = None;
         let result = {
             let run = agent.run_turn_with_events(
                 &mut *session,
@@ -3526,7 +3599,14 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                 pending_policy_rules = Some(rules);
                             }
                             Some(Command::SetPermissionMode(mode)) => {
+                                // The session is borrowed by the running turn,
+                                // so enforce now and record after it returns.
                                 agent.set_permission_mode(mode);
+                                state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .permission_mode = mode;
+                                pending_mode = Some(mode);
                             }
                             Some(Command::SetWorkingDirectory { reply, .. }) => {
                                 let _ = reply.send(Err(
@@ -3562,6 +3642,9 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         };
         if let Some(rules) = pending_policy_rules.take() {
             agent.replace_policy_rules(rules);
+        }
+        if let Some(mode) = pending_mode.take() {
+            apply_permission_mode(&mut *session, &agent, &io, mode);
         }
 
         if let Some(dir) = &session_dir {
@@ -3824,14 +3907,21 @@ fn set_status(
     let _ = events.send(CoreEvent::Status(value));
 }
 
+struct CoreIO<'a> {
+    events: &'a broadcast::Sender<CoreEvent>,
+    state: &'a Arc<Mutex<RuntimeContext>>,
+    view: &'a SharedView,
+    projections: &'a Arc<Mutex<ProjectionRegistry>>,
+}
+
 fn drain_idle_commands(
     commands: &mut mpsc::UnboundedReceiver<Command>,
     inbox: &InboxWriter,
-    events: &broadcast::Sender<CoreEvent>,
     activity: &ActivityFlags,
     activity_turns: &mut u32,
     session: &mut dyn AgentSession,
     agent: &Agent,
+    io: &CoreIO<'_>,
 ) -> bool {
     loop {
         match commands.try_recv() {
@@ -3840,14 +3930,16 @@ fn drain_idle_commands(
                 activity.clear_limit();
             }
             Ok(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
-            Ok(Command::SetPermissionMode(mode)) => agent.set_permission_mode(mode),
+            Ok(Command::SetPermissionMode(mode)) => {
+                apply_permission_mode(session, agent, io, mode);
+            }
             Ok(Command::SetWorkingDirectory { path, reply }) => {
-                let result = apply_working_directory(session, agent, &path);
+                let result = apply_working_directory(session, agent, io, &path);
                 let _ = reply.send(result);
             }
             Ok(Command::Cancel { keep_inbox, .. }) => {
                 if !keep_inbox {
-                    clear_inbox(inbox, events);
+                    clear_inbox(inbox, io.events);
                     activity.clear_limit();
                 }
             }
@@ -3863,6 +3955,7 @@ fn drain_idle_commands(
 fn apply_working_directory(
     session: &mut dyn AgentSession,
     agent: &Agent,
+    io: &CoreIO<'_>,
     path: &Path,
 ) -> Result<String, String> {
     let canonical = path
@@ -3881,17 +3974,86 @@ fn apply_working_directory(
         return Err("working directory must stay inside the project".to_string());
     }
     let cwd = canonical.to_string_lossy().to_string();
-    if session.working_directory() == cwd {
+    let previous = session.working_directory();
+    if previous == cwd {
+        let mut state = io
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.working_directory.clone_from(&cwd);
         return Ok(cwd);
     }
-    session
-        .append(&[NewSessionEvent::new(
-            SessionEventData::WorkingDirectoryChanged { cwd: cwd.clone() },
-        )])
+    let quote =
+        |value: &str| serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""));
+    let notice = Message::new(
+        MessageRole::User,
+        MessageSource::WorkingDirectory,
+        vec![ContentBlock::text(format!(
+            "The working directory changed from {} to {}.",
+            quote(&previous),
+            quote(&cwd)
+        ))],
+    );
+    let appended = session
+        .append(&[
+            NewSessionEvent::new(SessionEventData::WorkingDirectoryChanged { cwd: cwd.clone() }),
+            NewSessionEvent::visible(SessionEventData::UserMessage { message: notice }),
+        ])
         .map_err(|error| error.to_string())?;
     session.flush().map_err(|error| error.to_string())?;
     agent.set_working_directory(&canonical);
+    io.state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .working_directory
+        .clone_from(&cwd);
+    publish_appended(io, &appended);
     Ok(cwd)
+}
+
+fn apply_permission_mode(
+    session: &mut dyn AgentSession,
+    agent: &Agent,
+    io: &CoreIO<'_>,
+    mode: PermissionMode,
+) {
+    agent.set_permission_mode(mode);
+    io.state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .permission_mode = mode;
+    let appended = session.append(&[NewSessionEvent::new(
+        SessionEventData::PermissionModeChanged { mode },
+    )]);
+    match appended {
+        Ok(appended) => {
+            if let Err(error) = session.flush() {
+                let _ = io.events.send(CoreEvent::Error(write_notice(&error)));
+            }
+            publish_appended(io, &appended);
+        }
+        Err(error) => {
+            let _ = io.events.send(CoreEvent::Error(write_notice(&error)));
+        }
+    }
+}
+
+/// Publishes events appended outside the agent turn path, which never reach
+/// the turn observer.
+fn publish_appended(io: &CoreIO<'_>, appended: &[SessionEvent]) {
+    for event in appended {
+        apply_view(io.view, event, io.events);
+        let _ = io.events.send(CoreEvent::Session(event.clone()));
+        let snapshot = {
+            let mut registry = io
+                .projections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.apply(event);
+            registry.snapshot()
+        };
+        let _ = io.events.send(CoreEvent::Projections(snapshot));
+    }
 }
 
 fn clear_inbox(inbox: &InboxWriter, events: &broadcast::Sender<CoreEvent>) {

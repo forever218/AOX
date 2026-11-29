@@ -13,13 +13,14 @@ pub use derive::{
 };
 pub use digest::{system_digest, tools_digest};
 pub use event::{
-    InboxOutcome, InboxTarget, NewSessionEvent, RequestContext, RequestHeader, RequestHeaderReason,
-    SessionEvent, SessionEventData, StreamRecord, StreamRecordKind, TurnEndReason,
+    InboxOutcome, InboxTarget, NewSessionEvent, PolicyOutcome, RequestContext, RequestHeader,
+    RequestHeaderReason, SessionEvent, SessionEventData, StreamRecord, StreamRecordKind,
+    TurnEndReason,
 };
 pub use projection::{
     EventCountProjection, InboxProjection, InboxState, MessageCountProjection,
     PermissionProjection, Projection, ProjectionRegistry, ProjectionSnapshot, RequestProjection,
-    TodoProjection, TurnProjection, UsageProjection,
+    TodoProjection, TurnProjection, UsageProjection, WorkingDirectoryProjection,
 };
 pub use store::{
     Access, PrunePreview, SessionHandle, SessionHeader, SessionOrigin, SessionStore,

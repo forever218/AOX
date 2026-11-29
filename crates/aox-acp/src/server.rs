@@ -620,6 +620,8 @@ fn message_updates(message: &Message, prompt_message: Option<MessageId>) -> Vec<
         MessageSource::Plugin { name } if name == "aox.subagent" => true,
         // Internal context and other plugin-authored rows are not agent output.
         MessageSource::Plugin { .. } => return Vec::new(),
+        // A committed runtime change is host state, not user input.
+        MessageSource::WorkingDirectory => return Vec::new(),
         _ => false,
     };
     if message.role == MessageRole::User && !plugin {

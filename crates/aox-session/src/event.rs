@@ -1,6 +1,7 @@
 use aox_types::{
     redact_secrets, redact_value, AbortReason, ApprovalId, ApprovalOutcome, ApprovalRequest,
-    ContentBlock, EventSeq, Message, StepId, TodoItem, TokenUsage, ToolCallId, ToolResult, TurnId,
+    ContentBlock, EventSeq, Message, PermissionMode, StepId, TodoItem, TokenUsage, ToolCallId,
+    ToolResult, TurnId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -131,6 +132,21 @@ pub enum SessionEventData {
     WorkingDirectoryChanged {
         cwd: String,
     },
+    /// The durable permission mode. On resume this overrides the configured
+    /// mode, so a runtime switch survives a restart.
+    PermissionModeChanged {
+        mode: PermissionMode,
+    },
+    /// An automatic policy decision that produced no approval prompt.
+    PolicyDecided {
+        tool: String,
+        outcome: PolicyOutcome,
+        mode: PermissionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        signals: Vec<String>,
+    },
     Custom {
         type_name: String,
         payload: Value,
@@ -148,6 +164,14 @@ pub enum InboxTarget {
 #[serde(rename_all = "snake_case")]
 pub enum InboxOutcome {
     Canceled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyOutcome {
+    Allow,
+    Ask,
+    Deny,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -324,6 +348,16 @@ fn redact_event_data(data: &mut SessionEventData) {
                 *rule = redact_secrets(rule);
             }
         }
+        Data::PolicyDecided {
+            tool,
+            rule: rule_opt,
+            ..
+        } => {
+            *tool = redact_secrets(tool);
+            if let Some(rule) = rule_opt {
+                *rule = redact_secrets(rule);
+            }
+        }
         // Failed-attempt stream records are diagnostics; text and reasoning
         // records stay verbatim because they are model-visible.
         Data::AssistantAttempt { stream, .. } => {
@@ -352,7 +386,8 @@ fn redact_event_data(data: &mut SessionEventData) {
         | Data::TodoWrite { .. }
         | Data::InboxSpliced { .. }
         | Data::CompactionSummary { .. }
-        | Data::WorkingDirectoryChanged { .. } => {}
+        | Data::WorkingDirectoryChanged { .. }
+        | Data::PermissionModeChanged { .. } => {}
     }
 }
 
