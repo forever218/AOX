@@ -240,6 +240,17 @@ fn workspace_write_denies_deleting_protected_paths() {
     std::fs::create_dir(workspace.join(".git")).unwrap();
     std::fs::write(workspace.join(".git").join("config"), "x").unwrap();
     std::fs::write(workspace.join("inside.txt"), "x").unwrap();
+    // Close the user's own delete right on the protected paths so the test
+    // exercises the sandbox write SID, not the user's ambient rights.
+    for path in [workspace.join(".aox"), workspace.join(".git")] {
+        let status = Command::new("icacls")
+            .arg(&path)
+            .arg("/deny")
+            .arg("*S-1-1-0:(OI)(CI)(D,DC)")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
     let mut child = command(
         &workspace,
         "workspace-write",
@@ -299,6 +310,13 @@ fn workspace_write_denies_deleting_protected_paths() {
     }
     drop(stdin);
     assert!(child.wait().unwrap().success());
+    for path in [workspace.join(".aox"), workspace.join(".git")] {
+        let _ = Command::new("icacls")
+            .arg(&path)
+            .arg("/remove:d")
+            .arg("*S-1-1-0")
+            .status();
+    }
     assert!(!workspace.join("inside.txt").exists());
     assert!(workspace
         .join(".aox")

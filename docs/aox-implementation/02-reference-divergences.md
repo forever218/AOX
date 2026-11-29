@@ -312,7 +312,10 @@ only when a probe token can open the workspace; a workspace below a parent that
 blocks low-integrity traversal keeps the token at medium integrity, where the
 write restriction and protected-path denies still apply. Reads and network
 access are not confined, and a standing workspace ACL grant remains after the
-helper exits. The provider reports `Partial` enforcement. This differs from the
+helper exits. The sandbox runs as the same user, so a workspace ACL that
+grants the user delete still lets the child exercise that right; the
+protected-path deny closes the capability-SID path, not the user's own path.
+The provider reports `Partial` enforcement. This differs from the
 reference, which requires a caller-owned root that already grants `WRITE_OWNER`
 and has no medium fallback. Claude Code and DSH use
 platform-specific runners with stronger read/network policy; AOX defers those to

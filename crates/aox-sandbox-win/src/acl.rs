@@ -72,6 +72,13 @@ pub fn grant_write(path: &Path, write_sid: PSID, world: PSID) -> Result<()> {
             CONTAINER_INHERIT_ACE.0 as u8,
             FILE_DELETE_CHILD,
             world,
+        )
+        && has_exact(
+            old_acl,
+            ACCESS_DENIED_ACE_TYPE,
+            CONTAINER_INHERIT_ACE.0 as u8,
+            FILE_DELETE_CHILD,
+            write_sid,
         );
     if already {
         free_descriptor(descriptor);
@@ -81,6 +88,14 @@ pub fn grant_write(path: &Path, write_sid: PSID, world: PSID) -> Result<()> {
     let entries = [
         explicit_access(
             world,
+            DENY_ACCESS,
+            FILE_DELETE_CHILD,
+            CONTAINER_INHERIT_ACE.0 as u8,
+        ),
+        // Without this the write SID could delete a protected child through
+        // the workspace's delete-child right, bypassing the child's DELETE deny.
+        explicit_access(
+            write_sid,
             DENY_ACCESS,
             FILE_DELETE_CHILD,
             CONTAINER_INHERIT_ACE.0 as u8,

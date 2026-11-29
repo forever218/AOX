@@ -15,7 +15,10 @@ by F6-07.
 
 ## Remaining limits
 
-Reads, network, and same-user IPC remain unconfined. A workspace below a parent
+The sandbox runs as the same user, so a workspace ACL that grants the user
+delete still lets the child exercise that right; the protected-path deny closes
+the capability-SID path, not the user's own path. Reads, network, and same-user
+IPC remain unconfined. A workspace below a parent
 that blocks low-integrity traversal runs the child at medium integrity; the
 outside-delete hardening then depends on the write-restricted token rather than
 mandatory policy. The workspace ACL grant remains standing after the helper
