@@ -404,7 +404,7 @@ LSP 和 prompt 段的相对路径贡献；每种 contribution 都需要对应的
 
 每个会话持有一个 `CoreHandle`。每个会话同一时间只允许一个 prompt；
 事件泵串行发送更新，prompt 响应在最后一条已提交更新之后发出。prompt
-支持文本和 resource link；图片与 `session/set_config_option` 会被拒绝。
+支持文本和 resource link；图片与 `session/set_config_option` 均受支持。
 `session/list`/`resume`/`close` 是 AOX 在标准自动化面之上的扩展。项目
 配置只在工作区受信任时加载；`--trust-project` 只信任进程目录；
 ACP 提供的 MCP 服务器必须使用绝对 stdio 命令。stdout 只包含协议帧，
@@ -428,8 +428,8 @@ ACP 提供的 MCP 服务器必须使用绝对 stdio 命令。stdout 只包含协
 `session/resume`。恢复的会话必须属于初始化工作区。项目配置仍只在信任后
 加载，`--trust-project` 只信任进程目录。
 
-SDK 面比 DSH 小：不支持 `session/query`（原生命令）、工作目录修改、
-用户提问和子代理通知；`timeZone`、`reasoningEffort`、`capabilities`
+SDK 面比 DSH 小：不支持工作目录修改和用户提问；`session/query` 与
+子代理通知已实现；`timeZone`、`reasoningEffort`、`capabilities`
 只校验不生效；图片必须附带非空文本；审批只授予单次操作。stdout 只包含
 协议帧。`aox-adapter` 提供两个适配器共用的换行分帧、配置加载与 MCP
 配置校验。

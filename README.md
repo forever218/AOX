@@ -136,7 +136,7 @@ committed assistant messages, reasoning, and tool lifecycle updates; and bridges
 approval requests back to the ACP client with allow-once, always-allow, and
 reject choices. One prompt runs per session, stdout is protocol-only, and
 project configuration is loaded only after workspace trust. Prompt images and
-`session/set_config_option` are not supported; ACP-supplied MCP servers must use
+`session/set_config_option` are supported; ACP-supplied MCP servers must use
 absolute stdio commands.
 
 The separate `aox-sdk` binary speaks a newline-delimited JSON-RPC 2.0 protocol
@@ -148,9 +148,9 @@ transitions, and can reverse an `approval/request` to the client with
 allowed-once, rejected, or cancelled. Unknown SDK session names lazily create a
 session; UUID names are used verbatim and other names derive a stable UUIDv5, so
 resume survives a process restart. With `approvalRequests` off, approvals fail
-closed. Prompt images require accompanying text; `session/query` and
-`session/working-directory/set` are not implemented, and `timeZone`,
-`reasoningEffort`, and `capabilities` are validated but not applied. The
+closed. Prompt images require accompanying text; `session/working-directory/set`
+is not implemented (`session/query` is), and `timeZone`, `reasoningEffort`, and
+`capabilities` are validated but not applied. The
 controller is trusted local stdio with no authentication; stdout carries only
 protocol frames.
 

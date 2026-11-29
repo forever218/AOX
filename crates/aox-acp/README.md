@@ -43,10 +43,10 @@ its message keys are listed in `docs/errors.md`.
   `read-only`, or `workspace-write`; sandboxed servers require an absolute
   native `.exe` and the `aox-sandbox-win` helper. There is no unsandboxed
   fallback.
-- Prompt images are rejected. Text and resource links are admitted; an
-  unsupported block fails the prompt request.
-- `session/set_config_option` is not implemented. The provider/model route is
-  the AOX configuration for the session; initialize parameters do not switch it.
+- Prompt images and resource links are accepted; audio and unsupported blocks
+  fail the prompt request.
+- `session/set_config_option` applies a permission mode at runtime. The
+  provider/model route remains the AOX configuration for the session.
 - stdout carries only JSON-RPC frames. Diagnostics go to stderr.
 
 ## Build and run

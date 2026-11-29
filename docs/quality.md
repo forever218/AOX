@@ -31,10 +31,11 @@ ratatui is documented as an ignore with no safe upgrade.
 | `windows-quality` | release benchmark regression, idle RSS, binary size budgets |
 | `windows-package` | locked package build, SHA-256, ZIP startup smoke |
 
-`windows-checks-passed` depends on the Windows jobs. The full matrix passed on
-2026-11-28 in [CI run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566) at commit `a5adc0d`: gates, coverage,
-fuzz, third-party MCP, and all Windows jobs. Tag `v0.1.0` then passed the
-release workflow in [run 46163626890](https://github.com/forever218/AOX/actions/runs/46163626890);
+`windows-checks-passed` depends on the Windows jobs. The full matrix passed in
+[CI run 46147575926](https://github.com/forever218/AOX/actions/runs/46147575926) at commit `602b5c7` and again in
+[run 46166615153](https://github.com/forever218/AOX/actions/runs/46166615153) at commit `1fbaf95`: gates, coverage, fuzz,
+third-party MCP, and all Windows jobs. Tag `v0.1.0` then passed the release
+workflow in [run 46163626890](https://github.com/forever218/AOX/actions/runs/46163626890);
 see [release.md](release.md).
 
 ## Benchmarks, memory, and size
@@ -57,9 +58,9 @@ see [release.md](release.md).
 - `generated_event_sequences_keep_contiguous_identity_and_message_count`
   generates seeded event sequences, round-trips them through JSONL, checks
   contiguous sequence ids, and compares derived message counts.
-- Local Linux evidence: WSL clippy/tests pass (665 tests; Windows-only tests
+- Local Linux evidence: WSL clippy/tests pass (667 tests; Windows-only tests
   are cfg-gated); `cargo llvm-cov` reports 77.64% line coverage against the 60%
-  threshold. The Windows suite is 690 tests.
+  threshold. The Windows suite is 696 tests.
 - `fuzz/` contains libFuzzer targets for `SessionEvent` JSON and policy rules,
   plus a stable deterministic mutation runner used by CI. The runner is
   reproducible from a seed and fails on a caught panic. `fuzz/Cargo.lock` is

@@ -91,11 +91,12 @@ open).
 - **Approved `git` commands can run repository helpers.** Git is no longer
   auto-approved, but a user who approves `git diff` in a hostile repository can
   still trigger configured external diff or textconv programs.
-- **Windows sandbox is partial.** Reads and network are not confined; the Low
-  integrity label is unavailable to a standard user; the workspace ACL grant is
-  standing; localized access-denied messages are not recognized by the English
-  signature list. The helper's write boundary and process-tree ownership were
-  reviewed and no escape was found.
+- **Windows sandbox is partial.** Reads and network are not confined; the
+  workspace ACL grant is standing; localized access-denied messages are not
+  recognized by the English signature list. The helper's write boundary and
+  process-tree ownership were reviewed here; a later audit found protected-path
+  delete and outside-delete routes, fixed on 2026-11-29 in
+  [security-review-2026-11-29-sandbox.md](security-review-2026-11-29-sandbox.md).
 - **Instruction display paths are not escaped.** Control characters in Unix
   file names could affect the instruction header; not reachable on the Windows
   target.

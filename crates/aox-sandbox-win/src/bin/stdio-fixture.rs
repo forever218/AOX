@@ -51,6 +51,34 @@ fn main() {
                     let _ = writeln!(stdout, "write: error {error}");
                 }
             }
+        } else if let Some(path) = line.strip_prefix("delete ") {
+            let target = std::path::Path::new(path);
+            let result = if target.is_dir() {
+                std::fs::remove_dir_all(target)
+            } else {
+                std::fs::remove_file(target)
+            };
+            match result {
+                Ok(()) => {
+                    let _ = writeln!(stdout, "delete: ok");
+                }
+                Err(error) => {
+                    let _ = writeln!(stdout, "delete: error {error}");
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("rename ") {
+            let Some((from, to)) = rest.split_once(' ') else {
+                let _ = writeln!(stdout, "rename: invalid");
+                continue;
+            };
+            match std::fs::rename(from, to) {
+                Ok(()) => {
+                    let _ = writeln!(stdout, "rename: ok");
+                }
+                Err(error) => {
+                    let _ = writeln!(stdout, "rename: error {error}");
+                }
+            }
         } else if let Some(millis) = line.strip_prefix("sleep ") {
             let millis = millis.parse::<u64>().unwrap_or(0);
             std::thread::sleep(std::time::Duration::from_millis(millis));

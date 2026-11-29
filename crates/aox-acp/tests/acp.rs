@@ -17,20 +17,32 @@ struct Client {
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     notifications: Vec<Value>,
+    server_requests: Vec<Value>,
 }
 
 impl Client {
     async fn start(workspace: &TempDir, config: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_aox-acp"))
+        Self::start_with_env(workspace, config, &[]).await
+    }
+
+    async fn start_with_env(
+        workspace: &TempDir,
+        config: &std::path::Path,
+        env: &[(&str, &str)],
+    ) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aox-acp"));
+        command
             .arg("--config")
             .arg(config)
             .current_dir(workspace.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .kill_on_drop(true);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Self {
@@ -39,6 +51,7 @@ impl Client {
             stdout,
             next_id: 1,
             notifications: Vec::new(),
+            server_requests: Vec::new(),
         }
     }
 
@@ -59,7 +72,8 @@ impl Client {
                 .await
                 .expect("ACP response timed out");
             let value: Value = serde_json::from_str(&line).expect("ACP emitted a non-JSON line");
-            if value.get("id").and_then(Value::as_u64) == Some(id) {
+            if value.get("method").is_none() && value.get("id").and_then(Value::as_u64) == Some(id)
+            {
                 if let Some(error) = value.get("error") {
                     return Err(error.clone());
                 }
@@ -67,6 +81,44 @@ impl Client {
             }
             if value.get("method").is_some() {
                 self.notifications.push(value);
+            }
+        }
+    }
+
+    async fn call_with_permission(
+        &mut self,
+        method: &str,
+        params: Value,
+        answer: Value,
+    ) -> Result<Value, Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(15), self.readline())
+                .await
+                .expect("ACP response timed out");
+            let value: Value = serde_json::from_str(&line).expect("ACP emitted a non-JSON line");
+            if value.get("method").is_some() {
+                if value.get("method").and_then(Value::as_str) == Some("session/request_permission")
+                {
+                    self.server_requests.push(value.clone());
+                    let request_id = value.get("id").cloned().unwrap_or(Value::Null);
+                    self.send(
+                        json!({"jsonrpc": "2.0", "id": request_id, "result": answer.clone()}),
+                    )
+                    .await;
+                } else {
+                    self.notifications.push(value);
+                }
+                continue;
+            }
+            if value.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = value.get("error") {
+                    return Err(error.clone());
+                }
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
             }
         }
     }
@@ -418,6 +470,107 @@ async fn acp_prompt_at_a_recovered_turn_limit_returns_an_error() {
     );
     assert_eq!(error["data"]["code"], "TURN_LIMIT");
     assert_eq!(error["data"]["messageKey"], "error-turn-limit");
+    client
+        .call("session/close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    client.wait().await;
+}
+
+#[tokio::test]
+async fn acp_permission_round_trip_executes_the_tool() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tool_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"file_path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"ok\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let final_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(tool_body),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(final_body),
+        )
+        .mount(&server)
+        .await;
+
+    let workspace = TempDir::new().unwrap();
+    let root = workspace.path().join("sessions");
+    let config = workspace.path().join("aox.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[provider]\nname = \"openai-compatible\"\nmodel = \"mock-1\"\nbase_url = \"{}/v1\"\napi_key_env = \"AOX_ACP_TEST_KEY\"\n\n[session]\nroot = \"{}\"\n",
+            server.uri(),
+            root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    let mut client =
+        Client::start_with_env(&workspace, &config, &[("AOX_ACP_TEST_KEY", "test")]).await;
+    client.call("initialize", json!({})).await.unwrap();
+    let new = client
+        .call(
+            "session/new",
+            json!({"cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    let session = new["sessionId"].as_str().unwrap().to_string();
+
+    let prompt = client
+        .call_with_permission(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "write a note"}]
+            }),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prompt["stopReason"], "end_turn");
+
+    let permission = client
+        .server_requests
+        .iter()
+        .find(|request| request["method"] == "session/request_permission")
+        .expect("permission request");
+    assert!(permission["params"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|option| option["optionId"] == "allow_once"));
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
+        "ok"
+    );
+    assert!(client.notifications.iter().any(|value| {
+        value["params"]["update"]["sessionUpdate"] == "tool_call"
+            && value["params"]["update"]["title"] == "write_file"
+    }));
+
     client
         .call("session/close", json!({"sessionId": session}))
         .await

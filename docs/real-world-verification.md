@@ -48,8 +48,8 @@ requests.
 
 ## 2. Real third-party MCP and plugin
 
-Status 2026-11-29: the `third-party-mcp` CI job passed in the full matrix
-([run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566)). It ran
+Status 2026-11-29: the `third-party-mcp` CI job passed in
+[run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566). It ran
 `npx -y @modelcontextprotocol/server-filesystem@2.4.1` in an isolated
 temporary root, connected through `McpManager`, listed the external read/list
 tools, and shut down. Local execution remains blocked by the permission
@@ -89,7 +89,8 @@ Deliverable: findings list with severity, reproduction, disposition
 
 Status 2026-11-29: the repository is connected to
 `https://github.com/forever218/AOX`. The full CI matrix passed in
-[run 46147230566](https://github.com/forever218/AOX/actions/runs/46147230566) at commit `a5adc0d`: gates, coverage, fuzz,
+[run 46147575926](https://github.com/forever218/AOX/actions/runs/46147575926) at commit `602b5c7` and again in
+[run 46166615153](https://github.com/forever218/AOX/actions/runs/46166615153) at commit `1fbaf95`: gates, coverage, fuzz,
 third-party MCP, and every Windows job. Tag `v0.1.0` at commit `2eae1e2` then
 passed [release run 46163626890](https://github.com/forever218/AOX/actions/runs/46163626890):
 locked build/package, artifact verification, build-provenance attestation, and

@@ -305,10 +305,16 @@ default DACL names only the per-run temp SID so objects created by the child do
 not acquire the workspace capability. The shell itself runs through PowerShell,
 because the helper passes the exact argv without `cmd /C` quoting rules.
 
-This is a partial boundary. A standard user cannot set the Low mandatory
-integrity label, so the backend does not use one; reads and network access are
-not confined, and a standing workspace ACL grant remains after the helper exits.
-The provider reports `Partial` enforcement. Claude Code and DSH use
+This is a partial boundary. The helper applies a Low no-write-up mandatory
+label to each granted root and adds a standing owner `WRITE_OWNER` ACE when the
+workspace DACL does not already grant it. It lowers the restricted token to Low
+only when a probe token can open the workspace; a workspace below a parent that
+blocks low-integrity traversal keeps the token at medium integrity, where the
+write restriction and protected-path denies still apply. Reads and network
+access are not confined, and a standing workspace ACL grant remains after the
+helper exits. The provider reports `Partial` enforcement. This differs from the
+reference, which requires a caller-owned root that already grants `WRITE_OWNER`
+and has no medium fallback. Claude Code and DSH use
 platform-specific runners with stronger read/network policy; AOX defers those to
 the Linux/macOS backends. `crates/aox-sandbox-win` is the only crate allowed to
 use `unsafe`; every other crate still forbids it.
@@ -414,9 +420,10 @@ and approval outcome strings but not its event vocabulary or server identity:
 `session.event` carries the AOX `SessionEvent` envelope and `serverInfo.name` is
 `aox-sdk-runtime`.
 
-The subset omits `session/query` (native commands), working-directory mutation,
-user questions, subagent notifications, and a session close/cancel method.
-`timeZone`, `reasoningEffort`, and `capabilities` are validated but not applied.
+The subset omits working-directory mutation, user questions, and a session
+close/cancel method. `session/query` and subagent notifications are implemented
+(F5-04). `timeZone`, `reasoningEffort`, and `capabilities` are validated but not
+applied.
 `session/resume.permissionMode` applies to the opened process session only and
 is not persisted. Prompt images require non-empty text because the AOX turn
 admission still requires visible text. A non-UUID SDK session name derives a
@@ -2065,20 +2072,21 @@ repeated gate set:
 - A seeded generated-event test round-trips sequences through JSONL, checks
   contiguous ids and derived message count. `aox-tui/tests/soak.rs` drives
   120 messages, markdown, and streaming deltas for 2,000 frames.
-- GitHub CI run https://github.com/forever218/AOX/actions/runs/46147230566 (commit `a5adc0d`) passed every Linux and Windows job,
-  including coverage, fuzz, and the external third-party MCP smoke.
+- GitHub CI run https://github.com/forever218/AOX/actions/runs/46147575926 (commit `602b5c7`) passed every Linux and Windows job,
+  including coverage, fuzz, and the external third-party MCP smoke; run
+  46166615153 repeated the full matrix at `1fbaf95`.
 - Local evidence: benchmark check passed; idle RSS 11.0 MB; aox 15,741,952 B,
   acp 15,144,448 B, sdk 15,221,760 B, helper 318,976 B; package smoke passed;
   `cargo deny check` reports advisories/bans/licenses/sources ok after updating
   webpki-roots to 1.0.12 and documenting the unmaintained `paste` advisory
-  inherited from ratatui. Linux (WSL) clippy and tests pass (663 tests;
+  inherited from ratatui. Linux (WSL) clippy and tests pass (667 tests;
   Windows-only tests are cfg-gated), line coverage is 77.64% against the 60%
   threshold, and the fuzz lock is refreshed so `--locked` works.
 
 - Divergences: the console smoke launches a real native console but does not
   script ConPTY keyboard/screen assertions. Active 100k-token RSS remains a
-  local script, not a CI gate. The tagged release workflow and an
-  external-author plugin install remain unrun.
+  local script, not a CI gate. The tagged release workflow ran for `v0.1.0`;
+  an external-author plugin install remains unrun.
 
 Reason: repeatable local evidence plus CI artifacts catches regressions while
 leaving environment-dependent real-world checks to F6-07.
@@ -2101,7 +2109,7 @@ leaving environment-dependent real-world checks to F6-07.
   46163626890 at commit `2eae1e2`. The job verified BUILD-INFO/version/SBOM/notices,
   attested build provenance, and uploaded the ZIP, `.sha256`, SBOM, and notices.
   The GitHub CI package job passed earlier in
-  https://github.com/forever218/AOX/actions/runs/46147230566.
+  https://github.com/forever218/AOX/actions/runs/46147575926.
 
 - Divergences: no Authenticode signing (optional and documented), and no
   bit-for-bit reproducible ZIP guarantee (`Compress-Archive` timestamps and the

@@ -12,6 +12,19 @@ fn fixture() -> &'static str {
     env!("CARGO_BIN_EXE_aox-sandbox-stdio-fixture")
 }
 
+fn low_integrity_tempdir() -> tempfile::TempDir {
+    let root = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|profile| profile.join("AppData").join("Local").join("Temp"));
+    match root {
+        Some(root) if root.is_dir() => tempfile::Builder::new()
+            .prefix("aox-sandbox-")
+            .tempdir_in(root)
+            .unwrap(),
+        _ => tempfile::tempdir().unwrap(),
+    }
+}
+
 fn command(workspace: &Path, mode: &str, argv: &[&str], cwd: &Path) -> Command {
     let mut command = Command::new(helper());
     command
@@ -212,4 +225,201 @@ fn workspace_write_protects_control_directories() {
     }
     drop(stdin);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn workspace_write_denies_deleting_protected_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join(".aox").join("sessions")).unwrap();
+    std::fs::write(
+        workspace.join(".aox").join("sessions").join("log.jsonl"),
+        "x",
+    )
+    .unwrap();
+    std::fs::create_dir(workspace.join(".git")).unwrap();
+    std::fs::write(workspace.join(".git").join("config"), "x").unwrap();
+    std::fs::write(workspace.join("inside.txt"), "x").unwrap();
+    let mut child = command(
+        &workspace,
+        "workspace-write",
+        &[fixture(), "fixture"],
+        &workspace,
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    for (line, prefix, expected) in [
+        (
+            format!("delete {}", workspace.join("inside.txt").display()),
+            "delete: ok",
+            true,
+        ),
+        (
+            format!(
+                "delete {}",
+                workspace
+                    .join(".aox")
+                    .join("sessions")
+                    .join("log.jsonl")
+                    .display()
+            ),
+            "delete: ok",
+            false,
+        ),
+        (
+            format!("delete {}", workspace.join(".aox").display()),
+            "delete: ok",
+            false,
+        ),
+        (
+            format!("delete {}", workspace.join(".git").join("config").display()),
+            "delete: ok",
+            false,
+        ),
+        (
+            format!(
+                "rename {} {}",
+                workspace.join(".git").join("config").display(),
+                workspace.join(".git").join("config2").display()
+            ),
+            "rename: ok",
+            false,
+        ),
+    ] {
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut output = String::new();
+        stdout.read_line(&mut output).unwrap();
+        assert_eq!(output.trim_end().starts_with(prefix), expected, "{output}");
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(!workspace.join("inside.txt").exists());
+    assert!(workspace
+        .join(".aox")
+        .join("sessions")
+        .join("log.jsonl")
+        .exists());
+    assert!(workspace.join(".aox").is_dir());
+    assert!(workspace.join(".git").join("config").exists());
+}
+
+#[test]
+fn workspace_write_denies_deleting_outside_files() {
+    let temp = low_integrity_tempdir();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "x").unwrap();
+    let status = Command::new("icacls")
+        .arg(&outside)
+        .arg("/grant")
+        .arg("*S-1-1-0:(OI)(CI)F")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let mut child = command(
+        &workspace,
+        "workspace-write",
+        &[fixture(), "fixture"],
+        &workspace,
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(stdin, "delete {}", outside.join("keep.txt").display()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.trim_end().starts_with("delete: error"), "{line}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(outside.join("keep.txt").exists());
+}
+
+#[test]
+fn read_only_denies_deleting_outside_files() {
+    let temp = low_integrity_tempdir();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "x").unwrap();
+    let status = Command::new("icacls")
+        .arg(&outside)
+        .arg("/grant")
+        .arg("*S-1-1-0:(OI)(CI)F")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let mut child = command(&workspace, "read-only", &[fixture(), "fixture"], &workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(stdin, "delete {}", outside.join("keep.txt").display()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.trim_end().starts_with("delete: error"), "{line}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(outside.join("keep.txt").exists());
+}
+
+#[test]
+fn workspace_write_denies_cross_root_deletes() {
+    let temp = low_integrity_tempdir();
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    std::fs::write(second.join("keep.txt"), "x").unwrap();
+    let mut child = command(&first, "workspace-write", &[fixture(), "fixture"], &first)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    for (line, prefix) in [
+        (
+            format!("delete {}", second.join("keep.txt").display()),
+            "delete: error",
+        ),
+        (
+            format!(
+                "rename {} {}",
+                second.join("keep.txt").display(),
+                second.join("moved.txt").display()
+            ),
+            "rename: error",
+        ),
+    ] {
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut output = String::new();
+        stdout.read_line(&mut output).unwrap();
+        assert!(output.trim_end().starts_with(prefix), "{output}");
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(second.join("keep.txt").exists());
+    assert!(!second.join("moved.txt").exists());
 }

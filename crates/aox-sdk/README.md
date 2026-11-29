@@ -92,9 +92,9 @@ rejected. Grants never persist across operations.
 
 ## Deliberate limits
 
-- No `session/query` (native command routing), user-question bridge,
-  subagent notifications, cancel method, or working-directory mutation.
-  `session/query` and `session/working-directory/set` return `-32601`.
+- No user-question bridge, cancel method, or working-directory mutation.
+  `session/working-directory/set` returns `-32601`. `session/query` and
+  subagent notifications are implemented.
 - `timeZone` is accepted but not recorded. Images require text. DSH's
   image-only prompts are rejected.
 - Session IDs other than UUIDs map through UUIDv5; the original SDK name is

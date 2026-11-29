@@ -60,7 +60,7 @@ provider、模型和 API key 环境变量。
   它面向本地受信任控制器，不做网络认证，`--trust-project` 只信任进程目录。
 - `aox-sdk` 是独立的 SDK JSON-RPC stdio 自动化服务器，支持持久 prompt
   回执、事件/状态流、等待、恢复和反向审批请求；同样只面向本地受信任
-  控制器，`session/query` 与工作目录修改未实现。
+  控制器，`session/query` 已实现，工作目录修改未实现。
 - Windows shell 沙箱是 **Partial**：工作区写入和删除受限，进程树由 Job
   Object 管理；读文件、网络和部分 ambient 删除路径不受隔离。shell 子
   进程只继承允许列表中的环境变量。

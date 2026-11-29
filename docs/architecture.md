@@ -474,7 +474,7 @@ always-allow, and reject choices.
 Each session owns a `CoreHandle`. One prompt runs at a time per session; the
 event pump serializes updates and the prompt response follows the final
 committed update. A session prompt is text plus resource-link references;
-images and `session/set_config_option` are rejected. Session list/resume/close
+images and `session/set_config_option` are accepted. Session list/resume/close
 are AOX extensions over the standard automation surface. Project configuration
 is loaded only for a trusted workspace; `--trust-project` names the process
 directory, and ACP-supplied MCP servers must use absolute stdio commands.
@@ -503,10 +503,10 @@ session must belong to the initialized workspace. Project configuration still
 loads only after workspace trust, and `--trust-project` names the process
 directory.
 
-The SDK surface is deliberately smaller than DSH: `session/query` (native
-commands), working-directory changes, user questions, and subagent
-notifications are absent; `timeZone`, `reasoningEffort`, and `capabilities` are
-validated but not applied; images require non-empty accompanying text; and an
+The SDK surface is deliberately smaller than DSH: working-directory changes
+and user questions are absent; `session/query` and subagent notifications are
+implemented; `timeZone`, `reasoningEffort`, and `capabilities` are validated but
+not applied; images require non-empty accompanying text; and an
 approval grants only one operation. stdout is protocol-only.
 `crates/aox-adapter` holds the shared newline framing, config loader, and MCP
 config validation used by both adapters.

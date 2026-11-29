@@ -122,7 +122,7 @@ fn run() -> Result<i32> {
         } else {
             (Vec::new(), world)
         };
-        let restricted = token::Token::create(&write_sids, world, default_sid)?;
+        let restricted = token::Token::create(&write_sids, world, default_sid, &workspace)?;
         if args.stdio {
             spawn::run_stdio(restricted.raw(), &args.argv, &cwd)
         } else {
