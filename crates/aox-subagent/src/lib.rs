@@ -246,6 +246,7 @@ pub trait SubagentProvider: Send + Sync {
 pub struct InProcessSubagentProvider {
     factory: Arc<dyn ChildFactory>,
     parent: SessionHeader,
+    working_directory: Mutex<Option<String>>,
     inbox: Arc<Mutex<Inbox>>,
     max_depth: u32,
     max_active: usize,
@@ -286,6 +287,7 @@ impl InProcessSubagentProvider {
         Self {
             factory,
             parent,
+            working_directory: Mutex::new(None),
             inbox,
             max_depth,
             max_active,
@@ -295,6 +297,27 @@ impl InProcessSubagentProvider {
             closed: Arc::new(AtomicBool::new(false)),
             runtime: Mutex::new(None),
         }
+    }
+
+    /// New children start in the parent's live directory, not its origin.
+    pub fn set_working_directory(&self, cwd: impl Into<String>) {
+        *self
+            .working_directory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cwd.into());
+    }
+
+    fn parent_header(&self) -> SessionHeader {
+        let mut header = self.parent.clone();
+        if let Some(cwd) = self
+            .working_directory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            header.cwd = cwd;
+        }
+        header
     }
 
     #[must_use]
@@ -428,10 +451,8 @@ impl InProcessSubagentProvider {
             self.active.fetch_sub(1, Ordering::SeqCst);
             return Err(SubagentError::Capacity);
         }
-        let child = match self
-            .factory
-            .create(&self.parent, depth, request.preset.as_ref())
-        {
+        let parent = self.parent_header();
+        let child = match self.factory.create(&parent, depth, request.preset.as_ref()) {
             Ok(child) => child,
             Err(error) => {
                 self.active.fetch_sub(1, Ordering::SeqCst);
@@ -564,10 +585,8 @@ impl InProcessSubagentProvider {
             self.active.fetch_sub(1, Ordering::SeqCst);
             return Err(SubagentError::Capacity);
         }
-        let child = match self
-            .factory
-            .resume(&self.parent, request.child_id, request.fork)
-        {
+        let parent = self.parent_header();
+        let child = match self.factory.resume(&parent, request.child_id, request.fork) {
             Ok(child) => child,
             Err(error) => {
                 self.active.fetch_sub(1, Ordering::SeqCst);
@@ -1092,5 +1111,57 @@ impl Tool for TaskTool {
             }));
             Ok(tool_result)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingFactory {
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl ChildFactory for RecordingFactory {
+        fn create(
+            &self,
+            parent: &SessionHeader,
+            _depth: u32,
+            _preset: Option<&AgentPreset>,
+        ) -> Result<ChildSession, SubagentError> {
+            self.seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(parent.cwd.clone());
+            Err(SubagentError::Invalid("recording only".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn children_start_in_the_live_parent_directory() {
+        let factory = Arc::new(RecordingFactory::default());
+        let provider = InProcessSubagentProvider::new(
+            factory.clone(),
+            SessionHeader::new("E:/origin"),
+            Arc::new(Mutex::new(aox_agent::Inbox::new())),
+            1,
+            2,
+        );
+        provider.set_working_directory("E:/origin/sub");
+        let request = SubagentStartRequest {
+            prompt: "work".to_string(),
+            name: None,
+            preset: None,
+            delivery: Delivery::Parent,
+            cancel: CancellationToken::new(),
+        };
+        assert!(provider.start(request).await.is_err());
+        let seen = factory
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(seen, vec!["E:/origin/sub".to_string()]);
     }
 }

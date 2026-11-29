@@ -910,15 +910,22 @@ async fn set_working_directory(shared: &Arc<Shared>, params: Value) -> Result<Va
     let path = required_string(&params, "path")?;
     let session = get_or_create_session(shared, &factory, &session_id).await?;
     let path = std::path::Path::new(&path);
+    let trust = match params.get("trust") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(RpcError::invalid_input("trust must be a boolean")),
+    };
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::path::Path::new(&session.cwd()).join(path)
     };
-    let cwd = session
-        .core
-        .set_working_directory(path)
-        .map_err(|error| RpcError::invalid_input(error.to_string()))?;
+    let result = if trust {
+        session.core.set_working_directory_trusted(path)
+    } else {
+        session.core.set_working_directory(path)
+    };
+    let cwd = result.map_err(|error| RpcError::core_failure(&error))?;
     Ok(json!({"cwd": cwd}))
 }
 

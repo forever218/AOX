@@ -2120,3 +2120,25 @@ leaving environment-dependent real-world checks to F6-07.
 
 Reason: provenance and a machine-readable dependency inventory make an
 artifact traceable without claiming byte-identical rebuilds.
+
+## D-73 Working-directory scope and project identity
+
+- A committed move changes execution: file tools, shell, the sandbox write
+  root, runtime context providers, and newly spawned subagents follow the live
+  directory. Historical relative tool paths resolve against the directory in
+  effect when the call ran.
+- Project identity stays in `header.cwd`: trust, session storage, MCP approval
+  history, LSP startup, skills, project instructions, and memory remain
+  anchored there. DSH moves its workspace root for all of them; AOX treats an
+  outside move as a scoped execution change, not a project change.
+- A move outside the origin needs durable trust (`/cd --trust`, the SDK/ACP
+  `trust` flag, or `set_working_directory_trusted`). DSH has no equivalent
+  gate because only Host operations may select a directory.
+- A recorded directory that disappeared is recovered to the origin at the next
+  write open, and read-only opens fold the same fallback without writing.
+- `additionalDirectories` is still rejected until multi-root policy and
+  sandbox grants exist (tracked as V2-05b).
+
+Reason: one execution directory keeps the path policy and sandbox boundary
+auditable; durable trust makes an outside move explicit instead of silently
+widening the write scope.

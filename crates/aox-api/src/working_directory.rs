@@ -1,0 +1,84 @@
+//! One owner for a session's live directory: validation, the durable change,
+//! and the model-visible notice. The project origin stays in the header; the
+//! folded value lives in `RuntimeContext` and the session projection.
+
+use std::path::{Path, PathBuf};
+
+use aox_agent::{Agent, AgentSession};
+use aox_session::{NewSessionEvent, SessionEventData};
+use aox_types::{ContentBlock, Message, MessageRole, MessageSource};
+
+use crate::{publish_appended, CoreIO, WorkingDirectoryError};
+
+pub(crate) fn notice(previous: &str, cwd: &str) -> Message {
+    let quote =
+        |value: &str| serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""));
+    Message::new(
+        MessageRole::User,
+        MessageSource::WorkingDirectory,
+        vec![ContentBlock::text(format!(
+            "The working directory changed from {} to {}.",
+            quote(previous),
+            quote(cwd)
+        ))],
+    )
+}
+
+/// Commits a validated move at a turn boundary. `allow_outside` is set only
+/// after the trust store accepted the target.
+pub(crate) fn apply(
+    session: &mut dyn AgentSession,
+    agent: &Agent,
+    io: &CoreIO<'_>,
+    path: &Path,
+    allow_outside: bool,
+) -> Result<String, WorkingDirectoryError> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| WorkingDirectoryError::NotFound)?;
+    if !canonical.is_dir() {
+        return Err(WorkingDirectoryError::NotDirectory);
+    }
+    if canonical.parent().is_none() {
+        return Err(WorkingDirectoryError::Invalid(
+            "the working directory cannot be a filesystem root".to_string(),
+        ));
+    }
+    let origin = Path::new(&session.header().cwd)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&session.header().cwd));
+    if !canonical.starts_with(&origin) && !allow_outside {
+        return Err(WorkingDirectoryError::Untrusted);
+    }
+    let cwd = canonical.to_string_lossy().to_string();
+    let previous = session.working_directory();
+    if previous == cwd {
+        let mut state = io
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.working_directory.clone_from(&cwd);
+        return Ok(cwd);
+    }
+    let message = notice(&previous, &cwd);
+    let appended = session
+        .append(&[
+            NewSessionEvent::new(SessionEventData::WorkingDirectoryChanged { cwd: cwd.clone() }),
+            NewSessionEvent::visible(SessionEventData::UserMessage { message }),
+        ])
+        .map_err(|error| WorkingDirectoryError::Invalid(error.to_string()))?;
+    session
+        .flush()
+        .map_err(|error| WorkingDirectoryError::Invalid(error.to_string()))?;
+    agent.set_working_directory(&canonical);
+    if let Some(provider) = io.subagents {
+        provider.set_working_directory(&cwd);
+    }
+    io.state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .working_directory
+        .clone_from(&cwd);
+    publish_appended(io, &appended);
+    Ok(cwd)
+}

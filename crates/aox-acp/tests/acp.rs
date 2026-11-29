@@ -155,6 +155,48 @@ fn config(workspace: &TempDir) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn acp_outside_working_directory_requires_trust() {
+    let workspace = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let home_text = home.path().to_string_lossy().to_string();
+    let mut client = Client::start_with_env(&workspace, &config, &[("HOME", &home_text)]).await;
+    client.call("initialize", json!({})).await.unwrap();
+    let new = client
+        .call(
+            "session/new",
+            json!({"cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    let session = new["sessionId"].as_str().unwrap().to_string();
+    let error = client
+        .call(
+            "session/set_working_directory",
+            json!({"sessionId": session, "cwd": outside.path()}),
+        )
+        .await
+        .expect_err("untrusted outside directory");
+    assert_eq!(
+        error["data"]["code"].as_str(),
+        Some("WORKING_DIRECTORY_UNTRUSTED")
+    );
+    let changed = client
+        .call(
+            "session/set_working_directory",
+            json!({"sessionId": session, "cwd": outside.path(), "trust": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        changed["cwd"].as_str().unwrap(),
+        outside.path().canonicalize().unwrap().to_string_lossy()
+    );
+    client.wait().await;
+}
+
+#[tokio::test]
 async fn acp_runs_a_prompt_and_lists_and_resumes_sessions() {
     let workspace = TempDir::new().unwrap();
     let config = config(&workspace);

@@ -404,3 +404,40 @@ fn touched_paths_only_include_successful_workspace_files() {
     let touched = aox_memory::touched_paths(&events, workspace);
     assert_eq!(touched, ["src/lib.rs"]);
 }
+
+#[test]
+fn relative_touched_paths_use_the_directory_in_effect_at_the_call() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let workspace = temp.path();
+    let turn = TurnId::new(1);
+    let step = StepId::new(1);
+    let call_id = ToolCallId::new("call-moved").unwrap();
+    let events = vec![
+        event(
+            0,
+            SessionEventData::WorkingDirectoryChanged {
+                cwd: workspace.join("src").to_string_lossy().to_string(),
+            },
+        ),
+        event(
+            1,
+            SessionEventData::ToolCall {
+                turn,
+                step,
+                call_id: call_id.clone(),
+                name: "write_file".to_string(),
+                arguments: "{\"file_path\":\"lib.rs\"}".to_string(),
+            },
+        ),
+        event(
+            2,
+            SessionEventData::ToolResult {
+                turn,
+                step,
+                result: ToolResult::text(call_id, "ok", false),
+            },
+        ),
+    ];
+    let touched = aox_memory::touched_paths(&events, workspace);
+    assert_eq!(touched, ["src/lib.rs"]);
+}

@@ -610,6 +610,41 @@ async fn sdk_reverse_approval_allows_the_tool() {
 }
 
 #[tokio::test]
+async fn sdk_outside_working_directory_requires_trust() {
+    let workspace = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let home_text = home.path().to_string_lossy().to_string();
+    let mut client = Client::start_with_env(&workspace, &config, &[("HOME", &home_text)]).await;
+    initialize(&mut client, &workspace).await;
+    let id = session_id();
+    let error = client
+        .call(
+            "session/working-directory/set",
+            json!({"sessionId": id, "path": outside.path()}),
+        )
+        .await
+        .expect_err("untrusted outside directory");
+    assert_eq!(
+        error["data"]["code"].as_str(),
+        Some("WORKING_DIRECTORY_UNTRUSTED")
+    );
+    let changed = client
+        .call(
+            "session/working-directory/set",
+            json!({"sessionId": id, "path": outside.path(), "trust": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        changed["cwd"].as_str().unwrap(),
+        outside.path().canonicalize().unwrap().to_string_lossy()
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn sdk_changes_the_working_directory() {
     let workspace = TempDir::new().unwrap();
     let nested = workspace.path().join("nested");

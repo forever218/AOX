@@ -93,8 +93,12 @@ fn recent_file_messages(
 ) -> Vec<Message> {
     let mut call_paths: BTreeMap<String, String> = BTreeMap::new();
     let mut failed: BTreeSet<String> = BTreeSet::new();
+    let mut live = workspace.to_path_buf();
     for event in events {
         match &event.data {
+            SessionEventData::WorkingDirectoryChanged { cwd } => {
+                live = PathBuf::from(cwd);
+            }
             SessionEventData::ToolCall {
                 name,
                 call_id,
@@ -102,7 +106,7 @@ fn recent_file_messages(
                 ..
             } => {
                 if let Some(path) = tool_call_path(name, arguments) {
-                    if let Some(relative) = relative_path(workspace, &path) {
+                    if let Some(relative) = relative_path(workspace, &live, &path) {
                         call_paths.insert(call_id.to_string(), relative);
                     }
                 }
@@ -177,7 +181,12 @@ pub fn touched_paths(events: &[SessionEvent], workspace: &Path) -> Vec<String> {
         }
     }
     let mut paths = BTreeSet::new();
+    let mut live = workspace.to_path_buf();
     for event in events {
+        if let SessionEventData::WorkingDirectoryChanged { cwd } = &event.data {
+            live = PathBuf::from(cwd);
+            continue;
+        }
         let SessionEventData::ToolCall {
             name,
             call_id,
@@ -193,20 +202,23 @@ pub fn touched_paths(events: &[SessionEvent], workspace: &Path) -> Vec<String> {
         let Some(path) = tool_call_path(name, arguments) else {
             continue;
         };
-        if let Some(relative) = relative_path(workspace, &path) {
+        if let Some(relative) = relative_path(workspace, &live, &path) {
             paths.insert(relative);
         }
     }
     paths.into_iter().collect()
 }
 
-fn relative_path(workspace: &Path, path: &str) -> Option<String> {
+/// Resolves a historical relative path against the directory in effect when
+/// the call ran, then reports it relative to the project origin.
+fn relative_path(workspace: &Path, live: &Path, path: &str) -> Option<String> {
     let path = Path::new(path);
-    let relative = if path.is_absolute() {
-        path.strip_prefix(workspace).ok()?.to_path_buf()
-    } else {
+    let absolute = if path.is_absolute() {
         path.to_path_buf()
+    } else {
+        live.join(path)
     };
+    let relative = absolute.strip_prefix(workspace).ok()?.to_path_buf();
     let mut normalized = PathBuf::new();
     for component in relative.components() {
         match component {

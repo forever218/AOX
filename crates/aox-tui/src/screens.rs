@@ -99,7 +99,15 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             app.diagnostics.provider, app.diagnostics.model
         ));
     }
-    if !app.diagnostics.workspace.is_empty() {
+    if !app.working_directory.is_empty()
+        && app.working_directory != app.diagnostics.workspace
+        && !app.diagnostics.workspace.is_empty()
+    {
+        parts.push(format!(
+            "{} -> {}",
+            app.diagnostics.workspace, app.working_directory
+        ));
+    } else if !app.diagnostics.workspace.is_empty() {
         parts.push(app.diagnostics.workspace.clone());
     }
     if app.diagnostics.read_only {

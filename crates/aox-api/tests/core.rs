@@ -2976,6 +2976,85 @@ async fn working_directory_changes_and_survives_reopen() {
 }
 
 #[tokio::test]
+async fn a_directory_outside_the_project_needs_durable_trust() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let sessions = root.path().join("sessions");
+    let trust = aox_api::TrustStore::new(root.path().join("trust.json"));
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: project.clone(),
+        trust_store: Some(trust.clone()),
+        ..CoreSettings::default()
+    };
+    let core =
+        CoreHandle::open_local(&sessions, None, project.to_string_lossy(), &settings).unwrap();
+    let id = core.session_id();
+    let error = core
+        .set_working_directory(&outside)
+        .expect_err("untrusted outside directory");
+    assert_eq!(
+        error.notice().code(),
+        aox_api::ErrorCode::WorkingDirectoryUntrusted
+    );
+    assert!(!core.is_working_directory_trusted(&outside));
+    let cwd = core
+        .set_working_directory_trusted(&outside)
+        .expect("trusted outside directory");
+    assert_eq!(cwd, outside.canonicalize().unwrap().to_string_lossy());
+    assert!(trust.is_trusted(&outside));
+    core.shutdown().unwrap();
+
+    let reopened =
+        CoreHandle::open_local(&sessions, Some(id), project.to_string_lossy(), &settings).unwrap();
+    assert_eq!(reopened.working_directory(), cwd);
+    assert!(reopened.is_working_directory_trusted(&outside));
+    reopened.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_recorded_directory_recovers_to_the_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let nested = project.join("nested");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    let sessions = root.path().join("sessions");
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: project.clone(),
+        ..CoreSettings::default()
+    };
+    let core =
+        CoreHandle::open_local(&sessions, None, project.to_string_lossy(), &settings).unwrap();
+    let id = core.session_id();
+    core.set_working_directory(&nested)
+        .expect("nested directory");
+    core.shutdown().unwrap();
+    std::fs::remove_dir(&nested).unwrap();
+
+    let reopened =
+        CoreHandle::open_local(&sessions, Some(id), project.to_string_lossy(), &settings).unwrap();
+    let origin = project.to_string_lossy().to_string();
+    assert_eq!(reopened.working_directory(), origin);
+    reopened.shutdown().unwrap();
+    let mut handle = JsonlSessionStore::new(&sessions)
+        .open(id, Access::Read)
+        .unwrap();
+    let events = handle.read_all().unwrap();
+    let last = events.iter().rev().find_map(|event| match &event.data {
+        SessionEventData::WorkingDirectoryChanged { cwd } => Some(cwd.clone()),
+        _ => None,
+    });
+    assert_eq!(last.as_deref(), Some(origin.as_str()));
+}
+
+#[tokio::test]
 async fn permission_mode_change_is_durable_and_wins_on_resume() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");

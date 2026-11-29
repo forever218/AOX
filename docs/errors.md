@@ -60,6 +60,10 @@ rename is a breaking data change.
 | `SESSION_READ_ONLY` | `error-session-read-only` | The session is read-only. |
 | `SESSION_ALREADY_EXISTS` | `error-session-already-exists` | The session already exists. |
 | `SESSION_BROKEN` | `error-session-broken` | The session store is in a failed state. |
+| `WORKING_DIRECTORY_NOT_FOUND` | `error-working-directory-not-found` | The working directory does not exist. |
+| `WORKING_DIRECTORY_NOT_DIRECTORY` | `error-working-directory-not-directory` | The working directory is not a directory. |
+| `WORKING_DIRECTORY_UNTRUSTED` | `error-working-directory-untrusted` | The working directory is outside the project and is not trusted. |
+| `WORKING_DIRECTORY_BUSY` | `error-working-directory-busy` | The working directory cannot change during a turn. |
 | `ABORTED` | `error-aborted` | The turn was aborted. |
 | `ABORTED_BEFORE_DISPATCH` | `error-aborted-before-dispatch` | The tool call was aborted before it started. |
 | `INVALID_ARGUMENTS` | `error-invalid-arguments` | The tool arguments are invalid. |

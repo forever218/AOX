@@ -267,7 +267,9 @@ impl ChildFactory for LocalChildFactory {
                     }),
                 SessionOrigin::User => false,
             };
-            if !same_parent || header.cwd != parent.cwd {
+            // The parent may have changed directory since this child started,
+            // so identity is the parent id, not the recorded directory.
+            if !same_parent {
                 return Err(SubagentError::Invalid(
                     "session is not a child of this parent".to_string(),
                 ));

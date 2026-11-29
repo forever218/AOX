@@ -72,6 +72,8 @@ pub struct App {
     pub picker_filter: String,
     pub switch_to: Option<Option<SessionId>>,
     pub diagnostics: DiagnosticsView,
+    /// Live session directory; the origin stays in `diagnostics.workspace`.
+    pub working_directory: String,
     pub palette: Option<PaletteState>,
     pub settings_open: bool,
     pub settings_selected: usize,
@@ -149,6 +151,7 @@ impl App {
             picker_filter: String::new(),
             switch_to: None,
             diagnostics: DiagnosticsView::default(),
+            working_directory: String::new(),
             palette: None,
             settings_open: false,
             settings_selected: 0,
@@ -262,6 +265,7 @@ impl App {
         self.recovery = core.initial_recovery();
         self.recovery_banner = self.recovery.recovered();
         self.diagnostics = core.diagnostics();
+        self.working_directory = core.working_directory();
         self.commands = CommandRegistry::discover(
             std::path::Path::new(&self.diagnostics.workspace),
             self.diagnostics.workspace_trusted,
@@ -795,10 +799,16 @@ impl App {
     }
 
     fn change_directory(&mut self, path: &str) {
-        if path.trim().is_empty() {
+        let mut input = path.trim();
+        let mut trust = false;
+        if let Some(rest) = input.strip_prefix("--trust ") {
+            trust = true;
+            input = rest.trim();
+        }
+        if input.is_empty() {
             self.error = Some(Notice::new(
                 aox_api::ErrorCode::InvalidInput,
-                "usage: /cd <directory>".to_string(),
+                "usage: /cd [--trust] <directory>".to_string(),
             ));
             return;
         }
@@ -806,9 +816,14 @@ impl App {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
-        match core.set_working_directory(path.trim()) {
+        let result = if trust {
+            core.set_working_directory_trusted(input)
+        } else {
+            core.set_working_directory(input)
+        };
+        match result {
             Ok(cwd) => {
-                self.diagnostics.workspace = cwd;
+                self.working_directory = cwd;
                 self.error = None;
             }
             Err(error) => self.error = Some(error.notice()),

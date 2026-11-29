@@ -8,6 +8,7 @@ mod subagents;
 mod trace;
 pub mod trust;
 mod view;
+mod working_directory;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -250,6 +251,35 @@ pub enum CoreError {
     Inbox(String),
     #[error("plugin error: {0}")]
     Plugin(String),
+    #[error(transparent)]
+    WorkingDirectory(#[from] WorkingDirectoryError),
+}
+
+#[derive(Clone, Debug, thiserror::Error, Eq, PartialEq)]
+pub enum WorkingDirectoryError {
+    #[error("the working directory does not exist")]
+    NotFound,
+    #[error("the working directory is not a directory")]
+    NotDirectory,
+    #[error("the working directory must stay inside the project or be trusted")]
+    Untrusted,
+    #[error("the working directory cannot change during a turn")]
+    Busy,
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl WorkingDirectoryError {
+    #[must_use]
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::NotFound => ErrorCode::WorkingDirectoryNotFound,
+            Self::NotDirectory => ErrorCode::WorkingDirectoryNotDirectory,
+            Self::Untrusted => ErrorCode::WorkingDirectoryUntrusted,
+            Self::Busy => ErrorCode::WorkingDirectoryBusy,
+            Self::Invalid(_) => ErrorCode::InvalidInput,
+        }
+    }
 }
 
 /// Classifies a store failure once so API, TUI, SDK, and ACP share the code.
@@ -272,6 +302,7 @@ impl CoreError {
             Self::InvalidInput(message) => Notice::new(ErrorCode::InvalidInput, message.clone()),
             Self::Inbox(message) => Notice::new(ErrorCode::CoreInbox, message.clone()),
             Self::Plugin(message) => Notice::new(ErrorCode::CoreConfig, message.clone()),
+            Self::WorkingDirectory(error) => Notice::new(error.code(), error.to_string()),
         }
     }
 }
@@ -1988,7 +2019,8 @@ enum Command {
     SetPermissionMode(PermissionMode),
     SetWorkingDirectory {
         path: PathBuf,
-        reply: std::sync::mpsc::SyncSender<Result<String, String>>,
+        allow_outside: bool,
+        reply: std::sync::mpsc::SyncSender<Result<String, WorkingDirectoryError>>,
     },
     Cancel {
         reason: AbortReason,
@@ -2034,6 +2066,7 @@ pub struct CoreHandle {
     initial_recovery: RecoveryReport,
     diagnostics: DiagnosticsView,
     runtime_state: Arc<Mutex<RuntimeContext>>,
+    trust_store: Option<TrustStore>,
     approval_gate: Arc<CoreApprovalGate>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
@@ -2253,6 +2286,7 @@ impl CoreHandle {
             read_only,
         )?;
         // A recorded mode from the log wins over the configured one on resume.
+        core.trust_store = settings.trust_store.clone();
         core.read_only = read_only;
         core.mcp = mcp;
         core.diagnostics = DiagnosticsView {
@@ -2372,6 +2406,9 @@ impl CoreHandle {
             );
         if Some(recorded_mode) != configured_mode {
             agent.set_permission_mode(recorded_mode);
+        }
+        if let Some(provider) = &subagents {
+            provider.set_working_directory(initial_cwd.clone());
         }
         let project_origin = session.header().cwd.clone();
         let runtime_state = Arc::new(Mutex::new(RuntimeContext {
@@ -2550,6 +2587,7 @@ impl CoreHandle {
             initial_recovery: RecoveryReport::default(),
             diagnostics: DiagnosticsView::default(),
             runtime_state,
+            trust_store: None,
             approval_gate,
             subagents: subagent_handle,
             mcp: None,
@@ -2762,46 +2800,83 @@ impl CoreHandle {
             .permission_mode
     }
 
+    /// Whether `path` is inside the project origin or has durable trust.
+    #[must_use]
+    pub fn is_working_directory_trusted(&self, path: impl AsRef<Path>) -> bool {
+        let path = path.as_ref();
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if self.is_inside_project(&canonical) {
+            return true;
+        }
+        self.trust_store
+            .as_ref()
+            .is_some_and(|store| store.is_trusted(&canonical))
+    }
+
     /// Changes the live directory at a turn boundary. The project origin in
-    /// the session header is unchanged.
+    /// the session header is unchanged. A directory outside the project is
+    /// refused unless it was trusted previously.
     pub fn set_working_directory(&self, path: impl AsRef<Path>) -> Result<String, CoreError> {
+        self.change_working_directory(path.as_ref(), false)
+    }
+
+    /// Grants durable trust to `path` when it is outside the project, then
+    /// changes into it.
+    pub fn set_working_directory_trusted(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<String, CoreError> {
+        self.change_working_directory(path.as_ref(), true)
+    }
+
+    fn change_working_directory(
+        &self,
+        path: &Path,
+        trust_outside: bool,
+    ) -> Result<String, CoreError> {
         if self.read_only {
             return Err(CoreError::InvalidInput("session is read-only".to_string()));
         }
-        let path = path.as_ref();
         let canonical = path
             .canonicalize()
-            .map_err(|error| CoreError::InvalidInput(format!("invalid directory: {error}")))?;
+            .map_err(|_| WorkingDirectoryError::NotFound)?;
         if !canonical.is_dir() {
-            return Err(CoreError::InvalidInput(
-                "working directory is not a directory".to_string(),
-            ));
+            return Err(WorkingDirectoryError::NotDirectory.into());
         }
         if canonical.parent().is_none() {
-            return Err(CoreError::InvalidInput(
-                "working directory cannot be a filesystem root".to_string(),
-            ));
+            return Err(WorkingDirectoryError::Invalid(
+                "the working directory cannot be a filesystem root".to_string(),
+            )
+            .into());
         }
-        let project_origin = self.runtime_context().project_origin;
-        let origin = Path::new(&project_origin)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(&project_origin));
-        if !canonical.starts_with(&origin) {
-            return Err(CoreError::InvalidInput(
-                "working directory must stay inside the project".to_string(),
-            ));
+        let inside = self.is_inside_project(&canonical);
+        let allow_outside = inside
+            || self
+                .trust_store
+                .as_ref()
+                .is_some_and(|store| store.is_trusted(&canonical));
+        if !allow_outside {
+            if !trust_outside {
+                return Err(WorkingDirectoryError::Untrusted.into());
+            }
+            let store = self
+                .trust_store
+                .as_ref()
+                .ok_or(WorkingDirectoryError::Untrusted)?;
+            store.grant(&canonical)?;
         }
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         self.commands
             .send(Command::SetWorkingDirectory {
                 path: canonical,
+                allow_outside: inside || trust_outside || allow_outside,
                 reply,
             })
             .map_err(|_| CoreError::Closed)?;
         let result = answer
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| {
-                CoreError::InvalidInput("working directory change timed out".to_string())
+                WorkingDirectoryError::Invalid("the working directory change timed out".to_string())
             })?;
         match result {
             Ok(cwd) => {
@@ -2811,8 +2886,16 @@ impl CoreHandle {
                     .working_directory = cwd.clone();
                 Ok(cwd)
             }
-            Err(error) => Err(CoreError::InvalidInput(error)),
+            Err(error) => Err(error.into()),
         }
+    }
+
+    fn is_inside_project(&self, canonical: &Path) -> bool {
+        let project_origin = self.runtime_context().project_origin;
+        let origin = Path::new(&project_origin)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(&project_origin));
+        canonical.starts_with(origin)
     }
 
     /// Applies a permission mode to the live policy and publishes it. The
@@ -2987,10 +3070,24 @@ impl JsonlAgentSession {
 
     fn with_access(mut handle: JsonlSessionHandle, read_only: bool) -> Self {
         let header = handle.header().clone();
-        let working_directory = handle
+        let recorded = handle
             .read_all()
             .map(|events| aox_session::session_working_directory(&header, &events))
             .unwrap_or_else(|_| header.cwd.clone());
+        let mut working_directory = recorded.clone();
+        if !Path::new(&working_directory).is_dir() && Path::new(&header.cwd).is_dir() {
+            working_directory.clone_from(&header.cwd);
+            if !read_only {
+                let notice = working_directory::notice(&recorded, &working_directory);
+                let _ = handle.append(&[
+                    NewSessionEvent::new(SessionEventData::WorkingDirectoryChanged {
+                        cwd: working_directory.clone(),
+                    }),
+                    NewSessionEvent::visible(SessionEventData::UserMessage { message: notice }),
+                ]);
+                let _ = handle.flush();
+            }
+        }
         Self {
             handle: Arc::new(Mutex::new(handle)),
             header,
@@ -3295,6 +3392,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         state: &state,
         view: &view,
         projections: &projections,
+        subagents: subagents.as_ref(),
     };
     loop {
         tokio::select! {
@@ -3315,8 +3413,18 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     Some(Command::SetPermissionMode(mode)) => {
                         apply_permission_mode(&mut *session, &agent, &io, mode);
                     }
-                    Some(Command::SetWorkingDirectory { path, reply }) => {
-                        let result = apply_working_directory(&mut *session, &agent, &io, &path);
+                    Some(Command::SetWorkingDirectory {
+                        path,
+                        allow_outside,
+                        reply,
+                    }) => {
+                        let result = working_directory::apply(
+                            &mut *session,
+                            &agent,
+                            &io,
+                            &path,
+                            allow_outside,
+                        );
                         let _ = reply.send(result);
                     }
                 }
@@ -3454,8 +3562,18 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             apply_permission_mode(&mut *session, &agent, &io, mode);
                             continue;
                         }
-                        Some(Command::SetWorkingDirectory { path, reply }) => {
-                            let result = apply_working_directory(&mut *session, &agent, &io, &path);
+                        Some(Command::SetWorkingDirectory {
+                            path,
+                            allow_outside,
+                            reply,
+                        }) => {
+                            let result = working_directory::apply(
+                                &mut *session,
+                                &agent,
+                                &io,
+                                &path,
+                                allow_outside,
+                            );
                             let _ = reply.send(result);
                             continue;
                         }
@@ -3609,9 +3727,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                 pending_mode = Some(mode);
                             }
                             Some(Command::SetWorkingDirectory { reply, .. }) => {
-                                let _ = reply.send(Err(
-                                    "cannot change working directory during a turn".to_string(),
-                                ));
+                                let _ = reply.send(Err(WorkingDirectoryError::Busy));
                             }
                             #[cfg(test)]
                             Some(Command::Panic) => panic!("test core panic"),
@@ -3912,6 +4028,7 @@ struct CoreIO<'a> {
     state: &'a Arc<Mutex<RuntimeContext>>,
     view: &'a SharedView,
     projections: &'a Arc<Mutex<ProjectionRegistry>>,
+    subagents: Option<&'a Arc<InProcessSubagentProvider>>,
 }
 
 fn drain_idle_commands(
@@ -3933,8 +4050,12 @@ fn drain_idle_commands(
             Ok(Command::SetPermissionMode(mode)) => {
                 apply_permission_mode(session, agent, io, mode);
             }
-            Ok(Command::SetWorkingDirectory { path, reply }) => {
-                let result = apply_working_directory(session, agent, io, &path);
+            Ok(Command::SetWorkingDirectory {
+                path,
+                allow_outside,
+                reply,
+            }) => {
+                let result = working_directory::apply(session, agent, io, &path, allow_outside);
                 let _ = reply.send(result);
             }
             Ok(Command::Cancel { keep_inbox, .. }) => {
@@ -3950,65 +4071,6 @@ fn drain_idle_commands(
             Err(mpsc::error::TryRecvError::Disconnected) => return true,
         }
     }
-}
-
-fn apply_working_directory(
-    session: &mut dyn AgentSession,
-    agent: &Agent,
-    io: &CoreIO<'_>,
-    path: &Path,
-) -> Result<String, String> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|error| format!("invalid directory: {error}"))?;
-    if !canonical.is_dir() {
-        return Err("working directory is not a directory".to_string());
-    }
-    if canonical.parent().is_none() {
-        return Err("working directory cannot be a filesystem root".to_string());
-    }
-    let origin = Path::new(&session.header().cwd)
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(&session.header().cwd));
-    if !canonical.starts_with(&origin) {
-        return Err("working directory must stay inside the project".to_string());
-    }
-    let cwd = canonical.to_string_lossy().to_string();
-    let previous = session.working_directory();
-    if previous == cwd {
-        let mut state = io
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.working_directory.clone_from(&cwd);
-        return Ok(cwd);
-    }
-    let quote =
-        |value: &str| serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""));
-    let notice = Message::new(
-        MessageRole::User,
-        MessageSource::WorkingDirectory,
-        vec![ContentBlock::text(format!(
-            "The working directory changed from {} to {}.",
-            quote(&previous),
-            quote(&cwd)
-        ))],
-    );
-    let appended = session
-        .append(&[
-            NewSessionEvent::new(SessionEventData::WorkingDirectoryChanged { cwd: cwd.clone() }),
-            NewSessionEvent::visible(SessionEventData::UserMessage { message: notice }),
-        ])
-        .map_err(|error| error.to_string())?;
-    session.flush().map_err(|error| error.to_string())?;
-    agent.set_working_directory(&canonical);
-    io.state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .working_directory
-        .clone_from(&cwd);
-    publish_appended(io, &appended);
-    Ok(cwd)
 }
 
 fn apply_permission_mode(

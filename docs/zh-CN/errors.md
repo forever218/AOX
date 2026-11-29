@@ -57,6 +57,10 @@
 | `SESSION_READ_ONLY` | `error-session-read-only` | 该会话为只读。 |
 | `SESSION_ALREADY_EXISTS` | `error-session-already-exists` | 该会话已存在。 |
 | `SESSION_BROKEN` | `error-session-broken` | 会话存储已处于故障状态。 |
+| `WORKING_DIRECTORY_NOT_FOUND` | `error-working-directory-not-found` | 工作目录不存在。 |
+| `WORKING_DIRECTORY_NOT_DIRECTORY` | `error-working-directory-not-directory` | 工作目录不是目录。 |
+| `WORKING_DIRECTORY_UNTRUSTED` | `error-working-directory-untrusted` | 工作目录位于项目之外，且未受信任。 |
+| `WORKING_DIRECTORY_BUSY` | `error-working-directory-busy` | 回合进行中无法更改工作目录。 |
 | `ABORTED` | `error-aborted` | 回合已中止。 |
 | `ABORTED_BEFORE_DISPATCH` | `error-aborted-before-dispatch` | 工具调用在启动前已中止。 |
 | `INVALID_ARGUMENTS` | `error-invalid-arguments` | 工具参数无效。 |

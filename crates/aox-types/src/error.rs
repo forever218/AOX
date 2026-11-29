@@ -123,6 +123,10 @@ error_taxonomy! {
     SessionLocked => "SESSION_LOCKED" : ErrorSessionLocked => "error-session-locked", "The session is in use by another process.";
     SessionReadOnly => "SESSION_READ_ONLY" : ErrorSessionReadOnly => "error-session-read-only", "The session is read-only.";
     SessionAlreadyExists => "SESSION_ALREADY_EXISTS" : ErrorSessionAlreadyExists => "error-session-already-exists", "The session already exists.";
+    WorkingDirectoryNotFound => "WORKING_DIRECTORY_NOT_FOUND" : ErrorWorkingDirectoryNotFound => "error-working-directory-not-found", "The working directory does not exist.";
+    WorkingDirectoryNotDirectory => "WORKING_DIRECTORY_NOT_DIRECTORY" : ErrorWorkingDirectoryNotDirectory => "error-working-directory-not-directory", "The working directory is not a directory.";
+    WorkingDirectoryUntrusted => "WORKING_DIRECTORY_UNTRUSTED" : ErrorWorkingDirectoryUntrusted => "error-working-directory-untrusted", "The working directory is outside the project and is not trusted.";
+    WorkingDirectoryBusy => "WORKING_DIRECTORY_BUSY" : ErrorWorkingDirectoryBusy => "error-working-directory-busy", "The working directory cannot change during a turn.";
     SessionBroken => "SESSION_BROKEN" : ErrorSessionBroken => "error-session-broken", "The session store is in a failed state.";
     Aborted => "ABORTED" : ErrorAborted => "error-aborted", "The turn was aborted.";
     AbortedBeforeDispatch => "ABORTED_BEFORE_DISPATCH" : ErrorAbortedBeforeDispatch => "error-aborted-before-dispatch", "The tool call was aborted before it started.";
@@ -460,6 +464,10 @@ mod tests {
             "SESSION_LOCKED",
             "SESSION_READ_ONLY",
             "SESSION_ALREADY_EXISTS",
+            "WORKING_DIRECTORY_NOT_FOUND",
+            "WORKING_DIRECTORY_NOT_DIRECTORY",
+            "WORKING_DIRECTORY_UNTRUSTED",
+            "WORKING_DIRECTORY_BUSY",
             "SESSION_BROKEN",
             "ABORTED",
             "ABORTED_BEFORE_DISPATCH",
@@ -581,6 +589,10 @@ mod tests {
             "error-session-locked",
             "error-session-read-only",
             "error-session-already-exists",
+            "error-working-directory-not-found",
+            "error-working-directory-not-directory",
+            "error-working-directory-untrusted",
+            "error-working-directory-busy",
             "error-session-broken",
             "error-aborted",
             "error-aborted-before-dispatch",

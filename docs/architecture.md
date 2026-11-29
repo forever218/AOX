@@ -146,9 +146,18 @@ during a running turn returns Busy. The TUI exposes `/cd`, the SDK exposes
 `session/working-directory/get|set`, and ACP exposes the
 `session/set_working_directory` extension. `RuntimeContext` carries the
 project origin, live directory, permission mode, approval policy, and sandbox
-mode. A change must stay inside the project origin; moving outside requires the
-V2-05 trust flow. Existing shells, MCP/LSP children, memory, and project trust
-remain anchored to the origin until a later task migrates them.
+mode. A change inside the project origin needs no extra trust; a directory
+outside it is refused unless the trust store already records it, and
+`/cd --trust`, `set_working_directory_trusted`, or `"trust": true` in the
+SDK/ACP request grants that trust first. File tools, shell, the sandbox write
+root, context providers, and newly spawned subagents follow the live
+directory. Trust, session storage, MCP approval history, LSP startup, skills,
+project instructions, and memory stay anchored to the origin: an outside move
+is a scoped execution change, not a change of project identity (D-73).
+Historical relative tool paths in memory and compaction resolve against the
+directory recorded when the call ran. If a recorded directory disappears, the
+next write open commits a recovery back to the origin; a read-only open folds
+the same fallback without writing.
 
 The permission mode is durable too: `PermissionModeChanged` is appended when
 the mode changes, and on resume the last recorded mode overrides the configured
