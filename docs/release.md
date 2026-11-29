@@ -18,7 +18,7 @@ through `build.rs`, and rejects a package whose `aox --version` does not name
 that commit when the commit is known. `aox --version` prints:
 
 ```text
-aox 0.1.0 x86_64-pc-windows-msvc release commit=<sha>
+aox 0.1.1 x86_64-pc-windows-msvc release commit=<sha>
 ```
 
 `dist/<name>.zip.sha256` contains the SHA-256 digest in standard `sha256sum`
