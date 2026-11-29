@@ -283,6 +283,10 @@ impl EventSink<'_> {
     fn append(&mut self, batch: Vec<NewSessionEvent>) -> Result<(), AgentError> {
         append(self.session, self.observer, self.events, batch).map(|_| ())
     }
+
+    fn flush(&mut self) -> Result<(), AgentError> {
+        self.session.flush()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -917,6 +921,9 @@ impl Agent {
                 )?;
             }
             last_header = Some(header);
+            // Durable intent precedes the provider call: a crash must not
+            // leave a dispatched request with no log record.
+            session.flush()?;
 
             surface
                 .sync(&events)
@@ -1245,6 +1252,8 @@ impl Agent {
                     })],
                 )?;
             }
+            // A tool body never runs before its durable intent exists.
+            session.flush()?;
             let call_names = prepared
                 .iter()
                 .map(|item| item.as_ref().ok().map(|tool| tool.view.name.clone()))
@@ -2141,6 +2150,7 @@ impl Agent {
                             request: approval_request.clone(),
                         },
                     )])
+                    .and_then(|()| sink.flush())
                     .is_err()
                 {
                     return Err(PrepareFailure::new(
@@ -3020,6 +3030,138 @@ mod recovery_tests {
                 ..AgentConfig::default()
             },
         )
+    }
+
+    struct FlushSpy {
+        inner: MemorySession,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AgentSession for FlushSpy {
+        fn header(&self) -> &SessionHeader {
+            self.inner.header()
+        }
+
+        fn events(&mut self) -> Result<Vec<SessionEvent>, AgentError> {
+            self.inner.events()
+        }
+
+        fn append(&mut self, events: &[NewSessionEvent]) -> Result<Vec<SessionEvent>, AgentError> {
+            self.inner.append(events)
+        }
+
+        fn flush(&mut self) -> Result<(), AgentError> {
+            self.flushes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.flush()
+        }
+    }
+
+    struct FlushProbeAdapter {
+        inner: MockAdapter,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+        seen: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl LlmAdapter for FlushProbeAdapter {
+        fn name(&self) -> &str {
+            "flush-probe"
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a ModelRequest,
+            cancel: CancellationToken,
+        ) -> futures_core::stream::BoxStream<'a, Result<StreamChunk, LlmError>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(self.flushes.load(std::sync::atomic::Ordering::SeqCst));
+            self.inner.stream(request, cancel)
+        }
+    }
+
+    struct FlushProbeTool {
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl aox_tools::Tool for FlushProbeTool {
+        fn spec(&self) -> aox_tools::ToolSpec {
+            aox_tools::ToolSpec::new(
+                aox_types::ToolSchema::new("flush_probe", "probe", json!({"type": "object"})),
+                false,
+            )
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            context: aox_tools::ToolContext,
+        ) -> futures_util::future::BoxFuture<'a, Result<ToolResult, aox_tools::ToolError>> {
+            Box::pin(async move {
+                let seen = self.flushes.load(std::sync::atomic::Ordering::SeqCst);
+                Ok(ToolResult::text(
+                    context.call_id,
+                    format!("flushes={seen}"),
+                    false,
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_intent_is_flushed_before_dispatch_and_tool_bodies() {
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter = Arc::new(FlushProbeAdapter {
+            inner: MockAdapter::new(vec![
+                MockResponse::tool_call(
+                    aox_types::ToolCallId::new("call-1").unwrap(),
+                    "flush_probe",
+                    "{}",
+                ),
+                MockResponse::text("done"),
+            ]),
+            flushes: flushes.clone(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(FlushProbeTool {
+            flushes: flushes.clone(),
+        }));
+        let agent = Agent::new(
+            adapter.clone(),
+            tools,
+            Arc::new(aox_policy::AllowAllPolicy),
+            AgentConfig::default(),
+        );
+        let mut session = FlushSpy {
+            inner: MemorySession::new("."),
+            flushes,
+        };
+        agent
+            .run_turn(
+                &mut session,
+                Message::user("go"),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let seen = adapter.seen.lock().unwrap().clone();
+        assert!(seen[0] >= 1, "request dispatch preceded the header flush");
+        let events = session.events().unwrap();
+        let results = events
+            .iter()
+            .filter_map(|event| match &event.data {
+                SessionEventData::ToolResult { result, .. } => Some(result.text_content()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            results[0].contains("flushes=2"),
+            "tool body ran before the ToolStarted flush: {}",
+            results[0]
+        );
     }
 
     #[test]

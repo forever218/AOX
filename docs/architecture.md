@@ -191,6 +191,11 @@ one token per character, so CJK and mixed sessions compact at roughly the right
 size. Provider finish replay metadata is appended as a non-surface
 `AssistantReplayState` event and survives resume.
 
+Durable intent precedes side effects: the committed request header and
+context are flushed before the provider call, an approval request is flushed
+before AOX waits, and each `ToolStarted` is flushed before any tool body runs.
+A flush failure aborts the turn instead of dispatching an unlogged action.
+
 Before every provider request the surface messages pass through a repair
 step: a missing tool result for an assistant tool call becomes a synthetic
 unknown-outcome tool message, orphan tool results are dropped, and
