@@ -11,3 +11,6 @@
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts
+
+# Tool-result artifacts written by tests with a relative spill root.
+artifacts/
