@@ -52,6 +52,8 @@ impl McpTool {
         }
         let description = sandbox_label(sandbox, &description);
         let schema = ToolSchema::new(name, description, parameters);
+        // Server annotations never lower capabilities: they come from an
+        // untrusted peer and a lower claim could widen Auto and scheduling.
         let capabilities = ToolCapabilities {
             read_only: false,
             concurrency_safe: false,
@@ -59,7 +61,10 @@ impl McpTool {
             open_world: true,
         };
         Ok(Self {
-            spec: ToolSpec::new(schema, false).with_capabilities(capabilities),
+            spec: ToolSpec::new(schema, false)
+                .with_capabilities(capabilities)
+                .with_interrupt_behavior(aox_tools::InterruptBehavior::Wait)
+                .with_search_hint(format!("MCP tool {} on {}", def.name, client.server_name())),
             raw_name: def.name,
             client,
             timeout,
@@ -250,6 +255,7 @@ impl Tool for McpResourceTool {
                             "mcp": {"server": self.client.server_name(), "tool": "read_resource"}
                         })),
                         error: None,
+                        canonical: None,
                     })
                 }
                 ResourceAction::Subscribe => {
@@ -438,6 +444,7 @@ impl Tool for McpPromptTool {
                             "mcp": {"server": self.client.server_name(), "tool": "prompt"}
                         })),
                         error: None,
+                        canonical: None,
                     })
                 }
                 other => Err(ToolError::new(format!("unknown prompt action: {other}"))
@@ -468,6 +475,7 @@ fn call_result(call_id: ToolCallId, server: &str, tool: &str, call: McpCallResul
             is_error: true,
             meta: Some(meta),
             error: Some(ToolErrorInfo::new(ErrorCode::McpToolError, text)),
+            canonical: None,
         }
     } else {
         ToolResult {
@@ -476,6 +484,7 @@ fn call_result(call_id: ToolCallId, server: &str, tool: &str, call: McpCallResul
             is_error: false,
             meta: Some(meta),
             error: None,
+            canonical: None,
         }
     }
 }

@@ -261,11 +261,16 @@ item is completed; at 72+ columns a right-hand Plan sidebar shows it next to
 the transcript.
 
 The tool pipeline is validate -> pre-execute -> approval -> guards -> execute
--> post-execute -> finalize -> result. Guards can only deny. Arguments are
-frozen before policy evaluation. Scheduling uses a bounded semaphore;
-concurrency-safe tools may overlap, everything else is an exclusive barrier,
-and results are emitted in model order. Oversized results spill under the
-session artifacts directory with a locator.
+-> post-execute -> finalize -> validate output -> result. Guards can only deny.
+Arguments are frozen before policy evaluation. A successful result validates
+against the tool's declared output schema; structured meta is frozen as the
+canonical value, and a post-execute value replacement recomputes both its
+content and meta so spill, compaction, and cards agree. Scheduling uses a
+bounded semaphore; concurrency-safe tools may overlap, everything else is an
+exclusive barrier, and results are emitted in model order. A tool declares
+`max_result_size` and an interrupt behavior: `Cancel` aborts with the turn,
+`Wait` finishes after an interrupt. Oversized results spill under the session
+artifacts directory with a locator.
 
 Policy is deny-first: tool deny, tool ask, policy self-check, tool deny,
 interaction requirement, content ask, safety check, bypass, tool allow, then

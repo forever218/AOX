@@ -96,6 +96,16 @@ impl ToolResultSpiller {
         self.spill_result(result).is_ok()
     }
 
+    /// Spills at `limit` when it is lower than the policy threshold. A tool
+    /// can declare a smaller maximum result size than the global default.
+    pub fn govern_limit(&self, result: &mut ToolResult, limit: usize) -> bool {
+        let limit = limit.min(self.policy.threshold_chars);
+        if limit == 0 || result_text_chars(result) <= limit {
+            return false;
+        }
+        self.spill_result(result).is_ok()
+    }
+
     /// Best-effort aggregate budget. Result order is preserved.
     pub fn govern_batch(&self, results: &mut [ToolResult]) {
         let mut total: usize = results.iter().map(result_text_chars).sum();

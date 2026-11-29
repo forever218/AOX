@@ -38,6 +38,16 @@ pub enum PostToolDecision {
     Block(String),
 }
 
+/// Canonical presentation of a structured tool value: its `text` field when
+/// present, otherwise compact JSON.
+#[must_use]
+pub fn render_value(value: &Value) -> String {
+    if let Some(text) = value.get("text").and_then(Value::as_str) {
+        return text.to_string();
+    }
+    serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
+}
+
 pub trait ToolPreHook: Send + Sync {
     fn check(&self, call: &ToolCallView) -> PreToolDecision;
 }
@@ -81,6 +91,36 @@ impl ToolPipeline {
         self
     }
 
+    /// Validates a successful result against its declared output schema and
+    /// freezes structured meta as the canonical value. Text-only tools
+    /// validate a synthesized `{"text": ...}` value without storing a copy.
+    pub fn finalize_output(
+        spec: &ToolSpec,
+        mut result: ToolResult,
+    ) -> Result<ToolResult, ToolError> {
+        if result.is_error {
+            return Ok(result);
+        }
+        let declared = !matches!(&spec.schema.output, Value::Object(map) if map.is_empty());
+        let value = result
+            .meta
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({"text": result.text_content()}));
+        if declared {
+            validate_schema(&spec.schema.output, &value).map_err(|message| {
+                ToolError::new(format!("tool output failed its schema: {message}"))
+                    .with_code(aox_types::ErrorCode::ToolResultBlocked)
+            })?;
+        }
+        if result.meta.is_some() {
+            result.canonical = result.meta.clone();
+        }
+        if result.content.is_empty() {
+            result.content = vec![ContentBlock::text(render_value(&value))];
+        }
+        Ok(result)
+    }
+
     pub fn validate_input(spec: &ToolSpec, input: &Value) -> Result<(), ToolError> {
         if !input.is_object() {
             return Err(ToolError::new("tool arguments must be a JSON object")
@@ -122,9 +162,9 @@ impl ToolPipeline {
                     result.content = content;
                 }
                 PostToolDecision::AcceptValue(value) => {
-                    if result.content.is_empty() {
-                        result.content.push(ContentBlock::text(value.to_string()));
-                    }
+                    // A replaced value owns both the presentation and meta so
+                    // spill, compaction, and cards agree after the hook.
+                    result.content = vec![ContentBlock::text(render_value(&value))];
                     result.meta = Some(value);
                 }
                 PostToolDecision::Block(reason) => {

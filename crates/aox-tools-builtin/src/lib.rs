@@ -40,6 +40,7 @@ fn spec(
         capabilities.concurrency_safe,
     )
     .with_capabilities(capabilities)
+    .with_search_hint(format!("{name}: {description}"))
 }
 
 fn read_only() -> ToolCapabilities {

@@ -6,7 +6,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Tool, ToolContext, ToolError};
+use crate::{InterruptBehavior, Tool, ToolContext, ToolError};
 
 const DEFAULT_PARALLELISM: usize = 8;
 
@@ -24,6 +24,19 @@ impl ToolInvocation {
             input,
             context,
         }
+    }
+
+    fn waits_for_interrupt(&self) -> bool {
+        self.tool.spec().interrupt_behavior == InterruptBehavior::Wait
+    }
+
+    fn dispatch_context(&self) -> ToolContext {
+        let mut context = self.context.clone();
+        if self.waits_for_interrupt() {
+            // A wait tool finishes even after the turn was interrupted.
+            context.cancel = CancellationToken::new();
+        }
+        context
     }
 
     fn aborted(&self) -> ToolResult {
@@ -64,7 +77,14 @@ impl ToolScheduler {
         while index < invocations.len() {
             if cancel.is_cancelled() {
                 for (slot, invocation) in invocations.iter().enumerate().skip(index) {
-                    results[slot] = Some(Ok(invocation.aborted()));
+                    results[slot] = Some(if invocation.waits_for_interrupt() {
+                        invocation
+                            .tool
+                            .execute(invocation.input.clone(), invocation.dispatch_context())
+                            .await
+                    } else {
+                        Ok(invocation.aborted())
+                    });
                 }
                 break;
             }
@@ -84,13 +104,13 @@ impl ToolScheduler {
                     .await;
             } else {
                 let invocation = &invocations[index];
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() && !invocation.waits_for_interrupt() {
                     results[index] = Some(Ok(invocation.aborted()));
                 } else {
                     results[index] = Some(
                         invocation
                             .tool
-                            .execute(invocation.input.clone(), invocation.context.clone())
+                            .execute(invocation.input.clone(), invocation.dispatch_context())
                             .await,
                     );
                 }
@@ -121,7 +141,7 @@ impl ToolScheduler {
         let semaphore = Arc::new(Semaphore::new(self.parallelism));
         let mut tasks = JoinSet::new();
         for (offset, invocation) in group.iter().enumerate() {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() && !invocation.waits_for_interrupt() {
                 results[base + offset] = Some(Ok(invocation.aborted()));
                 continue;
             }
@@ -132,7 +152,7 @@ impl ToolScheduler {
                 .expect("tool semaphore is never closed");
             let tool = invocation.tool.clone();
             let input = invocation.input.clone();
-            let context = invocation.context.clone();
+            let context = invocation.dispatch_context();
             tasks.spawn(async move {
                 let _permit = permit;
                 (offset, tool.execute(input, context).await)

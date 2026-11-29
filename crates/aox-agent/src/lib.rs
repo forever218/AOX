@@ -2319,7 +2319,13 @@ fn finish_tool(
         Ok(result) => result,
         Err(error) => ToolResult::error(prepared.call_id.clone(), error.code, error.message),
     };
-    let mut result = prepared.tool.finalize_content(result);
+    let spec = prepared.tool.spec();
+    let result = prepared.tool.finalize_content(result);
+    let mut result = match ToolPipeline::finalize_output(&spec, result) {
+        Ok(result) => result,
+        Err(error) => ToolResult::error(prepared.call_id.clone(), error.code, error.message),
+    };
+    spiller.govern_limit(&mut result, spec.max_result_size);
     spiller.govern(&mut result);
     result
 }

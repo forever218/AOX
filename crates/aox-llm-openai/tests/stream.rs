@@ -118,6 +118,7 @@ async fn maps_assistant_tool_calls_and_tool_results_back_to_the_wire() {
         is_error: false,
         meta: None,
         error: None,
+        canonical: None,
     });
     let mut request = request();
     request.messages = vec![Message::user("go"), assistant, tool];
@@ -224,6 +225,7 @@ async fn preserves_tool_result_images_and_marks_capped_media() {
         is_error: false,
         meta: None,
         error: None,
+        canonical: None,
     }));
     let mut request = request();
     request.messages = messages;

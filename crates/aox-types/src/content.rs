@@ -94,6 +94,9 @@ pub struct ToolResult {
     pub meta: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ToolErrorInfo>,
+    /// Frozen structured value validated against the tool's output schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical: Option<serde_json::Value>,
 }
 
 impl ToolResult {
@@ -105,6 +108,7 @@ impl ToolResult {
             is_error,
             meta: None,
             error: None,
+            canonical: None,
         }
     }
 
@@ -117,6 +121,7 @@ impl ToolResult {
             is_error: true,
             meta: None,
             error: Some(ToolErrorInfo::new(code, message)),
+            canonical: None,
         }
     }
 

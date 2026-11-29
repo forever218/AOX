@@ -49,10 +49,26 @@ impl Default for ToolCapabilities {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InterruptBehavior {
+    /// Cancel the running tool when the turn is interrupted.
+    #[default]
+    Cancel,
+    /// Let the tool finish before the turn ends.
+    Wait,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolSpec {
     pub schema: ToolSchema,
     pub capabilities: ToolCapabilities,
+    pub interrupt_behavior: InterruptBehavior,
+    /// Maximum model-visible result size before spill.
+    pub max_result_size: usize,
+    /// Keywords used by deferred tool search; deferred tools stay hidden
+    /// until searched.
+    pub search_hint: Option<String>,
+    pub deferred: bool,
 }
 
 impl ToolSpec {
@@ -64,6 +80,10 @@ impl ToolSpec {
                 concurrency_safe,
                 ..ToolCapabilities::default()
             },
+            interrupt_behavior: InterruptBehavior::Cancel,
+            max_result_size: DEFAULT_RESULT_THRESHOLD,
+            search_hint: None,
+            deferred: false,
         }
     }
 
@@ -76,6 +96,30 @@ impl ToolSpec {
     #[must_use]
     pub fn with_output_schema(mut self, output: Value) -> Self {
         self.schema.output = output;
+        self
+    }
+
+    #[must_use]
+    pub fn with_interrupt_behavior(mut self, behavior: InterruptBehavior) -> Self {
+        self.interrupt_behavior = behavior;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_result_size(mut self, max: usize) -> Self {
+        self.max_result_size = max;
+        self
+    }
+
+    #[must_use]
+    pub fn with_search_hint(mut self, hint: impl Into<String>) -> Self {
+        self.search_hint = Some(hint.into());
+        self
+    }
+
+    #[must_use]
+    pub fn deferred(mut self) -> Self {
+        self.deferred = true;
         self
     }
 }

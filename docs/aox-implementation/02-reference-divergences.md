@@ -2177,3 +2177,18 @@ Reason: AOX records every accepted stream before deciding recovery, and the
 session log is the source of truth; rewriting the request context would make
 the logged request and the sent request diverge. The diagnostic attempt record
 keeps recovery observable without polluting conversation history.
+
+## D-76 MCP annotations never lower capabilities
+
+- CC maps MCP `readOnlyHint`, `destructiveHint`, and `openWorldHint` into tool
+  capabilities. AOX keeps MCP tools at `read_only = false`,
+  `destructive = true`, `open_world = true` regardless of annotations; hints
+  shape scheduling and presentation only.
+- AOX does carry the tool's declared `max_result_size`, search hint, and
+  interrupt behavior from MCP: they bound output and decide whether an
+  in-flight call finishes, and cannot widen the permission surface.
+
+Reason: annotations are peer-supplied and can be wrong or malicious; letting
+them lower the destructive or read-only classification would widen Auto and
+the scheduler based on untrusted metadata. The P8 MCP security review already
+requires this fail-closed posture.

@@ -252,3 +252,119 @@ fn echo_tool_executes() {
         .unwrap();
     assert_eq!(result.text_content(), "hello");
 }
+
+#[test]
+fn output_schema_validation_freezes_canonical_meta() {
+    let schema =
+        ToolSchema::new("writer", "writer", json!({"type": "object"})).with_output(json!({
+            "type": "object",
+            "required": ["text"],
+            "properties": {"text": {"type": "string"}}
+        }));
+    let spec = ToolSpec::new(schema, false);
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let ok = ToolResult::text(call_id.clone(), "hello", false);
+    let ok = ToolPipeline::finalize_output(&spec, ok).unwrap();
+    assert!(
+        ok.canonical.is_none(),
+        "synthesized values are not duplicated"
+    );
+
+    let mut bad = ToolResult::text(call_id.clone(), "hello", false);
+    bad.meta = Some(json!({"text": 1}));
+    let error = ToolPipeline::finalize_output(&spec, bad).unwrap_err();
+    assert_eq!(error.code, aox_types::ErrorCode::ToolResultBlocked);
+
+    let mut structured = ToolResult::text(call_id, "hello", false);
+    structured.meta = Some(json!({"text": "hello"}));
+    let frozen = ToolPipeline::finalize_output(&spec, structured).unwrap();
+    assert_eq!(frozen.canonical, Some(json!({"text": "hello"})));
+}
+
+#[test]
+fn a_declared_result_maximum_spills_below_the_global_threshold() {
+    let temp = TempDir::new().unwrap();
+    let spiller = ToolResultSpiller::new(
+        temp.path(),
+        aox_tools::SpillPolicy {
+            threshold_chars: 1_000,
+            preview_bytes: 20,
+            aggregate_chars: 1_000,
+        },
+    );
+    let mut result = ToolResult::text(ToolCallId::new("call-1").unwrap(), "x".repeat(100), false);
+    assert!(spiller.govern_limit(&mut result, 10));
+    assert_eq!(
+        result.meta.as_ref().and_then(|meta| meta.get("spilled")),
+        Some(&json!(true))
+    );
+    assert!(result.text_content().contains("[full result:"));
+}
+
+struct CancelCheckProbe {
+    spec: ToolSpec,
+}
+
+impl Tool for CancelCheckProbe {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            if context.cancel.is_cancelled() {
+                return Err(ToolError::new("cancelled")
+                    .with_code(aox_types::ErrorCode::AbortedBeforeDispatch));
+            }
+            Ok(ToolResult::text(context.call_id, "finished", false))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_wait_tool_finishes_after_interrupt() {
+    let spec = ToolSpec::new(
+        ToolSchema::new("wait", "wait", json!({"type": "object"})),
+        false,
+    )
+    .with_interrupt_behavior(aox_tools::InterruptBehavior::Wait);
+    let tool: Arc<dyn Tool> = Arc::new(CancelCheckProbe { spec });
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let results = ToolScheduler::default()
+        .run(
+            vec![ToolInvocation::new(tool, json!({}), context("call-wait"))],
+            cancel,
+        )
+        .await;
+    let result = results.into_iter().next().unwrap().unwrap();
+    assert!(!result.is_error);
+    assert_eq!(result.text_content(), "finished");
+}
+
+#[tokio::test]
+async fn a_cancel_tool_is_aborted_before_dispatch() {
+    let spec = ToolSpec::new(
+        ToolSchema::new("cancel", "cancel", json!({"type": "object"})),
+        false,
+    );
+    let tool: Arc<dyn Tool> = Arc::new(CancelCheckProbe { spec });
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let results = ToolScheduler::default()
+        .run(
+            vec![ToolInvocation::new(tool, json!({}), context("call-cancel"))],
+            cancel,
+        )
+        .await;
+    let result = results.into_iter().next().unwrap().unwrap();
+    assert!(result.is_error);
+    assert_eq!(
+        result.error.as_ref().map(|error| error.code.as_str()),
+        Some("ABORTED_BEFORE_DISPATCH")
+    );
+}
