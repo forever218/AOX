@@ -1067,8 +1067,16 @@ fn local_agent_inner(
     let mcp = if start_mcp && !settings.mcp_servers.is_empty() {
         let manager = McpManager::start(&settings.mcp_servers, &settings.workspace)
             .map_err(|error| CoreError::Config(format!("MCP startup failed: {error}")))?;
-        for tool in manager.tools() {
-            registry.register(tool);
+        let tools = manager.tools();
+        // A large MCP catalog stays out of the request schema until the model
+        // searches it, matching the deferred-tool budget.
+        let defer = tools.len() > 20;
+        for tool in tools {
+            if defer {
+                registry.register_deferred(tool);
+            } else {
+                registry.register(tool);
+            }
         }
         Some(manager)
     } else {
@@ -1095,9 +1103,21 @@ fn local_agent_inner(
         )));
         config.skill_catalog = catalog.render_catalog();
     }
-    let agent = Agent::new(llm, registry, Arc::new(policy), config)
+    let specs = registry.all_specs();
+    let admission = specs.iter().any(|spec| spec.deferred).then(|| {
+        let admission = std::sync::Arc::new(aox_tools::ToolAdmission::new());
+        registry.register(std::sync::Arc::new(aox_tools::ToolSearchTool::new(
+            specs,
+            admission.clone(),
+        )));
+        admission
+    });
+    let mut agent = Agent::new(llm, registry, Arc::new(policy), config)
         .with_approval(Arc::new(approval))
         .with_context_providers(aox_prompt::ContextRegistry::default_environment());
+    if let Some(admission) = admission {
+        agent = agent.with_tool_admission(admission);
+    }
     Ok((agent, mcp))
 }
 

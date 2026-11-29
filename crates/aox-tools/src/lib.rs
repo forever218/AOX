@@ -5,6 +5,7 @@ mod file_state;
 mod pipeline;
 mod scheduler;
 mod schema;
+mod search;
 mod spill;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,7 @@ pub use pipeline::{
     ToolPreHook,
 };
 pub use scheduler::{ToolInvocation, ToolScheduler};
+pub use search::{ToolAdmission, ToolSearchTool, MAX_SEARCH_RESULTS};
 pub use spill::{
     ContentReplacementState, SpillError, SpillOutcome, SpillPolicy, ToolResultSpiller,
     DEFAULT_AGGREGATE_BUDGET, DEFAULT_PREVIEW_BYTES, DEFAULT_RESULT_THRESHOLD,
@@ -229,6 +231,7 @@ pub trait Tool: Send + Sync {
 pub struct ToolRegistry {
     global: BTreeMap<String, Arc<dyn Tool>>,
     scoped: BTreeMap<String, Arc<dyn Tool>>,
+    deferred: BTreeSet<String>,
 }
 
 impl ToolRegistry {
@@ -239,6 +242,17 @@ impl ToolRegistry {
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         self.global.insert(tool.spec().schema.name, tool);
+    }
+
+    /// Registers a tool whose schema stays hidden until a search admits it.
+    pub fn register_deferred(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.spec().schema.name;
+        self.deferred.insert(name.clone());
+        self.global.insert(name, tool);
+    }
+
+    fn is_deferred(&self, spec: &ToolSpec) -> bool {
+        spec.deferred || self.deferred.contains(&spec.schema.name)
     }
 
     pub fn register_scoped(&mut self, tool: Arc<dyn Tool>) {
@@ -278,6 +292,57 @@ impl ToolRegistry {
             .filter(|tool| tool.is_active(context))
             .map(|tool| tool.spec().schema)
             .collect()
+    }
+
+    /// Every registered spec, including deferred tools; used to build the
+    /// search tool's catalog.
+    #[must_use]
+    pub fn all_specs(&self) -> Vec<ToolSpec> {
+        self.names()
+            .into_iter()
+            .filter_map(|name| self.get(name))
+            .map(|tool| {
+                let mut spec = tool.spec();
+                if self.deferred.contains(&spec.schema.name) {
+                    spec.deferred = true;
+                }
+                spec
+            })
+            .collect()
+    }
+
+    /// The per-step admitted schema set. A deferred tool is included only
+    /// after a search admitted it.
+    #[must_use]
+    pub fn specs_for_admitted(
+        &self,
+        context: &ToolScopeContext,
+        admission: &ToolAdmission,
+    ) -> Vec<ToolSchema> {
+        self.names()
+            .into_iter()
+            .filter_map(|name| self.get(name))
+            .filter(|tool| tool.is_active(context))
+            .filter(|tool| {
+                let spec = tool.spec();
+                !self.is_deferred(&spec) || admission.is_admitted(&spec.schema.name)
+            })
+            .map(|tool| tool.spec().schema)
+            .collect()
+    }
+
+    /// Dispatch-side check matching `specs_for_admitted`.
+    #[must_use]
+    pub fn get_admitted_for(
+        &self,
+        name: &str,
+        context: &ToolScopeContext,
+        admission: &ToolAdmission,
+    ) -> Option<Arc<dyn Tool>> {
+        self.get_for(name, context).filter(|tool| {
+            let spec = tool.spec();
+            !self.is_deferred(&spec) || admission.is_admitted(&spec.schema.name)
+        })
     }
 
     #[must_use]
@@ -321,7 +386,17 @@ impl ToolRegistry {
             .filter(|(name, _)| keep(name))
             .map(|(name, tool)| (name.clone(), tool.clone()))
             .collect();
-        Ok(Self { global, scoped })
+        let deferred = self
+            .deferred
+            .iter()
+            .filter(|name| keep(name))
+            .cloned()
+            .collect();
+        Ok(Self {
+            global,
+            scoped,
+            deferred,
+        })
     }
 
     #[must_use]

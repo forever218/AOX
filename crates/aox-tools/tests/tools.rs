@@ -368,3 +368,78 @@ async fn a_cancel_tool_is_aborted_before_dispatch() {
         Some("ABORTED_BEFORE_DISPATCH")
     );
 }
+
+#[tokio::test]
+async fn a_deferred_tool_appears_only_after_search() {
+    use aox_tools::{ToolAdmission, ToolScopeContext, ToolSearchTool};
+
+    let deferred = ToolSpec::new(
+        ToolSchema::new(
+            "database_query",
+            "Query the billing database",
+            json!({"type": "object"}),
+        ),
+        false,
+    )
+    .deferred()
+    .with_search_hint("billing database sql");
+    let normal = ToolSpec::new(
+        ToolSchema::new("echo", "Echo text", json!({"type": "object"})),
+        true,
+    );
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(Probe {
+        spec: deferred,
+        barrier: None,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    registry.register(Arc::new(Probe {
+        spec: normal,
+        barrier: None,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    let admission = Arc::new(ToolAdmission::new());
+    let scope = ToolScopeContext::new(std::env::temp_dir());
+    let initial = registry.specs_for_admitted(&scope, &admission);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].name, "echo");
+    assert!(registry
+        .get_admitted_for("database_query", &scope, &admission)
+        .is_none());
+
+    let search = ToolSearchTool::new(registry.all_specs(), admission.clone());
+    let result = search
+        .execute(json!({"query": "billing"}), context("call-search"))
+        .await
+        .unwrap();
+    assert_eq!(result.meta, Some(json!({"tools": ["database_query"]})));
+    assert!(admission.is_admitted("database_query"));
+    let admitted = registry.specs_for_admitted(&scope, &admission);
+    assert_eq!(admitted.len(), 2);
+    assert!(registry
+        .get_admitted_for("database_query", &scope, &admission)
+        .is_some());
+}
+
+#[test]
+fn a_registry_deferred_register_marks_its_specs() {
+    use aox_tools::{ToolAdmission, ToolScopeContext};
+
+    let spec = ToolSpec::new(
+        ToolSchema::new("hidden", "Hidden tool", json!({"type": "object"})),
+        false,
+    );
+    let mut registry = ToolRegistry::new();
+    registry.register_deferred(Arc::new(Probe {
+        spec,
+        barrier: None,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    let admission = ToolAdmission::new();
+    let scope = ToolScopeContext::new(std::env::temp_dir());
+    assert!(registry.all_specs()[0].deferred);
+    assert!(registry.specs_for_admitted(&scope, &admission).is_empty());
+    assert!(registry
+        .get_admitted_for("hidden", &scope, &admission)
+        .is_none());
+}

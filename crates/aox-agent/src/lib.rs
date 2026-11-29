@@ -314,6 +314,7 @@ pub struct Agent {
     context: Option<ContextRegistry>,
     post_compact: Option<Arc<dyn PostCompactContext>>,
     hooks: aox_hooks::HookRegistry,
+    admission: std::sync::Arc<aox_tools::ToolAdmission>,
 }
 
 impl Agent {
@@ -359,7 +360,17 @@ impl Agent {
             context: None,
             post_compact: None,
             hooks,
+            admission: std::sync::Arc::new(aox_tools::ToolAdmission::new()),
         }
+    }
+
+    #[must_use]
+    pub fn with_tool_admission(
+        mut self,
+        admission: std::sync::Arc<aox_tools::ToolAdmission>,
+    ) -> Self {
+        self.admission = admission;
+        self
     }
 
     pub fn set_step_inbox(&mut self, inbox: Arc<dyn StepInbox>) {
@@ -686,7 +697,7 @@ impl Agent {
             })],
         )?;
 
-        let tool_specs = self.tools.specs_for(&scope);
+        let tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
         let tool_names = tool_specs
             .iter()
             .map(|spec| spec.name.clone())
@@ -1990,7 +2001,10 @@ impl Agent {
                 ));
             }
         };
-        let Some(tool) = self.tools.get_for(&call.name, scope) else {
+        let Some(tool) = self
+            .tools
+            .get_admitted_for(&call.name, scope, &self.admission)
+        else {
             return Err(PrepareFailure::new(
                 &call_id,
                 ErrorCode::UnknownTool,

@@ -270,7 +270,10 @@ bounded semaphore; concurrency-safe tools may overlap, everything else is an
 exclusive barrier, and results are emitted in model order. A tool declares
 `max_result_size` and an interrupt behavior: `Cancel` aborts with the turn,
 `Wait` finishes after an interrupt. Oversized results spill under the session
-artifacts directory with a locator.
+artifacts directory with a locator. A tool marked deferred, or an MCP catalog
+over 20 tools, stays out of the request schema until `tool_search` matches it
+and admits it for later steps; the admitted set is rebuilt per step and checked
+again at dispatch.
 
 Policy is deny-first: tool deny, tool ask, policy self-check, tool deny,
 interaction requirement, content ask, safety check, bypass, tool allow, then
