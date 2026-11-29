@@ -835,32 +835,38 @@ async fn approval_is_audited_and_allowed_once_runs_tool() {
 
 #[tokio::test]
 async fn length_finish_does_not_dispatch_tool_calls() {
-    let call_id = ToolCallId::new("call-1").unwrap();
-    let response = MockResponse::from_chunks(vec![
-        StreamChunk::BlockStart {
-            index: 0,
-            block_type: BlockType::Text,
-        },
-        StreamChunk::TextDelta {
-            index: 0,
-            text: "cut".to_string(),
-        },
-        StreamChunk::BlockStart {
-            index: 1,
-            block_type: BlockType::ToolCall,
-        },
-        StreamChunk::ToolCallDelta {
-            index: 1,
-            id: Some(call_id),
-            name: Some("echo".to_string()),
-            arguments_delta: "{\"text\":\"partial\"}".to_string(),
-        },
-        StreamChunk::Finish {
-            reason: FinishReason::Length,
-            replay_state: None,
-        },
+    let length_response = || {
+        MockResponse::from_chunks(vec![
+            StreamChunk::BlockStart {
+                index: 0,
+                block_type: BlockType::Text,
+            },
+            StreamChunk::TextDelta {
+                index: 0,
+                text: "cut".to_string(),
+            },
+            StreamChunk::BlockStart {
+                index: 1,
+                block_type: BlockType::ToolCall,
+            },
+            StreamChunk::ToolCallDelta {
+                index: 1,
+                id: Some(ToolCallId::new("call-1").unwrap()),
+                name: Some("echo".to_string()),
+                arguments_delta: "{\"text\":\"partial\"}".to_string(),
+            },
+            StreamChunk::Finish {
+                reason: FinishReason::Length,
+                replay_state: None,
+            },
+        ])
+    };
+    let agent = echo_agent(vec![
+        length_response(),
+        length_response(),
+        length_response(),
+        length_response(),
     ]);
-    let agent = echo_agent(vec![response]);
     let mut session = MemorySession::new(".");
     let outcome = agent
         .run_turn(&mut session, "go", CancellationToken::new(), None)

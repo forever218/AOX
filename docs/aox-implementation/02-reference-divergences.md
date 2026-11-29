@@ -2160,3 +2160,20 @@ widening the write scope.
 
 Reason: the user asked for tools to stop defaulting to `ask`; keeping the
 deny-first pipeline ahead of Auto preserves the security posture.
+
+## D-75 Output recovery keeps the truncated partial
+
+- CC reissues the request with the pre-attempt messages when it escalates the
+  output budget. AOX has already committed and streamed the truncated partial,
+  so the escalated request carries it as the last assistant message; the same
+  request is reissued with a 64k budget rather than a hidden context rewrite.
+- Recoverable attempts remain durable `AssistantAttempt` diagnostics and are
+  visible to session-event subscribers; they never enter the model-visible
+  surface. CC withholds them from the UI stream entirely.
+- A pending steer ends the length recovery path immediately, so automatic
+  resume cannot delay user input.
+
+Reason: AOX records every accepted stream before deciding recovery, and the
+session log is the source of truth; rewriting the request context would make
+the logged request and the sent request diverge. The diagnostic attempt record
+keeps recovery observable without polluting conversation history.

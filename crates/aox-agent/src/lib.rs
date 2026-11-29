@@ -102,6 +102,25 @@ impl TurnInput for &str {
     }
 }
 
+/// Closed recovery protocol for the step loop. Every recoverable condition
+/// maps to one action; `Surface` ends the turn with its typed reason.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryAction {
+    /// Prompt overflow: drain staged context, then compact and retry.
+    Compact,
+    /// Output cap hit at the default budget: retry the same request larger.
+    EscalateOutput,
+    /// Output cap hit again: ask the model to resume mid-thought.
+    ResumeOutput { attempt: u32 },
+    /// A stream ended without a finish or another retryable transport error.
+    TruncateRetry,
+    /// Recovery is unavailable or exhausted.
+    Surface,
+}
+
+pub const ESCALATED_MAX_OUTPUT_TOKENS: u32 = 64_000;
+pub const MAX_OUTPUT_RESUMES: u32 = 3;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
     #[error("session error: {0}")]
@@ -712,6 +731,9 @@ impl Agent {
         let mut active_model = self.config.model.clone();
         let mut active_provider = self.config.provider.clone();
         let mut estimator = ContextEstimator::new();
+        let mut max_output_override: Option<u32> = None;
+        let mut output_escalated = false;
+        let mut output_resumes: u32 = 0;
 
         loop {
             if cancel.is_cancelled() {
@@ -757,7 +779,8 @@ impl Agent {
                 )?;
             }
 
-            let (context_window, max_output_tokens) = self.model_limits(&active_model);
+            let (context_window, model_max_output) = self.model_limits(&active_model);
+            let max_output_tokens = max_output_override.unwrap_or(model_max_output);
             let effort = self.reasoning_effort(&active_model);
             let mut header_override = next_header_reason.take();
             let failures = self.compaction_failures.load(Ordering::Relaxed);
@@ -933,6 +956,13 @@ impl Agent {
                         && self.compaction_failures.load(Ordering::Relaxed)
                             < MAX_CONSECUTIVE_FAILURES
                     {
+                        record_recovery(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            "compact",
+                            json!({"code": ErrorCode::ContextWindowExceeded.as_str()}),
+                        )?;
                         let base = ModelRequest {
                             provider: active_provider.clone(),
                             model: active_model.clone(),
@@ -1010,6 +1040,11 @@ impl Agent {
 
             let output = collected.output;
             let interrupted = cancel.is_cancelled() || output.finish == FinishReason::Interrupted;
+            let length_action = if output.finish == FinishReason::Length {
+                self.length_recovery(output_escalated, output_resumes)
+            } else {
+                RecoveryAction::Surface
+            };
             if let Some(message) =
                 assistant_message(&provider_used, &output, &model_used, interrupted)
             {
@@ -1056,20 +1091,79 @@ impl Agent {
                 );
             }
             if output.finish == FinishReason::Length {
-                step_end(session, observer.as_ref(), &mut events, turn, step)?;
-                // A pending steer still deserves its step, matching the
-                // turn-end check on the no-tool-calls path.
+                // A pending steer takes precedence over automatic resume so
+                // user input is never delayed behind recovery attempts. The
+                // inbox is checked after the assistant append because an
+                // observer may queue a steer while the message is recorded.
                 if !self.step_inbox.is_empty() && step.get() < self.config.max_steps {
+                    step_end(session, observer.as_ref(), &mut events, turn, step)?;
                     step = step.next();
                     continue;
                 }
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::MaxTokens,
-                );
+                match length_action {
+                    RecoveryAction::EscalateOutput => {
+                        output_escalated = true;
+                        let escalated = ESCALATED_MAX_OUTPUT_TOKENS.max(max_output_tokens);
+                        max_output_override = Some(escalated);
+                        record_recovery(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            "escalate_output",
+                            json!({"max_output_tokens": escalated}),
+                        )?;
+                        continue;
+                    }
+                    RecoveryAction::ResumeOutput { attempt } => {
+                        output_resumes = attempt;
+                        let message = Message::new(
+                            MessageRole::User,
+                            MessageSource::Plugin {
+                                name: "aox.context.recovery".to_string(),
+                            },
+                            vec![ContentBlock::text(concat!(
+                                "Output token limit hit. Resume directly - no apology, ",
+                                "no recap of what you were doing. Pick up mid-thought ",
+                                "if that is where the cut happened. Break remaining ",
+                                "work into smaller pieces."
+                            ))],
+                        );
+                        append(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            vec![NewSessionEvent::visible(SessionEventData::UserMessage {
+                                message,
+                            })],
+                        )?;
+                        record_recovery(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            "resume_output",
+                            json!({"attempt": attempt}),
+                        )?;
+                        continue;
+                    }
+                    RecoveryAction::Compact
+                    | RecoveryAction::TruncateRetry
+                    | RecoveryAction::Surface => {
+                        step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                        // A pending steer still deserves its step, matching the
+                        // turn-end check on the no-tool-calls path.
+                        if !self.step_inbox.is_empty() && step.get() < self.config.max_steps {
+                            step = step.next();
+                            continue;
+                        }
+                        return self.end_turn(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            turn,
+                            TurnEndReason::MaxTokens,
+                        );
+                    }
+                }
             }
 
             let tool_calls = output.tool_calls();
@@ -1650,6 +1744,18 @@ impl Agent {
         Ok(())
     }
 
+    fn length_recovery(&self, escalated: bool, resumes: u32) -> RecoveryAction {
+        if !self.config.max_output_tokens_explicit && !escalated {
+            RecoveryAction::EscalateOutput
+        } else if resumes < MAX_OUTPUT_RESUMES {
+            RecoveryAction::ResumeOutput {
+                attempt: resumes.saturating_add(1),
+            }
+        } else {
+            RecoveryAction::Surface
+        }
+    }
+
     fn model_limits(&self, model: &str) -> (u64, u32) {
         let context_window = if self.config.context_window_explicit {
             self.config.context_window
@@ -1804,6 +1910,15 @@ impl Agent {
                         return Err(AgentError::Llm(failure.error));
                     }
                     attempt = attempt.saturating_add(1);
+                    sink.append(vec![NewSessionEvent::new(SessionEventData::Custom {
+                        type_name: "recovery".to_string(),
+                        payload: json!({
+                            "action": "truncate_retry",
+                            "attempt": attempt,
+                            "code": failure.error.code,
+                        }),
+                    })
+                    .ignorable()])?;
                     let delay = retry_delay(attempt, failure.error.retry_after_ms, retry_jitter());
                     sink.append(vec![NewSessionEvent::new(SessionEventData::Custom {
                         type_name: "llm_retry".to_string(),
@@ -2419,6 +2534,28 @@ fn assistant_message(
     ))
 }
 
+fn record_recovery(
+    session: &mut dyn AgentSession,
+    observer: Option<&EventObserver>,
+    events: &mut Vec<SessionEvent>,
+    action: &str,
+    payload: Value,
+) -> Result<(), AgentError> {
+    let mut payload = payload;
+    payload["action"] = Value::from(action);
+    append(
+        session,
+        observer,
+        events,
+        vec![NewSessionEvent::new(SessionEventData::Custom {
+            type_name: "recovery".to_string(),
+            payload,
+        })
+        .ignorable()],
+    )?;
+    Ok(())
+}
+
 fn stream_records(chunks: &[StreamChunk]) -> Vec<StreamRecord> {
     chunks
         .iter()
@@ -2761,5 +2898,127 @@ mod tests {
         assert!(!prefix
             .iter()
             .any(|message| message.role == MessageRole::Tool));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use aox_llm::{BlockType, FinishReason, MockAdapter, MockResponse, StreamChunk};
+    use aox_types::TokenUsage;
+
+    fn length_response(text: &str) -> MockResponse {
+        MockResponse::from_chunks(vec![
+            StreamChunk::BlockStart {
+                index: 0,
+                block_type: BlockType::Text,
+            },
+            StreamChunk::TextDelta {
+                index: 0,
+                text: text.to_string(),
+            },
+            StreamChunk::Usage(TokenUsage::default()),
+            StreamChunk::Finish {
+                reason: FinishReason::Length,
+                replay_state: None,
+            },
+        ])
+    }
+
+    fn agent(adapter: Arc<MockAdapter>, explicit_output: bool) -> Agent {
+        Agent::new(
+            adapter,
+            aox_tools::ToolRegistry::new(),
+            Arc::new(aox_policy::AllowAllPolicy),
+            AgentConfig {
+                max_output_tokens_explicit: explicit_output,
+                max_output_tokens: 8_192,
+                ..AgentConfig::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn a_default_output_cap_escalates_before_resuming() {
+        let adapter = Arc::new(MockAdapter::new(vec![
+            length_response("partial"),
+            MockResponse::text("done"),
+        ]));
+        let agent = agent(adapter.clone(), false);
+        let mut session = MemorySession::new(".");
+        let outcome = agent
+            .run_turn(
+                &mut session,
+                Message::user("go"),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.reason, TurnEndReason::Completed);
+        let requests = adapter.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].max_output_tokens, 8_192);
+        assert_eq!(requests[1].max_output_tokens, ESCALATED_MAX_OUTPUT_TOKENS);
+        let events = session.events_snapshot();
+        let messages = events
+            .iter()
+            .filter(|event| matches!(&event.data, SessionEventData::AssistantMessage { .. }))
+            .count();
+        assert_eq!(messages, 2, "both attempts stay model-visible");
+        assert!(events.iter().any(|event| matches!(
+            &event.data,
+            SessionEventData::Custom { type_name, payload }
+                if type_name == "recovery" && payload["action"] == "escalate_output"
+        )));
+    }
+
+    #[tokio::test]
+    async fn output_resumes_are_bounded_then_surface_max_tokens() {
+        let adapter = Arc::new(MockAdapter::new(vec![
+            length_response("one"),
+            length_response("two"),
+            length_response("three"),
+            length_response("four"),
+        ]));
+        let agent = agent(adapter.clone(), true);
+        let mut session = MemorySession::new(".");
+        let outcome = agent
+            .run_turn(
+                &mut session,
+                Message::user("go"),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.reason, TurnEndReason::MaxTokens);
+        assert_eq!(adapter.requests().len(), 4);
+        let events = session.events_snapshot();
+        let resumes = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.data,
+                    SessionEventData::Custom { type_name, payload }
+                        if type_name == "recovery" && payload["action"] == "resume_output"
+                )
+            })
+            .count();
+        assert_eq!(resumes, MAX_OUTPUT_RESUMES as usize);
+        let recoveries = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.data,
+                    SessionEventData::UserMessage { message }
+                        if matches!(
+                            &message.source,
+                            MessageSource::Plugin { name } if name == "aox.context.recovery"
+                        )
+                )
+            })
+            .count();
+        assert_eq!(recoveries, MAX_OUTPUT_RESUMES as usize);
     }
 }

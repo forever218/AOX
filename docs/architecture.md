@@ -191,6 +191,15 @@ one token per character, so CJK and mixed sessions compact at roughly the right
 size. Provider finish replay metadata is appended as a non-surface
 `AssistantReplayState` event and survives resume.
 
+A closed `RecoveryAction` state machine drives recovery. A prompt overflow
+compacts reactively before the error can surface; a length finish at the
+implicit output budget retries the same request at 64k, and further length
+finishes add up to three meta user "resume mid-thought" messages before the
+turn ends with `MaxTokens`; a pending steer takes precedence over automatic
+resume so user input is never delayed. Retryable transport failures retry and
+fall back as before. Each recovery step records one ignorable `recovery`
+custom event; intermediate failures never enter the model-visible surface.
+
 The core reads the session log once per turn and passes the events to the
 agent; the agent folds one surface from them, and the core's persistent view
 applies each committed event incrementally. Context estimates reuse cached row

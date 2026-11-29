@@ -116,6 +116,7 @@ pub struct MockAdapter {
     responses: Mutex<VecDeque<MockResponse>>,
     delay: Duration,
     echo: bool,
+    requests: Mutex<Vec<ModelRequest>>,
 }
 
 impl MockAdapter {
@@ -125,6 +126,7 @@ impl MockAdapter {
             responses: Mutex::new(responses.into()),
             delay: Duration::ZERO,
             echo: false,
+            requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -134,6 +136,7 @@ impl MockAdapter {
             responses: Mutex::new(VecDeque::new()),
             delay: Duration::ZERO,
             echo: true,
+            requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -141,6 +144,14 @@ impl MockAdapter {
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
         self
+    }
+
+    #[must_use]
+    pub fn requests(&self) -> Vec<ModelRequest> {
+        self.requests
+            .lock()
+            .expect("mock request log poisoned")
+            .clone()
     }
 
     pub fn push(&self, response: MockResponse) {
@@ -170,6 +181,10 @@ impl LlmAdapter for MockAdapter {
         request: &'a ModelRequest,
         cancel: CancellationToken,
     ) -> BoxStream<'a, Result<StreamChunk, LlmError>> {
+        self.requests
+            .lock()
+            .expect("mock request log poisoned")
+            .push(request.clone());
         let Some(response) = self.next_response(request) else {
             return Box::pin(async_stream::stream! {
                 yield Err(LlmError::retryable("mock script exhausted"));
