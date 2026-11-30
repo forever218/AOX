@@ -31,6 +31,7 @@ pub enum Action {
     QuestionNext,
     QuestionSkip,
     QuestionCancel,
+    QuestionScroll(i32),
     OpenSessions,
     SessionNew,
     SessionFork,
@@ -85,6 +86,10 @@ pub fn map_key_with_question(
             KeyCode::Char('c') if ctrl && !alt => Action::Cancel,
             KeyCode::Esc => Action::QuestionCancel,
             KeyCode::Enter => Action::QuestionNext,
+            KeyCode::Up => Action::QuestionScroll(-1),
+            KeyCode::Down => Action::QuestionScroll(1),
+            KeyCode::PageUp => Action::QuestionScroll(-8),
+            KeyCode::PageDown => Action::QuestionScroll(8),
             KeyCode::Char('s') | KeyCode::Char('S') if !ctrl && !alt => Action::QuestionSkip,
             KeyCode::Char(character @ '1'..='4') if !ctrl && !alt => {
                 Action::QuestionSelect(character as usize - '1' as usize)

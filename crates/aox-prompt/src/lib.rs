@@ -16,6 +16,8 @@ pub use tool_history::{
 
 use std::collections::BTreeMap;
 
+use aox_types::PermissionMode;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CacheScope {
     /// Included in the cached stable prefix.
@@ -145,6 +147,10 @@ pub struct PromptFacts<'a> {
     pub append_prompt: Option<&'a str>,
     /// Absolute memory directory when capture is enabled.
     pub memory_dir: Option<&'a str>,
+    /// The permission mode the turn starts in. Plan mode adds its guidance.
+    pub permission_mode: PermissionMode,
+    /// Whether the plan review tool is active and answerable in this session.
+    pub plan_tool: bool,
 }
 
 /// The system prompt and dynamic context providers used for a turn. The
@@ -168,6 +174,7 @@ impl PromptProvider for StandardPrompt {}
 
 pub const ORDER_IDENTITY: u32 = 0;
 pub const ORDER_OPERATING: u32 = 100;
+pub const ORDER_PLAN: u32 = 150;
 pub const ORDER_TOOLS: u32 = 200;
 pub const ORDER_TASKS: u32 = 300;
 pub const ORDER_SAFETY: u32 = 400;
@@ -175,13 +182,31 @@ pub const ORDER_MEMORY: u32 = 420;
 pub const ORDER_ENVIRONMENT: u32 = 500;
 pub const ORDER_CONSTRAINTS: u32 = 450;
 
+fn plan_section(review_available: bool) -> PromptSection {
+    let ending = if review_available {
+        "When the plan is complete, call exit_plan_mode with the full plan as Markdown beginning with a level-1 heading ('# '). The user either approves it and leaves plan mode or asks you to keep planning; address that feedback and submit again. Do not ask for plan approval another way."
+    } else {
+        "When the plan is complete, present it in your final response; plan review is not available in this session, so plan mode remains active."
+    };
+    PromptSection::new(
+        "plan",
+        ORDER_PLAN,
+        format!(
+            "You are in plan mode. Investigate the code and design the implementation, but do not change the workspace: read_file, list_dir, glob, and grep are available; write_file, edit_file, memory_write, and shell are denied by policy. Do not try to work around a denial. {ending}"
+        ),
+    )
+}
+
 /// Builds the sectioned default prompt, or the configured complete override.
 #[must_use]
 pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
     if let Some(text) = facts.override_prompt {
-        return PromptBuilder::new()
-            .with_section(PromptSection::new("custom", ORDER_IDENTITY, text))
-            .build();
+        let mut builder =
+            PromptBuilder::new().with_section(PromptSection::new("custom", ORDER_IDENTITY, text));
+        if facts.permission_mode == PermissionMode::Plan {
+            builder = builder.with_section(plan_section(facts.plan_tool));
+        }
+        return builder.build();
     }
     let mut builder = PromptBuilder::new()
         .with_section(PromptSection::new(
@@ -217,6 +242,9 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
                 facts.workspace, facts.platform, facts.arch, facts.shell, facts.provider, facts.model
             ),
         ));
+    if facts.permission_mode == PermissionMode::Plan {
+        builder = builder.with_section(plan_section(facts.plan_tool));
+    }
     if let Some(memory_dir) = facts.memory_dir.filter(|dir| !dir.trim().is_empty()) {
         builder = builder.with_section(PromptSection::new(
             "memory",
@@ -248,7 +276,50 @@ mod tests {
             override_prompt: prompt,
             append_prompt: None,
             memory_dir: None,
+            permission_mode: PermissionMode::Auto,
+            plan_tool: false,
         }
+    }
+
+    #[test]
+    fn plan_mode_adds_its_guidance_even_with_a_custom_prompt() {
+        let mut plan = facts(None);
+        plan.permission_mode = PermissionMode::Plan;
+        plan.plan_tool = true;
+        let prompt = system_prompt(&plan);
+        let section = prompt
+            .sections
+            .iter()
+            .find(|section| section.name == "plan")
+            .unwrap();
+        assert!(section.text.contains("exit_plan_mode"));
+        assert!(section.text.contains("level-1 heading"));
+        assert_eq!(section.cache_scope, CacheScope::Stable);
+
+        let mut custom = facts(Some("Custom instructions."));
+        custom.permission_mode = PermissionMode::Plan;
+        custom.plan_tool = true;
+        let prompt = system_prompt(&custom);
+        let names = prompt
+            .sections
+            .iter()
+            .map(|section| section.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["custom", "plan"]);
+    }
+
+    #[test]
+    fn plan_mode_without_a_review_tool_does_not_name_one() {
+        let mut plan = facts(None);
+        plan.permission_mode = PermissionMode::Plan;
+        let prompt = system_prompt(&plan);
+        let section = prompt
+            .sections
+            .iter()
+            .find(|section| section.name == "plan")
+            .unwrap();
+        assert!(!section.text.contains("exit_plan_mode"));
+        assert!(section.text.contains("plan review is not available"));
     }
 
     #[test]

@@ -45,8 +45,8 @@ use aox_tools::{
 };
 use aox_types::{
     redact_secrets, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest, ContentBlock,
-    ErrorCode, Message, MessageKey, MessageRole, MessageSource, PermissionDecision, StepId,
-    TodoItem, ToolCallId, ToolResult, ToolSchema, TurnId,
+    ErrorCode, Message, MessageKey, MessageRole, MessageSource, PermissionDecision, PermissionMode,
+    StepId, TodoItem, ToolCallId, ToolResult, ToolSchema, TurnId, EXIT_PLAN_MODE_TOOL,
 };
 use futures_util::{pin_mut, StreamExt};
 use serde_json::{json, Value};
@@ -59,6 +59,9 @@ pub use step_inbox::{LocalStepInbox, StepInbox};
 /// Plugin source of the single meta user message that carries the durable
 /// context snapshot.
 pub const CONTEXT_SNAPSHOT_SOURCE: &str = "aox.context.snapshot";
+
+/// Model-visible notice appended when the user approves leaving plan mode.
+const PLAN_APPROVED_MESSAGE: &str = "Plan mode is off. The user approved the plan shown in the previous tool result; start implementing it now. Do not repeat the plan or ask for approval again.";
 
 pub trait AgentSession: Send {
     fn header(&self) -> &SessionHeader;
@@ -582,6 +585,7 @@ impl StreamingTools {
         if !spec.capabilities.read_only
             || !tool.is_concurrency_safe(&input)
             || spec.interrupt_behavior != aox_tools::InterruptBehavior::Cancel
+            || tool.is_interactive()
         {
             self.stopped = true;
             return Ok(());
@@ -680,6 +684,8 @@ pub struct Agent {
     compaction_provider: Arc<dyn CompactionProvider>,
     memory_provider: Arc<dyn MemoryProvider>,
     prompt_provider: Arc<dyn PromptProvider>,
+    /// The mode to return to when plan mode exits by approval.
+    pre_plan_mode: Mutex<Option<PermissionMode>>,
 }
 
 impl Agent {
@@ -687,13 +693,105 @@ impl Agent {
         self.policy.replace_policy_rules(rules);
     }
 
-    pub fn set_permission_mode(&self, mode: aox_types::PermissionMode) {
+    pub fn set_permission_mode(&self, mode: PermissionMode) {
+        let current = self.policy.mode().unwrap_or(PermissionMode::Auto);
+        let mut pre_plan = self
+            .pre_plan_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if mode == PermissionMode::Plan {
+            if current != PermissionMode::Plan {
+                *pre_plan = Some(current);
+            }
+        } else {
+            *pre_plan = None;
+        }
+        drop(pre_plan);
         self.policy.set_mode(mode);
     }
 
     #[must_use]
-    pub fn permission_mode(&self) -> Option<aox_types::PermissionMode> {
+    pub fn permission_mode(&self) -> Option<PermissionMode> {
         self.policy.mode()
+    }
+
+    /// The mode a resumed plan-mode session returns to on approval.
+    #[must_use]
+    pub fn plan_restore_mode(&self) -> Option<PermissionMode> {
+        *self
+            .pre_plan_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Restores the durable pre-plan mode after opening a session in plan mode.
+    pub fn set_plan_resume_mode(&self, previous: Option<PermissionMode>) {
+        if self.policy.mode() == Some(PermissionMode::Plan) {
+            *self
+                .pre_plan_mode
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                previous.filter(|mode| *mode != PermissionMode::Plan);
+        }
+    }
+
+    fn prompt_facts<'a>(
+        &'a self,
+        cwd: &'a str,
+        mode: PermissionMode,
+        plan_tool: bool,
+    ) -> PromptFacts<'a> {
+        PromptFacts {
+            workspace: cwd,
+            platform: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            shell: if cfg!(windows) { "PowerShell" } else { "sh" },
+            provider: &self.config.provider,
+            model: &self.config.model,
+            override_prompt: self.config.system_prompt.as_deref(),
+            append_prompt: self.config.system_prompt_append.as_deref(),
+            memory_dir: self.config.memory.as_deref(),
+            permission_mode: mode,
+            plan_tool,
+        }
+    }
+
+    fn plan_review_available(&self, scope: &ToolScopeContext) -> bool {
+        self.question_gate.is_some()
+            && self
+                .tools
+                .get_admitted_for(EXIT_PLAN_MODE_TOOL, scope, &self.admission)
+                .is_some()
+    }
+
+    fn tool_scope(&self, cwd: &str) -> ToolScopeContext {
+        ToolScopeContext::new(cwd.to_string())
+            .with_workspace(cwd.to_string())
+            .with_permission_mode(self.policy.mode().unwrap_or(PermissionMode::Auto))
+    }
+
+    /// Rebuilds the mode-dependent request state after a live mode change.
+    fn refresh_mode_context(
+        &self,
+        scope: &mut ToolScopeContext,
+        tool_specs: &mut Vec<ToolSchema>,
+        system_prompt: &mut Option<String>,
+        cache_boundary: &mut Option<usize>,
+        mode: PermissionMode,
+    ) {
+        if scope.permission_mode == mode {
+            return;
+        }
+        scope.permission_mode = mode;
+        *tool_specs = self.tools.specs_for_admitted(scope, &self.admission);
+        let cwd = scope.cwd.to_string_lossy().to_string();
+        let plan_tool = self.plan_review_available(scope);
+        let prompt = self
+            .prompt_provider
+            .system_prompt(&self.prompt_facts(&cwd, mode, plan_tool));
+        let boundary = prompt.cache_boundary;
+        *system_prompt = (!prompt.text.is_empty()).then_some(prompt.text);
+        *cache_boundary = boundary;
     }
 
     pub fn set_working_directory(&self, workspace: &std::path::Path) {
@@ -741,6 +839,7 @@ impl Agent {
             compaction_provider: Arc::new(StandardCompaction),
             memory_provider: Arc::new(LocalMemory),
             prompt_provider: Arc::new(StandardPrompt),
+            pre_plan_mode: Mutex::new(None),
         }
     }
 
@@ -1082,7 +1181,7 @@ impl Agent {
         if let Some(source) = &self.context_source {
             items.extend(source.items(&input));
         }
-        let scope = ToolScopeContext::new(cwd.to_string()).with_workspace(cwd.to_string());
+        let scope = self.tool_scope(cwd);
         for spec in self.tools.specs_for_admitted(&scope, &self.admission) {
             items.push(ContextItem {
                 name: format!("tool:{}", spec.name),
@@ -1203,7 +1302,7 @@ impl Agent {
         let turn = next_turn(&events);
         self.restore_discovered_tools(&events);
         let cwd = session.working_directory();
-        let scope = ToolScopeContext::new(cwd.clone()).with_workspace(cwd.clone());
+        let mut scope = self.tool_scope(&cwd);
         let turn_spiller = self.spiller(&cwd);
         // Runtime context is refreshed before the turn; the todo projection
         // clears on TurnStart, so capture the carried list first.
@@ -1246,20 +1345,15 @@ impl Agent {
             })],
         )?;
 
-        let tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
-        let prompt = self.prompt_provider.system_prompt(&PromptFacts {
-            workspace: &cwd,
-            platform: std::env::consts::OS,
-            arch: std::env::consts::ARCH,
-            shell: if cfg!(windows) { "PowerShell" } else { "sh" },
-            provider: &self.config.provider,
-            model: &self.config.model,
-            override_prompt: self.config.system_prompt.as_deref(),
-            append_prompt: self.config.system_prompt_append.as_deref(),
-            memory_dir: self.config.memory.as_deref(),
-        });
-        let cache_boundary = prompt.cache_boundary;
-        let system_prompt = (!prompt.text.is_empty()).then(|| prompt.text.clone());
+        let mut tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
+        let plan_tool = self.plan_review_available(&scope);
+        let prompt = self.prompt_provider.system_prompt(&self.prompt_facts(
+            &cwd,
+            self.policy.mode().unwrap_or(PermissionMode::Auto),
+            plan_tool,
+        ));
+        let mut cache_boundary = prompt.cache_boundary;
+        let mut system_prompt = (!prompt.text.is_empty()).then(|| prompt.text.clone());
         let mut step = StepId::new(1);
         // Resume against the last persisted header so an unchanged system
         // prompt and tool set do not log a spurious Initial header.
@@ -1310,6 +1404,15 @@ impl Agent {
                     TurnEndReason::MaxSteps,
                 );
             }
+
+            let live_mode = self.policy.mode().unwrap_or(PermissionMode::Auto);
+            self.refresh_mode_context(
+                &mut scope,
+                &mut tool_specs,
+                &mut system_prompt,
+                &mut cache_boundary,
+                live_mode,
+            );
 
             append(
                 session,
@@ -1822,6 +1925,16 @@ impl Agent {
                 );
             }
 
+            let live_mode = self.policy.mode().unwrap_or(PermissionMode::Auto);
+            self.refresh_mode_context(
+                &mut scope,
+                &mut tool_specs,
+                &mut system_prompt,
+                &mut cache_boundary,
+                live_mode,
+            );
+
+            let mut interactive_seen = false;
             let mut running = EarlyTasks::new(tool_calls.len());
             let mut results: Vec<Option<ToolResult>> =
                 (0..tool_calls.len()).map(|_| None).collect();
@@ -1866,6 +1979,21 @@ impl Agent {
                                 arguments: call.arguments.clone(),
                             })],
                         )?;
+                        let interactive = self
+                            .tools
+                            .get_admitted_for(&call.name, &scope, &self.admission)
+                            .is_some_and(|tool| tool.is_interactive());
+                        if interactive {
+                            if interactive_seen {
+                                results[index] = Some(ToolResult::error(
+                                    call.id.clone(),
+                                    ErrorCode::InvalidInput,
+                                    "only one interactive tool can run per step; retry this call in a later step",
+                                ));
+                                continue;
+                            }
+                            interactive_seen = true;
+                        }
                         let result = {
                             let mut sink = EventSink {
                                 session,
@@ -1991,7 +2119,21 @@ impl Agent {
                     }
                 }
             }
+            let mut plan_review_cancelled = false;
             for (result, name) in results.into_iter().zip(call_names) {
+                let plan_exit = if name.as_deref() == Some(EXIT_PLAN_MODE_TOOL) {
+                    let meta = result.meta.as_ref();
+                    Some((
+                        meta.and_then(|meta| meta.get("plan_approved"))
+                            .and_then(Value::as_bool)
+                            == Some(true),
+                        meta.and_then(|meta| meta.get("plan_review_cancelled"))
+                            .and_then(Value::as_bool)
+                            == Some(true),
+                    ))
+                } else {
+                    None
+                };
                 let post_hook = name.map(|name| {
                     (
                         name,
@@ -2032,6 +2174,21 @@ impl Agent {
                     };
                     self.record_hook_runs(&mut sink, aox_hooks::HookEvent::PostToolUse, &report)?;
                 }
+                match plan_exit {
+                    Some((true, _)) => self.approve_plan_exit(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        step,
+                        &mut scope,
+                        &mut tool_specs,
+                        &mut system_prompt,
+                        &mut cache_boundary,
+                    )?,
+                    Some((_, true)) => plan_review_cancelled = true,
+                    _ => {}
+                }
             }
 
             step_end(session, observer.as_ref(), &mut events, turn, step)?;
@@ -2045,6 +2202,17 @@ impl Agent {
                     TurnEndReason::Aborted {
                         reason: current_abort_reason(&abort_reason),
                     },
+                );
+            }
+            // A cancelled plan review concludes the turn, matching DSH; the
+            // tool result and the still-active plan mode stay durable.
+            if plan_review_cancelled {
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::Completed,
                 );
             }
             if step.get() >= self.config.max_steps {
@@ -2075,21 +2243,16 @@ impl Agent {
             .map_err(|error| AgentError::Derive(error.to_string()))?;
         let turn = next_turn(&events);
         let cwd = session.working_directory();
-        let scope = ToolScopeContext::new(cwd.clone()).with_workspace(cwd.clone());
+        let scope = self.tool_scope(&cwd);
         // Reuse the admitted set so the summary request keeps the last
         // request's schemas and cached prefix.
         let tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
-        let prompt = self.prompt_provider.system_prompt(&PromptFacts {
-            workspace: &cwd,
-            platform: std::env::consts::OS,
-            arch: std::env::consts::ARCH,
-            shell: if cfg!(windows) { "PowerShell" } else { "sh" },
-            provider: &self.config.provider,
-            model: &self.config.model,
-            override_prompt: self.config.system_prompt.as_deref(),
-            append_prompt: self.config.system_prompt_append.as_deref(),
-            memory_dir: self.config.memory.as_deref(),
-        });
+        let plan_tool = self.plan_review_available(&scope);
+        let prompt = self.prompt_provider.system_prompt(&self.prompt_facts(
+            &cwd,
+            self.policy.mode().unwrap_or(PermissionMode::Auto),
+            plan_tool,
+        ));
         let (_, max_output_tokens) = self.model_limits(&self.config.model);
         let base = ModelRequest {
             provider: self.config.provider.clone(),
@@ -2971,6 +3134,7 @@ impl Agent {
             .with_workspace(cwd)
             .with_additional_roots(self.policy.additional_directories())
             .with_sandbox_mode(self.config.sandbox_mode)
+            .with_permission_mode(self.policy.mode().unwrap_or(scope.permission_mode))
             .with_session_id(sink.session.header().id)
             .with_sandbox_read(self.config.sandbox_read)
             .with_sandbox_network(self.config.sandbox_network)
@@ -3218,6 +3382,54 @@ impl Agent {
             context,
             tool,
         })
+    }
+
+    /// Leaves plan mode after an approved review. The durable event comes
+    /// before the policy change, and the step's prompt/tool set are rebuilt so
+    /// the next request no longer carries plan guidance.
+    #[allow(clippy::too_many_arguments)]
+    fn approve_plan_exit(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        turn: TurnId,
+        step: StepId,
+        scope: &mut ToolScopeContext,
+        tool_specs: &mut Vec<ToolSchema>,
+        system_prompt: &mut Option<String>,
+        cache_boundary: &mut Option<usize>,
+    ) -> Result<(), AgentError> {
+        if self.policy.mode() != Some(PermissionMode::Plan) {
+            // An explicit mode change while the review was open wins; do not
+            // re-apply the stale pre-plan mode.
+            return Ok(());
+        }
+        let target = self
+            .plan_restore_mode()
+            .filter(|mode| *mode != PermissionMode::Plan)
+            .unwrap_or(PermissionMode::Auto);
+        append(
+            session,
+            observer,
+            events,
+            vec![
+                NewSessionEvent::new(SessionEventData::PermissionModeChanged {
+                    mode: target,
+                    previous: Some(PermissionMode::Plan),
+                }),
+                NewSessionEvent::visible(SessionEventData::DeveloperMessage {
+                    turn,
+                    step,
+                    message: Message::developer(PLAN_APPROVED_MESSAGE),
+                    header_seq: None,
+                    tool_changes: None,
+                }),
+            ],
+        )?;
+        self.set_permission_mode(target);
+        self.refresh_mode_context(scope, tool_specs, system_prompt, cache_boundary, target);
+        Ok(())
     }
 
     fn end_turn(

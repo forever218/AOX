@@ -241,7 +241,43 @@ list in the context snapshot, and subagents do not inherit it (D-79).
 The permission mode is durable too: `PermissionModeChanged` is appended when
 the mode changes, and on resume the last recorded mode overrides the configured
 one. A change during a turn is enforced immediately and recorded when the turn
-ends.
+ends. When plan mode is entered, the event carries the pre-plan mode so a
+resumed session can restore it after approval.
+
+### Plan mode
+
+Plan mode is a permission mode with one review tool. The policy still denies
+writes, memory writes, shell, and destructive or open-world calls. The system
+prompt gains a plan section that directs the model to investigate with the read
+tools and submit its plan through `exit_plan_mode`; the tool is active only
+while the mode is Plan. The plan is one Markdown string that must start with a
+level-1 heading.
+
+The durable tool call is the plan and the tool result is the review outcome, so
+there is no second store. `QuestionProjection` presents the call as a
+plan-review question (intent `plan_review`, detail = the plan) with the fixed
+question id `plan-review` and the options Approve and Keep planning; the TUI,
+SDK, and ACP reuse the question seam. Approve leaves plan mode, restores the
+recorded pre-plan mode, appends a mode-change event and a developer notice, and
+rebuilds the step's prompt and tool set so the next request drops the plan
+section and `exit_plan_mode`. Keep planning returns the feedback in the tool
+result and stays in plan mode. Cancelling the review keeps plan mode and
+concludes the turn. A review with no answerer fails closed with
+`QUESTION_UNAVAILABLE`; no layer fabricates approval. `/plan`, `/plan off`, and
+`/plan <message>` enter, leave, and enter-with-a-prompt from the TUI. Tool calls
+prepared in the same batch as `exit_plan_mode` were already prepared under plan
+mode, so a write in that batch is denied and must be retried after approval
+(D-87). A live mode change during a turn is applied to the policy immediately,
+and the next step rebuilds the mode-dependent scope, tool set, and prompt; the
+durable mode event is written when the turn ends, including on shutdown. The
+refresh repeats after the model response, before its tool calls are prepared,
+and `ToolContext.permission_mode` reads the live policy, so a change during
+streaming cannot leave a plan review running under a stale mode. The plan
+section names `exit_plan_mode` only when the tool is active and a question
+answerer is attached, so a subagent without an answerer gets read-only plan
+guidance. At most one interactive tool runs per step, because the host surfaces
+one pending question; a later interactive call gets an `INVALID_INPUT` result
+and can be retried in the next step.
 
 ## Agent loop
 
@@ -486,7 +522,8 @@ model sees it. The TUI renders a question modal, the SDK exposes the
 `userQuestions` capability and a `user-questions/request` reverse request, and
 ACP defines the `session/request_user_question` extension. A question request
 can carry a presentation intent (plain, plan review, approval) for programmatic
-callers; the `ask_user` tool always uses the plain intent (D-86).
+callers; the `ask_user` tool always uses the plain intent (D-86), and
+`exit_plan_mode` uses the plan-review intent with the plan as detail (D-87).
 
 ## Context and memory
 

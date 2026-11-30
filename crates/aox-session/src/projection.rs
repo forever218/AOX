@@ -639,12 +639,17 @@ impl Projection for TurnProjection {
 
 pub struct PermissionProjection {
     mode: PermissionMode,
+    /// The last mode plan mode was entered from, when the log records one.
+    previous: Option<PermissionMode>,
 }
 
 impl PermissionProjection {
     #[must_use]
     pub fn new(mode: PermissionMode) -> Self {
-        Self { mode }
+        Self {
+            mode,
+            previous: None,
+        }
     }
 
     #[must_use]
@@ -652,7 +657,24 @@ impl PermissionProjection {
         self.mode
     }
 
+    /// The mode a resumed plan-mode session should return to on approval.
+    #[must_use]
+    pub fn restore_mode(&self) -> Option<PermissionMode> {
+        if self.mode == PermissionMode::Plan {
+            self.previous.filter(|mode| *mode != PermissionMode::Plan)
+        } else {
+            None
+        }
+    }
+
     pub fn set(&mut self, mode: PermissionMode) {
+        if mode == PermissionMode::Plan {
+            if self.mode != PermissionMode::Plan {
+                self.previous = Some(self.mode);
+            }
+        } else {
+            self.previous = None;
+        }
         self.mode = mode;
     }
 }
@@ -661,6 +683,7 @@ impl Default for PermissionProjection {
     fn default() -> Self {
         Self {
             mode: PermissionMode::Default,
+            previous: None,
         }
     }
 }
@@ -679,13 +702,20 @@ impl Projection for PermissionProjection {
     }
 
     fn apply(&mut self, event: &SessionEvent) {
-        if let SessionEventData::PermissionModeChanged { mode } = &event.data {
+        if let SessionEventData::PermissionModeChanged { mode, previous } = &event.data {
+            if *mode == PermissionMode::Plan {
+                if let Some(previous) = previous.filter(|mode| *mode != PermissionMode::Plan) {
+                    self.previous = Some(previous);
+                }
+            } else {
+                self.previous = None;
+            }
             self.mode = *mode;
         }
     }
 
     fn snapshot(&self) -> Value {
-        json!({"mode": self.mode})
+        json!({"mode": self.mode, "previous": self.previous})
     }
 }
 

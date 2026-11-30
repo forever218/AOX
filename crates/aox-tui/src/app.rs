@@ -121,6 +121,8 @@ pub struct App {
     pub question_index: usize,
     pub question_selected: Vec<BTreeSet<String>>,
     pub question_answers: Vec<Option<UserAnswer>>,
+    pub question_scroll: u16,
+    pub question_scroll_max: u16,
     pub follow_tail: bool,
     pub scroll_top: usize,
     pub transcript_max_scroll: usize,
@@ -205,6 +207,8 @@ impl App {
             question_index: 0,
             question_selected: Vec::new(),
             question_answers: Vec::new(),
+            question_scroll: 0,
+            question_scroll_max: 0,
             follow_tail: true,
             scroll_top: 0,
             transcript_max_scroll: 0,
@@ -444,7 +448,8 @@ impl App {
             Action::QuestionSelect(_)
             | Action::QuestionNext
             | Action::QuestionSkip
-            | Action::QuestionCancel => {}
+            | Action::QuestionCancel
+            | Action::QuestionScroll(_) => {}
             Action::OpenSessions => {
                 self.help_open = false;
                 self.open_sessions();
@@ -551,6 +556,22 @@ impl App {
                 self.clear_composer();
                 self.add_directory(&args);
                 return;
+            }
+            ParsedCommand::Plan(args) => {
+                let args = args.trim().to_string();
+                if args.eq_ignore_ascii_case("off") {
+                    self.remember_input(&input);
+                    self.clear_composer();
+                    self.plan_command("off");
+                    return;
+                }
+                self.plan_command("");
+                if args.is_empty() {
+                    self.remember_input(&input);
+                    self.clear_composer();
+                    return;
+                }
+                message_text = args;
             }
             ParsedCommand::Prompt(text) => message_text = text,
             ParsedCommand::Unknown(name) => {
@@ -795,6 +816,8 @@ impl App {
                         self.question_selected =
                             question.questions.iter().map(|_| BTreeSet::new()).collect();
                         self.question_answers = question.questions.iter().map(|_| None).collect();
+                        self.question_scroll = 0;
+                        self.question_scroll_max = 0;
                         self.error_details = false;
                     }
                     Some(_) => {}
@@ -802,6 +825,8 @@ impl App {
                         self.question_index = 0;
                         self.question_selected.clear();
                         self.question_answers.clear();
+                        self.question_scroll = 0;
+                        self.question_scroll_max = 0;
                     }
                 }
                 self.observe_notifications(had_approval, had_question);
@@ -816,6 +841,14 @@ impl App {
                     .get("todos")
                     .and_then(|value| serde_json::from_value(value.clone()).ok())
                     .unwrap_or_default();
+                if let Some(mode) = snapshot
+                    .values
+                    .get("permission")
+                    .and_then(|value| value.get("mode"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    self.diagnostics.permission_mode = mode.to_string();
+                }
                 self.projections = Some(snapshot);
             }
             CoreEvent::Session(_) => {}
@@ -876,6 +909,7 @@ impl App {
             ParsedCommand::Builtin(builtin) => self.run_builtin(builtin),
             ParsedCommand::Cd(path) => self.change_directory(&path),
             ParsedCommand::AddDir(args) => self.add_directory(&args),
+            ParsedCommand::Plan(args) => self.plan_command(&args),
             ParsedCommand::Prompt(text) => {
                 self.set_input(text);
                 self.submit();
@@ -903,6 +937,7 @@ impl App {
                 self.help_open = false;
                 self.settings_open = true;
             }
+            Builtin::Plan => self.plan_command(""),
             Builtin::Diagnostics => {
                 self.help_open = false;
                 self.diagnostics_open = true;
@@ -914,6 +949,21 @@ impl App {
             Builtin::Cancel => self.cancel_turn(),
             Builtin::Quit => self.should_quit = true,
         }
+    }
+
+    fn plan_command(&mut self, args: &str) {
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        let args = args.trim();
+        if args.eq_ignore_ascii_case("off") {
+            let mode = core.leave_plan_mode();
+            self.diagnostics.permission_mode = mode.as_str().to_string();
+            return;
+        }
+        core.set_permission_mode(aox_api::PermissionMode::Plan);
+        self.diagnostics.permission_mode = aox_api::PermissionMode::Plan.as_str().to_string();
     }
 
     fn change_directory(&mut self, args: &str) {
@@ -1919,6 +1969,11 @@ impl App {
                 }
             }
             Action::QuestionNext => self.advance_question(),
+            Action::QuestionScroll(delta) => {
+                let max = i32::from(self.question_scroll_max);
+                self.question_scroll =
+                    (i32::from(self.question_scroll) + delta).clamp(0, max) as u16;
+            }
             Action::QuestionSkip => {
                 if let Some(selected) = self.question_selected.get_mut(self.question_index) {
                     selected.clear();

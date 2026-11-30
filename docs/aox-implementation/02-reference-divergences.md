@@ -2531,3 +2531,47 @@ per-route schema set from the log alone.
 
 Reason: V2-21 requires a structured, cancellable question round-trip that never
 fabricates an answer and stays reconstructible from the session log.
+
+## D-87 Plan mode is a durable tool review with fail-closed mutations
+
+- CC's ExitPlanMode reads a plan file and offers permission-mode choices; DSH's
+  `exit_plan_mode` takes a Markdown string, asks a `plan-review` user question,
+  logs plan/mode state, and does not block mutations. AOX keeps one durable
+  tool call whose `plan` argument is the plan and whose tool result is the
+  review outcome, so the session log remains the only store and a resume shows
+  the exact plan. The review reuses the question seam with intent
+  `plan_review`, the plan as detail, the fixed question id `plan-review`, and
+  the options Approve and Keep planning.
+- AOX keeps CC-style plan-mode blocking (writes, memory writes, shell,
+  destructive/open-world) while DSH has none. Tool calls are prepared before
+  the batch executes, so a write in the same batch as `exit_plan_mode` is still
+  denied even when the review is approved later in that batch; the model
+  retries it in the next step. This fail-closed ordering is intentional.
+- The pre-plan mode is durable as an optional `previous` field on
+  `PermissionModeChanged`, additive within session format v3. Old logs load
+  without it, and approval falls back to Auto. A resumed Plan session restores
+  the recorded pre-plan mode through `PermissionProjection::restore_mode`.
+- Approve appends the mode change and a model-visible developer notice, then
+  rebuilds the step's prompt and tool set so the next request no longer carries
+  plan guidance or `exit_plan_mode`. Keep planning (including a skipped review)
+  returns a normal tool result with `plan_approved: false` and any custom
+  feedback. Cancelling keeps plan mode and concludes the turn, matching DSH; a
+  missing answerer returns `QUESTION_UNAVAILABLE`, never an approval.
+- A live mode change during a running turn refreshes the turn's permission
+  scope, tool set, and system prompt at the next step and again after the model
+  response, before its tool calls are prepared; `ToolContext.permission_mode`
+  always reads the live policy, so a stale admission in the streaming window
+  still fails at execution. Tools already prepared keep the decision they were
+  authorized under. A mode change requested mid-turn is applied and recorded
+  when the turn ends, including on shutdown.
+- The question seam surfaces one pending question, so at most one interactive
+  tool (`ask_user` or `exit_plan_mode`) runs per step; a later interactive call
+  in the same step gets an `INVALID_INPUT` result and can be retried in the next
+  step. Read-only subagent registries include `exit_plan_mode`; the plan
+  section names it only when the tool is active and a question answerer is
+  attached (`PromptFacts.plan_tool`), so a child without a gate gets read-only
+  plan guidance instead, and an attempted call fails closed with
+  `QUESTION_UNAVAILABLE`.
+
+Reason: V2-22 requires a resumable, reviewable plan gate that cannot approve
+itself and keeps Plan's mutation denial.

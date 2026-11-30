@@ -19,11 +19,14 @@ use aox_session::{
     try_derive_messages, NewSessionEvent, RequestHeaderReason, SessionEvent, SessionEventData,
     SessionHeader, SurfaceOp, SurfaceRow, TurnEndReason,
 };
-use aox_tools::{EchoTool, Tool, ToolCapabilities, ToolContext, ToolError, ToolRegistry, ToolSpec};
+use aox_tools::{
+    EchoTool, QuestionGate, Tool, ToolCapabilities, ToolContext, ToolError, ToolRegistry, ToolSpec,
+};
 use aox_types::{
     ApiErrorClass, ApprovalOutcome, ContentBlock, ErrorCode, EventSeq, Message, MessageRole,
-    MessageSource, PermissionBehavior, PermissionMode, StepId, TodoItem, TodoStatus, TokenUsage,
-    ToolCallId, ToolResult, ToolSchema, TurnId,
+    MessageSource, PermissionBehavior, PermissionMode, QuestionOutcome, StepId, TodoItem,
+    TodoStatus, TokenUsage, ToolCallId, ToolResult, ToolSchema, TurnId, UserAnswer,
+    UserAnswerBatch, UserQuestionRequest,
 };
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -2589,5 +2592,153 @@ async fn a_context_provider_failure_fails_open() {
         &event.data,
         SessionEventData::ContextSnapshot { message, .. }
             if message.text().contains("Unavailable context: failing (boom).")
+    )));
+}
+
+fn question_arguments(id: &str) -> String {
+    json!({
+        "questions": [{
+            "id": id,
+            "header": "Pick",
+            "question": "Which option?",
+            "multiSelect": false,
+            "options": [
+                {"label": "A", "description": "first"},
+                {"label": "B", "description": "second"}
+            ]
+        }]
+    })
+    .to_string()
+}
+
+fn two_question_chunks() -> Vec<StreamChunk> {
+    let first = ToolCallId::new("call-q1").unwrap();
+    let second = ToolCallId::new("call-q2").unwrap();
+    let first_arguments = question_arguments("q1");
+    let second_arguments = question_arguments("q2");
+    vec![
+        StreamChunk::BlockStart {
+            index: 0,
+            block_type: BlockType::ToolCall,
+        },
+        StreamChunk::ToolCallDelta {
+            index: 0,
+            id: Some(first.clone()),
+            name: Some("ask_user".to_string()),
+            arguments_delta: first_arguments.clone(),
+        },
+        StreamChunk::BlockEnd {
+            index: 0,
+            block: ContentBlock::ToolCall {
+                id: first,
+                name: "ask_user".to_string(),
+                arguments: first_arguments,
+            },
+        },
+        StreamChunk::BlockStart {
+            index: 1,
+            block_type: BlockType::ToolCall,
+        },
+        StreamChunk::ToolCallDelta {
+            index: 1,
+            id: Some(second.clone()),
+            name: Some("ask_user".to_string()),
+            arguments_delta: second_arguments.clone(),
+        },
+        StreamChunk::BlockEnd {
+            index: 1,
+            block: ContentBlock::ToolCall {
+                id: second,
+                name: "ask_user".to_string(),
+                arguments: second_arguments,
+            },
+        },
+        StreamChunk::Usage(TokenUsage::default()),
+        StreamChunk::Finish {
+            reason: FinishReason::ToolCalls,
+            replay_state: None,
+        },
+    ]
+}
+
+#[derive(Debug)]
+struct AnsweringGate {
+    calls: Arc<AtomicUsize>,
+}
+
+impl QuestionGate for AnsweringGate {
+    fn ask<'a>(
+        &'a self,
+        request: &'a UserQuestionRequest,
+        _cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = QuestionOutcome> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let answers = request
+            .questions
+            .iter()
+            .map(|question| UserAnswer {
+                id: question.id.clone(),
+                selected: question
+                    .options
+                    .first()
+                    .map(|option| vec![option.label.clone()])
+                    .unwrap_or_default(),
+                custom: None,
+            })
+            .collect();
+        Box::pin(async move { QuestionOutcome::Answered(UserAnswerBatch { answers }) })
+    }
+}
+
+#[tokio::test]
+async fn only_one_interactive_tool_runs_per_step() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut agent = agent_with_tools(
+        Arc::new(MockAdapter::new(vec![
+            MockResponse::from_chunks(two_question_chunks()),
+            MockResponse::text("done"),
+        ])),
+        vec![Arc::new(aox_tools_builtin::AskUserTool)],
+    );
+    agent.set_question_gate(Arc::new(AnsweringGate {
+        calls: calls.clone(),
+    }));
+    let mut session = MemorySession::new(".");
+    let outcome = agent
+        .run_turn(&mut session, "ask twice", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let events = session.events_snapshot();
+    let results = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::ToolResult { result, .. } => Some(result),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].is_error, "{}", results[0].text_content());
+    let rejected = results
+        .iter()
+        .find(|result| result.call_id == ToolCallId::new("call-q2").unwrap())
+        .expect("the second call has a result");
+    assert!(rejected.is_error);
+    assert!(rejected
+        .text_content()
+        .contains("only one interactive tool"));
+    assert_eq!(
+        rejected
+            .error
+            .as_ref()
+            .and_then(aox_types::ToolErrorInfo::error_code),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::ToolCall { call_id, .. }
+            if call_id == &ToolCallId::new("call-q2").unwrap()
     )));
 }

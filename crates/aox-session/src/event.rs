@@ -174,6 +174,10 @@ pub enum SessionEventData {
     /// mode, so a runtime switch survives a restart.
     PermissionModeChanged {
         mode: PermissionMode,
+        /// The mode to restore after plan mode when this event enters it.
+        /// Absent on old logs and on transitions that do not need it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<PermissionMode>,
     },
     /// An automatic policy decision that produced no approval prompt.
     PolicyDecided {

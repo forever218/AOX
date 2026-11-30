@@ -13,6 +13,10 @@ delivered as an ephemeral host event; it never enters the session log.
 `QuestionGate` is the host answerer behind `ToolContext::question_gate`. A tool
 passes a `UserQuestionRequest` and a cancellation token and receives an answer
 batch, cancellation, or unavailability; the trait never synthesizes an answer.
+`ToolScopeContext.permission_mode` and `ToolContext.permission_mode` let a tool
+such as `exit_plan_mode` exist only in one mode and recheck it at execution.
+`Tool::is_interactive` marks tools that block on a host question; the agent runs
+at most one per step so the host never has to surface two pending questions.
 
 ## Scheduling
 

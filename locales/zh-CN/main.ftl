@@ -28,6 +28,8 @@ turn-max-steps = 本轮达到步数上限
 question-title = 问题
 question-progress = 第 { $current } / { $total } 个问题
 question-hint = 1-4 选择 · Enter 下一题或提交 · s 跳过 · Esc 取消
+plan-review-title = 计划审核
+plan-review-hint = 1-2 选择 · Enter 提交 · 上下滚动 · Esc 取消 · Ctrl+C 中止
 
 approval-title = 需要授权
 approval-tool = 工具

@@ -7,8 +7,8 @@ use aox_sandbox::{
 };
 use aox_tools::{Tool, ToolContext, ToolPipeline, ToolRegistry};
 use aox_tools_builtin::{
-    register_builtins, EditFileTool, GlobTool, GrepTool, ListDirTool, MemoryWriteTool,
-    ReadFileTool, ShellTool, TodoWriteTool, WriteFileTool,
+    register_builtins, register_read_only_builtins, EditFileTool, GlobTool, GrepTool, ListDirTool,
+    MemoryWriteTool, ReadFileTool, ShellTool, TodoWriteTool, WriteFileTool,
 };
 use aox_types::SessionId;
 use aox_types::{ErrorCode, ToolCallId};
@@ -584,6 +584,14 @@ fn builtins_register_read_search_todo_and_ask_user() {
     assert!(registry.get("grep").is_some());
     assert!(registry.get("todo_write").is_some());
     assert!(registry.get("ask_user").is_some());
+    assert!(registry.get("exit_plan_mode").is_some());
+
+    let mut read_only = ToolRegistry::new();
+    register_read_only_builtins(&mut read_only);
+    assert!(read_only.get("read_file").is_some());
+    assert!(read_only.get("exit_plan_mode").is_some());
+    assert!(read_only.get("write_file").is_none());
+    assert!(read_only.get("shell").is_none());
 }
 
 #[test]

@@ -872,6 +872,157 @@ fn question_keys_select_navigate_skip_and_cancel() {
         Action::Cancel,
         "Ctrl+C aborts the turn like every other modal"
     );
+    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(
+        map_key_with_question(up, false, false, false, true),
+        Action::QuestionScroll(-1)
+    );
+    let page_down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+    assert_eq!(
+        map_key_with_question(page_down, false, false, false, true),
+        Action::QuestionScroll(8)
+    );
+}
+
+#[test]
+fn plan_review_modal_renders_the_plan_and_scrolls() {
+    let mut app = app();
+    let mut view = conversation(Vec::new());
+    view.status = AgentStatus::Running;
+    view.pending_question = Some(QuestionView {
+        call_id: aox_api::ToolCallId::new("call-plan").unwrap(),
+        intent: QuestionIntent::PlanReview,
+        detail: Some(
+            "# Plan
+
+- first step
+- second step"
+                .to_string(),
+        ),
+        questions: vec![UserQuestion {
+            id: "plan-review".to_string(),
+            header: "Plan".to_string(),
+            question: "Do you approve this plan?".to_string(),
+            multi_select: false,
+            options: vec![
+                UserQuestionOption {
+                    label: "Approve".to_string(),
+                    description: "Leave plan mode and start implementing.".to_string(),
+                },
+                UserQuestionOption {
+                    label: "Keep planning".to_string(),
+                    description: "Keep planning and revise the approach.".to_string(),
+                },
+            ],
+        }],
+    });
+    app.apply_event(CoreEvent::Conversation(view));
+    let backend = TestBackend::new(100, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Plan review"));
+    assert!(text.contains("# Plan"));
+    assert!(text.contains("Approve"));
+    assert!(text.contains("Keep planning"));
+}
+
+#[test]
+fn plan_review_keeps_actions_visible_on_a_short_terminal() {
+    let mut app = app();
+    let mut view = conversation(Vec::new());
+    view.status = AgentStatus::Running;
+    view.pending_question = Some(QuestionView {
+        call_id: aox_api::ToolCallId::new("call-plan").unwrap(),
+        intent: QuestionIntent::PlanReview,
+        detail: Some(
+            "# Plan
+
+- first step"
+                .to_string(),
+        ),
+        questions: vec![UserQuestion {
+            id: "plan-review".to_string(),
+            header: "Plan".to_string(),
+            question: "Do you approve this plan?".to_string(),
+            multi_select: false,
+            options: vec![
+                UserQuestionOption {
+                    label: "Approve".to_string(),
+                    description: "Leave plan mode.".to_string(),
+                },
+                UserQuestionOption {
+                    label: "Keep planning".to_string(),
+                    description: "Revise the approach.".to_string(),
+                },
+            ],
+        }],
+    });
+    app.apply_event(CoreEvent::Conversation(view));
+    let backend = TestBackend::new(40, 12);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("1. Approve"));
+    assert!(text.contains("2. Keep planning"));
+    assert_eq!(app.question_scroll_max, 0, "no room for a detail window");
+}
+
+#[test]
+fn a_long_plan_scrolls_to_its_end() {
+    let mut app = app();
+    let detail = (0..60)
+        .map(|index| format!("- line {index:02}"))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    let mut view = conversation(Vec::new());
+    view.status = AgentStatus::Running;
+    view.pending_question = Some(QuestionView {
+        call_id: aox_api::ToolCallId::new("call-plan").unwrap(),
+        intent: QuestionIntent::PlanReview,
+        detail: Some(format!(
+            "# Plan
+
+{detail}"
+        )),
+        questions: vec![UserQuestion {
+            id: "plan-review".to_string(),
+            header: "Plan".to_string(),
+            question: "Do you approve this plan?".to_string(),
+            multi_select: false,
+            options: vec![
+                UserQuestionOption {
+                    label: "Approve".to_string(),
+                    description: "Leave plan mode.".to_string(),
+                },
+                UserQuestionOption {
+                    label: "Keep planning".to_string(),
+                    description: "Revise the approach.".to_string(),
+                },
+            ],
+        }],
+    });
+    app.apply_event(CoreEvent::Conversation(view));
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    assert!(app.question_scroll_max > 0);
+    app.handle_action(Action::QuestionScroll(i32::from(u16::MAX)));
+    assert_eq!(app.question_scroll, app.question_scroll_max);
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("line 59"));
 }
 
 #[test]

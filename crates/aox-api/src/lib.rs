@@ -885,6 +885,7 @@ pub const DEFAULT_ALLOWED_TOOLS: &[&str] = &[
     "grep",
     "todo_write",
     "ask_user",
+    "exit_plan_mode",
     "memory_write",
     "skill",
     "team",
@@ -2130,6 +2131,8 @@ pub struct RuntimeContext {
     pub working_directory: String,
     pub additional_roots: Vec<String>,
     pub permission_mode: PermissionMode,
+    /// The mode to restore when plan mode exits by approval.
+    pub pre_plan_mode: Option<PermissionMode>,
     pub approval_policy: ApprovalPolicy,
     pub sandbox_mode: SandboxMode,
 }
@@ -2447,7 +2450,7 @@ impl CoreHandle {
             base_url: settings.base_url.as_deref().map(redact_url_userinfo),
             workspace: settings.workspace.to_string_lossy().to_string(),
             session_root: session_root.to_string_lossy().to_string(),
-            permission_mode: format!("{:?}", core.permission_mode()),
+            permission_mode: core.permission_mode().as_str().to_string(),
             sandbox_mode: format!("{:?}", core.runtime_context().sandbox_mode),
             sandbox_read: settings.sandbox_read.as_str().to_string(),
             sandbox_network: settings.sandbox_network.as_str().to_string(),
@@ -2572,9 +2575,13 @@ impl CoreHandle {
                 || configured_mode.unwrap_or(PermissionMode::Auto),
                 PermissionProjection::mode,
             );
+        let recorded_restore = projections
+            .projection::<PermissionProjection>("permission")
+            .and_then(PermissionProjection::restore_mode);
         if Some(recorded_mode) != configured_mode {
             agent.set_permission_mode(recorded_mode);
         }
+        agent.set_plan_resume_mode(recorded_restore);
         let recorded_roots = aox_session::session_additional_directories(&initial_events)
             .into_iter()
             .map(PathBuf::from)
@@ -2595,6 +2602,7 @@ impl CoreHandle {
                 .map(|root| root.to_string_lossy().to_string())
                 .collect(),
             permission_mode: recorded_mode,
+            pre_plan_mode: recorded_restore,
             approval_policy: approval_policy_for(recorded_mode),
             sandbox_mode: agent.config().sandbox_mode,
         }));
@@ -3262,10 +3270,21 @@ impl CoreHandle {
     /// next command boundary.
     pub fn set_permission_mode(&self, mode: PermissionMode) {
         let _ = self.commands.send(Command::SetPermissionMode(mode));
-        self.runtime_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .permission_mode = mode;
+        {
+            let mut state = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current = state.permission_mode;
+            if mode == PermissionMode::Plan {
+                if current != PermissionMode::Plan {
+                    state.pre_plan_mode = Some(current);
+                }
+            } else {
+                state.pre_plan_mode = None;
+            }
+            state.permission_mode = mode;
+        }
         let snapshot = {
             let mut registry = self
                 .projections
@@ -3278,6 +3297,26 @@ impl CoreHandle {
             registry.snapshot()
         };
         let _ = self.events.send(CoreEvent::Projections(snapshot));
+    }
+
+    /// Leaves plan mode and returns the mode now in effect. A session that is
+    /// not in plan mode is left unchanged.
+    pub fn leave_plan_mode(&self) -> PermissionMode {
+        let (current, restore) = {
+            let state = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.permission_mode, state.pre_plan_mode)
+        };
+        if current != PermissionMode::Plan {
+            return current;
+        }
+        let target = restore
+            .filter(|mode| *mode != PermissionMode::Plan)
+            .unwrap_or(PermissionMode::Auto);
+        self.set_permission_mode(target);
+        target
     }
 
     /// Replaces the text of a pending message, preserving its identity and position.
@@ -4167,6 +4206,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             metrics.clone(),
             trace.clone(),
             question_gate.clone(),
+            state.clone(),
         );
         let turn_span = trace.span(
             "turn",
@@ -4176,6 +4216,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         let abort_reason = Arc::new(Mutex::new(AbortReason::UserCancel));
         let mut pending_policy_rules: Option<Vec<PermissionRule>> = None;
         let mut pending_mode: Option<PermissionMode> = None;
+        let mut shutdown = false;
         let result = {
             let run = agent.run_turn_with_events(
                 &mut *session,
@@ -4237,12 +4278,9 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                         AbortReason::Disposed;
                                     cancel.cancel();
                                 }
-                                let _ = run.await;
-                                if let Some(provider) = &subagents {
-                                    provider.shutdown(std::time::Duration::from_secs(5)).await;
-                                }
-                                set_status(&status, AgentStatus::Idle, &events);
-                                return;
+                                let outcome = run.await;
+                                shutdown = true;
+                                break outcome;
                             }
                         }
                     }
@@ -4254,11 +4292,27 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                 }
             }
         };
+        if shutdown {
+            if let Some(mode) = pending_mode.take() {
+                if agent.permission_mode() == Some(mode) {
+                    apply_permission_mode(&mut *session, &agent, &io, mode);
+                }
+            }
+            if let Some(provider) = &subagents {
+                provider.shutdown(std::time::Duration::from_secs(5)).await;
+            }
+            set_status(&status, AgentStatus::Idle, &events);
+            return;
+        }
         if let Some(rules) = pending_policy_rules.take() {
             agent.replace_policy_rules(rules);
         }
         if let Some(mode) = pending_mode.take() {
-            apply_permission_mode(&mut *session, &agent, &io, mode);
+            // The agent may have exited plan mode itself during the turn; a
+            // stale pending command must not re-enter it.
+            if agent.permission_mode() == Some(mode) {
+                apply_permission_mode(&mut *session, &agent, &io, mode);
+            }
         }
 
         if let Some(dir) = &session_dir {
@@ -4375,14 +4429,27 @@ fn make_observer(
     metrics: Metrics,
     trace: TraceSink,
     question_gate: Arc<CoreQuestionGate>,
+    runtime_state: Arc<Mutex<RuntimeContext>>,
 ) -> EventObserver {
     Arc::new(move |event| {
         metrics.apply(event);
         record_event(&trace, event);
         if let SessionEventData::ToolCall { call_id, name, .. } = &event.data {
-            if name == "ask_user" {
+            if name == "ask_user" || name == aox_types::EXIT_PLAN_MODE_TOOL {
                 question_gate.reset(call_id);
             }
+        }
+        if let SessionEventData::PermissionModeChanged { mode, previous } = &event.data {
+            let mut state = runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.permission_mode = *mode;
+            state.approval_policy = approval_policy_for(*mode);
+            state.pre_plan_mode = if *mode == PermissionMode::Plan {
+                (*previous).filter(|mode| *mode != PermissionMode::Plan)
+            } else {
+                None
+            };
         }
         let _ = events.send(CoreEvent::Session(event.clone()));
         let changed = view_changed(event);
@@ -4616,6 +4683,20 @@ fn apply_permission_mode(
     io: &CoreIO<'_>,
     mode: PermissionMode,
 ) {
+    let previous = if mode == PermissionMode::Plan {
+        agent.plan_restore_mode().or_else(|| {
+            let current = agent.permission_mode().unwrap_or(PermissionMode::Auto);
+            (current != PermissionMode::Plan).then_some(current)
+        })
+    } else {
+        Some(
+            io.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .permission_mode,
+        )
+    }
+    .filter(|previous| *previous != mode);
     agent.set_permission_mode(mode);
     {
         let mut state = io
@@ -4623,10 +4704,15 @@ fn apply_permission_mode(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.permission_mode = mode;
+        state.pre_plan_mode = if mode == PermissionMode::Plan {
+            previous
+        } else {
+            None
+        };
         state.approval_policy = approval_policy_for(mode);
     }
     let appended = session.append(&[NewSessionEvent::new(
-        SessionEventData::PermissionModeChanged { mode },
+        SessionEventData::PermissionModeChanged { mode, previous },
     )]);
     match appended {
         Ok(appended) => {

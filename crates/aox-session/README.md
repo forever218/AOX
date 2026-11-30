@@ -19,4 +19,6 @@ shadowed it makes the next snapshot full.
 `DeveloperMessage` cites a request header (`header_seq`) whenever it carries a
 typed `ToolSetChange` with the added and removed tool names. Both fields are
 additive within format v3: earlier events parse with neither, and readers that
-predate them ignore the fields.
+predate them ignore the fields. `PermissionModeChanged` likewise carries an
+optional `previous`, the mode to restore after plan mode; it is additive and
+`PermissionProjection` exposes the restore mode.

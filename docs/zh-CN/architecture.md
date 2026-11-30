@@ -186,6 +186,31 @@ MCP 说明已移出稳定 system prompt，因此公告不会改变缓存前缀�
 
 权限模式同样是持久的：模式变化追加 `PermissionModeChanged`，恢复时最后
 记录的模式覆盖配置。回合进行中的模式变更立即生效，并在回合结束时记录。
+进入计划模式时，事件会携带进入前的模式，恢复后的批准可回到该模式。
+
+### 计划模式
+
+计划模式是一种带审核工具的权限模式。策略仍然拒绝写入、记忆写入、shell，
+以及破坏性或开放世界的调用。系统提示增加计划段，要求模型用只读工具调查，
+并通过 `exit_plan_mode` 提交计划；该工具只在 Plan 模式下可用。计划是一段
+必须以一级标题开头的 Markdown 文本。
+
+持久的工具调用就是计划，工具结果就是审核结果，因此没有第二份存储。
+`QuestionProjection` 把该调用呈现为计划审核问题（intent 为 `plan_review`，
+detail 为计划），固定问题 id 为 `plan-review`，选项为 Approve 与 Keep
+planning；TUI、SDK 与 ACP 复用同一问题通道。批准会离开计划模式、恢复记录的
+进入前模式、追加模式变更事件与 developer 通知，并重建本步的提示与工具集，
+使下一次请求不再包含计划段与 `exit_plan_mode`。继续规划会把反馈写入工具结果
+并留在计划模式。取消审核会保留计划模式并结束本轮。没有应答方时以
+`QUESTION_UNAVAILABLE` 失败关闭；任何一层都不会伪造批准。TUI 提供 `/plan`、
+`/plan off` 与 `/plan <message>`。与 `exit_plan_mode` 同批准备的工具已经按
+计划模式完成准备，因此同批中的写入会被拒绝，必须在批准后重试（D-87）。
+回合进行中的实时模式变更立即作用于策略，并在下一步以及模型响应之后、准备其
+工具调用之前重建与模式相关的 scope、工具集与提示；`ToolContext.permission_mode`
+读取实时策略，因此流式期间的变更不会让计划审核在过期模式下运行。计划段仅在
+工具可用且已连接问题应答方时提及 `exit_plan_mode`，因此没有应答方的子代理
+只会得到只读计划指引。每一步最多运行一个交互工具，因为宿主只呈现一个待答
+问题；同一步中后续的交互调用会得到 `INVALID_INPUT` 结果，可在下一步重试。
 
 ## 4. Agent 循环
 
@@ -347,7 +372,8 @@ git 命令不再自动按只读放行：仓库的 `.git/config` 和 attributes �
 TUI 渲染问题弹窗，SDK 提供 `userQuestions` 能力与 `user-questions/request`
 反向请求，ACP 定义 `session/request_user_question` 扩展。程序化调用方可携带
 呈现意图（plain、plan review、approval）；`ask_user` 工具始终使用 plain
-意图（D-86）。
+意图（D-86），`exit_plan_mode` 使用 plan-review 意图并以计划为 detail
+（D-87）。
 
 ## 6. 上下文与记忆
 

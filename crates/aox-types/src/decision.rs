@@ -361,6 +361,49 @@ pub enum QuestionOutcome {
     Unavailable,
 }
 
+/// The tool that submits a Markdown plan for approval while plan mode is on.
+pub const EXIT_PLAN_MODE_TOOL: &str = "exit_plan_mode";
+pub const PLAN_REVIEW_QUESTION_ID: &str = "plan-review";
+pub const PLAN_APPROVE_LABEL: &str = "Approve";
+pub const PLAN_KEEP_PLANNING_LABEL: &str = "Keep planning";
+
+/// The single question a plan review presents. The plan itself is the request
+/// detail; these options are the only valid answers.
+#[must_use]
+pub fn plan_review_question() -> UserQuestion {
+    UserQuestion {
+        id: PLAN_REVIEW_QUESTION_ID.to_string(),
+        header: "Plan".to_string(),
+        question: "Do you approve this plan?".to_string(),
+        options: vec![
+            UserQuestionOption {
+                label: PLAN_APPROVE_LABEL.to_string(),
+                description: "Leave plan mode and start implementing.".to_string(),
+            },
+            UserQuestionOption {
+                label: PLAN_KEEP_PLANNING_LABEL.to_string(),
+                description: "Keep planning and revise the approach.".to_string(),
+            },
+        ],
+        multi_select: false,
+    }
+}
+
+/// Parses and validates the `exit_plan_mode` argument. The plan is trimmed and
+/// must start with a level-1 Markdown heading.
+pub fn parse_plan_argument(value: &Value) -> Result<String, String> {
+    let plan = value
+        .get("plan")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty())
+        .ok_or_else(|| "plan must be a non-empty Markdown string".to_string())?;
+    if !plan.starts_with("# ") {
+        return Err("plan must start with a level-1 Markdown heading ('# ')".to_string());
+    }
+    Ok(plan.to_string())
+}
+
 impl ApprovalOutcome {
     #[must_use]
     pub fn is_allowed(self) -> bool {

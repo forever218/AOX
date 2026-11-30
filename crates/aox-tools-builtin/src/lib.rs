@@ -10,11 +10,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use aox_sandbox::{ConfinedArgv, SandboxOutcome, SandboxPolicy, SandboxProvider};
 use aox_tools::{
     digest_bytes, digest_file, FileStateError, Tool, ToolCapabilities, ToolContext, ToolError,
-    ToolRegistry, ToolSpec,
+    ToolRegistry, ToolScopeContext, ToolSpec,
 };
 use aox_types::{
-    redact_secrets, ErrorCode, QuestionIntent, QuestionOutcome, TodoCounts, TodoItem, TodoStatus,
-    ToolResult, ToolSchema, UserQuestionRequest,
+    plan_review_question, redact_secrets, ErrorCode, PermissionMode, QuestionIntent,
+    QuestionOutcome, TodoCounts, TodoItem, TodoStatus, ToolResult, ToolSchema, UserQuestionRequest,
+    EXIT_PLAN_MODE_TOOL, PLAN_APPROVE_LABEL, PLAN_REVIEW_QUESTION_ID,
 };
 use futures_util::future::BoxFuture;
 use globset::GlobBuilder;
@@ -1562,6 +1563,9 @@ pub fn register_read_only_builtins(registry: &mut ToolRegistry) {
     registry.register(Arc::new(GlobTool));
     registry.register(Arc::new(GrepTool));
     registry.register(Arc::new(TodoWriteTool));
+    // A child can enter Plan through a preset; without a question answerer
+    // the call fails closed instead of leaving the plan prompt without a tool.
+    registry.register(Arc::new(ExitPlanModeTool));
 }
 
 /// Asks the user one to four structured questions and returns the answer batch
@@ -1570,6 +1574,10 @@ pub fn register_read_only_builtins(registry: &mut ToolRegistry) {
 pub struct AskUserTool;
 
 impl Tool for AskUserTool {
+    fn is_interactive(&self) -> bool {
+        true
+    }
+
     fn spec(&self) -> ToolSpec {
         spec(
             "ask_user",
@@ -1673,6 +1681,130 @@ impl Tool for AskUserTool {
     }
 }
 
+pub struct ExitPlanModeTool;
+
+impl Tool for ExitPlanModeTool {
+    fn is_interactive(&self) -> bool {
+        true
+    }
+
+    fn spec(&self) -> ToolSpec {
+        spec(
+            EXIT_PLAN_MODE_TOOL,
+            "Submit the complete implementation plan for approval. Available only in plan mode. The plan must be Markdown beginning with a level-1 heading ('# '). The user approves it and leaves plan mode, or asks you to keep planning; address the feedback and call this tool again.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "plan": {
+                        "type": "string",
+                        "description": "The complete plan as Markdown, beginning with '# '."
+                    }
+                },
+                "required": ["plan"]
+            }),
+            ToolCapabilities {
+                read_only: true,
+                concurrency_safe: false,
+                destructive: false,
+                open_world: false,
+            },
+        )
+    }
+
+    fn is_active(&self, context: &ToolScopeContext) -> bool {
+        context.permission_mode == PermissionMode::Plan
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            if context.permission_mode != PermissionMode::Plan {
+                return Ok(tool_error(
+                    &context,
+                    ErrorCode::ToolDenied,
+                    "exit_plan_mode is available only in plan mode",
+                ));
+            }
+            let plan = aox_types::parse_plan_argument(&input)
+                .map_err(|error| ToolError::new(error).with_code(ErrorCode::InvalidArguments))?;
+            let Some(gate) = &context.question_gate else {
+                return Ok(tool_error(
+                    &context,
+                    ErrorCode::QuestionUnavailable,
+                    "no answerer is available for plan review",
+                ));
+            };
+            let request = UserQuestionRequest {
+                call_id: context.call_id.clone(),
+                intent: QuestionIntent::PlanReview,
+                detail: Some(plan),
+                questions: vec![plan_review_question()],
+            };
+            match gate.ask(&request, &context.cancel).await {
+                QuestionOutcome::Answered(batch) => match batch.validate(&request.questions) {
+                    Ok(()) => {
+                        let answer = batch
+                            .answers
+                            .iter()
+                            .find(|answer| answer.id == PLAN_REVIEW_QUESTION_ID);
+                        let approved = answer.is_some_and(|answer| {
+                            answer.custom.as_deref().is_none_or(str::is_empty)
+                                && answer
+                                    .selected
+                                    .iter()
+                                    .any(|label| label == PLAN_APPROVE_LABEL)
+                        });
+                        let feedback = answer
+                            .and_then(|answer| answer.custom.as_deref())
+                            .map(str::trim)
+                            .filter(|feedback| !feedback.is_empty());
+                        let text = if approved {
+                            "The user approved the plan. Plan mode is off; start implementing the plan now."
+                                .to_string()
+                        } else if let Some(feedback) = feedback {
+                            format!(
+                                "The user did not approve the plan. Feedback: {feedback}. Keep planning and revise; call exit_plan_mode again when the plan is ready."
+                            )
+                        } else {
+                            "The user did not approve the plan. Keep planning and revise; call exit_plan_mode again when the plan is ready."
+                                .to_string()
+                        };
+                        let mut result = text_result(&context, text, false);
+                        result.meta = Some(json!({"plan_approved": approved}));
+                        Ok(result)
+                    }
+                    Err(error) => Ok(tool_error(
+                        &context,
+                        ErrorCode::InvalidInput,
+                        format!("invalid plan review answer: {error}"),
+                    )),
+                },
+                QuestionOutcome::Cancelled => {
+                    let mut result = text_result(
+                        &context,
+                        "The user cancelled the plan review. Plan mode is still on.",
+                        false,
+                    );
+                    result.meta = Some(json!({
+                        "plan_approved": false,
+                        "plan_review_cancelled": true,
+                    }));
+                    Ok(result)
+                }
+                QuestionOutcome::Unavailable => Ok(tool_error(
+                    &context,
+                    ErrorCode::QuestionUnavailable,
+                    "no answerer is available for plan review",
+                )),
+            }
+        })
+    }
+}
+
 pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxProvider>) {
     registry.register(Arc::new(ReadFileTool));
     registry.register(Arc::new(WriteFileTool));
@@ -1682,6 +1814,7 @@ pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxPr
     registry.register(Arc::new(GrepTool));
     registry.register(Arc::new(TodoWriteTool));
     registry.register(Arc::new(AskUserTool));
+    registry.register(Arc::new(ExitPlanModeTool));
     registry.register(Arc::new(ShellTool::new(sandbox)));
 }
 
@@ -1751,11 +1884,30 @@ mod tests {
     }
 
     fn ask_context(outcome: Option<QuestionOutcome>) -> ToolContext {
-        let context = ToolContext::new(aox_types::ToolCallId::new("call-q").unwrap(), ".");
+        let context = ToolContext::new(aox_types::ToolCallId::new("call-q").unwrap(), ".")
+            .with_permission_mode(PermissionMode::Plan);
         match outcome {
             Some(outcome) => context.with_question_gate(Arc::new(FixedGate(outcome))),
             None => context,
         }
+    }
+
+    fn plan_input(plan: &str) -> Value {
+        json!({"plan": plan})
+    }
+
+    fn plan_context(outcome: QuestionOutcome) -> ToolContext {
+        ask_context(Some(outcome))
+    }
+
+    fn plan_answer(selected: Vec<&str>, custom: Option<&str>) -> QuestionOutcome {
+        QuestionOutcome::Answered(aox_types::UserAnswerBatch {
+            answers: vec![aox_types::UserAnswer {
+                id: PLAN_REVIEW_QUESTION_ID.to_string(),
+                selected: selected.into_iter().map(str::to_string).collect(),
+                custom: custom.map(str::to_string),
+            }],
+        })
     }
 
     fn question_input(questions: Value) -> Value {
@@ -1881,6 +2033,106 @@ mod tests {
             .unwrap();
         assert!(result.is_error);
         assert!(result.text_content().contains("invalid answer"));
+    }
+
+    #[test]
+    fn exit_plan_mode_is_active_only_in_plan_mode() {
+        let plan = ToolScopeContext::new(".").with_permission_mode(PermissionMode::Plan);
+        let auto = ToolScopeContext::new(".");
+        assert!(ExitPlanModeTool.is_active(&plan));
+        assert!(!ExitPlanModeTool.is_active(&auto));
+    }
+
+    #[tokio::test]
+    async fn exit_plan_mode_approval_is_marked() {
+        let result = ExitPlanModeTool
+            .execute(
+                plan_input("# Plan\n\nDo the work."),
+                plan_context(plan_answer(vec![PLAN_APPROVE_LABEL], None)),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(result.text_content().contains("approved"));
+        assert_eq!(
+            result
+                .meta
+                .as_ref()
+                .and_then(|meta| meta["plan_approved"].as_bool()),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_plan_mode_keep_planning_carries_feedback() {
+        let result = ExitPlanModeTool
+            .execute(
+                plan_input("# Plan\n\nDo the work."),
+                plan_context(plan_answer(Vec::new(), Some("split the migration"))),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(result.text_content().contains("split the migration"));
+        assert_eq!(
+            result
+                .meta
+                .as_ref()
+                .and_then(|meta| meta["plan_approved"].as_bool()),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_plan_mode_cancellation_keeps_plan_mode() {
+        let result = ExitPlanModeTool
+            .execute(
+                plan_input("# Plan"),
+                plan_context(QuestionOutcome::Cancelled),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(result.text_content().contains("still on"));
+        assert_eq!(
+            result
+                .meta
+                .as_ref()
+                .and_then(|meta| meta["plan_review_cancelled"].as_bool()),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_plan_mode_rejects_a_plan_without_a_heading() {
+        let error = ExitPlanModeTool
+            .execute(
+                plan_input("Do the work."),
+                plan_context(plan_answer(vec![PLAN_APPROVE_LABEL], None)),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("level-1"));
+    }
+
+    #[tokio::test]
+    async fn exit_plan_mode_outside_plan_mode_is_denied() {
+        let result = ExitPlanModeTool
+            .execute(
+                plan_input("# Plan"),
+                ask_context(Some(plan_answer(vec![PLAN_APPROVE_LABEL], None)))
+                    .with_permission_mode(PermissionMode::Auto),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(
+            result
+                .error
+                .as_ref()
+                .and_then(aox_types::ToolErrorInfo::error_code),
+            Some(ErrorCode::ToolDenied)
+        );
     }
 
     #[tokio::test]

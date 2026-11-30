@@ -15,9 +15,11 @@ mod usage;
 
 pub use content::{ContentBlock, ToolErrorInfo, ToolResult};
 pub use decision::{
-    parse_user_questions, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest,
-    PermissionBehavior, PermissionDecision, PermissionMode, QuestionIntent, QuestionOutcome,
-    UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption, UserQuestionRequest,
+    parse_plan_argument, parse_user_questions, plan_review_question, AbortReason, ApiErrorClass,
+    ApprovalOutcome, ApprovalRequest, PermissionBehavior, PermissionDecision, PermissionMode,
+    QuestionIntent, QuestionOutcome, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption,
+    UserQuestionRequest, EXIT_PLAN_MODE_TOOL, PLAN_APPROVE_LABEL, PLAN_KEEP_PLANNING_LABEL,
+    PLAN_REVIEW_QUESTION_ID,
 };
 pub use error::{AoxError, ErrorCode, MessageKey};
 pub use id::{ApprovalId, EventSeq, IdError, MessageId, SessionId, StepId, ToolCallId, TurnId};

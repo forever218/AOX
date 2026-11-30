@@ -10,6 +10,13 @@ fallback policy as foreground requests, and failed compactions keep the usage
 anchor. It depends only on block traits and the session
 log, never on a frontend.
 
+Plan mode adds a prompt section and exposes `exit_plan_mode`; an approved
+review restores the pre-plan mode, appends the durable mode change and a
+developer notice, and rebuilds that step's prompt and tool set. A live mode
+change during a turn rebuilds the mode-dependent scope, tool set, and prompt at
+the next step. At most one interactive tool runs per step, matching the
+single-question host seam.
+
 Context arrives as one durable meta user message (`ContextSnapshot`) built from
 runtime providers, a host context source, and the admitted tool set. It is full
 on the first turn, after a checkpoint, and after a working-directory move, and a

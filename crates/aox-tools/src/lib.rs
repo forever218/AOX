@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_types::{
-    ErrorCode, PermissionDecision, QuestionOutcome, SessionId, ToolCallId, ToolResult, ToolSchema,
-    UserQuestionRequest,
+    ErrorCode, PermissionDecision, PermissionMode, QuestionOutcome, SessionId, ToolCallId,
+    ToolResult, ToolSchema, UserQuestionRequest,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -171,6 +171,9 @@ pub struct ToolContext {
     /// Extra directories granted the same access as the workspace.
     pub additional_roots: Vec<PathBuf>,
     pub sandbox_mode: SandboxMode,
+    /// The permission mode at dispatch time. Tools that exist only in one mode
+    /// check it here as well as in `is_active`.
+    pub permission_mode: PermissionMode,
     /// The owning session, for sandbox audit and per-session backend state.
     pub session_id: Option<SessionId>,
     pub sandbox_read: ReadPolicy,
@@ -194,6 +197,7 @@ impl ToolContext {
             cwd,
             additional_roots: Vec::new(),
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            permission_mode: PermissionMode::Auto,
             session_id: None,
             sandbox_read: ReadPolicy::Unrestricted,
             sandbox_network: NetworkPolicy::Unconfined,
@@ -249,6 +253,12 @@ impl ToolContext {
     }
 
     #[must_use]
+    pub fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
+    }
+
+    #[must_use]
     pub fn with_session_id(mut self, session: SessionId) -> Self {
         self.session_id = Some(session);
         self
@@ -290,6 +300,7 @@ pub struct ToolScopeContext {
     pub cwd: PathBuf,
     pub workspace: PathBuf,
     pub sandbox_mode: SandboxMode,
+    pub permission_mode: PermissionMode,
 }
 
 impl ToolScopeContext {
@@ -300,12 +311,19 @@ impl ToolScopeContext {
             workspace: cwd.clone(),
             cwd,
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            permission_mode: PermissionMode::Auto,
         }
     }
 
     #[must_use]
     pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
         self.workspace = workspace.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.permission_mode = mode;
         self
     }
 }
@@ -319,6 +337,12 @@ pub trait Tool: Send + Sync {
 
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
         self.spec().capabilities.concurrency_safe
+    }
+
+    /// Whether the tool blocks on a host interaction. At most one interactive
+    /// tool runs per step because the host surfaces one pending question.
+    fn is_interactive(&self) -> bool {
+        false
     }
 
     fn check_permissions(&self, _input: &Value, _context: &ToolContext) -> PermissionDecision {

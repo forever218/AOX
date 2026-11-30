@@ -83,15 +83,23 @@ impl Projection for ApprovalProjection {
     }
 }
 
-/// Pending and settled `ask_user` calls, derived only from the durable tool
-/// call, start, and result events. A call becomes visible once its tool starts
-/// and disappears when its result (answered, cancelled, or unavailable) lands.
+/// Pending and settled questions, derived only from the durable tool call,
+/// start, and result events. A call becomes visible once its tool starts and
+/// disappears when its result (answered, cancelled, or unavailable) lands.
+/// `ask_user` carries its own questions; `exit_plan_mode` carries a Markdown
+/// plan and the single review question.
 #[derive(Default)]
 pub struct QuestionProjection {
     order: Vec<ToolCallId>,
-    questions: BTreeMap<ToolCallId, Vec<UserQuestion>>,
+    questions: BTreeMap<ToolCallId, PendingQuestion>,
     started: BTreeSet<ToolCallId>,
     finished: BTreeSet<ToolCallId>,
+}
+
+struct PendingQuestion {
+    intent: QuestionIntent,
+    detail: Option<String>,
+    questions: Vec<UserQuestion>,
 }
 
 impl QuestionProjection {
@@ -101,11 +109,11 @@ impl QuestionProjection {
             .iter()
             .filter(|call_id| self.started.contains(*call_id) && !self.finished.contains(*call_id))
             .filter_map(|call_id| {
-                self.questions.get(call_id).map(|questions| QuestionView {
+                self.questions.get(call_id).map(|pending| QuestionView {
                     call_id: call_id.clone(),
-                    intent: QuestionIntent::Plain,
-                    detail: None,
-                    questions: questions.clone(),
+                    intent: pending.intent,
+                    detail: pending.detail.clone(),
+                    questions: pending.questions.clone(),
                 })
             })
             .collect()
@@ -116,11 +124,29 @@ impl QuestionProjection {
     pub fn pending(&self) -> Option<QuestionView> {
         self.views().into_iter().next()
     }
+
+    fn reset(&mut self, call_id: &ToolCallId) {
+        // A reused tool-call id starts a new question occurrence.
+        self.started.remove(call_id);
+        self.finished.remove(call_id);
+        self.questions.remove(call_id);
+        self.order.retain(|existing| existing != call_id);
+    }
+
+    fn push(&mut self, call_id: &ToolCallId, question: PendingQuestion) {
+        self.order.push(call_id.clone());
+        self.questions.insert(call_id.clone(), question);
+    }
 }
 
 fn parse_questions(arguments: &str) -> Option<Vec<UserQuestion>> {
     let value: Value = serde_json::from_str(arguments).ok()?;
     aox_types::parse_user_questions(&value).ok()
+}
+
+fn parse_plan(arguments: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(arguments).ok()?;
+    aox_types::parse_plan_argument(&value).ok()
 }
 
 impl Projection for QuestionProjection {
@@ -144,14 +170,34 @@ impl Projection for QuestionProjection {
                 arguments,
                 ..
             } if name == "ask_user" => {
-                // A reused tool-call id starts a new question occurrence.
-                self.started.remove(call_id);
-                self.finished.remove(call_id);
-                self.questions.remove(call_id);
-                self.order.retain(|existing| existing != call_id);
+                self.reset(call_id);
                 if let Some(questions) = parse_questions(arguments) {
-                    self.order.push(call_id.clone());
-                    self.questions.insert(call_id.clone(), questions);
+                    self.push(
+                        call_id,
+                        PendingQuestion {
+                            intent: QuestionIntent::Plain,
+                            detail: None,
+                            questions,
+                        },
+                    );
+                }
+            }
+            SessionEventData::ToolCall {
+                call_id,
+                name,
+                arguments,
+                ..
+            } if name == aox_types::EXIT_PLAN_MODE_TOOL => {
+                self.reset(call_id);
+                if let Some(plan) = parse_plan(arguments) {
+                    self.push(
+                        call_id,
+                        PendingQuestion {
+                            intent: QuestionIntent::PlanReview,
+                            detail: Some(plan),
+                            questions: vec![aox_types::plan_review_question()],
+                        },
+                    );
                 }
             }
             SessionEventData::ToolStarted { call_id, .. } => {

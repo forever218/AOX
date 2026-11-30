@@ -17,6 +17,7 @@ pub enum Builtin {
     Settings,
     Model,
     Permissions,
+    Plan,
     Diagnostics,
     Plugin,
     Compact,
@@ -36,6 +37,7 @@ impl Builtin {
             Self::Settings => "settings",
             Self::Model => "model",
             Self::Permissions => "permissions",
+            Self::Plan => "plan",
             Self::Diagnostics => "diagnostics",
             Self::Plugin => "plugin",
             Self::Compact => "compact",
@@ -55,6 +57,7 @@ impl Builtin {
             Self::Settings => "Open settings",
             Self::Model => "Show the provider and model settings",
             Self::Permissions => "Show the permission mode",
+            Self::Plan => "Enter plan mode; /plan off leaves it",
             Self::Diagnostics => "Open diagnostics",
             Self::Plugin => "Show plugin and MCP diagnostics",
             Self::Compact => "Compact the current session",
@@ -88,6 +91,7 @@ pub enum ParsedCommand {
     Builtin(Builtin),
     Cd(String),
     AddDir(String),
+    Plan(String),
     Prompt(String),
     Unknown(String),
     None,
@@ -104,6 +108,7 @@ impl CommandRegistry {
             Builtin::Settings,
             Builtin::Model,
             Builtin::Permissions,
+            Builtin::Plan,
             Builtin::Diagnostics,
             Builtin::Plugin,
             Builtin::Compact,
@@ -181,6 +186,9 @@ impl CommandRegistry {
         }
         if name.eq_ignore_ascii_case("add-dir") {
             return ParsedCommand::AddDir(args.to_string());
+        }
+        if name.eq_ignore_ascii_case("plan") {
+            return ParsedCommand::Plan(args.to_string());
         }
         let Some(command) = self
             .commands
@@ -317,6 +325,15 @@ mod tests {
             registry.parse("/nope"),
             ParsedCommand::Unknown("nope".to_string())
         );
+        assert_eq!(registry.parse("/plan"), ParsedCommand::Plan(String::new()));
+        assert_eq!(
+            registry.parse("/plan off"),
+            ParsedCommand::Plan("off".to_string())
+        );
+        assert_eq!(
+            registry.parse("/plan design the migration"),
+            ParsedCommand::Plan("design the migration".to_string())
+        );
         assert_eq!(registry.parse("hello"), ParsedCommand::None);
     }
 
@@ -351,10 +368,10 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let dir = temp.path().join(".aox/commands");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("plan.md"), "Plan the work.\n").unwrap();
+        std::fs::write(dir.join("plan-work.md"), "Plan the work.\n").unwrap();
         let registry = CommandRegistry::discover(temp.path(), true);
         assert_eq!(
-            registry.parse("/plan auth"),
+            registry.parse("/plan-work auth"),
             ParsedCommand::Prompt("Plan the work.\n\nauth".to_string())
         );
     }
@@ -369,7 +386,7 @@ mod tests {
                 body: "shadow".to_string(),
             },
         });
-        assert_eq!(registry.commands().len(), 13);
+        assert_eq!(registry.commands().len(), 14);
         registry.push(CommandSpec {
             name: "deploy".to_string(),
             description: "Deploy the service".to_string(),
@@ -410,6 +427,10 @@ mod tests {
             .commands()
             .iter()
             .any(|command| command.name == "permissions"));
+        assert!(registry
+            .commands()
+            .iter()
+            .any(|command| command.name == "plan"));
         assert!(registry
             .commands()
             .iter()

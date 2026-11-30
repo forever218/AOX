@@ -10,3 +10,7 @@ items, under a per-item and total byte budget.
 `ToolHistoryProjection` folds request headers and tool-set change messages into
 per-route declaration history; `tool_set_change_message` renders the developer
 notice that names the added and removed tools and cites the defining header.
+`PromptFacts.permission_mode` adds the plan-guidance section when the turn
+starts in Plan; a custom system prompt still receives it. `plan_tool` says
+whether the plan review tool is active and answerable, so a session without it
+gets read-only plan guidance instead of an instruction to call a missing tool.

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aox_api::{
-    ContentBlock, DiffKind, MessageRole, MessageSource, PluginSurfaceView, SubagentTaskStatus,
-    ToolCallId, ToolCardStatus, ToolCardView,
+    ContentBlock, DiffKind, MessageRole, MessageSource, PluginSurfaceView, QuestionIntent,
+    SubagentTaskStatus, ToolCallId, ToolCardStatus, ToolCardView,
 };
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -114,8 +114,9 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else if !app.diagnostics.workspace.is_empty() {
         parts.push(app.diagnostics.workspace.clone());
     }
-    if app.diagnostics.permission_mode.eq_ignore_ascii_case("auto") {
-        parts.push("auto".to_string());
+    let mode = app.diagnostics.permission_mode.to_ascii_lowercase();
+    if !mode.is_empty() && mode != "default" {
+        parts.push(mode);
     }
     if app.diagnostics.read_only {
         parts.push(app.i18n.text("read-only"));
@@ -878,7 +879,7 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
-fn render_question(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_question(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let Some(view) = &app.pending_question else {
         return;
     };
@@ -895,7 +896,12 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &App) {
             ("total", &view.questions.len().to_string()),
         ],
     );
-    let title = format!("{}: {}", question.header, progress);
+    let plan_review = view.intent == QuestionIntent::PlanReview;
+    let title = if plan_review {
+        app.i18n.text("plan-review-title")
+    } else {
+        format!("{}: {}", question.header, progress)
+    };
     let mut lines = vec![
         Line::from(Span::styled(
             truncate_display(&title, width),
@@ -905,10 +911,42 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &App) {
         )),
         Line::from(""),
     ];
-    for row in wrap_composer_line(&question.question, width) {
-        lines.push(Line::from(row));
+    if let Some(detail) = view.detail.as_deref().filter(|_| plan_review) {
+        let mut detail_rows = Vec::new();
+        for line in detail.lines() {
+            detail_rows.extend(wrap_composer_line(line, width));
+        }
+        // Reserve the title, blanks, option rows, and hint; on a short
+        // terminal the options win over the plan preview.
+        let base = question.options.len() * 2 + 5;
+        let visible = usize::from(popup.height.saturating_sub(2)).saturating_sub(base);
+        let max_scroll = if visible == 0 {
+            0
+        } else {
+            detail_rows.len().saturating_sub(visible)
+        };
+        let scroll = usize::from(app.question_scroll).min(max_scroll);
+        app.question_scroll = scroll.min(u16::MAX as usize) as u16;
+        app.question_scroll_max = max_scroll.min(u16::MAX as usize) as u16;
+        if visible > 0 {
+            for row in detail_rows.iter().skip(scroll).take(visible) {
+                lines.push(Line::from(Span::styled(
+                    row.clone(),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+    } else {
+        app.question_scroll = 0;
+        app.question_scroll_max = 0;
     }
-    lines.push(Line::from(""));
+    if !plan_review {
+        for row in wrap_composer_line(&question.question, width) {
+            lines.push(Line::from(row));
+        }
+        lines.push(Line::from(""));
+    }
     let selected = app
         .question_selected
         .get(app.question_index)
@@ -938,7 +976,12 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
     }
     lines.push(Line::from(""));
-    for row in wrap_composer_line(&app.i18n.text("question-hint"), width) {
+    let hint = if plan_review {
+        app.i18n.text("plan-review-hint")
+    } else {
+        app.i18n.text("question-hint")
+    };
+    for row in wrap_composer_line(&hint, width) {
         lines.push(Line::from(Span::styled(
             row,
             Style::default().fg(Color::DarkGray),

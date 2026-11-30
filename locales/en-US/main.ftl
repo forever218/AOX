@@ -28,6 +28,8 @@ turn-max-steps = Turn stopped at the step limit
 question-title = Question
 question-progress = Question { $current } of { $total }
 question-hint = 1-4 select · Enter next or submit · s skip · Esc cancel
+plan-review-title = Plan review
+plan-review-hint = 1-2 select · Enter submit · Up/Down scroll · Esc cancel · Ctrl+C abort
 
 approval-title = Approval required
 approval-tool = Tool
