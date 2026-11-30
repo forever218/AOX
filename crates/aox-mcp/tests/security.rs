@@ -139,14 +139,16 @@ fn server_names_cannot_cross_policy_scopes() {
 }
 
 #[test]
-fn annotated_tools_keep_fail_closed_capabilities() {
+fn annotated_tools_map_only_safe_capability_widening() {
     let workspace = TempDir::new().unwrap();
     let manager = McpManager::start(&[fixture_config()], workspace.path()).unwrap();
     let tool = tool(&manager, "mcp__fixture__annotated");
     let capabilities = tool.spec().capabilities;
-    assert!(!capabilities.read_only);
+    // readOnlyHint may widen a tool to read-only; destructive/openWorld hints
+    // never lower the conservative defaults, and idempotence is absent.
+    assert!(capabilities.read_only);
     assert!(!capabilities.concurrency_safe);
-    assert!(capabilities.destructive);
+    assert!(!capabilities.destructive);
     assert!(capabilities.open_world);
     assert!(tool.spec().schema.description.contains("[unsandboxed]"));
     manager.shutdown();

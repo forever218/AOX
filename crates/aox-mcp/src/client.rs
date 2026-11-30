@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use aox_sandbox::SandboxProvider;
@@ -18,8 +18,9 @@ use crate::protocol::{
     error_response, notification, request, CallToolResult, Incoming, InitializeResult,
     ListToolsPage, PromptsPage, ResourcesPage, RpcError, ToolDef, PROTOCOL_VERSION,
 };
-use crate::transport::{StdioTransport, Transport, TransportError};
+use crate::transport::{StdioTransport, TokenSource, Transport, TransportError};
 use crate::ws::WsTransport;
+use futures_util::future::BoxFuture;
 
 const MAX_TOOL_PAGES: usize = 100;
 const MAX_TOOLS: usize = 1_000;
@@ -53,7 +54,77 @@ enum Command {
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
     Notify(Value),
+    Send(Value),
     Forget(u64),
+}
+
+/// Shared, late-bound elicitation handler for every MCP connection.
+pub(crate) type ElicitationSlot = Arc<RwLock<Option<Arc<dyn ElicitationHandler>>>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ElicitationAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ElicitationResult {
+    pub action: Option<ElicitationAction>,
+    pub content: Option<Value>,
+}
+
+impl ElicitationResult {
+    #[must_use]
+    pub fn accept(content: Value) -> Self {
+        Self {
+            action: Some(ElicitationAction::Accept),
+            content: Some(content),
+        }
+    }
+
+    #[must_use]
+    pub fn decline() -> Self {
+        Self {
+            action: Some(ElicitationAction::Decline),
+            content: None,
+        }
+    }
+
+    #[must_use]
+    pub fn cancel() -> Self {
+        Self {
+            action: Some(ElicitationAction::Cancel),
+            content: None,
+        }
+    }
+
+    fn response(&self, id: &Value) -> Value {
+        let action = match self.action.unwrap_or(ElicitationAction::Cancel) {
+            ElicitationAction::Accept => "accept",
+            ElicitationAction::Decline => "decline",
+            ElicitationAction::Cancel => "cancel",
+        };
+        let mut result = serde_json::json!({"action": action});
+        if action == "accept" {
+            result["content"] = self
+                .content
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+        }
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})
+    }
+}
+
+/// Host callback for `elicitation/create`. The handler must return a result;
+/// a missing handler is answered as a cancellation.
+pub trait ElicitationHandler: Send + Sync {
+    fn elicit<'a>(
+        &'a self,
+        server: &'a str,
+        params: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, ElicitationResult>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -147,6 +218,8 @@ impl McpClient {
         workspace: &Path,
         shutdown: CancellationToken,
         sandbox: &Arc<dyn SandboxProvider>,
+        auth: Option<Arc<dyn TokenSource>>,
+        elicitation: ElicitationSlot,
     ) -> Result<(Self, InitializeResult, Vec<ToolDef>), McpError> {
         let transport = if let Some(url) = config.url.as_deref() {
             if url.starts_with("ws://") || url.starts_with("wss://") {
@@ -156,17 +229,17 @@ impl McpClient {
                         .map_err(|error| startup_error(&config.name, error))?,
                 ))
             } else {
-                Transport::Http(
-                    HttpTransport::new(config)
+                Transport::Http(Box::new(
+                    HttpTransport::new(config, auth)
                         .map_err(|error| startup_error(&config.name, error))?,
-                )
+                ))
             }
         } else {
-            Transport::Stdio(
+            Transport::Stdio(Box::new(
                 StdioTransport::spawn(config, workspace, sandbox)
                     .await
                     .map_err(|error| startup_error(&config.name, error))?,
-            )
+            ))
         };
         let sandboxed = transport.sandboxed();
         let (tx, rx) = mpsc::channel(64);
@@ -181,6 +254,9 @@ impl McpClient {
             sandboxed,
             list_changed.clone(),
             resource_updated.clone(),
+            server.clone(),
+            tx.clone(),
+            elicitation.clone(),
         ));
         let inner = Arc::new(ClientInner {
             server: server.clone(),
@@ -198,7 +274,7 @@ impl McpClient {
                 "initialize",
                 Some(json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
+                    "capabilities": {"elicitation": {}},
                     "clientInfo": {
                         "name": "aox",
                         "version": env!("CARGO_PKG_VERSION")
@@ -621,6 +697,7 @@ impl McpClient {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connection(
     mut transport: Transport,
     mut commands: mpsc::Receiver<Command>,
@@ -628,6 +705,9 @@ async fn run_connection(
     sandboxed: bool,
     list_changed: broadcast::Sender<()>,
     resource_updated: broadcast::Sender<String>,
+    server: String,
+    command_tx: mpsc::Sender<Command>,
+    elicitation: ElicitationSlot,
 ) {
     let mut pending: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>> = HashMap::new();
     loop {
@@ -653,7 +733,7 @@ async fn run_connection(
                             }
                         }
                     }
-                    Command::Notify(value) => {
+                    Command::Notify(value) | Command::Send(value) => {
                         let _ = transport.send(&value).await;
                     }
                     Command::Forget(id) => {
@@ -668,14 +748,39 @@ async fn run_connection(
                             let _ = reply.send(result);
                         }
                     }
-                    Ok(Incoming::ServerRequest { id, method }) => {
-                        let response = error_response(
-                            &id,
-                            -32601,
-                            &format!("unsupported server request: {method}"),
-                        );
-                        if transport.send(&response).await.is_err() {
-                            break;
+                    Ok(Incoming::ServerRequest { id, method, params }) => {
+                        let handler = elicitation
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        if method == "elicitation/create" {
+                            if let Some(handler) = handler {
+                                let sender = command_tx.clone();
+                                let server = server.clone();
+                                let cancel = shutdown.clone();
+                                tokio::spawn(async move {
+                                    let result = handler.elicit(&server, params, cancel).await;
+                                    let _ = sender.send(Command::Send(result.response(&id))).await;
+                                });
+                                continue;
+                            }
+                            let response = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"action": "cancel"}
+                            });
+                            if transport.send(&response).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            let response = error_response(
+                                &id,
+                                -32601,
+                                &format!("unsupported server request: {method}"),
+                            );
+                            if transport.send(&response).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     Ok(Incoming::Notification { method, params }) => {

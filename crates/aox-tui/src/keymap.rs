@@ -28,6 +28,8 @@ pub enum Action {
     ApprovalAllowOnce,
     ApprovalAllowAlways,
     QuestionSelect(usize),
+    QuestionInput(char),
+    QuestionBackspace,
     QuestionNext,
     QuestionSkip,
     QuestionCancel,
@@ -63,6 +65,24 @@ pub fn map_key_with_question(
     picker_open: bool,
     question_open: bool,
 ) -> Action {
+    map_key_with_question_mode(
+        key,
+        help_open,
+        approval_open,
+        picker_open,
+        question_open,
+        false,
+    )
+}
+
+pub fn map_key_with_question_mode(
+    key: KeyEvent,
+    help_open: bool,
+    approval_open: bool,
+    picker_open: bool,
+    question_open: bool,
+    question_free_text: bool,
+) -> Action {
     if key.kind == KeyEventKind::Release {
         return Action::None;
     }
@@ -83,6 +103,23 @@ pub fn map_key_with_question(
         };
     }
     if question_open {
+        if question_free_text {
+            return match key.code {
+                KeyCode::Char('q') if ctrl && !alt => Action::Quit,
+                KeyCode::Char('c') if ctrl && !alt => Action::Cancel,
+                KeyCode::Esc => Action::QuestionCancel,
+                KeyCode::Enter => Action::QuestionNext,
+                KeyCode::Up => Action::QuestionScroll(-1),
+                KeyCode::Down => Action::QuestionScroll(1),
+                KeyCode::PageUp => Action::QuestionScroll(-8),
+                KeyCode::PageDown => Action::QuestionScroll(8),
+                KeyCode::Backspace => Action::QuestionBackspace,
+                KeyCode::Char(character) if inserts_text(ctrl, alt) => {
+                    Action::QuestionInput(character)
+                }
+                _ => Action::None,
+            };
+        }
         return match key.code {
             KeyCode::Char('q') if ctrl && !alt => Action::Quit,
             KeyCode::Char('c') if ctrl && !alt => Action::Cancel,

@@ -32,6 +32,7 @@ pub enum Incoming {
     ServerRequest {
         id: Value,
         method: String,
+        params: Value,
     },
     Notification {
         method: String,
@@ -62,6 +63,7 @@ pub fn parse_incoming_value(value: Value) -> Result<Incoming, ProtocolError> {
             return Ok(Incoming::ServerRequest {
                 id: id.clone(),
                 method: method.to_string(),
+                params: value.get("params").cloned().unwrap_or(Value::Null),
             });
         }
         return Ok(Incoming::Notification {

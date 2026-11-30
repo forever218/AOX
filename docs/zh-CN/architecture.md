@@ -267,6 +267,18 @@ core 在 `<session-root>/schedules.json` 持有一个宿主级计划存储。每
 `schedule_edit` 仅在连接服务时可用；F7 打开列表，可暂停/恢复、立即运行与删除
 （D-90）。
 
+### MCP OAuth 与工具管理
+
+HTTP MCP 服务器可以使用 OAuth 而不是静态令牌：客户端执行受保护资源与授权服务器元数据发现、
+动态客户端注册、带回环回调的 PKCE S256、刷新以及 `insufficient_scope` 升级。授权记录存放在
+审批存储旁；没有可用授权时服务器显示 `needs-auth`，`/mcp` 面板可发起授权并显示 URL。
+管理器支持新增、编辑、启用、停用、重启和探测服务器，并报告 connected、needs-auth、failed、
+disabled 状态。`elicitation/create` 通过宿主问题门回答：表单字段映射为问题，URL 模式先询问
+是否打开外部页面，`elicitation` 钩子可以先行拒绝或提供程序化结果。工具注解只允许安全方向的
+放宽：`readOnlyHint` 可标记只读，`idempotentHint` 可使该只读工具并发安全；破坏性与开放世界
+提示不会降低保守默认值。`on_demand` 服务器的工具保持延迟，直到 `load_tools` 准入。运行中
+核心的请求模式在打开时组装，因此管理器变更作用于后续组装；初始按需目录通过 `load_tools` 加载。
+
 ### 内容寻址附件
 
 输入框与自动化前端通过每个根目录共享的附件存储

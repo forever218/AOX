@@ -123,6 +123,7 @@ dependencies = [
  "async-stream",
  "fs2",
  "futures-core",
+ "futures-util",
  "image",
  "serde",
  "serde_json",
@@ -326,6 +327,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "uuid",
  "wiremock",
 ]
 

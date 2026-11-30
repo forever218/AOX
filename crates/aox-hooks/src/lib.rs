@@ -24,6 +24,7 @@ pub const MAX_TIMEOUT_MS: u64 = 60_000;
 pub enum HookEvent {
     PreToolUse,
     PostToolUse,
+    Elicitation,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -65,6 +66,9 @@ pub struct HookReport {
     /// Strongest deny/ask decision; an allow is recorded but has no effect.
     pub decision: Option<HookDecisionKind>,
     pub reason: Option<String>,
+    /// Programmatic result a hook returned under `output` (or `elicitation`).
+    /// Only servicing code that understands the event consumes it.
+    pub output: Option<Value>,
     pub runs: Vec<HookRun>,
 }
 
@@ -103,6 +107,7 @@ impl HookRegistry {
         let mut report = HookReport::default();
         let mut deny_reason = None;
         let mut ask_reason = None;
+        let mut output = None;
         for (index, hook) in self.hooks.iter().enumerate() {
             if hook.event != event || !matcher_matches(hook.matcher.as_deref(), tool_name) {
                 continue;
@@ -119,6 +124,9 @@ impl HookRegistry {
                         warning: None,
                         elapsed_ms,
                     });
+                    if result.output.is_some() {
+                        output = result.output;
+                    }
                     match result.decision {
                         Some(HookDecisionKind::Deny) => {
                             deny_reason = result.reason.or(deny_reason);
@@ -155,6 +163,7 @@ impl HookRegistry {
             report.decision = Some(HookDecisionKind::Ask);
             report.reason = ask_reason;
         }
+        report.output = output;
         report
     }
 }
@@ -162,6 +171,7 @@ impl HookRegistry {
 struct HookOutcome {
     decision: Option<HookDecisionKind>,
     reason: Option<String>,
+    output: Option<Value>,
 }
 
 fn matcher_matches(matcher: Option<&str>, tool_name: Option<&str>) -> bool {
@@ -256,13 +266,22 @@ fn execute(
                 .get("reason")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            return Ok(HookOutcome { decision, reason });
+            let output = value
+                .get("output")
+                .or_else(|| value.get("elicitation"))
+                .cloned();
+            return Ok(HookOutcome {
+                decision,
+                reason,
+                output,
+            });
         }
     }
     if status.code() == Some(2) {
         return Ok(HookOutcome {
             decision: Some(HookDecisionKind::Deny),
             reason: (!stderr.is_empty()).then_some(stderr),
+            output: None,
         });
     }
     if !status.success() {
@@ -281,6 +300,7 @@ fn execute(
     Ok(HookOutcome {
         decision: None,
         reason: None,
+        output: None,
     })
 }
 
@@ -309,6 +329,28 @@ mod tests {
         } else {
             format!("printf '%s\n' '{json}'")
         }
+    }
+
+    #[test]
+    fn a_hook_output_resolves_an_elicitation() {
+        let registry = HookRegistry::new(vec![HookConfig {
+            event: HookEvent::Elicitation,
+            matcher: Some("fixture".to_string()),
+            command: json_command(
+                r#"{"decision":"allow","output":{"action":"accept","content":{"answer":"yes"}}}"#,
+            ),
+            timeout_ms: 10_000,
+        }]);
+        let report = registry.run(
+            HookEvent::Elicitation,
+            Some("fixture"),
+            &json!({"message": "need a value"}),
+        );
+        assert_eq!(report.runs[0].decision, Some(HookDecisionKind::Allow));
+        assert_eq!(
+            report.output,
+            Some(json!({"action": "accept", "content": {"answer": "yes"}}))
+        );
     }
 
     fn sleep_command() -> &'static str {

@@ -34,7 +34,7 @@ pub use pipeline::{
     ToolPreHook,
 };
 pub use scheduler::{ToolInvocation, ToolScheduler};
-pub use search::{ToolAdmission, ToolSearchTool, MAX_SEARCH_RESULTS};
+pub use search::{LoadToolsTool, ToolAdmission, ToolSearchTool, MAX_SEARCH_RESULTS};
 pub use spill::{
     ContentReplacementState, SpillError, SpillOutcome, SpillPolicy, ToolResultSpiller,
     DEFAULT_AGGREGATE_BUDGET, DEFAULT_PREVIEW_BYTES, DEFAULT_RESULT_THRESHOLD,

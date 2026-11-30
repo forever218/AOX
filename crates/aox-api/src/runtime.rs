@@ -198,8 +198,17 @@ impl RuntimeBuilder {
         let specs = registry.all_specs();
         let admission = specs.iter().any(|spec| spec.deferred).then(|| {
             let admission = Arc::new(aox_tools::ToolAdmission::new());
+            let deferred = specs
+                .iter()
+                .filter(|spec| spec.deferred)
+                .map(|spec| spec.schema.name.clone())
+                .collect::<Vec<_>>();
             registry.register(Arc::new(aox_tools::ToolSearchTool::new(
                 specs,
+                admission.clone(),
+            )));
+            registry.register(Arc::new(aox_tools::LoadToolsTool::new(
+                deferred,
                 admission.clone(),
             )));
             admission

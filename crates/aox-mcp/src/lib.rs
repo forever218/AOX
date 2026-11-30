@@ -6,6 +6,7 @@ mod client;
 mod config;
 mod http;
 mod manager;
+mod oauth;
 mod protocol;
 mod tool;
 mod transport;
@@ -13,8 +14,13 @@ mod ws;
 
 pub use approval::{default_approval_store, server_digest, ApprovalError, McpApprovalStore};
 pub use client::{
-    McpCallResult, McpClient, PromptArgumentInfo, PromptInfo, ResourceInfo, ResourceTemplateInfo,
+    ElicitationAction, ElicitationHandler, ElicitationResult, McpCallResult, McpClient,
+    PromptArgumentInfo, PromptInfo, ResourceInfo, ResourceTemplateInfo,
 };
-pub use config::ServerConfig;
-pub use manager::{McpManager, McpServerStatus};
+pub use config::{OAuthConfig, ServerConfig, DEFAULT_OAUTH_REQUEST_TIMEOUT, DEFAULT_OAUTH_TIMEOUT};
+pub use manager::{McpManager, McpProbeView, McpServerState, McpServerStatus};
+pub use oauth::{
+    challenge_scopes, default_oauth_store, validate_oauth_url, OAuthAttempt, OAuthAttemptView,
+    OAuthError, OAuthPhase, OAuthStore,
+};
 pub use tool::{McpResourceTool, McpTool};

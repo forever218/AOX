@@ -14,17 +14,45 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{McpClient, McpError};
 use crate::config::ServerConfig;
+use crate::oauth::{
+    default_oauth_store, OAuthAttemptView, OAuthPhase, OAuthStore, OAuthTokenProvider,
+};
 use crate::protocol::InitializeResult;
 use crate::tool::{unique_tool_name, McpPromptTool, McpResourceTool, McpTool, ResourceAction};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpServerState {
+    Connected,
+    NeedsAuth,
+    Failed,
+    Disabled,
+}
+
+impl McpServerState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::NeedsAuth => "needs-auth",
+            Self::Failed => "failed",
+            Self::Disabled => "disabled",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct McpServerStatus {
     pub name: String,
     pub connected: bool,
+    pub state: McpServerState,
     pub tools: usize,
     pub error: Option<String>,
     pub error_code: Option<String>,
     pub sandbox: Option<SandboxMode>,
+    /// Set when explicit OAuth authorization is required.
+    pub needs_auth: bool,
+    /// Authorization URL of the active attempt, when one is waiting for a browser.
+    pub auth_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -33,13 +61,73 @@ pub struct McpManager {
 }
 
 struct ManagerInner {
-    clients: BTreeMap<String, McpClient>,
+    clients: Arc<RwLock<BTreeMap<String, McpClient>>>,
+    elicitation: crate::client::ElicitationSlot,
     snapshot: Arc<RwLock<ToolSnapshot>>,
-    errors: Vec<String>,
-    instructions: BTreeMap<String, String>,
-    refresh_tx: async_mpsc::UnboundedSender<()>,
+    errors: Arc<Mutex<Vec<String>>>,
+    instructions: Arc<RwLock<BTreeMap<String, String>>>,
+    commands: async_mpsc::UnboundedSender<ManagerCommand>,
+    oauth: Arc<Mutex<BTreeMap<String, crate::oauth::OAuthFlow>>>,
     shutdown: CancellationToken,
     thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+type Reply<T> = std::sync::mpsc::SyncSender<Result<T, String>>;
+
+enum ManagerCommand {
+    Refresh,
+    Restart {
+        server: String,
+        reply: Reply<()>,
+    },
+    SetEnabled {
+        server: String,
+        enabled: bool,
+        reply: Reply<()>,
+    },
+    Add {
+        config: Box<ServerConfig>,
+        reply: Reply<()>,
+    },
+    Edit {
+        config: Box<ServerConfig>,
+        reply: Reply<()>,
+    },
+    Probe {
+        server: String,
+        reply: Reply<McpProbeView>,
+    },
+    OAuthStart {
+        server: String,
+        reply: Reply<crate::oauth::OAuthAttempt>,
+    },
+    OAuthCancel {
+        server: String,
+        reply: Reply<()>,
+    },
+    OAuthAuthorized {
+        server: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpProbeView {
+    pub server: String,
+    pub ok: bool,
+    pub tools: Vec<String>,
+    pub tool_count: usize,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+struct ManagerShared {
+    clients: Arc<RwLock<BTreeMap<String, McpClient>>>,
+    elicitation: crate::client::ElicitationSlot,
+    snapshot: Arc<RwLock<ToolSnapshot>>,
+    errors: Arc<Mutex<Vec<String>>>,
+    instructions: Arc<RwLock<BTreeMap<String, String>>>,
+    auth_scopes: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
 }
 
 #[derive(Default)]
@@ -92,14 +180,16 @@ impl McpManager {
         sandbox: Arc<dyn SandboxProvider>,
     ) -> Result<Self, McpError> {
         if servers.is_empty() {
-            let (refresh_tx, _) = async_mpsc::unbounded_channel();
+            let (commands, _) = async_mpsc::unbounded_channel();
             return Ok(Self {
                 inner: Arc::new(ManagerInner {
-                    clients: BTreeMap::new(),
+                    clients: Arc::new(RwLock::new(BTreeMap::new())),
+                    elicitation: Arc::new(RwLock::new(None)),
                     snapshot: Arc::new(RwLock::new(ToolSnapshot::default())),
-                    errors: Vec::new(),
-                    instructions: BTreeMap::new(),
-                    refresh_tx,
+                    errors: Arc::new(Mutex::new(Vec::new())),
+                    instructions: Arc::new(RwLock::new(BTreeMap::new())),
+                    commands,
+                    oauth: Arc::new(Mutex::new(BTreeMap::new())),
                     shutdown: CancellationToken::new(),
                     thread: Mutex::new(None),
                 }),
@@ -128,10 +218,21 @@ impl McpManager {
         let workspace = workspace.to_path_buf();
         let thread_shutdown = shutdown.clone();
         let thread_sandbox = sandbox.clone();
-        let snapshot = Arc::new(RwLock::new(ToolSnapshot::default()));
-        let thread_snapshot = snapshot.clone();
-        let (refresh_tx, refresh_rx) = async_mpsc::unbounded_channel();
+        let shared = ManagerShared {
+            clients: Arc::new(RwLock::new(BTreeMap::new())),
+            elicitation: Arc::new(RwLock::new(None)),
+            snapshot: Arc::new(RwLock::new(ToolSnapshot::default())),
+            errors: Arc::new(Mutex::new(Vec::new())),
+            instructions: Arc::new(RwLock::new(BTreeMap::new())),
+            auth_scopes: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let thread_shared = shared.clone();
+        let (commands, command_rx) = async_mpsc::unbounded_channel();
+        let thread_commands = commands.clone();
+        let oauth = Arc::new(Mutex::new(BTreeMap::new()));
+        let thread_oauth = oauth.clone();
         let thread_configs = configs.clone();
+        let thread_workspace = workspace.clone();
         let thread = std::thread::Builder::new()
             .name("aox-mcp".to_string())
             .spawn(move || {
@@ -148,39 +249,52 @@ impl McpManager {
                 };
                 runtime.block_on(async move {
                     let ready = start_servers(
-                        configs,
-                        workspace,
+                        thread_configs.clone(),
+                        thread_workspace.clone(),
                         thread_shutdown.clone(),
                         thread_sandbox.clone(),
+                        thread_shared.elicitation.clone(),
                     )
                     .await;
-                    let clients = ready
-                        .as_ref()
-                        .map(|ready| ready.clients.clone())
-                        .unwrap_or_default();
-                    let inits = ready
-                        .as_ref()
-                        .map(|ready| ready.inits.clone())
-                        .unwrap_or_default();
-                    if let Ok(ready) = &ready {
-                        let mut slot = thread_snapshot
+                    let ready = match ready {
+                        Ok(ready) => ready,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
+                    *thread_shared
+                        .clients
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner()) = ready.clients.clone();
+                    *thread_shared
+                        .instructions
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner()) = ready.instructions.clone();
+                    *thread_shared
+                        .errors
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = ready.errors.clone();
+                    {
+                        let mut slot = thread_shared
+                            .snapshot
                             .write()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        slot.tools = ready.tools.clone();
-                        slot.statuses = ready.statuses.clone();
+                            .unwrap_or_else(|p| p.into_inner());
+                        slot.tools = ready.tools;
+                        slot.statuses = ready.statuses;
                     }
-                    let failed = ready.is_err();
-                    let _ = ready_tx.send(ready);
-                    if failed {
-                        return;
-                    }
-                    refresh_loop(
+                    let _ = ready_tx.send(Ok(()));
+                    supervise(
                         thread_configs,
-                        clients,
-                        inits,
-                        thread_snapshot.clone(),
-                        refresh_rx,
-                        thread_shutdown.clone(),
+                        ready.clients,
+                        ready.inits,
+                        thread_shared,
+                        command_rx,
+                        thread_commands,
+                        thread_oauth,
+                        thread_shutdown,
+                        thread_workspace,
+                        thread_sandbox,
                     )
                     .await;
                 });
@@ -190,8 +304,13 @@ impl McpManager {
                 message: error.to_string(),
             })?;
 
-        let ready = match ready_rx.recv_timeout(startup_budget) {
-            Ok(ready) => ready?,
+        match ready_rx.recv_timeout(startup_budget) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                shutdown.cancel();
+                let _ = thread.join();
+                return Err(error);
+            }
             Err(error) => {
                 shutdown.cancel();
                 let _ = thread.join();
@@ -200,20 +319,16 @@ impl McpManager {
                     message: format!("MCP startup timed out: {error}"),
                 });
             }
-        };
-        let Ready {
-            clients,
-            errors,
-            instructions,
-            ..
-        } = ready;
+        }
         Ok(Self {
             inner: Arc::new(ManagerInner {
-                clients,
-                snapshot,
-                errors,
-                instructions,
-                refresh_tx,
+                clients: shared.clients,
+                elicitation: shared.elicitation,
+                snapshot: shared.snapshot,
+                errors: shared.errors,
+                instructions: shared.instructions,
+                commands,
+                oauth,
                 shutdown,
                 thread: Mutex::new(Some(thread)),
             }),
@@ -233,17 +348,111 @@ impl McpManager {
     /// Requests a tool rebuild from every connected server. The swapped
     /// snapshot is all-or-nothing for readers.
     pub fn refresh_tools(&self) {
-        let _ = self.inner.refresh_tx.send(());
+        let _ = self.inner.commands.send(ManagerCommand::Refresh);
     }
 
     #[must_use]
     pub fn client(&self, server: &str) -> Option<McpClient> {
-        self.inner.clients.get(server).cloned()
+        self.inner
+            .clients
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(server)
+            .cloned()
     }
 
     #[must_use]
     pub fn errors(&self) -> Vec<String> {
-        self.inner.errors.clone()
+        self.inner
+            .errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Restarts one configured server and republishes its tools.
+    pub fn restart(&self, server: &str) -> Result<(), String> {
+        self.call(|reply| ManagerCommand::Restart {
+            server: server.to_string(),
+            reply,
+        })
+    }
+
+    pub fn set_enabled(&self, server: &str, enabled: bool) -> Result<(), String> {
+        self.call(|reply| ManagerCommand::SetEnabled {
+            server: server.to_string(),
+            enabled,
+            reply,
+        })
+    }
+
+    pub fn add_server(&self, config: ServerConfig) -> Result<(), String> {
+        self.call(|reply| ManagerCommand::Add {
+            config: Box::new(config),
+            reply,
+        })
+    }
+
+    pub fn edit_server(&self, config: ServerConfig) -> Result<(), String> {
+        self.call(|reply| ManagerCommand::Edit {
+            config: Box::new(config),
+            reply,
+        })
+    }
+
+    pub fn probe(&self, server: &str) -> Result<McpProbeView, String> {
+        self.call(|reply| ManagerCommand::Probe {
+            server: server.to_string(),
+            reply,
+        })
+    }
+
+    pub fn begin_oauth(&self, server: &str) -> Result<OAuthAttemptView, String> {
+        self.call(|reply| ManagerCommand::OAuthStart {
+            server: server.to_string(),
+            reply,
+        })
+    }
+
+    pub fn cancel_oauth(&self, server: &str) -> Result<(), String> {
+        self.call(|reply| ManagerCommand::OAuthCancel {
+            server: server.to_string(),
+            reply,
+        })
+    }
+
+    /// Installs the host's elicitation handler for every connection, including
+    /// connections created by a later restart.
+    pub fn set_elicitation_handler(
+        &self,
+        handler: Option<Arc<dyn crate::client::ElicitationHandler>>,
+    ) {
+        *self
+            .inner
+            .elicitation
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler;
+    }
+
+    #[must_use]
+    pub fn oauth_status(&self, server: &str) -> Option<OAuthAttemptView> {
+        self.inner
+            .oauth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(server)
+            .map(|flow| flow.current())
+    }
+
+    fn call<T>(&self, command: impl FnOnce(Reply<T>) -> ManagerCommand) -> Result<T, String> {
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        self.inner
+            .commands
+            .send(command(reply))
+            .map_err(|_| "the MCP manager is closed".to_string())?;
+        response
+            .recv_timeout(Duration::from_secs(65))
+            .map_err(|_| "the MCP manager did not respond".to_string())?
     }
 
     #[must_use]
@@ -260,6 +469,8 @@ impl McpManager {
     pub fn instructions(&self) -> Vec<(String, String)> {
         self.inner
             .instructions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .map(|(server, text)| (server.clone(), text.clone()))
             .collect()
@@ -285,27 +496,122 @@ impl Drop for ManagerInner {
     }
 }
 
+fn auth_source(
+    config: &ServerConfig,
+) -> Result<Option<Arc<dyn crate::transport::TokenSource>>, McpError> {
+    let Some(oauth) = &config.oauth else {
+        return Ok(None);
+    };
+    let url = config.url.clone().ok_or_else(|| McpError::Auth {
+        server: config.name.clone(),
+        message: "OAuth requires an HTTP URL".to_string(),
+    })?;
+    let store = oauth
+        .store_path
+        .clone()
+        .map(OAuthStore::new)
+        .or_else(default_oauth_store)
+        .ok_or_else(|| McpError::Auth {
+            server: config.name.clone(),
+            message: "no OAuth grant store is available".to_string(),
+        })?;
+    let provider = OAuthTokenProvider::new(store, config.name.clone(), url, oauth.clone())
+        .map_err(|error| McpError::Auth {
+            server: config.name.clone(),
+            message: error.to_string(),
+        })?;
+    Ok(Some(Arc::new(provider)))
+}
+
+async fn connect_server(
+    config: &ServerConfig,
+    workspace: &Path,
+    shutdown: CancellationToken,
+    sandbox: &Arc<dyn SandboxProvider>,
+    elicitation: &crate::client::ElicitationSlot,
+) -> Result<(McpClient, InitializeResult, Vec<crate::protocol::ToolDef>), McpError> {
+    match auth_source(config) {
+        Ok(Some(auth)) if !auth.has_grant() => Err(McpError::Auth {
+            server: config.name.clone(),
+            message: "authorization required".to_string(),
+        }),
+        Ok(auth) => {
+            // A client owns a child token: closing or restarting one server
+            // must not cancel every other connection or the supervisor.
+            McpClient::connect(
+                config,
+                workspace,
+                shutdown.child_token(),
+                sandbox,
+                auth,
+                elicitation.clone(),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn failed_status(config: &ServerConfig, message: &str) -> McpServerStatus {
+    McpServerStatus {
+        name: config.name.clone(),
+        connected: false,
+        state: McpServerState::Failed,
+        tools: 0,
+        error: Some(message.to_string()),
+        error_code: None,
+        sandbox: config.sandbox,
+        needs_auth: false,
+        auth_url: None,
+    }
+}
+
+fn disabled_status(config: &ServerConfig) -> McpServerStatus {
+    McpServerStatus {
+        name: config.name.clone(),
+        connected: false,
+        state: McpServerState::Disabled,
+        tools: 0,
+        error: None,
+        error_code: None,
+        sandbox: config.sandbox,
+        needs_auth: false,
+        auth_url: None,
+    }
+}
+
 async fn start_servers(
     configs: Vec<ServerConfig>,
     workspace: PathBuf,
     shutdown: CancellationToken,
     sandbox: Arc<dyn SandboxProvider>,
+    elicitation: crate::client::ElicitationSlot,
 ) -> Result<Ready, McpError> {
     let mut set = JoinSet::new();
+    let mut disabled = Vec::new();
     for config in configs {
+        if !config.enabled {
+            disabled.push(config);
+            continue;
+        }
         let workspace = workspace.clone();
         let shutdown = shutdown.clone();
         let sandbox = sandbox.clone();
+        let elicitation = elicitation.clone();
         set.spawn(async move {
             let name = config.name.clone();
-            let result = McpClient::connect(&config, &workspace, shutdown, &sandbox).await;
+            let result =
+                connect_server(&config, &workspace, shutdown, &sandbox, &elicitation).await;
             (config, name, result)
         });
     }
     let mut clients = BTreeMap::new();
     let mut inits = BTreeMap::new();
     let mut errors = Vec::new();
-    let mut statuses = Vec::new();
+    let mut statuses = disabled
+        .iter()
+        .map(disabled_status)
+        .collect::<Vec<McpServerStatus>>();
     let mut connected = Vec::new();
     while let Some(joined) = set.join_next().await {
         let Ok((config, name, result)) = joined else {
@@ -318,22 +624,33 @@ async fn start_servers(
                 statuses.push(McpServerStatus {
                     name: name.clone(),
                     connected: true,
+                    state: McpServerState::Connected,
                     tools: tools.len(),
                     error: None,
                     error_code: None,
                     sandbox: config.sandbox,
+                    needs_auth: false,
+                    auth_url: None,
                 });
                 connected.push((config, client, init, tools));
             }
             Err(error) => {
                 errors.push(format!("{name}: {error}"));
+                let needs_auth = matches!(error, McpError::Auth { .. });
                 statuses.push(McpServerStatus {
                     name: name.clone(),
                     connected: false,
+                    state: if needs_auth {
+                        McpServerState::NeedsAuth
+                    } else {
+                        McpServerState::Failed
+                    },
                     tools: 0,
                     error: Some(error.to_string()),
                     error_code: Some(error.code().to_string()),
                     sandbox: config.sandbox,
+                    needs_auth,
+                    auth_url: None,
                 });
                 if config.fail_on_startup {
                     shutdown.cancel();
@@ -372,6 +689,7 @@ async fn start_servers(
                 def,
                 config.tool_timeout,
                 config.sandbox,
+                config.on_demand,
             ) {
                 Ok(tool) => {
                     tools.push(Arc::new(tool));
@@ -444,69 +762,482 @@ async fn start_servers(
     })
 }
 
-async fn refresh_loop(
-    configs: Vec<ServerConfig>,
-    clients: BTreeMap<String, McpClient>,
-    inits: BTreeMap<String, InitializeResult>,
-    snapshot: Arc<RwLock<ToolSnapshot>>,
-    mut refresh_rx: async_mpsc::UnboundedReceiver<()>,
+#[allow(clippy::too_many_arguments)]
+async fn supervise(
+    mut configs: Vec<ServerConfig>,
+    mut clients: BTreeMap<String, McpClient>,
+    mut inits: BTreeMap<String, InitializeResult>,
+    shared: ManagerShared,
+    mut commands: async_mpsc::UnboundedReceiver<ManagerCommand>,
+    command_tx: async_mpsc::UnboundedSender<ManagerCommand>,
+    oauth: Arc<Mutex<BTreeMap<String, crate::oauth::OAuthFlow>>>,
     shutdown: CancellationToken,
+    workspace: PathBuf,
+    sandbox: Arc<dyn SandboxProvider>,
 ) {
-    let (change_tx, mut change_rx) = async_mpsc::channel(1);
-    let mut watchers = Vec::new();
-    for client in clients.values() {
-        let mut receiver = client.subscribe_list_changed();
-        let sender = change_tx.clone();
-        let stop = shutdown.clone();
-        watchers.push(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = stop.cancelled() => break,
-                    changed = receiver.recv() => match changed {
-                        Ok(()) => {
-                            // One pending rebuild is enough; a flood coalesces.
-                            let _ = sender.try_send(());
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let _ = sender.try_send(());
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }));
-    }
-    drop(change_tx);
+    let mut watchers: BTreeMap<String, tokio::task::JoinHandle<()>> = BTreeMap::new();
+    let mut unavailable: BTreeMap<String, (String, Option<String>, bool)> = BTreeMap::new();
+    watch_clients(&clients, &mut watchers, &command_tx, &shutdown);
     loop {
-        let refresh = tokio::select! {
+        let command = tokio::select! {
             _ = shutdown.cancelled() => break,
-            refresh = refresh_rx.recv() => match refresh {
-                Some(()) => true,
-                None => break,
-            },
-            changed = change_rx.recv() => match changed {
-                Some(()) => true,
+            command = commands.recv() => match command {
+                Some(command) => command,
                 None => break,
             },
         };
-        if refresh {
-            let previous = snapshot
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .statuses
-                .clone();
-            let next = rebuild_tools(&configs, &clients, &inits, &previous).await;
-            *snapshot
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        match command {
+            ManagerCommand::Refresh => {
+                publish(&configs, &clients, &inits, &shared, &unavailable).await;
+            }
+            ManagerCommand::Restart { server, reply } => {
+                let result = reconnect(
+                    &server,
+                    &configs,
+                    &mut clients,
+                    &mut inits,
+                    &mut watchers,
+                    &mut unavailable,
+                    &shared,
+                    &command_tx,
+                    &shutdown,
+                    &workspace,
+                    &sandbox,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            ManagerCommand::SetEnabled {
+                server,
+                enabled,
+                reply,
+            } => {
+                let result = set_enabled(
+                    &server,
+                    enabled,
+                    &mut configs,
+                    &mut clients,
+                    &mut inits,
+                    &mut watchers,
+                    &mut unavailable,
+                    &shared,
+                    &command_tx,
+                    &shutdown,
+                    &workspace,
+                    &sandbox,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            ManagerCommand::Add { config, reply } => {
+                let result = if configs.iter().any(|server| server.name == config.name) {
+                    Err(format!("MCP server {} already exists", config.name))
+                } else if let Err(error) = config.validate() {
+                    Err(error.to_string())
+                } else {
+                    configs.push((*config).clone());
+                    reconnect(
+                        &config.name,
+                        &configs,
+                        &mut clients,
+                        &mut inits,
+                        &mut watchers,
+                        &mut unavailable,
+                        &shared,
+                        &command_tx,
+                        &shutdown,
+                        &workspace,
+                        &sandbox,
+                    )
+                    .await
+                };
+                let _ = reply.send(result);
+            }
+            ManagerCommand::Edit { config, reply } => {
+                let result = match configs.iter_mut().find(|server| server.name == config.name) {
+                    Some(slot) => {
+                        if let Err(error) = config.validate() {
+                            Err(error.to_string())
+                        } else {
+                            *slot = (*config).clone();
+                            reconnect(
+                                &config.name,
+                                &configs,
+                                &mut clients,
+                                &mut inits,
+                                &mut watchers,
+                                &mut unavailable,
+                                &shared,
+                                &command_tx,
+                                &shutdown,
+                                &workspace,
+                                &sandbox,
+                            )
+                            .await
+                        }
+                    }
+                    None => Err(format!("MCP server {} does not exist", config.name)),
+                };
+                let _ = reply.send(result);
+            }
+            ManagerCommand::Probe { server, reply } => {
+                let result = match configs.iter().find(|config| config.name == server) {
+                    Some(config) => Ok(probe_server(
+                        config,
+                        &workspace,
+                        &sandbox,
+                        &shutdown,
+                        &shared.elicitation,
+                    )
+                    .await),
+                    None => Err(format!("MCP server {server} does not exist")),
+                };
+                let _ = reply.send(result);
+            }
+            ManagerCommand::OAuthStart { server, reply } => {
+                let extra_scopes = shared
+                    .auth_scopes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&server)
+                    .cloned()
+                    .unwrap_or_default();
+                let result = match configs.iter().find(|config| config.name == server) {
+                    Some(config) => start_oauth(config, &oauth, &command_tx, extra_scopes),
+                    None => Err(format!("MCP server {server} does not exist")),
+                };
+                let _ = reply.send(result);
+            }
+            ManagerCommand::OAuthCancel { server, reply } => {
+                let result = match oauth
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&server)
+                {
+                    Some(flow) => {
+                        flow.cancel();
+                        Ok(())
+                    }
+                    None => Err(format!("MCP server {server} has no OAuth attempt")),
+                };
+                let _ = reply.send(result);
+            }
+            ManagerCommand::OAuthAuthorized { server } => {
+                let _ = reconnect(
+                    &server,
+                    &configs,
+                    &mut clients,
+                    &mut inits,
+                    &mut watchers,
+                    &mut unavailable,
+                    &shared,
+                    &command_tx,
+                    &shutdown,
+                    &workspace,
+                    &sandbox,
+                )
+                .await;
+            }
         }
     }
-    for watcher in watchers {
+    for watcher in watchers.into_values() {
         watcher.abort();
     }
     for client in clients.values() {
         client.close().await;
     }
+    oauth
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+fn watch_clients(
+    clients: &BTreeMap<String, McpClient>,
+    watchers: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
+    command_tx: &async_mpsc::UnboundedSender<ManagerCommand>,
+    shutdown: &CancellationToken,
+) {
+    for (name, client) in clients {
+        if watchers.contains_key(name) {
+            continue;
+        }
+        let mut receiver = client.subscribe_list_changed();
+        let sender = command_tx.clone();
+        let stop = shutdown.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    changed = receiver.recv() => match changed {
+                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = sender.send(ManagerCommand::Refresh);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
+        watchers.insert(name.clone(), handle);
+    }
+}
+
+fn unwatch(watchers: &mut BTreeMap<String, tokio::task::JoinHandle<()>>, server: &str) {
+    if let Some(watcher) = watchers.remove(server) {
+        watcher.abort();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconnect(
+    server: &str,
+    configs: &[ServerConfig],
+    clients: &mut BTreeMap<String, McpClient>,
+    inits: &mut BTreeMap<String, InitializeResult>,
+    watchers: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
+    unavailable: &mut BTreeMap<String, (String, Option<String>, bool)>,
+    shared: &ManagerShared,
+    command_tx: &async_mpsc::UnboundedSender<ManagerCommand>,
+    shutdown: &CancellationToken,
+    workspace: &Path,
+    sandbox: &Arc<dyn SandboxProvider>,
+) -> Result<(), String> {
+    let Some(config) = configs.iter().find(|config| config.name == server).cloned() else {
+        return Err(format!("MCP server {server} does not exist"));
+    };
+    unwatch(watchers, server);
+    if let Some(client) = clients.remove(server) {
+        client.close().await;
+    }
+    inits.remove(server);
+    unavailable.remove(server);
+    if config.enabled {
+        match connect_server(
+            &config,
+            workspace,
+            shutdown.clone(),
+            sandbox,
+            &shared.elicitation,
+        )
+        .await
+        {
+            Ok((client, init, _tools)) => {
+                clients.insert(server.to_string(), client);
+                inits.insert(server.to_string(), init);
+            }
+            Err(error) => {
+                let needs_auth = matches!(error, McpError::Auth { .. });
+                let code = Some(error.code().to_string());
+                let message = aox_types::redact_secrets(&error.to_string());
+                if needs_auth {
+                    let scopes = crate::oauth::challenge_scopes(&message);
+                    if !scopes.is_empty() {
+                        shared
+                            .auth_scopes
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(server.to_string(), scopes);
+                    }
+                }
+                unavailable.insert(server.to_string(), (message, code, needs_auth));
+            }
+        }
+    }
+    publish(configs, clients, inits, shared, unavailable).await;
+    watch_clients(clients, watchers, command_tx, shutdown);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn set_enabled(
+    server: &str,
+    enabled: bool,
+    configs: &mut [ServerConfig],
+    clients: &mut BTreeMap<String, McpClient>,
+    inits: &mut BTreeMap<String, InitializeResult>,
+    watchers: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
+    unavailable: &mut BTreeMap<String, (String, Option<String>, bool)>,
+    shared: &ManagerShared,
+    command_tx: &async_mpsc::UnboundedSender<ManagerCommand>,
+    shutdown: &CancellationToken,
+    workspace: &Path,
+    sandbox: &Arc<dyn SandboxProvider>,
+) -> Result<(), String> {
+    let Some(config) = configs.iter_mut().find(|config| config.name == server) else {
+        return Err(format!("MCP server {server} does not exist"));
+    };
+    if config.enabled == enabled {
+        return Ok(());
+    }
+    config.enabled = enabled;
+    let config = config.clone();
+    if enabled {
+        return reconnect(
+            server,
+            configs,
+            clients,
+            inits,
+            watchers,
+            unavailable,
+            shared,
+            command_tx,
+            shutdown,
+            workspace,
+            sandbox,
+        )
+        .await;
+    }
+    unwatch(watchers, server);
+    if let Some(client) = clients.remove(server) {
+        client.close().await;
+    }
+    inits.remove(server);
+    unavailable.remove(server);
+    let _ = config;
+    publish(configs, clients, inits, shared, unavailable).await;
+    Ok(())
+}
+
+async fn publish(
+    configs: &[ServerConfig],
+    clients: &BTreeMap<String, McpClient>,
+    inits: &BTreeMap<String, InitializeResult>,
+    shared: &ManagerShared,
+    unavailable: &BTreeMap<String, (String, Option<String>, bool)>,
+) {
+    let previous = shared
+        .snapshot
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .statuses
+        .clone();
+    let next = rebuild_tools(configs, clients, inits, &previous, unavailable).await;
+    *shared
+        .clients
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = clients.clone();
+    *shared
+        .instructions
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = instruction_map(configs, inits);
+    *shared
+        .errors
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = next
+        .statuses
+        .iter()
+        .filter_map(|status| status.error.clone())
+        .collect();
+    *shared
+        .snapshot
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+}
+
+fn instruction_map(
+    configs: &[ServerConfig],
+    inits: &BTreeMap<String, InitializeResult>,
+) -> BTreeMap<String, String> {
+    let mut instructions = BTreeMap::new();
+    for config in configs {
+        if !config.enabled || !config.enable_instructions {
+            continue;
+        }
+        let Some(init) = inits.get(&config.name) else {
+            continue;
+        };
+        if let Some(text) = &init.instructions {
+            if !text.is_empty() {
+                instructions.insert(
+                    config.name.clone(),
+                    truncate_bytes(text, config.max_instruction_bytes),
+                );
+            }
+        }
+    }
+    instructions
+}
+
+async fn probe_server(
+    config: &ServerConfig,
+    workspace: &Path,
+    sandbox: &Arc<dyn SandboxProvider>,
+    shutdown: &CancellationToken,
+    elicitation: &crate::client::ElicitationSlot,
+) -> McpProbeView {
+    let started = std::time::Instant::now();
+    match connect_server(config, workspace, shutdown.clone(), sandbox, elicitation).await {
+        Ok((client, _init, tools)) => {
+            let count = tools.len();
+            let names = tools.into_iter().map(|tool| tool.name).take(100).collect();
+            client.close().await;
+            McpProbeView {
+                server: config.name.clone(),
+                ok: true,
+                tools: names,
+                tool_count: count,
+                duration_ms: started.elapsed().as_millis() as u64,
+                error: None,
+            }
+        }
+        Err(error) => McpProbeView {
+            server: config.name.clone(),
+            ok: false,
+            tools: Vec::new(),
+            tool_count: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+            error: Some(aox_types::redact_secrets(&error.to_string())),
+        },
+    }
+}
+
+fn start_oauth(
+    config: &ServerConfig,
+    oauth_flows: &Arc<Mutex<BTreeMap<String, crate::oauth::OAuthFlow>>>,
+    command_tx: &async_mpsc::UnboundedSender<ManagerCommand>,
+    extra_scopes: Vec<String>,
+) -> Result<OAuthAttemptView, String> {
+    let Some(oauth) = config.oauth.clone() else {
+        return Err(format!(
+            "MCP server {} has no OAuth configuration",
+            config.name
+        ));
+    };
+    let url = config
+        .url
+        .clone()
+        .ok_or_else(|| "OAuth requires an HTTP URL".to_string())?;
+    let store = oauth
+        .store_path
+        .clone()
+        .map(OAuthStore::new)
+        .or_else(default_oauth_store)
+        .ok_or_else(|| "no OAuth grant store is available".to_string())?;
+    let flow = crate::oauth::start_flow(config.name.clone(), url, oauth, store, extra_scopes);
+    let attempt = flow.current();
+    let mut receiver = flow.attempt.clone();
+    let server = config.name.clone();
+    let sender = command_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            if receiver.changed().await.is_err() {
+                break;
+            }
+            let phase = receiver.borrow().phase;
+            if phase == OAuthPhase::Authorized {
+                let _ = sender.send(ManagerCommand::OAuthAuthorized { server });
+                break;
+            }
+            if phase.is_final() {
+                break;
+            }
+        }
+    });
+    oauth_flows
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(config.name.clone(), flow);
+    Ok(attempt)
 }
 
 async fn rebuild_tools(
@@ -514,26 +1245,41 @@ async fn rebuild_tools(
     clients: &BTreeMap<String, McpClient>,
     inits: &BTreeMap<String, InitializeResult>,
     previous: &[McpServerStatus],
+    unavailable: &BTreeMap<String, (String, Option<String>, bool)>,
 ) -> ToolSnapshot {
     let mut used = BTreeSet::new();
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     let mut statuses = Vec::new();
     for config in configs {
+        if !config.enabled {
+            statuses.push(disabled_status(config));
+            continue;
+        }
         let Some(client) = clients.get(&config.name) else {
-            statuses.push(
-                previous
+            statuses.push(match unavailable.get(&config.name) {
+                Some((message, code, needs_auth)) => McpServerStatus {
+                    name: config.name.clone(),
+                    connected: false,
+                    state: if *needs_auth {
+                        McpServerState::NeedsAuth
+                    } else {
+                        McpServerState::Failed
+                    },
+                    tools: 0,
+                    error: Some(message.clone()),
+                    error_code: code.clone(),
+                    sandbox: config.sandbox,
+                    needs_auth: *needs_auth,
+                    auth_url: None,
+                },
+                None => previous
                     .iter()
-                    .find(|status| status.name == config.name)
+                    .find(|status| {
+                        status.name == config.name && status.state != McpServerState::Connected
+                    })
                     .cloned()
-                    .unwrap_or(McpServerStatus {
-                        name: config.name.clone(),
-                        connected: false,
-                        tools: 0,
-                        error: Some("server is not connected".to_string()),
-                        error_code: None,
-                        sandbox: config.sandbox,
-                    }),
-            );
+                    .unwrap_or_else(|| failed_status(config, "server is not connected")),
+            });
             continue;
         };
         let definitions = if config.enable_tools {
@@ -557,6 +1303,7 @@ async fn rebuild_tools(
                 definition,
                 config.tool_timeout,
                 config.sandbox,
+                config.on_demand,
             ) {
                 tools.push(Arc::new(tool));
                 count += 1;
@@ -602,10 +1349,13 @@ async fn rebuild_tools(
         statuses.push(McpServerStatus {
             name: config.name.clone(),
             connected: true,
+            state: McpServerState::Connected,
             tools: count,
             error: None,
             error_code: None,
             sandbox: config.sandbox,
+            needs_auth: false,
+            auth_url: None,
         });
     }
     ToolSnapshot { tools, statuses }
@@ -641,11 +1391,16 @@ impl std::fmt::Debug for McpManager {
             .snapshot
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let clients = self
+            .inner
+            .clients
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         formatter
             .debug_struct("McpManager")
             .field("statuses", &snapshot.statuses)
             .field("tools", &snapshot.tools.len())
-            .field("clients", &self.inner.clients.len())
+            .field("clients", &clients.len())
             .finish()
     }
 }

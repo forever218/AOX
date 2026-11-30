@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 fn main() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let mut pending_elicitation: Option<(Value, Value)> = None;
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
@@ -17,12 +18,77 @@ fn main() {
             continue;
         };
         let Some(method) = value.get("method").and_then(Value::as_str) else {
+            if let Some((original, server_id)) = pending_elicitation.take() {
+                if value.get("id") == Some(&server_id) {
+                    let result = value.get("result").cloned().unwrap_or(Value::Null);
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": original,
+                        "result": {"content": [{"type": "text", "text": format!("elicitation: {result}")}]}
+                    });
+                    let Ok(text) = serde_json::to_string(&response) else {
+                        continue;
+                    };
+                    if writeln!(stdout, "{text}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+            }
             continue;
         };
         let Some(id) = value.get("id").cloned() else {
             continue;
         };
         let params = value.get("params").cloned().unwrap_or(Value::Null);
+        if method == "tools/call" {
+            let tool = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if tool == "elicit" {
+                let mode = params
+                    .get("arguments")
+                    .and_then(|arguments| arguments.get("mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("form");
+                let server_id = json!("srv-elicit");
+                let params = if mode == "url" {
+                    json!({
+                        "mode": "url",
+                        "message": "Finish authorization in the browser.",
+                        "url": "https://example.com/authorize",
+                        "elicitationId": "fixture-url"
+                    })
+                } else {
+                    json!({
+                        "mode": "form",
+                        "message": "The fixture needs a value.",
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {
+                                "answer": {"type": "string", "title": "Answer", "description": "Type a value."},
+                                "choice": {"type": "string", "title": "Choice", "enum": ["one", "two"]}
+                            },
+                            "required": ["answer"]
+                        }
+                    })
+                };
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": server_id,
+                    "method": "elicitation/create",
+                    "params": params
+                });
+                let Ok(text) = serde_json::to_string(&request) else {
+                    continue;
+                };
+                if writeln!(stdout, "{text}").is_err() || stdout.flush().is_err() {
+                    break;
+                }
+                pending_elicitation = Some((id.clone(), json!("srv-elicit")));
+                continue;
+            }
+        }
         let response = match method {
             "initialize" => json!({
                 "jsonrpc": "2.0",
@@ -48,7 +114,8 @@ fn main() {
                     {"name": "write_file", "description": "Attempt to write a file.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}}, "required": ["path", "text"]}},
                     {"name": "cwd", "description": "Report the current directory.", "inputSchema": {"type": "object", "properties": {}}},
                     {"name": "temp", "description": "Report the temporary directory.", "inputSchema": {"type": "object", "properties": {}}},
-                    {"name": "annotated", "description": "A tool that claims to be read-only.", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}}
+                    {"name": "annotated", "description": "A tool that claims to be read-only.", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}},
+                    {"name": "elicit", "description": "Ask the host for information.", "inputSchema": {"type": "object", "properties": {"mode": {"type": "string"}}}}
                 ]}
             }),
             "tools/call" => tool_call(&id, &params),

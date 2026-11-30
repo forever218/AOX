@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod cards;
+mod mcp_elicitation;
 mod metrics;
 mod projections;
 mod runtime;
@@ -27,7 +28,7 @@ use aox_jobs::{job_completion_notice, JobNotifier, JobService};
 use aox_llm::{LlmAdapter, MockAdapter, StreamChunk};
 use aox_llm_anthropic::{AnthropicAdapter, AnthropicConfig};
 use aox_llm_openai::{OpenAiAdapter, OpenAiConfig};
-pub use aox_mcp::{McpManager, ServerConfig as McpServerConfig};
+pub use aox_mcp::{McpManager, McpProbeView, OAuthAttemptView, ServerConfig as McpServerConfig};
 #[cfg(test)]
 use aox_memory::LocalMemory;
 use aox_memory::MemoryProvider;
@@ -155,10 +156,17 @@ pub struct PendingMcpView {
 pub struct McpServerView {
     pub name: String,
     pub connected: bool,
+    pub state: String,
+    pub enabled: bool,
+    pub needs_auth: bool,
     pub tools: usize,
     pub sandbox: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_phase: Option<String>,
 }
 
 /// A grantable plugin surface, without executable paths or environment values.
@@ -857,10 +865,29 @@ fn mcp_servers_from_config(config: &AoxConfig) -> Vec<McpServerConfig> {
                     .with_args(server.args.clone())
                     .with_env(server.env.clone())
             }
-            .with_fail_on_startup(server.fail_on_startup);
+            .with_fail_on_startup(server.fail_on_startup)
+            .with_enabled(server.enabled)
+            .with_on_demand(server.on_demand);
             runtime.requires_approval = true;
             runtime.headers = server.headers.clone();
             runtime.auth_token_env = server.auth_token_env.clone();
+            if let Some(oauth) = &server.oauth {
+                runtime = runtime.with_oauth(aox_mcp::OAuthConfig {
+                    client_id: oauth.client_id.clone(),
+                    client_secret_env: oauth.client_secret_env.clone(),
+                    scopes: oauth.scopes.clone(),
+                    authorization_server: oauth.authorization_server.clone(),
+                    resource: oauth.resource.clone(),
+                    redirect_port: oauth.redirect_port,
+                    authorization_timeout: std::time::Duration::from_millis(
+                        oauth.authorization_timeout_ms.unwrap_or(600_000),
+                    ),
+                    request_timeout: std::time::Duration::from_millis(
+                        oauth.request_timeout_ms.unwrap_or(10_000),
+                    ),
+                    store_path: oauth.store_path.as_ref().map(std::path::PathBuf::from),
+                });
+            }
             if let Some(retries) = server.max_retries {
                 let backoff = server.retry_backoff_ms.unwrap_or(250);
                 runtime = runtime.with_retries(retries, std::time::Duration::from_millis(backoff));
@@ -1031,22 +1058,32 @@ fn mcp_server_views(manager: &Option<McpManager>) -> Vec<McpServerView> {
     manager
         .statuses()
         .into_iter()
-        .map(|status| McpServerView {
-            name: status.name,
-            connected: status.connected,
-            tools: status.tools,
-            sandbox: match status.sandbox {
-                Some(SandboxMode::ReadOnly) => "read-only",
-                Some(SandboxMode::WorkspaceWrite) => "workspace-write",
-                Some(SandboxMode::DangerFullAccess) | None => "off",
+        .map(|status| {
+            let attempt = manager.oauth_status(&status.name);
+            McpServerView {
+                name: status.name,
+                connected: status.connected,
+                state: status.state.as_str().to_string(),
+                enabled: status.state != aox_mcp::McpServerState::Disabled,
+                needs_auth: status.needs_auth,
+                tools: status.tools,
+                sandbox: match status.sandbox {
+                    Some(SandboxMode::ReadOnly) => "read-only",
+                    Some(SandboxMode::WorkspaceWrite) => "workspace-write",
+                    Some(SandboxMode::DangerFullAccess) | None => "off",
+                }
+                .to_string(),
+                error: status.error.map(|error| {
+                    aox_types::redact_secrets(&error)
+                        .chars()
+                        .take(160)
+                        .collect()
+                }),
+                auth_url: attempt
+                    .as_ref()
+                    .and_then(|attempt| attempt.authorization_url.clone()),
+                oauth_phase: attempt.map(|attempt| attempt.phase.as_str().to_string()),
             }
-            .to_string(),
-            error: status.error.map(|error| {
-                aox_types::redact_secrets(&error)
-                    .chars()
-                    .take(160)
-                    .collect()
-            }),
         })
         .collect()
 }
@@ -1482,7 +1519,7 @@ impl ApprovalGate for CoreApprovalGate {
 }
 
 #[derive(Debug, Default)]
-pub struct CoreQuestionGate {
+pub(crate) struct CoreQuestionGate {
     state: Arc<Mutex<QuestionGateState>>,
 }
 
@@ -2672,6 +2709,14 @@ impl CoreHandle {
             replay_rules,
             read_only,
         )?;
+        if let Some(manager) = &mcp {
+            manager.set_elicitation_handler(Some(Arc::new(
+                mcp_elicitation::ApiElicitationHandler::new(
+                    core.question_gate.clone(),
+                    aox_hooks::HookRegistry::new(settings.hooks.clone()),
+                ),
+            )));
+        }
         // A recorded mode from the log wins over the configured one on resume.
         core.trust_store = settings.trust_store.clone();
         core.read_only = read_only;
@@ -3254,6 +3299,62 @@ impl CoreHandle {
         self.subagents
             .as_ref()
             .map_or_else(Vec::new, |provider| provider.tasks())
+    }
+
+    /// Managed MCP servers with their live state and OAuth phase.
+    #[must_use]
+    pub fn mcp_servers(&self) -> Vec<McpServerView> {
+        mcp_server_views(&self.mcp)
+    }
+
+    fn mcp_manager(&self) -> Result<&McpManager, CoreError> {
+        self.mcp
+            .as_ref()
+            .ok_or_else(|| CoreError::Plugin("MCP is not enabled".to_string()))
+    }
+
+    pub fn mcp_restart(&self, server: &str) -> Result<(), CoreError> {
+        self.mcp_manager()?
+            .restart(server)
+            .map_err(CoreError::Plugin)
+    }
+
+    pub fn mcp_set_enabled(&self, server: &str, enabled: bool) -> Result<(), CoreError> {
+        self.mcp_manager()?
+            .set_enabled(server, enabled)
+            .map_err(CoreError::Plugin)
+    }
+
+    pub fn mcp_probe(&self, server: &str) -> Result<aox_mcp::McpProbeView, CoreError> {
+        self.mcp_manager()?.probe(server).map_err(CoreError::Plugin)
+    }
+
+    pub fn mcp_begin_oauth(&self, server: &str) -> Result<aox_mcp::OAuthAttemptView, CoreError> {
+        self.mcp_manager()?
+            .begin_oauth(server)
+            .map_err(CoreError::Plugin)
+    }
+
+    pub fn mcp_cancel_oauth(&self, server: &str) -> Result<(), CoreError> {
+        self.mcp_manager()?
+            .cancel_oauth(server)
+            .map_err(CoreError::Plugin)
+    }
+
+    pub fn mcp_add_server(&self, mut config: McpServerConfig) -> Result<(), CoreError> {
+        config.session = Some(self.session_id);
+        config.requires_approval = true;
+        self.mcp_manager()?
+            .add_server(config)
+            .map_err(CoreError::Plugin)
+    }
+
+    pub fn mcp_edit_server(&self, mut config: McpServerConfig) -> Result<(), CoreError> {
+        config.session = Some(self.session_id);
+        config.requires_approval = true;
+        self.mcp_manager()?
+            .edit_server(config)
+            .map_err(CoreError::Plugin)
     }
 
     /// The live background-job registry. Jobs end on their own process exit,

@@ -9,6 +9,116 @@ use thiserror::Error;
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_INSTRUCTION_BYTES: usize = 32_768;
+pub const DEFAULT_OAUTH_TIMEOUT: Duration = Duration::from_secs(600);
+pub const DEFAULT_OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Explicit OAuth client options for a Streamable HTTP server. Passive
+/// connections never open a browser; the host starts an authorization attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthConfig {
+    /// A pre-registered client ID; absent uses dynamic client registration.
+    pub client_id: Option<String>,
+    /// Environment variable holding a confidential client's secret.
+    pub client_secret_env: Option<String>,
+    /// Requested scopes. A 401 step-up may add the server-required scopes.
+    pub scopes: Vec<String>,
+    /// Authorization-server metadata base; absent discovers it from the MCP URL.
+    pub authorization_server: Option<String>,
+    /// RFC 8707 resource indicator; defaults to the MCP endpoint.
+    pub resource: Option<String>,
+    /// Fixed loopback callback port; zero or absent picks a free port.
+    pub redirect_port: Option<u16>,
+    pub authorization_timeout: Duration,
+    pub request_timeout: Duration,
+    /// Grant file; the host default lives beside the MCP approval store.
+    pub store_path: Option<PathBuf>,
+}
+
+impl Default for OAuthConfig {
+    fn default() -> Self {
+        Self {
+            client_id: None,
+            client_secret_env: None,
+            scopes: Vec::new(),
+            authorization_server: None,
+            resource: None,
+            redirect_port: None,
+            authorization_timeout: DEFAULT_OAUTH_TIMEOUT,
+            request_timeout: DEFAULT_OAUTH_REQUEST_TIMEOUT,
+            store_path: None,
+        }
+    }
+}
+
+impl OAuthConfig {
+    fn validate(&self, name: &str) -> Result<(), ConfigError> {
+        if let Some(client_id) = &self.client_id {
+            if client_id.trim().is_empty()
+                || client_id.len() > 512
+                || client_id.chars().any(char::is_control)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: invalid OAuth client id"
+                )));
+            }
+        }
+        if let Some(variable) = &self.client_secret_env {
+            if variable.is_empty()
+                || variable.len() > 128
+                || variable.contains('=')
+                || variable.chars().any(char::is_control)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: invalid OAuth client secret variable"
+                )));
+            }
+        }
+        if self.scopes.len() > 32 {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: too many OAuth scopes"
+            )));
+        }
+        for scope in &self.scopes {
+            if scope.is_empty()
+                || scope.len() > 256
+                || scope
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace())
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: invalid OAuth scope"
+                )));
+            }
+        }
+        for url in [&self.authorization_server, &self.resource]
+            .into_iter()
+            .flatten()
+        {
+            crate::oauth::validate_oauth_url(url)
+                .map_err(|message| ConfigError::Invalid(format!("MCP server {name}: {message}")))?;
+        }
+        if let Some(port) = self.redirect_port {
+            if port == 0 {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: OAuth redirect port must be non-zero when set"
+                )));
+            }
+        }
+        if self.authorization_timeout.is_zero()
+            || self.authorization_timeout > Duration::from_secs(1_800)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: invalid OAuth authorization timeout"
+            )));
+        }
+        if self.request_timeout.is_zero() {
+            return Err(ConfigError::Invalid(format!(
+                "MCP server {name}: invalid OAuth request timeout"
+            )));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -21,6 +131,12 @@ pub struct ServerConfig {
     pub headers: BTreeMap<String, String>,
     /// Environment variable holding a bearer token for HTTP.
     pub auth_token_env: Option<String>,
+    /// Explicit OAuth for HTTP servers; conflicts with a static bearer token.
+    pub oauth: Option<OAuthConfig>,
+    /// Keep this server's tools out of the request until `load_tools` admits them.
+    pub on_demand: bool,
+    /// Durable intent: whether the server should be running.
+    pub enabled: bool,
     pub max_retries: u32,
     pub retry_backoff: Duration,
     /// Configured servers must be digest-approved before they start. Plugin
@@ -51,6 +167,9 @@ impl ServerConfig {
             url: None,
             headers: BTreeMap::new(),
             auth_token_env: None,
+            oauth: None,
+            on_demand: false,
+            enabled: true,
             max_retries: 2,
             retry_backoff: Duration::from_millis(250),
             requires_approval: false,
@@ -86,6 +205,24 @@ impl ServerConfig {
     #[must_use]
     pub fn with_auth_token_env(mut self, variable: impl Into<String>) -> Self {
         self.auth_token_env = Some(variable.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_oauth(mut self, oauth: OAuthConfig) -> Self {
+        self.oauth = Some(oauth);
+        self
+    }
+
+    #[must_use]
+    pub fn with_on_demand(mut self, on_demand: bool) -> Self {
+        self.on_demand = on_demand;
+        self
+    }
+
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
         self
     }
 
@@ -185,6 +322,33 @@ impl ServerConfig {
             return Err(ConfigError::Invalid(format!(
                 "MCP server {name}: bearer tokens and sensitive headers require https or wss"
             )));
+        }
+        if let Some(oauth) = &self.oauth {
+            if self.auth_token_env.is_some() {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: OAuth and a static bearer token are mutually exclusive"
+                )));
+            }
+            if self
+                .headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("authorization"))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: OAuth and an Authorization header are mutually exclusive"
+                )));
+            }
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: OAuth requires an http or https MCP URL"
+                )));
+            }
+            if cleartext && !loopback {
+                return Err(ConfigError::Invalid(format!(
+                    "MCP server {name}: OAuth requires https except on loopback"
+                )));
+            }
+            oauth.validate(name)?;
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(ConfigError::Invalid(format!(
@@ -299,7 +463,10 @@ impl ServerConfig {
         }
         if has_url {
             self.validate_http()?;
-        } else if !self.headers.is_empty() || self.auth_token_env.is_some() || self.max_retries != 2
+        } else if !self.headers.is_empty()
+            || self.auth_token_env.is_some()
+            || self.oauth.is_some()
+            || self.max_retries != 2
         {
             return Err(ConfigError::Invalid(format!(
                 "MCP server {name}: HTTP options require a url"
@@ -364,6 +531,9 @@ impl std::fmt::Debug for ServerConfig {
             .field("url", &self.url)
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("auth_token_env", &self.auth_token_env)
+            .field("oauth", &self.oauth.is_some())
+            .field("on_demand", &self.on_demand)
+            .field("enabled", &self.enabled)
             .field("max_retries", &self.max_retries)
             .field("retry_backoff", &self.retry_backoff)
             .field("requires_approval", &self.requires_approval)
@@ -382,4 +552,71 @@ pub enum ConfigError {
     InvalidName(String),
     #[error("{0}")]
     Invalid(String),
+}
+
+/// Expand `${credential:NAME}` placeholders from the process environment.
+/// Missing values fail closed, and resolved values never enter a diagnostic.
+pub(crate) fn expand_templates(input: &str) -> Result<String, String> {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${credential:") {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + "${credential:".len()..];
+        let Some(end) = after.find('}') else {
+            return Err("unterminated credential template".to_string());
+        };
+        let name = &after[..end];
+        if name.is_empty()
+            || name.len() > 128
+            || name
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err("invalid credential template name".to_string());
+        }
+        let value = std::env::var(name).map_err(|_| format!("credential {name} is not set"))?;
+        if value.contains('\0') {
+            return Err(format!("credential {name} contains NUL"));
+        }
+        output.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    output.push_str(rest);
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_templates_expand_and_fail_closed() {
+        std::env::set_var("AOX_MCP_TEMPLATE_TEST", "secret");
+        assert_eq!(
+            expand_templates("x ${credential:AOX_MCP_TEMPLATE_TEST} y").unwrap(),
+            "x secret y"
+        );
+        assert!(expand_templates("${credential:AOX_MCP_MISSING_TEST_XYZ}").is_err());
+        assert!(expand_templates("${credential:}").is_err());
+        std::env::remove_var("AOX_MCP_TEMPLATE_TEST");
+    }
+
+    #[test]
+    fn oauth_requires_a_url_and_conflicts_with_static_auth() {
+        let oauth = OAuthConfig::default();
+        assert!(ServerConfig::new("stdio", "cmd")
+            .with_oauth(oauth.clone())
+            .validate()
+            .is_err());
+        let mut config = ServerConfig::new("http", "")
+            .with_url("https://example.com/mcp")
+            .with_oauth(oauth.clone());
+        assert!(config.validate().is_ok());
+        config.auth_token_env = Some("TOKEN".to_string());
+        assert!(config.validate().is_err());
+        let config = ServerConfig::new("http", "")
+            .with_url("http://example.com/mcp")
+            .with_oauth(oauth);
+        assert!(config.validate().is_err());
+    }
 }

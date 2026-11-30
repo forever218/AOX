@@ -2739,3 +2739,44 @@ deduplication, route-sized request images, and reference-only session logs.
 
 Reason: V2-27 requires durable, client-only delivery and changed-file events,
 whole-file captures, and rendered TUI cards without a second mutable store.
+
+## D-93 MCP OAuth, elicitation, and a live manager are explicit host seams
+
+- DSH delegates OAuth discovery, dynamic registration, PKCE, refresh, and
+  step-up to the MCP SDK and a credential service, and keeps grants in that
+  service. AOX implements the same wire behavior directly: RFC 9728 protected
+  resource metadata, RFC 8414/OIDC authorization metadata, dynamic client
+  registration, PKCE S256 with a loopback callback, code exchange, refresh, and
+  `insufficient_scope` step-up. Grants live in `~/.config/aox/mcp-oauth.json`
+  (Unix mode 0600; Windows inherits the user-profile ACL) until V2-36 replaces
+  the file with the credential store. A passive connection never opens a
+  browser: the TUI `/mcp` panel starts an attempt and shows the authorization
+  URL, and a server without a usable grant reports `needs-auth` instead of
+  failing the session.
+- `${credential:NAME}` templates in HTTP headers and stdio environment values
+  resolve from the process environment and fail closed when missing. Resolved
+  values never enter diagnostics. V2-36 owns richer references and precedence.
+- `elicitation/create` is advertised and answered through the host. Form
+  properties become questions (enums and booleans as options, other scalars as
+  free text), and URL mode asks whether to open the displayed URL. Elicitation
+  hooks run first as the new `elicitation` event; a hook can deny or return a
+  programmatic `output` result, and deny always wins. The TUI question dialog
+  gained a free-text answer field for form values.
+- The manager adds, edits, enables, disables, restarts, probes, and reports
+  every server over a command channel; statuses expose connected,
+  needs-auth, failed, and disabled states, and OAuth attempts report their
+  phase and URL. Tool snapshots are republished after each change. The agent
+  tool registry is assembled when a core opens, so a server added or edited in
+  a live core appears in the manager snapshot and in a later assembly, not in
+  the current request schema; on-demand tools from the initial assembly load
+  through `load_tools`.
+- MCP tool annotations may widen only safe capabilities: `readOnlyHint` marks a
+  tool read-only, and `idempotentHint` makes that read-only tool
+  concurrency-safe. `destructiveHint` and `openWorldHint` never lower the
+  conservative defaults, because an untrusted server must not widen Auto
+  approval. `on_demand` marks a server's tools deferred until `load_tools`
+  admits them.
+
+Reason: V2-28 requires PKCE, refresh, step-up, form and URL elicitation with
+hook interception, needs-auth/reconnect state, on-demand loading, annotation
+mapping, and a management surface.

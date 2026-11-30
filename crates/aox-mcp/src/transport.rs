@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use aox_sandbox::{SandboxMode, SandboxPolicy, SandboxProvider};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -72,6 +73,18 @@ pub enum TransportError {
     Network(String),
 }
 
+/// Dynamic bearer tokens for the HTTP transport. `refresh` runs after a 401
+/// and may rotate the token or report that explicit authorization is needed.
+pub(crate) trait TokenSource: Send + Sync {
+    fn token(&self) -> BoxFuture<'_, Result<Option<String>, String>>;
+    fn refresh(&self, challenge: &str) -> BoxFuture<'_, Result<Option<String>, String>>;
+    /// False when no grant exists, so connecting can report needs-auth without
+    /// sending an unauthenticated request.
+    fn has_grant(&self) -> bool {
+        true
+    }
+}
+
 impl TransportError {
     #[must_use]
     pub(crate) fn is_retryable(&self) -> bool {
@@ -87,8 +100,8 @@ impl TransportError {
 }
 
 pub(crate) enum Transport {
-    Stdio(StdioTransport),
-    Http(HttpTransport),
+    Stdio(Box<StdioTransport>),
+    Http(Box<HttpTransport>),
     Ws(Box<WsTransport>),
 }
 
@@ -169,7 +182,7 @@ impl StdioTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        apply_environment(&mut command, config);
+        apply_environment(&mut command, config)?;
         #[cfg(windows)]
         {
             command.creation_flags(0x0800_0000);
@@ -337,7 +350,7 @@ async fn read_stderr(
     }
 }
 
-fn apply_environment(command: &mut Command, config: &ServerConfig) {
+fn apply_environment(command: &mut Command, config: &ServerConfig) -> Result<(), TransportError> {
     command.env_clear();
     for (key, value) in std::env::vars_os() {
         if is_safe_env(&key.to_string_lossy()) {
@@ -345,12 +358,14 @@ fn apply_environment(command: &mut Command, config: &ServerConfig) {
         }
     }
     for (key, value) in &config.env {
+        let value = crate::config::expand_templates(value).map_err(TransportError::Auth)?;
         command.env(key, value);
     }
     command
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
         .env("NoDefaultCurrentDirectoryInExePath", "1");
+    Ok(())
 }
 
 fn is_safe_env(name: &str) -> bool {

@@ -1474,6 +1474,8 @@ fn mcp_config_maps_to_core_settings() {
     config.mcp.servers.insert(
         "fixture".to_string(),
         McpServerSettings {
+            enabled: true,
+            on_demand: false,
             command: "fixture.exe".to_string(),
             url: None,
             headers: BTreeMap::new(),
@@ -1488,6 +1490,7 @@ fn mcp_config_maps_to_core_settings() {
             fail_on_startup: true,
             max_instruction_bytes: Some(1_024),
             sandbox: Some(aox_config::McpSandboxMode::ReadOnly),
+            oauth: None,
         },
     );
     let settings = startup::core_settings(&config, PathBuf::from("E:/work"));
@@ -1648,9 +1651,14 @@ fn plugin_panel_shows_status_grants_and_mcp_servers() {
     app.diagnostics.mcp_servers = vec![aox_api::McpServerView {
         name: "fixture-mcp".to_string(),
         connected: true,
+        state: "connected".to_string(),
+        enabled: true,
+        needs_auth: false,
         tools: 3,
         sandbox: "read-only".to_string(),
         error: None,
+        auth_url: None,
+        oauth_phase: None,
     }];
     let backend = TestBackend::new(100, 32);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -1696,6 +1704,8 @@ fn http_mcp_config_maps_to_core_settings() {
     config.mcp.servers.insert(
         "remote".to_string(),
         McpServerSettings {
+            enabled: true,
+            on_demand: false,
             command: String::new(),
             url: Some("https://example.com/mcp".to_string()),
             headers: BTreeMap::from([("X-Api-Key".to_string(), "value".to_string())]),
@@ -1710,6 +1720,7 @@ fn http_mcp_config_maps_to_core_settings() {
             fail_on_startup: false,
             max_instruction_bytes: None,
             sandbox: None,
+            oauth: None,
         },
     );
     let settings = startup::core_settings(&config, PathBuf::from("E:/work"));
@@ -1721,6 +1732,35 @@ fn http_mcp_config_maps_to_core_settings() {
     assert_eq!(server.retry_backoff, std::time::Duration::from_millis(100));
     assert_eq!(server.headers["X-Api-Key"], "value");
     assert!(server.sandbox.is_none());
+}
+
+#[test]
+fn mcp_panel_shows_auth_state_and_url() {
+    let mut app = app();
+    app.mcp_open = true;
+    app.mcp_servers = vec![aox_api::McpServerView {
+        name: "remote".to_string(),
+        connected: false,
+        state: "needs-auth".to_string(),
+        enabled: true,
+        needs_auth: true,
+        tools: 0,
+        sandbox: "off".to_string(),
+        error: Some("authorization required".to_string()),
+        auth_url: Some("https://example.com/authorize".to_string()),
+        oauth_phase: Some("waiting-browser".to_string()),
+    }];
+    let backend = TestBackend::new(100, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("MCP servers"));
+    assert!(text.contains("needs authorization"));
+    assert!(text.contains("oauth: waiting-browser"));
+    assert!(text.contains("https://example.com/authorize"));
+    assert!(text.contains("r restart"));
 }
 
 #[test]

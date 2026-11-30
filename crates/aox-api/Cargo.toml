@@ -29,6 +29,7 @@ aox-llm-openai.workspace = true
 aox-llm-anthropic.workspace = true
 async-stream.workspace = true
 futures-core.workspace = true
+futures-util.workspace = true
 aox-compact.workspace = true
 aox-types.workspace = true
 fs2.workspace = true

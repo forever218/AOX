@@ -787,13 +787,17 @@ templates are listed with a marker, text and image contents are preserved, and
 other binary or audio content is explicitly omitted with its MIME type and
 size. No MCP content is silently dropped.
 
-MCP tools are fail-closed: they are open-world, non-read-only, and require
-approval unless a rule allows them. Rules can target `mcp__<server>` for a
-whole server or `mcp__<server>__*` for its tools; names cannot cross those
-scopes, and content-scoped MCP rules are rejected. Server annotations are
-ignored. Instructions are escaped, bounded, and injected as a framed Plugin
-context message. Startup failures are isolated per server; `fail_on_startup`
-can make one fatal. A failed server does not remove tools from the others.
+MCP tools are fail-closed: they are open-world and require approval unless a
+rule allows them. Rules can target `mcp__<server>` for a whole server or
+`mcp__<server>__*` for its tools; names cannot cross those scopes, and
+content-scoped MCP rules are rejected. Tool annotations may only widen safe
+capabilities: `readOnlyHint` marks a tool read-only, and `idempotentHint` makes
+that read-only tool concurrency-safe; destructive and open-world hints never
+lower the conservative defaults. `on_demand` keeps a server's tools deferred
+until `load_tools` admits them. Instructions are escaped, bounded, and injected
+as a framed Plugin context message. Startup failures are isolated per server;
+`fail_on_startup` can make one fatal. A failed server does not remove tools
+from the others.
 
 stdio framing is one JSON-RPC object per line; the 16 MiB inbound cap is
 enforced incrementally, and stderr keeps a bounded, secret-redacted tail that
@@ -809,8 +813,19 @@ requests retry network and 5xx failures with exponential backoff, while tool
 calls never retry. A GET SSE stream reconnects with backoff and forwards
 notifications; `tools/list_changed` rebuilds the manager's tool snapshot
 atomically. WebSocket MCP uses one JSON-RPC message per frame with header/bearer
-auth; full interactive OAuth is not
-implemented. Children receive an allowlisted environment
+auth. HTTP servers may use OAuth instead of a static token: protected-resource
+and authorization metadata discovery, dynamic client registration, PKCE S256
+with a loopback callback, refresh, and `insufficient_scope` step-up. Grants are
+stored beside the approval store and a server without a usable grant reports
+`needs-auth`; the `/mcp` panel starts authorization and shows the URL. The
+manager also adds, edits, enables, disables, restarts, and probes servers, and
+reports connected, needs-auth, failed, and disabled states. `elicitation/create`
+is advertised and answered through the host question gate, with form fields
+mapped to questions and URL mode asking before an external page; an
+`elicitation` hook may deny or supply a programmatic response first. A live
+core's request schema is assembled when it opens, so tool changes from a
+manager operation apply to later assemblies, while the initial on-demand
+catalog loads through `load_tools`. Children receive an allowlisted environment
 plus explicit config values, never the caller's full environment. Tool calls
 have a 60-second default timeout and observe AOX cancellation. The manager
 terminates the process tree on Windows (`taskkill /T /F`) in addition to
@@ -825,8 +840,8 @@ Job Object, and fails closed without an unsandboxed fallback.
 servers are trusted code, but a server built from configuration does not start
 until its authority digest is approved for this workspace. The approval file
 stores only digests; changing a command, URL, argument, environment, header,
-working directory, sandbox, or enabled surface invalidates the approval and
-shows the server as pending. Plugin-provided servers are bound by the plugin
+working directory, sandbox, enabled surface, or OAuth options invalidates the
+approval and shows the server as pending. Plugin-provided servers are bound by the plugin
 install digest and grant instead. Approval is not a signature, and the sandbox
 is write confinement only. The plugin mechanism choice is
 [ADR-011](adr/0011-dynamic-plugins.md); the threat model and corpus are in

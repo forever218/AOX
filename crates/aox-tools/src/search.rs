@@ -167,3 +167,145 @@ impl Tool for ToolSearchTool {
         })
     }
 }
+
+/// Admits named deferred tools without searching. MCP on-demand catalogs use
+/// it so the model can load a known tool directly.
+pub struct LoadToolsTool {
+    deferred: BTreeSet<String>,
+    admission: Arc<ToolAdmission>,
+}
+
+impl LoadToolsTool {
+    #[must_use]
+    pub fn new(deferred: impl IntoIterator<Item = String>, admission: Arc<ToolAdmission>) -> Self {
+        Self {
+            deferred: deferred.into_iter().collect(),
+            admission,
+        }
+    }
+}
+
+impl Tool for LoadToolsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            ToolSchema::new(
+                "load_tools",
+                "Load named deferred tools into the next request. Use names from tool_search results or the on-demand MCP catalog.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "tools": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string"}
+                        }
+                    },
+                    "required": ["tools"]
+                }),
+            )
+            .with_output(json!({
+                "type": "object",
+                "required": ["tools"],
+                "properties": {"tools": {"type": "array", "items": {"type": "string"}}}
+            })),
+            false,
+        )
+        .with_capabilities(crate::ToolCapabilities {
+            read_only: true,
+            concurrency_safe: false,
+            destructive: false,
+            open_world: false,
+        })
+        .with_search_hint("load_tools: load named deferred MCP tools")
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let Some(requested) = input.get("tools").and_then(Value::as_array) else {
+                return Err(ToolError::new("missing array field 'tools'")
+                    .with_code(aox_types::ErrorCode::InvalidArguments));
+            };
+            if requested.is_empty() {
+                return Err(ToolError::new("load_tools requires at least one tool name")
+                    .with_code(aox_types::ErrorCode::InvalidArguments));
+            }
+            let mut names = Vec::new();
+            let mut unknown = Vec::new();
+            for name in requested.iter().filter_map(Value::as_str) {
+                if !self.deferred.contains(name) {
+                    unknown.push(name.to_string());
+                } else if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_string());
+                }
+            }
+            if !unknown.is_empty() {
+                return Err(ToolError::new(format!(
+                    "no deferred tool named {}",
+                    unknown.join(", ")
+                ))
+                .with_code(aox_types::ErrorCode::InvalidArguments));
+            }
+            self.admission.admit(names.clone());
+            let text = format!("Loaded: {}.", names.join(", "));
+            let mut result = ToolResult {
+                call_id: context.call_id,
+                content: vec![ContentBlock::text(text)],
+                is_error: false,
+                meta: Some(json!({"tools": names})),
+                error: None,
+                canonical: None,
+            };
+            result.canonical = result.meta.clone();
+            Ok(result)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EchoTool, Tool};
+    use aox_types::ToolCallId;
+
+    #[tokio::test]
+    async fn load_tools_admits_only_known_deferred_names() {
+        let admission = Arc::new(ToolAdmission::new());
+        let tool = LoadToolsTool::new(vec!["echo".to_string()], admission.clone());
+        let context = ToolContext::new(ToolCallId::new("load").unwrap(), ".");
+        let result = tool
+            .execute(json!({"tools": ["echo"]}), context.clone())
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(admission.is_admitted("echo"));
+        let error = tool
+            .execute(json!({"tools": ["missing"]}), context)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, aox_types::ErrorCode::InvalidArguments);
+    }
+
+    #[test]
+    fn the_echo_tool_is_still_registerable_as_deferred() {
+        let mut registry = crate::ToolRegistry::new();
+        registry.register_deferred(Arc::new(EchoTool));
+        let admission = Arc::new(ToolAdmission::new());
+        let tool = LoadToolsTool::new(
+            registry
+                .all_specs()
+                .into_iter()
+                .filter(|spec| spec.deferred)
+                .map(|spec| spec.schema.name),
+            admission.clone(),
+        );
+        let spec = tool.spec();
+        assert_eq!(spec.schema.name, "load_tools");
+        admission.admit(["echo"]);
+        assert!(admission.is_admitted("echo"));
+    }
+}

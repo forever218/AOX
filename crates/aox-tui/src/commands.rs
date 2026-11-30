@@ -21,6 +21,7 @@ pub enum Builtin {
     Goal,
     Diagnostics,
     Plugin,
+    Mcp,
     Compact,
     Help,
     Cancel,
@@ -42,6 +43,7 @@ impl Builtin {
             Self::Goal => "goal",
             Self::Diagnostics => "diagnostics",
             Self::Plugin => "plugin",
+            Self::Mcp => "mcp",
             Self::Compact => "compact",
             Self::Help => "help",
             Self::Cancel => "cancel",
@@ -63,6 +65,7 @@ impl Builtin {
             Self::Goal => "Set or view the goal for a long-running task",
             Self::Diagnostics => "Open diagnostics",
             Self::Plugin => "Show plugin and MCP diagnostics",
+            Self::Mcp => "Manage MCP servers, OAuth, and probes",
             Self::Compact => "Compact the current session",
             Self::Help => "Show keyboard help",
             Self::Cancel => "Cancel the running turn",
@@ -116,6 +119,7 @@ impl CommandRegistry {
             Builtin::Goal,
             Builtin::Diagnostics,
             Builtin::Plugin,
+            Builtin::Mcp,
             Builtin::Compact,
             Builtin::Help,
             Builtin::Cancel,
@@ -399,7 +403,7 @@ mod tests {
                 body: "shadow".to_string(),
             },
         });
-        assert_eq!(registry.commands().len(), 15);
+        assert_eq!(registry.commands().len(), 16);
         registry.push(CommandSpec {
             name: "deploy".to_string(),
             description: "Deploy the service".to_string(),

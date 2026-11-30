@@ -54,6 +54,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         render_palette(frame, area, app);
     } else if app.queue_open {
         render_queue(frame, area, app);
+    } else if app.mcp_open {
+        render_mcp(frame, area, app);
     } else if app.plugins_open {
         render_plugins(frame, area, app);
     } else if app.settings_open {
@@ -1115,6 +1117,17 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             )));
         }
     }
+    if question.options.is_empty() {
+        let custom = app
+            .question_custom
+            .get(app.question_index)
+            .map(String::as_str)
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!("{}: {custom}", app.i18n.text("question-input")),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
     lines.push(Line::from(""));
     let hint = if plan_review {
         app.i18n.text("plan-review-hint")
@@ -1796,6 +1809,98 @@ fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("queue-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(80, 70, area);
+    frame.render_widget(Clear, popup);
+    let width = usize::from(popup.width.saturating_sub(4)).max(8);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            app.i18n.text("mcp-title"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    if app.mcp_servers.is_empty() {
+        lines.push(Line::from(app.i18n.text("mcp-empty")));
+    }
+    for (index, server) in app.mcp_servers.iter().enumerate() {
+        let selected = index == app.mcp_selected;
+        let marker = if selected { ">" } else { " " };
+        let style = if selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_display(
+                &format!(
+                    "{marker} {}  {}  {} tools  {}",
+                    server.name, server.state, server.tools, server.sandbox
+                ),
+                width,
+            ),
+            style,
+        )));
+        if server.needs_auth || server.oauth_phase.is_some() {
+            let mut detail = Vec::new();
+            if server.needs_auth {
+                detail.push(app.i18n.text("mcp-needs-auth"));
+            }
+            if let Some(phase) = &server.oauth_phase {
+                detail.push(format!("oauth: {phase}"));
+            }
+            lines.push(Line::from(Span::styled(
+                truncate_display(&format!("    {}", detail.join(" · ")), width),
+                Style::default().fg(Color::Cyan),
+            )));
+        }
+        if selected {
+            if let Some(url) = &server.auth_url {
+                lines.push(Line::from(Span::styled(
+                    truncate_display(&app.i18n.text_args("mcp-auth-url", &[("url", url)]), width),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            if let Some(error) = &server.error {
+                lines.push(Line::from(Span::styled(
+                    truncate_display(&format!("    {error}"), width),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+        }
+    }
+    if let Some(notice) = &app.mcp_notice {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            truncate_display(notice, width),
+            Style::default().fg(Color::Green),
+        )));
+    }
+    if let Some(error) = &app.mcp_error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            truncate_display(error, width),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(""));
+    for row in wrap_composer_line(&app.i18n.text("mcp-hint"), width) {
+        lines.push(Line::from(Span::styled(
+            row,
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("mcp-title")))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
 }

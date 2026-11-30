@@ -44,7 +44,8 @@ impl WsTransport {
                 name.as_bytes(),
             )
             .map_err(|_| TransportError::Network("invalid WebSocket header name".to_string()))?;
-            let value = HeaderValue::from_str(value).map_err(|_| {
+            let value = crate::config::expand_templates(value).map_err(TransportError::Auth)?;
+            let value = HeaderValue::from_str(&value).map_err(|_| {
                 TransportError::Network("invalid WebSocket header value".to_string())
             })?;
             request.headers_mut().insert(name, value);

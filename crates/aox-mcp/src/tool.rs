@@ -32,6 +32,7 @@ impl McpTool {
         def: ToolDef,
         timeout: Duration,
         sandbox: Option<SandboxMode>,
+        deferred: bool,
     ) -> Result<Self, String> {
         if def.name.trim().is_empty() {
             return Err("MCP tool has an empty name".to_string());
@@ -52,19 +53,28 @@ impl McpTool {
         }
         let description = sandbox_label(sandbox, &description);
         let schema = ToolSchema::new(name, description, parameters);
-        // Server annotations never lower capabilities: they come from an
-        // untrusted peer and a lower claim could widen Auto and scheduling.
+        // Untrusted hints may only widen a capability when that is the safe
+        // direction: readOnly can mark a tool read-only, and idempotent can
+        // make that read-only tool concurrency-safe. Destructive and
+        // open-world hints are never allowed to lower the conservative
+        // defaults, because a lower claim would widen Auto and scheduling.
+        let read_only = annotation_bool(&def.annotations, "readOnlyHint") == Some(true);
+        let idempotent = annotation_bool(&def.annotations, "idempotentHint") == Some(true);
         let capabilities = ToolCapabilities {
-            read_only: false,
-            concurrency_safe: false,
-            destructive: true,
+            read_only,
+            concurrency_safe: read_only && idempotent,
+            destructive: !read_only,
             open_world: true,
         };
+        let mut spec = ToolSpec::new(schema, capabilities.concurrency_safe)
+            .with_capabilities(capabilities)
+            .with_interrupt_behavior(aox_tools::InterruptBehavior::Wait)
+            .with_search_hint(format!("MCP tool {} on {}", def.name, client.server_name()));
+        if deferred {
+            spec = spec.deferred();
+        }
         Ok(Self {
-            spec: ToolSpec::new(schema, false)
-                .with_capabilities(capabilities)
-                .with_interrupt_behavior(aox_tools::InterruptBehavior::Wait)
-                .with_search_hint(format!("MCP tool {} on {}", def.name, client.server_name())),
+            spec,
             raw_name: def.name,
             client,
             timeout,
@@ -626,6 +636,10 @@ fn sandbox_label(sandbox: Option<SandboxMode>, description: &str) -> String {
         Some(SandboxMode::DangerFullAccess) | None => "unsandboxed",
     };
     format!("[{label}] {description}")
+}
+
+fn annotation_bool(annotations: &Option<Value>, key: &str) -> Option<bool> {
+    annotations.as_ref()?.get(key)?.as_bool()
 }
 
 fn truncate(text: &str, limit: usize) -> String {

@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 
 use aox_api::{
     AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
-    DeliverableView, DiagnosticsView, GoalCommand, GoalView, Message, MessageRole, Notice,
-    PluginView, ProjectionSnapshot, PrunePreview, QuestionOutcome, QuestionView, QueueEntry,
-    QueueView, RecoveryReport, SessionId, SessionSummary, StreamDelta, SubagentTaskStatus,
-    SubagentTaskView, TokenUsage, ToolCardView, TurnEndReason, UserAnswer, UserAnswerBatch,
-    WorkspaceChangesSummary,
+    DeliverableView, DiagnosticsView, GoalCommand, GoalView, McpServerView, Message, MessageRole,
+    Notice, PluginView, ProjectionSnapshot, PrunePreview, QuestionOutcome, QuestionView,
+    QueueEntry, QueueView, RecoveryReport, SessionId, SessionSummary, StreamDelta,
+    SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCardView, TurnEndReason, UserAnswer,
+    UserAnswerBatch, WorkspaceChangesSummary,
 };
 use aox_i18n::I18n;
 use ratatui::text::Line;
@@ -124,6 +124,7 @@ pub struct App {
     pub question_index: usize,
     pub question_selected: Vec<BTreeSet<String>>,
     pub question_answers: Vec<Option<UserAnswer>>,
+    pub question_custom: Vec<String>,
     pub question_scroll: u16,
     pub question_scroll_max: u16,
     pub goal: Option<GoalView>,
@@ -169,6 +170,12 @@ pub struct App {
     pub queue_edit_id: Option<aox_api::MessageId>,
     pub queue_notice: Option<String>,
     pub plugins_open: bool,
+    pub mcp_open: bool,
+    pub mcp_servers: Vec<McpServerView>,
+    pub mcp_selected: usize,
+    pub mcp_notice: Option<String>,
+    pub mcp_error: Option<String>,
+    mcp_refresh_at: std::time::Instant,
     pub plugins: Vec<PluginView>,
     pub plugin_selected: usize,
     pub plugin_input: Option<String>,
@@ -222,6 +229,7 @@ impl App {
             question_index: 0,
             question_selected: Vec::new(),
             question_answers: Vec::new(),
+            question_custom: Vec::new(),
             question_scroll: 0,
             question_scroll_max: 0,
             goal: None,
@@ -266,6 +274,12 @@ impl App {
             queue_edit_id: None,
             queue_notice: None,
             plugins_open: false,
+            mcp_open: false,
+            mcp_servers: Vec::new(),
+            mcp_selected: 0,
+            mcp_notice: None,
+            mcp_error: None,
+            mcp_refresh_at: std::time::Instant::now(),
             plugins: Vec::new(),
             plugin_selected: 0,
             plugin_input: None,
@@ -431,6 +445,16 @@ impl App {
             self.handle_schedule_action(action);
             return;
         }
+        if self.pending_approval.is_none()
+            && self.picker.is_none()
+            && !self.tasks_open
+            && !self.jobs_open
+            && !self.schedule_open
+            && self.mcp_open
+        {
+            self.handle_mcp_action(action);
+            return;
+        }
         if self.pending_approval.is_none() && self.picker.is_none() {
             if self.palette.is_some() {
                 self.handle_palette_action(action);
@@ -491,6 +515,8 @@ impl App {
             Action::ApprovalAllowOnce => self.respond_approval(ApprovalOutcome::AllowedOnce),
             Action::ApprovalAllowAlways => self.respond_approval(ApprovalOutcome::AllowedAlways),
             Action::QuestionSelect(_)
+            | Action::QuestionInput(_)
+            | Action::QuestionBackspace
             | Action::QuestionNext
             | Action::QuestionSkip
             | Action::QuestionCancel
@@ -810,6 +836,11 @@ impl App {
     }
 
     pub fn drain_events(&mut self) -> bool {
+        if self.mcp_open && self.mcp_refresh_at.elapsed() >= std::time::Duration::from_millis(750) {
+            self.mcp_refresh_at = std::time::Instant::now();
+            self.refresh_mcp();
+            self.dirty = true;
+        }
         let mut drained = Vec::new();
         let mut lagged = false;
         if let Some(events) = &mut self.events {
@@ -899,6 +930,8 @@ impl App {
                         self.question_selected =
                             question.questions.iter().map(|_| BTreeSet::new()).collect();
                         self.question_answers = question.questions.iter().map(|_| None).collect();
+                        self.question_custom =
+                            question.questions.iter().map(|_| String::new()).collect();
                         self.question_scroll = 0;
                         self.question_scroll_max = 0;
                         self.error_details = false;
@@ -908,6 +941,7 @@ impl App {
                         self.question_index = 0;
                         self.question_selected.clear();
                         self.question_answers.clear();
+                        self.question_custom.clear();
                         self.question_scroll = 0;
                         self.question_scroll_max = 0;
                     }
@@ -1045,6 +1079,7 @@ impl App {
                 self.diagnostics_notice = None;
             }
             Builtin::Plugin => self.open_plugins(),
+            Builtin::Mcp => self.open_mcp(),
             Builtin::Compact => self.handle_action(Action::CompactSession),
             Builtin::Help => self.help_open = !self.help_open,
             Builtin::Cancel => self.cancel_turn(),
@@ -1674,11 +1709,157 @@ impl App {
         self.tasks_open = false;
         self.jobs_open = false;
         self.schedule_open = false;
+        self.mcp_open = false;
         self.plugins_open = true;
         self.plugin_input = None;
         self.plugin_error = None;
         self.plugin_notice = None;
         self.refresh_plugins();
+    }
+
+    fn open_mcp(&mut self) {
+        self.help_open = false;
+        self.settings_open = false;
+        self.diagnostics_open = false;
+        self.tasks_open = false;
+        self.jobs_open = false;
+        self.schedule_open = false;
+        self.plugins_open = false;
+        self.mcp_open = true;
+        self.mcp_notice = None;
+        self.mcp_error = None;
+        self.mcp_refresh_at = std::time::Instant::now();
+        self.refresh_mcp();
+    }
+
+    fn refresh_mcp(&mut self) {
+        let Some(core) = &self.core else {
+            self.mcp_servers.clear();
+            return;
+        };
+        self.mcp_servers = core.mcp_servers();
+        self.mcp_selected = if self.mcp_servers.is_empty() {
+            0
+        } else {
+            self.mcp_selected.min(self.mcp_servers.len() - 1)
+        };
+    }
+
+    fn selected_mcp(&self) -> Option<McpServerView> {
+        self.mcp_servers.get(self.mcp_selected).cloned()
+    }
+
+    fn handle_mcp_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp => self.mcp_open = false,
+            Action::Quit => self.should_quit = true,
+            Action::Up => {
+                self.mcp_selected = self.mcp_selected.saturating_sub(1);
+            }
+            Action::Down => {
+                if !self.mcp_servers.is_empty() {
+                    self.mcp_selected = (self.mcp_selected + 1).min(self.mcp_servers.len() - 1);
+                }
+            }
+            Action::Char('r') | Action::Char('R') => {
+                let Some(server) = self.selected_mcp() else {
+                    return;
+                };
+                match self
+                    .core
+                    .as_ref()
+                    .map(|core| core.mcp_restart(&server.name))
+                {
+                    Some(Ok(())) => {
+                        self.mcp_notice = Some(format!("{} restarted", server.name));
+                        self.mcp_error = None;
+                    }
+                    Some(Err(error)) => self.mcp_error = Some(error.to_string()),
+                    None => self.mcp_error = Some("no core is attached".to_string()),
+                }
+                self.refresh_mcp();
+            }
+            Action::Char('e') | Action::Char('E') => {
+                let Some(server) = self.selected_mcp() else {
+                    return;
+                };
+                let enabled = !server.enabled;
+                match self
+                    .core
+                    .as_ref()
+                    .map(|core| core.mcp_set_enabled(&server.name, enabled))
+                {
+                    Some(Ok(())) => {
+                        self.mcp_notice = Some(format!(
+                            "{}: {}",
+                            server.name,
+                            if enabled { "enabled" } else { "disabled" }
+                        ));
+                        self.mcp_error = None;
+                    }
+                    Some(Err(error)) => self.mcp_error = Some(error.to_string()),
+                    None => self.mcp_error = Some("no core is attached".to_string()),
+                }
+                self.refresh_mcp();
+            }
+            Action::Char('p') | Action::Char('P') => {
+                let Some(server) = self.selected_mcp() else {
+                    return;
+                };
+                match self.core.as_ref().map(|core| core.mcp_probe(&server.name)) {
+                    Some(Ok(probe)) if probe.ok => {
+                        self.mcp_notice = Some(format!(
+                            "{}: {} tools in {} ms",
+                            probe.server, probe.tool_count, probe.duration_ms
+                        ));
+                        self.mcp_error = None;
+                    }
+                    Some(Ok(probe)) => {
+                        self.mcp_error = probe.error;
+                    }
+                    Some(Err(error)) => self.mcp_error = Some(error.to_string()),
+                    None => self.mcp_error = Some("no core is attached".to_string()),
+                }
+            }
+            Action::Char('o') | Action::Char('O') => {
+                let Some(server) = self.selected_mcp() else {
+                    return;
+                };
+                match self
+                    .core
+                    .as_ref()
+                    .map(|core| core.mcp_begin_oauth(&server.name))
+                {
+                    Some(Ok(attempt)) => {
+                        self.mcp_notice =
+                            Some(format!("{}: {}", server.name, attempt.phase.as_str()));
+                        self.mcp_error = None;
+                    }
+                    Some(Err(error)) => self.mcp_error = Some(error.to_string()),
+                    None => self.mcp_error = Some("no core is attached".to_string()),
+                }
+                self.refresh_mcp();
+            }
+            Action::Char('c') | Action::Char('C') => {
+                let Some(server) = self.selected_mcp() else {
+                    return;
+                };
+                match self
+                    .core
+                    .as_ref()
+                    .map(|core| core.mcp_cancel_oauth(&server.name))
+                {
+                    Some(Ok(())) => {
+                        self.mcp_notice = Some(format!("{}: authorization cancelled", server.name));
+                        self.mcp_error = None;
+                    }
+                    Some(Err(error)) => self.mcp_error = Some(error.to_string()),
+                    None => self.mcp_error = Some("no core is attached".to_string()),
+                }
+                self.refresh_mcp();
+            }
+            _ => {}
+        }
     }
 
     fn refresh_plugins(&mut self) {
@@ -2250,8 +2431,25 @@ impl App {
                 }
                 self.advance_question();
             }
+            Action::QuestionInput(character) => {
+                if let Some(custom) = self.question_custom.get_mut(self.question_index) {
+                    if custom.chars().count() < 4_000 {
+                        custom.push(character);
+                    }
+                }
+            }
+            Action::QuestionBackspace => {
+                if let Some(custom) = self.question_custom.get_mut(self.question_index) {
+                    custom.pop();
+                }
+            }
             _ => {}
         }
+    }
+
+    pub(crate) fn question_free_text(&self) -> bool {
+        self.current_question()
+            .is_some_and(|question| question.options.is_empty())
     }
 
     fn current_question(&self) -> Option<&aox_api::UserQuestion> {
@@ -2272,10 +2470,15 @@ impl App {
             .get(self.question_index)
             .map(|selected| selected.iter().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
+        let custom = self
+            .question_custom
+            .get(self.question_index)
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
         self.question_answers[self.question_index] = Some(UserAnswer {
             id: question.id.clone(),
             selected,
-            custom: None,
+            custom,
         });
         if self.question_index + 1 < view.questions.len() {
             self.question_index += 1;

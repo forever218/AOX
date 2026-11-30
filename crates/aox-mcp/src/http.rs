@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::ServerConfig;
 use crate::protocol::{parse_incoming_value, Incoming, PROTOCOL_VERSION};
-use crate::transport::TransportError;
+use crate::transport::{TokenSource, TransportError};
 
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
@@ -23,6 +23,9 @@ pub(crate) struct HttpTransport {
     config: ServerConfig,
     url: String,
     token: Option<String>,
+    auth: Option<std::sync::Arc<dyn TokenSource>>,
+    headers: std::collections::BTreeMap<String, String>,
+    last_token: Option<String>,
     session: Option<String>,
     queue: VecDeque<Incoming>,
     sse_rx: Option<mpsc::Receiver<Incoming>>,
@@ -34,7 +37,10 @@ pub(crate) struct HttpTransport {
 }
 
 impl HttpTransport {
-    pub(crate) fn new(config: &ServerConfig) -> Result<Self, TransportError> {
+    pub(crate) fn new(
+        config: &ServerConfig,
+        auth: Option<std::sync::Arc<dyn TokenSource>>,
+    ) -> Result<Self, TransportError> {
         let url = config.url.clone().ok_or_else(|| TransportError::Http {
             status: 0,
             message: "missing HTTP URL".to_string(),
@@ -53,6 +59,11 @@ impl HttpTransport {
             }
             None => None,
         };
+        let mut headers = std::collections::BTreeMap::new();
+        for (name, value) in &config.headers {
+            let value = crate::config::expand_templates(value).map_err(TransportError::Auth)?;
+            headers.insert(name.clone(), value);
+        }
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -63,6 +74,9 @@ impl HttpTransport {
             config: config.clone(),
             url,
             token,
+            auth,
+            headers,
+            last_token: None,
             session: None,
             queue: VecDeque::new(),
             sse_rx: None,
@@ -99,13 +113,28 @@ impl HttpTransport {
             1
         };
         let mut last = None;
+        let mut auth_retried = false;
         for attempt in 0..attempts {
             if attempt > 0 {
                 let backoff = self.config.retry_backoff.saturating_mul(1 << (attempt - 1));
                 tokio::time::sleep(backoff.min(Duration::from_secs(30))).await;
             }
-            match self.send_once(value, &method).await {
+            match self.send_once(value, &method, None).await {
                 Ok(()) => return Ok(()),
+                Err(TransportError::Auth(challenge)) if !auth_retried && self.auth.is_some() => {
+                    auth_retried = true;
+                    let auth = self.auth.clone().expect("auth was checked");
+                    match auth.refresh(&challenge).await {
+                        Ok(Some(token)) => match self.send_once(value, &method, Some(&token)).await
+                        {
+                            Ok(()) => return Ok(()),
+                            Err(error) if retryable && error.is_retryable() => last = Some(error),
+                            Err(error) => return Err(error),
+                        },
+                        Ok(None) => return Err(TransportError::Auth(challenge)),
+                        Err(message) => return Err(TransportError::Auth(message)),
+                    }
+                }
                 Err(error) if retryable && error.is_retryable() => last = Some(error),
                 Err(error) => return Err(error),
             }
@@ -113,11 +142,29 @@ impl HttpTransport {
         Err(last.unwrap_or(TransportError::Closed))
     }
 
-    async fn send_once(&mut self, value: &Value, method: &str) -> Result<(), TransportError> {
+    async fn send_once(
+        &mut self,
+        value: &Value,
+        method: &str,
+        token_override: Option<&str>,
+    ) -> Result<(), TransportError> {
         let timeout = if method == "initialize" {
             self.config.startup_timeout
         } else {
             self.config.tool_timeout
+        };
+        let token = match token_override {
+            Some(token) => Some(token.to_string()),
+            None => match &self.token {
+                Some(token) => Some(token.clone()),
+                None => match &self.auth {
+                    Some(auth) => match auth.token().await {
+                        Ok(token) => token,
+                        Err(message) => return Err(TransportError::Auth(message)),
+                    },
+                    None => None,
+                },
+            },
         };
         let mut request = self
             .client
@@ -132,10 +179,11 @@ impl HttpTransport {
         if let Some(session) = &self.session {
             request = request.header("Mcp-Session-Id", session);
         }
-        if let Some(token) = &self.token {
+        if let Some(token) = &token {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
-        for (name, value) in &self.config.headers {
+        self.last_token = token.clone();
+        for (name, value) in &self.headers {
             request = request.header(name, value);
         }
         let response = request
@@ -255,8 +303,8 @@ impl HttpTransport {
         self.sse_rx = Some(rx);
         let client = self.client.clone();
         let url = self.url.clone();
-        let token = self.token.clone();
-        let headers = self.config.headers.clone();
+        let token = self.last_token.clone().or_else(|| self.token.clone());
+        let headers = self.headers.clone();
         let shutdown = self.sse_shutdown.clone();
         self.sse_task = Some(tokio::spawn(async move {
             sse_loop(client, url, token, headers, session, tx, shutdown).await;
