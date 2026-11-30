@@ -19,7 +19,7 @@ pub use digest::{system_digest, text_digest, tools_digest};
 pub use event::{
     ContextItemKind, ContextItemRecord, InboxOutcome, InboxTarget, NewSessionEvent, PolicyOutcome,
     RequestContext, RequestHeader, RequestHeaderReason, SessionEvent, SessionEventData,
-    StreamRecord, StreamRecordKind, TurnEndReason,
+    StreamRecord, StreamRecordKind, ToolSetChange, TurnEndReason,
 };
 pub use normalize::normalize_for_request;
 pub use projection::{

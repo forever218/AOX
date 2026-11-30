@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use aox_types::{
     redact_secrets, redact_value, AbortReason, ApprovalId, ApprovalOutcome, ApprovalRequest,
     ContentBlock, EventSeq, Message, PermissionMode, StepId, TodoItem, TokenUsage, ToolCallId,
@@ -33,6 +35,13 @@ pub enum SessionEventData {
         turn: TurnId,
         step: StepId,
         message: Message,
+        /// The request header whose tool declarations define additions; set
+        /// whenever `tool_changes` is present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header_seq: Option<EventSeq>,
+        /// Typed tool-set change carried by this developer message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_changes: Option<ToolSetChange>,
     },
     SystemMessage {
         turn: TurnId,
@@ -267,6 +276,49 @@ pub enum RequestHeaderReason {
     Compaction,
 }
 
+/// Tool names added to and removed from a route's request declarations. A
+/// retained name whose schema changed is not a set change.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ToolSetChange {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
+impl ToolSetChange {
+    #[must_use]
+    pub fn between(
+        previous: &[aox_types::ToolSchema],
+        current: &[aox_types::ToolSchema],
+    ) -> Option<Self> {
+        let previous_names = previous
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<BTreeSet<_>>();
+        let current_names = current
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<BTreeSet<_>>();
+        let added = current
+            .iter()
+            .filter(|tool| !previous_names.contains(tool.name.as_str()))
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        let removed = previous
+            .iter()
+            .filter(|tool| !current_names.contains(tool.name.as_str()))
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        (!added.is_empty() || !removed.is_empty()).then_some(Self { added, removed })
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestContext {
     pub provider: String,
@@ -449,4 +501,68 @@ fn now_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aox_types::{Message, StepId, TurnId};
+
+    fn developer(changes: Option<ToolSetChange>, header_seq: Option<EventSeq>) -> SessionEventData {
+        SessionEventData::DeveloperMessage {
+            turn: TurnId::new(1),
+            step: StepId::new(2),
+            message: Message::developer("tools changed"),
+            header_seq,
+            tool_changes: changes,
+        }
+    }
+
+    #[test]
+    fn developer_messages_round_trip_tool_changes() {
+        let changes = ToolSetChange {
+            added: vec!["fetch".to_string()],
+            removed: vec!["search".to_string()],
+        };
+        let data = developer(Some(changes.clone()), Some(EventSeq::new(7)));
+        let value = serde_json::to_value(&data).unwrap();
+        let back: SessionEventData = serde_json::from_value(value).unwrap();
+        let SessionEventData::DeveloperMessage {
+            header_seq,
+            tool_changes,
+            ..
+        } = back
+        else {
+            panic!("not a developer message");
+        };
+        assert_eq!(header_seq, Some(EventSeq::new(7)));
+        assert_eq!(tool_changes, Some(changes));
+    }
+
+    #[test]
+    fn earlier_developer_messages_without_changes_still_deserialize() {
+        let data = developer(None, None);
+        let mut value = serde_json::to_value(&data).unwrap();
+        let object = value["data"].as_object_mut().unwrap();
+        object.remove("header_seq");
+        object.remove("tool_changes");
+        let back: SessionEventData = serde_json::from_value(value).unwrap();
+        let SessionEventData::DeveloperMessage {
+            header_seq,
+            tool_changes,
+            ..
+        } = back
+        else {
+            panic!("not a developer message");
+        };
+        assert_eq!(header_seq, None);
+        assert_eq!(tool_changes, None);
+    }
+
+    #[test]
+    fn schema_changes_to_a_retained_name_are_not_a_set_change() {
+        let first = aox_types::ToolSchema::new("search", "one", serde_json::json!({}));
+        let second = aox_types::ToolSchema::new("search", "two", serde_json::json!({}));
+        assert_eq!(ToolSetChange::between(&[first], &[second]), None);
+    }
 }

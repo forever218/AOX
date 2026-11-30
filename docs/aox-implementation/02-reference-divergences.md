@@ -2454,3 +2454,39 @@ closed, and read/network requests that are either enforced or refused.
 Reason: V2-19 requires one composition root shared by the TUI, ACP, SDK, and
 tests, with mocks replacing sandbox, compaction, memory, workspace, prompt, and
 adapter without global defaults.
+
+## D-85 Tool-set changes are durable developer messages with per-route history
+
+- AOX adopts DSH's durable tool-update record: when a request header changes on
+  a route and the set of tool names differs from that route's last header, the
+  agent appends a developer message (role `developer`, source `system`) that
+  names the additions and removals and cites the new header's sequence. Every
+  header append, including a model-fallback retry header, uses the same path and
+  keeps the in-memory history projection in step with the log. The message is
+  appended after the header and the current user message, never inserted, so the
+  earlier message prefix and the prefix-only system digest stay cacheable. The
+  header still carries the full declarations; no recorded header or earlier
+  message is rewritten.
+- `DeveloperMessage` gains optional `header_seq` and `tool_changes` fields.
+  They are additive within session format v3: logs written before this feature
+  parse with both absent, and an older reader ignores the unknown fields. No
+  migration is required.
+- The per-route projection in `aox-prompt` folds headers and change messages
+  into a route's baseline, ordered updates, and latest active set. A change
+  record always cites its header: additions resolve their schemas from it, and
+  a headerless record is ignored rather than guessed across routes (DSH folds
+  headerless removal-only records because it has a single session route). A
+  retained name whose schema changes restarts the series; a change message
+  citing the header that opens a series is not replayed because the new
+  baseline already declares that set. An update whose cited header does not
+  match the set implied by the fold is inconsistent, and an unexplained later
+  header falls back to the active declarations, keeping older sessions
+  reconstructible.
+- Unlike DSH, AOX has no adapter-level `toolHistory` mode: providers receive
+  the full declaration array on every request. The record and the projection
+  are the prerequisites for adding one; until then a tool-set change may still
+  break the provider's tools cache.
+
+Reason: V2-20 requires the change to be durable and attributable to a header
+without rewriting history, and a projection that reconstructs the exact
+per-route schema set from the log alone.

@@ -4,7 +4,7 @@ use std::time::{Duration as StdDuration, SystemTime};
 use aox_session::{
     try_derive_messages, Access, ContextItemKind, ContextItemRecord, InboxProjection, InboxTarget,
     NewSessionEvent, SessionEvent, SessionEventData, SessionHandle, SessionHeader, SessionStore,
-    StoreError, TurnEndReason, CURRENT_FORMAT_VERSION,
+    StoreError, ToolSetChange, TurnEndReason, CURRENT_FORMAT_VERSION,
 };
 use aox_session_jsonl::JsonlSessionStore;
 use aox_types::{
@@ -86,6 +86,42 @@ Current date (UTC): 2026-11-30
         &events[0].data,
         SessionEventData::ContextSnapshot { message: stored, items: stored_items }
             if stored.text() == message.text() && *stored_items == items
+    ));
+    let derived = try_derive_messages(&events).unwrap();
+    assert_eq!(derived.len(), 1);
+    assert_eq!(derived[0].text(), message.text());
+}
+
+#[test]
+fn a_tool_set_change_message_round_trips() {
+    let (_temp, store) = setup();
+    let mut handle = store.create(SessionHeader::new("E:/work")).unwrap();
+    let changes = ToolSetChange {
+        added: Vec::new(),
+        removed: vec!["alpha".to_string()],
+    };
+    let message = Message::developer("Tool set changed: removed `alpha`.");
+    let written = handle
+        .append(&[NewSessionEvent::visible(
+            SessionEventData::DeveloperMessage {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                message: message.clone(),
+                header_seq: Some(EventSeq::new(0)),
+                tool_changes: Some(changes.clone()),
+            },
+        )])
+        .unwrap();
+    handle.flush().unwrap();
+    let events = handle.read_all().unwrap();
+    assert_eq!(events, written);
+    assert!(matches!(
+        &events[0].data,
+        SessionEventData::DeveloperMessage {
+            header_seq: Some(seq),
+            tool_changes: Some(stored),
+            ..
+        } if *seq == EventSeq::new(0) && *stored == changes
     ));
     let derived = try_derive_messages(&events).unwrap();
     assert_eq!(derived.len(), 1);

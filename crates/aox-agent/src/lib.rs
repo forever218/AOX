@@ -27,15 +27,16 @@ use aox_policy::{
     session_rule, suggest_rule, ApprovalService, Policy, PolicyRequest, PolicyToolCapabilities,
 };
 use aox_prompt::{
-    render_context_snapshot, ContextInput, ContextItem, ContextRegistry, ContextSnapshotMode,
-    ContextSource, PromptFacts, PromptProvider, StandardPrompt, DEFAULT_CONTEXT_BUDGET,
+    render_context_snapshot, tool_set_change_message, ContextInput, ContextItem, ContextRegistry,
+    ContextSnapshotMode, ContextSource, PromptFacts, PromptProvider, StandardPrompt,
+    ToolHistoryProjection, DEFAULT_CONTEXT_BUDGET,
 };
 use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_session::{
     normalize_for_request, text_digest, ContextItemKind, ContextItemRecord, NewSessionEvent,
     RequestContext, RequestHeader, RequestHeaderReason, SessionEvent, SessionEventData,
     SessionHeader, StoreError, StreamRecord, StreamRecordKind, SurfaceCache, SurfaceRow,
-    TurnEndReason,
+    ToolSetChange, TurnEndReason,
 };
 use aox_tools::{
     FileState, PreToolDecision, SharedFileState, ToolCallView, ToolContext, ToolError,
@@ -317,6 +318,28 @@ struct EventSink<'a> {
 impl EventSink<'_> {
     fn append(&mut self, batch: Vec<NewSessionEvent>) -> Result<(), AgentError> {
         append(self.session, self.observer, self.events, batch).map(|_| ())
+    }
+
+    fn append_request_header(
+        &mut self,
+        tool_history: &mut ToolHistoryProjection,
+        turn: TurnId,
+        step: StepId,
+        header: RequestHeader,
+        reason: RequestHeaderReason,
+        context: Option<RequestContext>,
+    ) -> Result<(), AgentError> {
+        append_request_header(
+            self.session,
+            self.observer,
+            self.events,
+            tool_history,
+            turn,
+            step,
+            header,
+            reason,
+            context,
+        )
     }
 
     fn flush(&mut self) -> Result<(), AgentError> {
@@ -1163,6 +1186,7 @@ impl Agent {
         };
         let mut surface = SurfaceCache::from_events(&events)
             .map_err(|error| AgentError::Derive(error.to_string()))?;
+        let mut tool_history = ToolHistoryProjection::from_events(&events);
         let turn = next_turn(&events);
         self.restore_discovered_tools(&events);
         let cwd = session.working_directory();
@@ -1420,24 +1444,21 @@ impl Agent {
             );
             let reason = header_override.or_else(|| header_reason(last_header.as_ref(), &header));
             if let Some(reason) = reason {
-                append(
+                append_request_header(
                     session,
                     observer.as_ref(),
                     &mut events,
-                    vec![
-                        NewSessionEvent::new(SessionEventData::RequestHeader {
-                            header: header.clone(),
-                            reason,
-                        }),
-                        NewSessionEvent::new(SessionEventData::RequestContext {
-                            context: RequestContext {
-                                provider: active_provider.clone(),
-                                model: active_model.clone(),
-                                context_window: Some(context_window),
-                                max_output_tokens: Some(u64::from(max_output_tokens)),
-                            },
-                        }),
-                    ],
+                    &mut tool_history,
+                    turn,
+                    step,
+                    header.clone(),
+                    reason,
+                    Some(RequestContext {
+                        provider: active_provider.clone(),
+                        model: active_model.clone(),
+                        context_window: Some(context_window),
+                        max_output_tokens: Some(u64::from(max_output_tokens)),
+                    }),
                 )?;
             }
             last_header = Some(header);
@@ -1477,6 +1498,7 @@ impl Agent {
                     &cwd,
                     &scope,
                     tool_limit.clone(),
+                    &mut tool_history,
                 )
                 .await
             };
@@ -2708,6 +2730,7 @@ impl Agent {
         cwd: &str,
         scope: &ToolScopeContext,
         limit: Arc<tokio::sync::Semaphore>,
+        tool_history: &mut ToolHistoryProjection,
     ) -> Result<(aox_llm::Collected, String, String, StreamingTools), AgentError> {
         self.check_modalities(&request.model, &request.messages)?;
         let mut request = request.clone();
@@ -2796,21 +2819,23 @@ impl Agent {
                             }),
                         })
                         .ignorable()])?;
-                        sink.append(vec![NewSessionEvent::new(
-                            SessionEventData::RequestHeader {
-                                header: request_header(
-                                    &request.provider,
-                                    &request.model,
-                                    fallback_context,
-                                    fallback_output,
-                                    request.reasoning_effort.as_deref(),
-                                    request.system.as_deref(),
-                                    request.cache_boundary,
-                                    &request.tools,
-                                ),
-                                reason: RequestHeaderReason::Retry,
-                            },
-                        )])?;
+                        sink.append_request_header(
+                            tool_history,
+                            turn,
+                            step,
+                            request_header(
+                                &request.provider,
+                                &request.model,
+                                fallback_context,
+                                fallback_output,
+                                request.reasoning_effort.as_deref(),
+                                request.system.as_deref(),
+                                request.cache_boundary,
+                                &request.tools,
+                            ),
+                            RequestHeaderReason::Retry,
+                            None,
+                        )?;
                         continue;
                     }
                     if failure.error.class != ApiErrorClass::Retryable || exhausted {
@@ -3555,6 +3580,61 @@ fn append(
         }
     }
     Ok(appended)
+}
+
+/// Appends one request header, keeps the in-memory tool history in step with
+/// the log, and records a tool-set change citing that header when the route's
+/// name set differs. The fallback retry header uses the same path.
+#[allow(clippy::too_many_arguments)]
+fn append_request_header(
+    session: &mut dyn AgentSession,
+    observer: Option<&EventObserver>,
+    events: &mut Vec<SessionEvent>,
+    tool_history: &mut ToolHistoryProjection,
+    turn: TurnId,
+    step: StepId,
+    header: RequestHeader,
+    reason: RequestHeaderReason,
+    context: Option<RequestContext>,
+) -> Result<(), AgentError> {
+    let change = tool_history
+        .active_schemas(&header.provider, &header.model)
+        .and_then(|previous| ToolSetChange::between(previous, &header.tool_schemas));
+    let mut batch = vec![NewSessionEvent::new(SessionEventData::RequestHeader {
+        header: header.clone(),
+        reason,
+    })];
+    if let Some(context) = context {
+        batch.push(NewSessionEvent::new(SessionEventData::RequestContext {
+            context,
+        }));
+    }
+    let appended = append(session, observer, events, batch)?;
+    let header_seq = appended.first().map(|event| event.seq);
+    for event in &appended {
+        tool_history.apply(event);
+    }
+    if let (Some(change), Some(header_seq)) = (change, header_seq) {
+        let message = tool_set_change_message(&change, header_seq);
+        let appended = append(
+            session,
+            observer,
+            events,
+            vec![NewSessionEvent::visible(
+                SessionEventData::DeveloperMessage {
+                    turn,
+                    step,
+                    message,
+                    header_seq: Some(header_seq),
+                    tool_changes: Some(change),
+                },
+            )],
+        )?;
+        for event in &appended {
+            tool_history.apply(event);
+        }
+    }
+    Ok(())
 }
 
 fn normalize_effort(value: &str) -> Option<String> {

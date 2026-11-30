@@ -15,3 +15,8 @@ Format v3 adds the typed `ContextSnapshot` event: one model-visible meta user
 message plus the cumulative item records (name, kind, text digest) used as the
 next delta's ledger. The surface derives the message; a checkpoint that
 shadowed it makes the next snapshot full.
+
+`DeveloperMessage` cites a request header (`header_seq`) whenever it carries a
+typed `ToolSetChange` with the added and removed tool names. Both fields are
+additive within format v3: earlier events parse with neither, and readers that
+predate them ignore the fields.

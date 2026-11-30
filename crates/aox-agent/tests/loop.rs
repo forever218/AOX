@@ -14,16 +14,16 @@ use aox_policy::{
     ApprovalPolicy, ApprovalService, AutoAnswerer, DenyAllPolicy, PermissionRule,
     PermissionRuleSource, PolicyEngine, RuleSet,
 };
-use aox_prompt::ContextRegistry;
+use aox_prompt::{ContextRegistry, ToolHistoryProjection};
 use aox_session::{
-    try_derive_messages, NewSessionEvent, SessionEvent, SessionEventData, SessionHeader, SurfaceOp,
-    SurfaceRow, TurnEndReason,
+    try_derive_messages, NewSessionEvent, RequestHeaderReason, SessionEvent, SessionEventData,
+    SessionHeader, SurfaceOp, SurfaceRow, TurnEndReason,
 };
 use aox_tools::{EchoTool, Tool, ToolCapabilities, ToolContext, ToolError, ToolRegistry, ToolSpec};
 use aox_types::{
-    ApiErrorClass, ApprovalOutcome, ContentBlock, ErrorCode, EventSeq, Message, MessageSource,
-    PermissionBehavior, PermissionMode, StepId, TodoItem, TodoStatus, TokenUsage, ToolCallId,
-    ToolResult, ToolSchema, TurnId,
+    ApiErrorClass, ApprovalOutcome, ContentBlock, ErrorCode, EventSeq, Message, MessageRole,
+    MessageSource, PermissionBehavior, PermissionMode, StepId, TodoItem, TodoStatus, TokenUsage,
+    ToolCallId, ToolResult, ToolSchema, TurnId,
 };
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -1608,6 +1608,246 @@ async fn the_compaction_provider_controls_fallback_pressure() {
             .to_string()
             .contains("fallback model context is too small"),
         "{error}"
+    );
+}
+
+struct NamedTool(&'static str);
+
+impl Tool for NamedTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            ToolSchema::new(
+                self.0,
+                format!("{} test tool", self.0),
+                json!({"type": "object"}),
+            ),
+            false,
+        )
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        context: ToolContext,
+    ) -> futures_util::future::BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move { Ok(ToolResult::text(context.call_id, "ok", false)) })
+    }
+}
+
+fn agent_with_tools(adapter: Arc<MockAdapter>, tools: Vec<Arc<dyn Tool>>) -> Agent {
+    let mut registry = ToolRegistry::new();
+    for tool in tools {
+        registry.register(tool);
+    }
+    Agent::new(
+        adapter,
+        registry,
+        Arc::new(aox_policy::AllowAllPolicy),
+        AgentConfig {
+            provider: "mock".to_string(),
+            model: "mock-1".to_string(),
+            ..AgentConfig::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn tool_set_changes_are_recorded_as_developer_messages() {
+    let mut session = MemorySession::new(".");
+
+    let first = Arc::new(MockAdapter::new(vec![MockResponse::text("one")]));
+    let agent = agent_with_tools(
+        first.clone(),
+        vec![Arc::new(EchoTool), Arc::new(NamedTool("alpha"))],
+    );
+    agent
+        .run_turn(&mut session, "one", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let first_requests = first.requests();
+
+    let second = Arc::new(MockAdapter::new(vec![MockResponse::text("two")]));
+    let agent = agent_with_tools(second.clone(), vec![Arc::new(EchoTool)]);
+    agent
+        .run_turn(&mut session, "two", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let second_requests = second.requests();
+
+    let third = Arc::new(MockAdapter::new(vec![MockResponse::text("three")]));
+    let agent = agent_with_tools(
+        third.clone(),
+        vec![Arc::new(EchoTool), Arc::new(NamedTool("beta"))],
+    );
+    agent
+        .run_turn(&mut session, "three", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let third_requests = third.requests();
+
+    let events = session.events_snapshot().to_vec();
+    let developer = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::DeveloperMessage {
+                message,
+                header_seq,
+                tool_changes,
+                ..
+            } => Some((message, *header_seq, tool_changes.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(developer.len(), 2, "{developer:?}");
+
+    let (message, header_seq, changes) = &developer[0];
+    let changes = changes.as_ref().expect("typed change");
+    assert_eq!(changes.removed, ["alpha"]);
+    assert!(changes.added.is_empty());
+    assert_eq!(message.role, MessageRole::Developer);
+    let cited = events
+        .iter()
+        .find(|event| Some(event.seq) == *header_seq)
+        .expect("cited header");
+    let SessionEventData::RequestHeader { header, reason } = &cited.data else {
+        panic!("cited event is not a header");
+    };
+    assert_eq!(*reason, RequestHeaderReason::ToolsChanged);
+    assert_eq!(
+        header
+            .tool_schemas
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["echo"]
+    );
+
+    let (message, _, changes) = &developer[1];
+    let changes = changes.as_ref().expect("typed change");
+    assert_eq!(changes.added, ["beta"]);
+    assert!(changes.removed.is_empty());
+    assert!(message.text().contains("`beta`"));
+
+    assert!(second_requests[0]
+        .messages
+        .starts_with(&first_requests[0].messages));
+    assert_eq!(second_requests[0].system, first_requests[0].system);
+    assert_eq!(
+        second_requests[0].cache_boundary,
+        first_requests[0].cache_boundary
+    );
+    assert!(second_requests[0].messages.iter().any(|message| {
+        message.role == MessageRole::Developer && message.text().contains("removed `alpha`")
+    }));
+    assert_eq!(
+        third_requests[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["beta", "echo"]
+    );
+
+    let projection = ToolHistoryProjection::from_events(&events);
+    let history = projection.history("mock", "mock-1").expect("route history");
+    let names = |tools: &[ToolSchema]| {
+        let mut names = tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    assert_eq!(history.updates.len(), 2);
+    assert!(history.updates.iter().all(|update| update.consistent));
+    assert_eq!(names(&history.baseline), ["alpha", "echo"]);
+    assert_eq!(names(&history.updates[0].tools), ["echo"]);
+    assert_eq!(names(&history.updates[1].tools), ["beta", "echo"]);
+    assert_eq!(names(&history.active), ["beta", "echo"]);
+    assert_eq!(names(&history.reconstructed()), ["beta", "echo"]);
+}
+
+#[tokio::test]
+async fn a_fallback_retry_header_records_its_own_tool_set_change() {
+    let config = AgentConfig {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        fallback_model: Some("mock-2".to_string()),
+        max_retries: 0,
+        ..AgentConfig::default()
+    };
+    let build = |text: &str, tools: Vec<Arc<dyn Tool>>| {
+        let error = LlmError::new(ApiErrorClass::Fallback, "model unavailable")
+            .with_code(ErrorCode::ModelNotFound);
+        let adapter = Arc::new(MockAdapter::new(vec![
+            MockResponse::failure(error),
+            MockResponse::text(text),
+        ]));
+        let mut registry = ToolRegistry::new();
+        for tool in tools {
+            registry.register(tool);
+        }
+        (
+            adapter.clone(),
+            Agent::new(
+                adapter,
+                registry,
+                Arc::new(aox_policy::AllowAllPolicy),
+                config.clone(),
+            ),
+        )
+    };
+
+    let mut session = MemorySession::new(".");
+    let (_, agent) = build(
+        "fallback one",
+        vec![Arc::new(EchoTool), Arc::new(NamedTool("alpha"))],
+    );
+    agent
+        .run_turn(&mut session, "one", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let (_, agent) = build("fallback two", vec![Arc::new(EchoTool)]);
+    agent
+        .run_turn(&mut session, "two", CancellationToken::new(), None)
+        .await
+        .unwrap();
+
+    let events = session.events_snapshot().to_vec();
+    let developer = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::DeveloperMessage {
+                header_seq,
+                tool_changes,
+                ..
+            } => Some((*header_seq, tool_changes.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(developer.len(), 2, "{developer:?}");
+    for (_, changes) in &developer {
+        assert_eq!(changes.as_ref().unwrap().removed, ["alpha"]);
+    }
+    let cited = |seq: EventSeq| {
+        events
+            .iter()
+            .find(|event| event.seq == seq)
+            .and_then(|event| match &event.data {
+                SessionEventData::RequestHeader { header, reason } => {
+                    Some((header.model.clone(), *reason))
+                }
+                _ => None,
+            })
+            .expect("cited header")
+    };
+    assert_eq!(
+        cited(developer[0].0.expect("first header")),
+        ("mock-1".to_string(), RequestHeaderReason::ToolsChanged)
+    );
+    assert_eq!(
+        cited(developer[1].0.expect("fallback header")),
+        ("mock-2".to_string(), RequestHeaderReason::Retry)
     );
 }
 

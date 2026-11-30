@@ -181,6 +181,22 @@ announcements cannot change the cached prefix; the environment tail stays after
 the cache boundary (D-82). Read-only sessions cannot persist a snapshot and stay
 without project context.
 
+### Tool-set changes
+
+When a request header changes and the request's tool names differ from that
+route's last header, the agent appends a `DeveloperMessage` (role `developer`,
+source `system`) that names the added and removed tools and cites the new
+header's sequence. The event carries the same typed `ToolSetChange`, while the
+header keeps the full declarations. The message is appended after the current
+user message and header, so earlier messages and the prefix-only system digest
+stay cacheable; no earlier header or message is rewritten. The
+`ToolHistoryProjection` in `aox-prompt` folds headers and change messages into
+per-route history: baseline declarations, ordered updates that carry the cited
+header's exact schema set, and the latest active set. A schema change to a
+retained name restarts the series; an inconsistent update or an unexplained
+later header falls back to the active declarations, so sessions written before
+this record remain reconstructible (D-85).
+
 ## Working directory
 
 `header.cwd` is the immutable project origin: it anchors trust, project rules,
@@ -368,7 +384,9 @@ environment tail does not change the prefix digest. Reasons are `Initial`,
 `SystemChanged`, `ToolsChanged`, `ParamsChanged`, `Retry`, and `Compaction`.
 Resume compares against the last persisted header, so an unchanged
 configuration logs nothing; a fork starts with `Initial`. The persisted schemas
-and digests let a request be reconstructed and a replay detect drift.
+and digests let a request be reconstructed and a replay detect drift. A changed
+tool-name set also appends a developer message citing the new header (see
+Tool-set changes).
 
 ## Tools, policy, and sandbox
 

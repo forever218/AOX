@@ -2,12 +2,16 @@
 #![forbid(unsafe_code)]
 
 mod context;
+mod tool_history;
 
 pub use context::{
     render_context_snapshot, unix_now, ClockProvider, ContextBudget, ContextFailure, ContextInput,
     ContextItem, ContextOutcome, ContextProvider, ContextRegistry, ContextSnapshotMode,
     ContextSource, GitStatusProvider, ModelProvider, RenderedContextSnapshot, TodoProvider,
     WorkspaceProvider, DEFAULT_CONTEXT_BUDGET,
+};
+pub use tool_history::{
+    tool_set_change_message, ToolHistoryProjection, ToolHistoryUpdate, ToolRoute, ToolRouteHistory,
 };
 
 use std::collections::BTreeMap;
