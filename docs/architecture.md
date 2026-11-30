@@ -313,6 +313,28 @@ loads the durable goal but starts disarmed; the TUI shows `/goal resume`, and a
 human request to continue lets the model rearm it. The `/goal` command supports
 show, create, edit, pause, resume, and clear (D-88).
 
+### Background jobs
+
+`run_in_background` on the shell tool registers a child process in the
+per-core `aox-jobs` registry after policy and sandbox confinement are resolved,
+so the argv and environment a job runs with are fixed at start. Jobs outlive
+the turn that started them. Each job owns one bounded output ring with absolute
+UTF-8 byte offsets and a model cursor: live retention is 256 KiB, settlement
+keeps 16 KiB plus the bytes the model has not consumed, and the complete stdout
+and stderr streams spill to files under the session's `jobs` directory. Reads
+through `job_output` consume the cursor; `job_list` and status projections do
+not.
+
+A command's exit code is reported as completed, not failed; killed and failed
+are terminal outcomes of their own. A settlement releases waiters first; only a
+settlement no waiter collected and no kill suppressed becomes one completion
+notice. The core turns that notice into a `Plugin { name: "jobs" }` user message
+in the agent inbox, so a busy agent sees it before its next step and an idle
+agent starts a turn. `job_output`, `job_list`, and `job_kill` are active only
+while the service is attached; the tools are in the default allowed set.
+`shutdown` kills every live job tree and waits a bounded time for settlement.
+The TUI opens the job roster with Ctrl+B (D-89).
+
 ## Agent loop
 
 Before each turn the agent builds a sectioned system prompt: identity,

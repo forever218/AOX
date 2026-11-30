@@ -9,14 +9,16 @@ mod search;
 mod spill;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_types::{
     ErrorCode, GoalAuthority, GoalBlockReason, GoalError, GoalMutation, GoalRef, GoalView,
-    PermissionDecision, PermissionMode, QuestionOutcome, SessionId, ToolCallId, ToolResult,
-    ToolSchema, UserQuestionRequest,
+    JobError, JobId, JobKillOutcome, JobRead, JobView, PermissionDecision, PermissionMode,
+    QuestionOutcome, SessionId, ToolCallId, ToolResult, ToolSchema, UserQuestionRequest,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -185,6 +187,9 @@ pub struct ToolContext {
     pub question_gate: Option<Arc<dyn QuestionGate>>,
     /// The host goal service. Absent means goal tools fail closed.
     pub goal_control: Option<Arc<dyn GoalControl>>,
+    /// The host background-job service. Absent means background work and the
+    /// job tools are unavailable.
+    pub job_control: Option<Arc<dyn JobControl>>,
     /// Authority observed in the open turn for goal mutations.
     pub goal_authority: GoalAuthority,
     progress: ProgressSink,
@@ -210,6 +215,7 @@ impl ToolContext {
             file_state: Arc::new(std::sync::Mutex::new(FileState::new())),
             question_gate: None,
             goal_control: None,
+            job_control: None,
             goal_authority: GoalAuthority::None,
             progress: ProgressSink::default(),
         }
@@ -308,6 +314,12 @@ impl ToolContext {
     }
 
     #[must_use]
+    pub fn with_job_control(mut self, control: Arc<dyn JobControl>) -> Self {
+        self.job_control = Some(control);
+        self
+    }
+
+    #[must_use]
     pub fn with_goal_authority(mut self, authority: GoalAuthority) -> Self {
         self.goal_authority = authority;
         self
@@ -322,6 +334,8 @@ pub struct ToolScopeContext {
     pub permission_mode: PermissionMode,
     /// Whether the owning agent has a goal service attached.
     pub goal_available: bool,
+    /// Whether the owning agent has a background-job service attached.
+    pub jobs_available: bool,
 }
 
 impl ToolScopeContext {
@@ -334,7 +348,14 @@ impl ToolScopeContext {
             sandbox_mode: SandboxMode::WorkspaceWrite,
             permission_mode: PermissionMode::Auto,
             goal_available: false,
+            jobs_available: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_jobs_available(mut self, available: bool) -> Self {
+        self.jobs_available = available;
+        self
     }
 
     #[must_use]
@@ -359,6 +380,31 @@ impl ToolScopeContext {
 /// Host goal service behind the model-facing goal tools. A tool receives the
 /// exact live service; mutations update its view and return the durable change
 /// the agent appends.
+/// One process a background-job service should start. The shell resolves the
+/// sandbox argv and the environment before the job is registered, so policy
+/// and confinement are fixed at start.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobRequest {
+    pub kind: String,
+    pub label: String,
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(OsString, OsString)>,
+}
+
+/// The host background-job service behind the shell's `run_in_background` and
+/// the `job_output`, `job_list`, and `job_kill` tools.
+pub trait JobControl: Send + Sync + std::fmt::Debug {
+    fn start(&self, request: JobRequest) -> Result<JobView, JobError>;
+    fn get(&self, id: JobId) -> Result<JobView, JobError>;
+    fn list(&self) -> Vec<JobView>;
+    /// Consumes the output appended since the previous read.
+    fn read(&self, id: JobId) -> Result<JobRead, JobError>;
+    /// Blocks until settlement or the timeout, without cancelling the job.
+    fn wait(&self, id: JobId, timeout: Duration) -> Result<JobView, JobError>;
+    fn kill(&self, id: JobId, reason: Option<&str>) -> Result<JobKillOutcome, JobError>;
+}
+
 pub trait GoalControl: Send + Sync + std::fmt::Debug {
     fn view(&self) -> Option<GoalView>;
     fn create(

@@ -6,6 +6,7 @@ mod decision;
 mod error;
 mod goal;
 mod id;
+mod job;
 mod media;
 mod message;
 mod model;
@@ -31,7 +32,12 @@ pub use goal::{
     GOAL_BLOCK_MIN_ROUNDS, GOAL_BLOCK_QUESTION_ID,
 };
 pub use id::{
-    ApprovalId, EventSeq, GoalId, IdError, MessageId, SessionId, StepId, ToolCallId, TurnId,
+    ApprovalId, EventSeq, GoalId, IdError, JobId, MessageId, SessionId, StepId, ToolCallId, TurnId,
+};
+pub use job::{
+    render_job_delta, JobChannel, JobChunk, JobError, JobKillOutcome, JobOutputInfo, JobRead,
+    JobStatus, JobView, DEFAULT_JOB_WAIT_MS, DEFAULT_MAX_ACTIVE_JOBS, JOB_INLINE_BYTES,
+    JOB_LABEL_MAX_CHARS, JOB_RING_BYTES, JOB_SETTLED_BYTES, MAX_JOB_WAIT_MS,
 };
 pub use media::{supported_image_mime, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQUEST};
 pub use message::{Message, MessageRole, MessageSource};

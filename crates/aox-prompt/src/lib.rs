@@ -153,6 +153,8 @@ pub struct PromptFacts<'a> {
     pub plan_tool: bool,
     /// Whether the goal tools are attached to this session.
     pub goal_tools: bool,
+    /// Whether the background-job tools are attached to this session.
+    pub job_tools: bool,
 }
 
 /// The system prompt and dynamic context providers used for a turn. The
@@ -180,6 +182,7 @@ pub const ORDER_PLAN: u32 = 150;
 pub const ORDER_TOOLS: u32 = 200;
 pub const ORDER_TASKS: u32 = 300;
 pub const ORDER_GOAL: u32 = 350;
+pub const ORDER_JOBS: u32 = 360;
 pub const ORDER_SAFETY: u32 = 400;
 pub const ORDER_MEMORY: u32 = 420;
 pub const ORDER_ENVIRONMENT: u32 = 500;
@@ -190,6 +193,14 @@ fn goal_section() -> PromptSection {
         "goal",
         ORDER_GOAL,
         "A persisted goal keeps one long-running objective across automatic continuation rounds. create_goal may infer goal intent from a direct human request in any language, but do not convert routine single-turn work into a goal. Read the current goal with get_goal before updating and copy its exact id and revision. After a session resume or fork an active goal is disarmed: when a human asks to continue in any wording, use update_goal action resume. Mark complete only when the objective is actually achieved. Mark blocked only after the same blocking condition persists for at least 3 consecutive goal rounds, and report that concrete condition; difficulty, uncertainty, or useful remaining work is not blocked.",
+    )
+}
+
+fn jobs_section() -> PromptSection {
+    PromptSection::new(
+        "jobs",
+        ORDER_JOBS,
+        "Shell commands started with run_in_background keep running after the tool call returns. Track every job id you start; you are notified in-session when a job finishes, so do not busy-poll or sleep on one. Keep working on independent steps and do not duplicate a running job's work. Before a final answer, collect every still-relevant job with job_output (set wait only when you are genuinely blocked on it) and job_kill jobs that stopped mattering.",
     )
 }
 
@@ -219,6 +230,9 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
         }
         if facts.goal_tools {
             builder = builder.with_section(goal_section());
+        }
+        if facts.job_tools {
+            builder = builder.with_section(jobs_section());
         }
         return builder.build();
     }
@@ -262,6 +276,9 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
     if facts.goal_tools {
         builder = builder.with_section(goal_section());
     }
+    if facts.job_tools {
+        builder = builder.with_section(jobs_section());
+    }
     if let Some(memory_dir) = facts.memory_dir.filter(|dir| !dir.trim().is_empty()) {
         builder = builder.with_section(PromptSection::new(
             "memory",
@@ -296,6 +313,7 @@ mod tests {
             permission_mode: PermissionMode::Auto,
             plan_tool: false,
             goal_tools: false,
+            job_tools: false,
         }
     }
 
@@ -349,6 +367,31 @@ mod tests {
             .map(|section| section.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, ["custom", "goal"]);
+    }
+
+    #[test]
+    fn job_tools_add_their_policy_section() {
+        let mut jobs = facts(None);
+        jobs.job_tools = true;
+        let prompt = system_prompt(&jobs);
+        let section = prompt
+            .sections
+            .iter()
+            .find(|section| section.name == "jobs")
+            .unwrap();
+        assert!(section.text.contains("run_in_background"));
+        assert!(section.text.contains("job_output"));
+        assert!(section.text.contains("do not busy-poll"));
+
+        let mut custom = facts(Some("Custom instructions."));
+        custom.job_tools = true;
+        let prompt = system_prompt(&custom);
+        let names = prompt
+            .sections
+            .iter()
+            .map(|section| section.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["custom", "jobs"]);
     }
 
     #[test]

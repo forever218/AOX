@@ -236,6 +236,23 @@ lower-kebab 阻塞原因。完成的目标可以被替换；其他当前目标�
 fork 会加载持久目标但保持 disarmed；TUI 提示 `/goal resume`，人类要求继续时
 模型可重新 arm。`/goal` 支持查看、创建、编辑、暂停、恢复与清除（D-88）。
 
+### 后台作业
+
+shell 工具的 `run_in_background` 会在策略与沙箱约束解析完成之后，把子进程注册
+到每个 core 一份的 `aox-jobs` 注册表，因此作业使用的 argv 与环境在启动时即固定。
+作业会超出启动它的回合继续运行。每个作业拥有一个有界输出环，使用绝对 UTF-8
+字节偏移与模型游标：运行时保留 256 KiB，结束后保留 16 KiB 加上模型尚未消费的
+字节，完整的 stdout 与 stderr 溢出到会话 `jobs` 目录下的文件。`job_output`
+读取会消费游标；`job_list` 与状态投影不会。
+
+命令的非零退出码报告为 completed 而不是 failed；killed 与 failed 是各自的终止
+结果。结算会先释放等待者；只有没有被等待者收取、也没有被 kill 抑制的结算才会
+产生一条完成通知。core 把通知变成 agent 收件箱中的 `Plugin { name: "jobs" }`
+用户消息：忙碌的 agent 在下一步之前看到它，空闲的 agent 会因此开启一个回合。
+`job_output`、`job_list` 与 `job_kill` 仅在连接服务时可用，并位于默认允许集合。
+`shutdown` 会终止每个仍在运行的作业树，并在有界时间内等待结算。TUI 使用
+Ctrl+B 打开作业列表（D-89）。
+
 ## 4. Agent 循环
 
 每个 turn 开始前，agent 组装分节系统提示：身份、工作规则、工具指引、

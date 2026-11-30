@@ -55,6 +55,11 @@ rename is a breaking data change.
 | `GOAL_STATE_CORRUPT` | `error-goal-state-corrupt` | The durable goal state is invalid. |
 | `GOAL_BUSY` | `error-goal-busy` | The goal cannot change during a turn. |
 | `GOAL_UNAVAILABLE` | `error-goal-unavailable` | No goal service is attached. |
+| `JOB_NOT_FOUND` | `error-job-not-found` | No such background job exists. |
+| `JOB_LIMIT_REACHED` | `error-job-limit-reached` | The background job limit was reached. |
+| `JOB_UNAVAILABLE` | `error-job-unavailable` | No background job service is attached. |
+| `JOB_SPAWN_FAILED` | `error-job-spawn-failed` | The background command could not be started. |
+| `JOB_INVALID` | `error-job-invalid` | The background job request is invalid. |
 | `EVENT_LAG` | `error-event-lag` | Some core events were dropped. |
 | `ACP_PROMPT` | `error-acp-prompt` | The prompt ended before it was admitted. |
 | `TIMEOUT` | `error-timeout` | The operation timed out. |

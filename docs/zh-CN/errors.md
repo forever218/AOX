@@ -52,6 +52,11 @@
 | `GOAL_STATE_CORRUPT` | `error-goal-state-corrupt` | 持久目标状态无效。 |
 | `GOAL_BUSY` | `error-goal-busy` | 回合进行中无法更改目标。 |
 | `GOAL_UNAVAILABLE` | `error-goal-unavailable` | 未连接目标服务。 |
+| `JOB_NOT_FOUND` | `error-job-not-found` | 不存在该后台作业。 |
+| `JOB_LIMIT_REACHED` | `error-job-limit-reached` | 已达到后台作业上限。 |
+| `JOB_UNAVAILABLE` | `error-job-unavailable` | 未连接后台作业服务。 |
+| `JOB_SPAWN_FAILED` | `error-job-spawn-failed` | 后台命令无法启动。 |
+| `JOB_INVALID` | `error-job-invalid` | 后台作业请求无效。 |
 | `EVENT_LAG` | `error-event-lag` | 部分 core 事件被丢弃。 |
 | `ACP_PROMPT` | `error-acp-prompt` | 提示词在进入回合前已结束。 |
 | `TIMEOUT` | `error-timeout` | 操作超时。 |

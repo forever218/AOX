@@ -19,5 +19,9 @@ call/start/result events. Plan mode records its pre-plan mode durably,
 `leave_plan_mode` restores it, and an approved review exits plan mode through
 the same projected question. A same-session goal service is seeded from the
 log, exposed as `CoreHandle::goal`, mutated by `goal_command`, and driven by an
-optional idle round loop; a restart loads its durable phase disarmed. Session
-list/fork/prune (age-based) helpers keep directory access inside the API.
+optional idle round loop; a restart loads its durable phase disarmed. A
+per-core `JobService` owns background processes, spills their full output under
+the session directory, and turns uncollected settlements into plugin notices in
+the agent inbox; `shutdown` kills every live job before the core thread joins.
+Session list/fork/prune (age-based) helpers keep directory access inside the
+API.

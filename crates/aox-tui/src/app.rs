@@ -151,6 +151,9 @@ pub struct App {
     pub settings_notice: Option<String>,
     pub diagnostics_open: bool,
     pub tasks_open: bool,
+    pub jobs_open: bool,
+    pub jobs: Vec<aox_api::JobView>,
+    pub job_selected: usize,
     pub queue_open: bool,
     pub queue: QueueView,
     pub queue_selected: usize,
@@ -238,6 +241,9 @@ impl App {
             settings_notice: None,
             diagnostics_open: false,
             tasks_open: false,
+            jobs_open: false,
+            jobs: Vec::new(),
+            job_selected: 0,
             queue_open: false,
             queue: QueueView::default(),
             queue_selected: 0,
@@ -391,6 +397,14 @@ impl App {
             self.handle_tasks_action(action);
             return;
         }
+        if self.pending_approval.is_none()
+            && self.picker.is_none()
+            && !self.tasks_open
+            && self.jobs_open
+        {
+            self.handle_jobs_action(action);
+            return;
+        }
         if self.pending_approval.is_none() && self.picker.is_none() {
             if self.palette.is_some() {
                 self.handle_palette_action(action);
@@ -470,22 +484,34 @@ impl App {
                 self.settings_edit = None;
                 self.settings_notice = None;
                 self.diagnostics_open = false;
+                self.jobs_open = false;
             }
             Action::DiagnosticsOpen => {
                 self.help_open = false;
                 self.diagnostics_open = true;
                 self.settings_open = false;
                 self.tasks_open = false;
+                self.jobs_open = false;
                 self.diagnostics_notice = None;
             }
             Action::QueueOpen => self.open_queue(),
             Action::TasksOpen => {
                 self.help_open = false;
                 self.tasks_open = true;
+                self.jobs_open = false;
                 self.settings_open = false;
                 self.diagnostics_open = false;
                 self.task_selected = 0;
                 self.tasks = self.core.as_ref().map_or_else(Vec::new, CoreHandle::tasks);
+            }
+            Action::JobsOpen => {
+                self.help_open = false;
+                self.jobs_open = true;
+                self.tasks_open = false;
+                self.settings_open = false;
+                self.diagnostics_open = false;
+                self.job_selected = 0;
+                self.refresh_jobs();
             }
             Action::ErrorDetails => {
                 self.error_details = self.error.is_some();
@@ -1439,6 +1465,44 @@ impl App {
         }
     }
 
+    fn refresh_jobs(&mut self) {
+        self.jobs = self
+            .core
+            .as_ref()
+            .map_or_else(Vec::new, |core| core.jobs().list());
+        self.job_selected = self.job_selected.min(self.jobs.len().saturating_sub(1));
+    }
+
+    fn handle_jobs_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp | Action::JobsOpen => {
+                self.jobs_open = false;
+            }
+            Action::Up => {
+                self.job_selected = self.job_selected.saturating_sub(1);
+            }
+            Action::Down => {
+                if !self.jobs.is_empty() {
+                    self.job_selected = (self.job_selected + 1).min(self.jobs.len() - 1);
+                }
+            }
+            Action::Char('k') => {
+                if let (Some(core), Some(job)) = (&self.core, self.jobs.get(self.job_selected)) {
+                    let _ = core
+                        .jobs()
+                        .kill(job.id, Some("stopped from the jobs panel"));
+                    self.refresh_jobs();
+                }
+            }
+            Action::Quit => self.should_quit = true,
+            Action::Cancel => {
+                self.cancel_turn();
+                self.jobs_open = false;
+            }
+            _ => {}
+        }
+    }
+
     fn handle_tasks_action(&mut self, action: Action) {
         match action {
             Action::Escape | Action::CloseHelp | Action::TasksOpen => {
@@ -1474,6 +1538,7 @@ impl App {
         self.settings_open = false;
         self.diagnostics_open = false;
         self.tasks_open = false;
+        self.jobs_open = false;
         self.plugins_open = true;
         self.plugin_input = None;
         self.plugin_error = None;
@@ -1505,6 +1570,7 @@ impl App {
         self.settings_open = false;
         self.diagnostics_open = false;
         self.tasks_open = false;
+        self.jobs_open = false;
         self.queue_open = true;
         self.queue_edit = None;
         self.queue_edit_id = None;
@@ -1831,6 +1897,7 @@ impl App {
         }
         self.picker = Some(SessionPicker::default());
         self.picker_filter.clear();
+        self.jobs_open = false;
     }
 
     fn reload_sessions(&mut self) -> bool {

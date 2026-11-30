@@ -39,9 +39,9 @@ use aox_session::{
     ToolSetChange, TurnEndReason,
 };
 use aox_tools::{
-    FileState, GoalControl, PreToolDecision, QuestionGate, SharedFileState, ToolCallView,
-    ToolContext, ToolError, ToolInvocation, ToolPipeline, ToolRegistry, ToolResultSpiller,
-    ToolScheduler, ToolScopeContext,
+    FileState, GoalControl, JobControl, PreToolDecision, QuestionGate, SharedFileState,
+    ToolCallView, ToolContext, ToolError, ToolInvocation, ToolPipeline, ToolRegistry,
+    ToolResultSpiller, ToolScheduler, ToolScopeContext,
 };
 use aox_types::{
     redact_secrets, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest, ContentBlock,
@@ -670,6 +670,7 @@ pub struct Agent {
     approval_gate: Option<Arc<dyn ApprovalGate>>,
     question_gate: Option<Arc<dyn QuestionGate>>,
     goal_control: Option<Arc<dyn GoalControl>>,
+    job_control: Option<Arc<dyn JobControl>>,
     pipeline: ToolPipeline,
     spiller: Option<Arc<ToolResultSpiller>>,
     inbox: Arc<Mutex<Inbox>>,
@@ -743,6 +744,7 @@ impl Agent {
         mode: PermissionMode,
         plan_tool: bool,
         goal_tools: bool,
+        job_tools: bool,
     ) -> PromptFacts<'a> {
         PromptFacts {
             workspace: cwd,
@@ -757,6 +759,7 @@ impl Agent {
             permission_mode: mode,
             plan_tool,
             goal_tools,
+            job_tools,
         }
     }
 
@@ -776,11 +779,20 @@ impl Agent {
                 .is_some()
     }
 
+    fn job_tools_available(&self, scope: &ToolScopeContext) -> bool {
+        self.job_control.is_some()
+            && self
+                .tools
+                .get_admitted_for("job_list", scope, &self.admission)
+                .is_some()
+    }
+
     fn tool_scope(&self, cwd: &str) -> ToolScopeContext {
         ToolScopeContext::new(cwd.to_string())
             .with_workspace(cwd.to_string())
             .with_permission_mode(self.policy.mode().unwrap_or(PermissionMode::Auto))
             .with_goal_available(self.goal_control.is_some())
+            .with_jobs_available(self.job_control.is_some())
     }
 
     /// Rebuilds the mode-dependent request state after a live mode change.
@@ -800,9 +812,10 @@ impl Agent {
         let cwd = scope.cwd.to_string_lossy().to_string();
         let plan_tool = self.plan_review_available(scope);
         let goal_tools = self.goal_tools_available(scope);
+        let job_tools = self.job_tools_available(scope);
         let prompt = self
             .prompt_provider
-            .system_prompt(&self.prompt_facts(&cwd, mode, plan_tool, goal_tools));
+            .system_prompt(&self.prompt_facts(&cwd, mode, plan_tool, goal_tools, job_tools));
         let boundary = prompt.cache_boundary;
         *system_prompt = (!prompt.text.is_empty()).then_some(prompt.text);
         *cache_boundary = boundary;
@@ -838,6 +851,7 @@ impl Agent {
             approval_gate: None,
             question_gate: None,
             goal_control: None,
+            job_control: None,
             pipeline: ToolPipeline::new(),
             spiller: None,
             inbox: Arc::new(Mutex::new(Inbox::new())),
@@ -916,6 +930,16 @@ impl Agent {
 
     pub fn set_goal_control(&mut self, control: Arc<dyn GoalControl>) {
         self.goal_control = Some(control);
+    }
+
+    #[must_use]
+    pub fn with_job_control(mut self, control: Arc<dyn JobControl>) -> Self {
+        self.job_control = Some(control);
+        self
+    }
+
+    pub fn set_job_control(&mut self, control: Arc<dyn JobControl>) {
+        self.job_control = Some(control);
     }
 
     pub fn add_session_rule(&self, rule: &str) {
@@ -1373,11 +1397,13 @@ impl Agent {
         let mut tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
         let plan_tool = self.plan_review_available(&scope);
         let goal_tools = self.goal_tools_available(&scope);
+        let job_tools = self.job_tools_available(&scope);
         let prompt = self.prompt_provider.system_prompt(&self.prompt_facts(
             &cwd,
             self.policy.mode().unwrap_or(PermissionMode::Auto),
             plan_tool,
             goal_tools,
+            job_tools,
         ));
         let mut cache_boundary = prompt.cache_boundary;
         let mut system_prompt = (!prompt.text.is_empty()).then(|| prompt.text.clone());
@@ -2294,11 +2320,13 @@ impl Agent {
         let tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
         let plan_tool = self.plan_review_available(&scope);
         let goal_tools = self.goal_tools_available(&scope);
+        let job_tools = self.job_tools_available(&scope);
         let prompt = self.prompt_provider.system_prompt(&self.prompt_facts(
             &cwd,
             self.policy.mode().unwrap_or(PermissionMode::Auto),
             plan_tool,
             goal_tools,
+            job_tools,
         ));
         let (_, max_output_tokens) = self.model_limits(&self.config.model);
         let base = ModelRequest {
@@ -3193,6 +3221,9 @@ impl Agent {
         }
         if let Some(control) = &self.goal_control {
             context = context.with_goal_control(control.clone());
+        }
+        if let Some(control) = &self.job_control {
+            context = context.with_job_control(control.clone());
         }
         if let Some(observer) = &self.tool_progress {
             context = context.with_progress(observer.clone());

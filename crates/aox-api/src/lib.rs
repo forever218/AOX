@@ -18,10 +18,11 @@ use std::sync::{Arc, Mutex};
 
 use aox_agent::{
     Agent, AgentConfig, AgentError, AgentSession, ApprovalFuture, ApprovalGate, EventObserver,
-    MemorySession, SessionAppender, StepInbox,
+    Inbox, MemorySession, SessionAppender, StepInbox,
 };
 use aox_config::AoxConfig;
 use aox_goal::{GoalProjection, GoalService};
+use aox_jobs::{job_completion_notice, JobNotifier, JobService};
 use aox_llm::{LlmAdapter, MockAdapter, StreamChunk};
 use aox_llm_anthropic::{AnthropicAdapter, AnthropicConfig};
 use aox_llm_openai::{OpenAiAdapter, OpenAiConfig};
@@ -54,6 +55,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use aox_compact::CompactionPolicy;
 pub use aox_goal::{render_goal_round_prompt as goal_round_prompt, GoalCommand};
+pub use aox_jobs::JobService as Jobs;
 pub use aox_session::{
     ProjectionSnapshot, PrunePreview, ResumeState, SessionEvent, SessionEventData, SessionOrigin,
     SessionSummary, TurnEndReason,
@@ -62,9 +64,10 @@ pub use aox_session_jsonl::RecoveryReport;
 pub use aox_types::{
     AbortReason, AoxError as Notice, ApprovalId, ApprovalOutcome, ApprovalRequest, ContentBlock,
     ErrorCode, GoalActivation, GoalBlockReason, GoalError, GoalId, GoalPhase, GoalRef, GoalView,
-    Message, MessageId, MessageKey, MessageRole, MessageSource, PermissionMode, QuestionIntent,
-    QuestionOutcome, SessionId, StepId, TodoItem, TodoStatus, TokenUsage, ToolCallId, TurnId,
-    UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption, UserQuestionRequest,
+    JobId, JobStatus, JobView, Message, MessageId, MessageKey, MessageRole, MessageSource,
+    PermissionMode, QuestionIntent, QuestionOutcome, SessionId, StepId, TodoItem, TodoStatus,
+    TokenUsage, ToolCallId, TurnId, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption,
+    UserQuestionRequest,
 };
 pub use cards::{
     derive_tool_cards, DiffKind, DiffLine, DiffView, ToolCardError, ToolCardStatus, ToolCardView,
@@ -897,6 +900,9 @@ pub const DEFAULT_ALLOWED_TOOLS: &[&str] = &[
     "get_goal",
     "create_goal",
     "update_goal",
+    "job_output",
+    "job_list",
+    "job_kill",
     "memory_write",
     "skill",
     "team",
@@ -2072,6 +2078,32 @@ fn queue_entry(message: &Message, target: QueueTarget) -> QueueEntry {
     }
 }
 
+/// Delivers an uncollected job settlement into the agent's notice inbox. The
+/// core loop turns it into a user message, so an idle agent starts a turn and
+/// a busy agent sees it before its next step.
+struct InboxJobNotifier {
+    inbox: Arc<Mutex<Inbox>>,
+}
+
+impl JobNotifier for InboxJobNotifier {
+    fn settled(&self, view: &JobView, inline_output: Option<&str>) {
+        let message = Message::new(
+            MessageRole::User,
+            MessageSource::Plugin {
+                name: "jobs".to_string(),
+            },
+            vec![ContentBlock::text(job_completion_notice(
+                view,
+                inline_output,
+            ))],
+        );
+        self.inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .submit_notice(message);
+    }
+}
+
 struct DurableStepInbox {
     writer: Arc<InboxWriter>,
 }
@@ -2176,6 +2208,7 @@ pub struct CoreHandle {
     question_gate: Arc<CoreQuestionGate>,
     goal: Arc<GoalService>,
     goal_round_driver: Arc<AtomicBool>,
+    jobs: Arc<JobService>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -2563,6 +2596,19 @@ impl CoreHandle {
         if !read_only {
             agent.set_goal_control(goal.clone());
         }
+        let spill_dir = session.session_dir().map_or_else(
+            || std::env::temp_dir().join("aox-jobs"),
+            |dir| dir.join("jobs"),
+        );
+        let jobs = Arc::new(JobService::new(
+            spill_dir,
+            Some(Arc::new(InboxJobNotifier {
+                inbox: agent.inbox(),
+            })),
+        ));
+        if !read_only {
+            agent.set_job_control(jobs.clone());
+        }
         let resume_state = aox_session::resume_state(&initial_events);
         let mut initial_inbox = InboxProjection::default();
         for event in &initial_events {
@@ -2837,6 +2883,7 @@ impl CoreHandle {
             question_gate,
             goal,
             goal_round_driver,
+            jobs,
             subagents: subagent_handle,
             mcp: None,
             compact_requested,
@@ -2974,6 +3021,13 @@ impl CoreHandle {
         self.subagents
             .as_ref()
             .map_or_else(Vec::new, |provider| provider.tasks())
+    }
+
+    /// The live background-job registry. Jobs end on their own process exit,
+    /// an explicit kill, or `shutdown`.
+    #[must_use]
+    pub fn jobs(&self) -> Arc<JobService> {
+        self.jobs.clone()
     }
 
     pub fn stop_task(&self, id: SessionId) -> bool {
@@ -3479,6 +3533,7 @@ impl CoreHandle {
             .commands
             .send(Command::Shutdown)
             .map_err(|_| CoreError::Closed);
+        self.jobs.shutdown();
         let handle = self
             .thread
             .lock()

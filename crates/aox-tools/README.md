@@ -20,7 +20,9 @@ at most one per step so the host never has to surface two pending questions.
 `GoalControl` is the host goal service behind the model goal tools; mutations
 return a durable change that the agent appends, and `ToolContext.goal_authority`
 records whether the open turn carries direct human input or the exact goal
-round.
+round. `JobControl` is the host background-job service: a `JobRequest` carries
+the already-confined argv, working directory, and environment, and the trait
+exposes start, get, list, consuming reads, waits, and kills.
 
 ## Scheduling
 

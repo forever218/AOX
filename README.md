@@ -261,7 +261,9 @@ Cross-platform packaging remains P7 work.
 | `crates/aox-llm` | Stream protocol, assembler, mock adapter |
 | `crates/aox-agent` | Turn/step loop, retry, approvals, tool batches |
 | `crates/aox-tools` | Tool contracts, scopes, pipeline, scheduler, spill |
-| `crates/aox-tools-builtin` | Filesystem, search, shell, and todo tools |
+| `crates/aox-tools-builtin` | Filesystem, search, shell, job, and todo tools |
+| `crates/aox-goal` | Same-session goal fold, service, projection, and commands |
+| `crates/aox-jobs` | Background job registry, output ring, spill, and notices |
 | `crates/aox-policy` | Rules, modes, path/shell safety, approvals |
 | `crates/aox-sandbox` | Sandbox contracts and fail-closed provider |
 | `crates/aox-sandbox-win` | Windows restricted-token shell/MCP helper |

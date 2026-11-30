@@ -15,4 +15,6 @@ starts in Plan; a custom system prompt still receives it. `plan_tool` says
 whether the plan review tool is active and answerable, so a session without it
 gets read-only plan guidance instead of an instruction to call a missing tool.
 `goal_tools` adds the goal-management guidance only when the goal service and
-its tools are attached.
+its tools are attached. `job_tools` adds the background-job guidance: track ids,
+do not busy-poll, collect relevant output before finishing, and kill jobs that
+stopped mattering.

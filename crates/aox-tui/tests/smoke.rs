@@ -112,6 +112,8 @@ fn function_keys_open_overlays() {
     assert_eq!(map_key(f6, false, false, false), Action::ErrorDetails);
     let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
     assert_eq!(map_key(ctrl_k, false, false, false), Action::PaletteOpen);
+    let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert_eq!(map_key(ctrl_b, false, false, false), Action::JobsOpen);
 }
 
 #[test]

@@ -2,9 +2,14 @@
 #![forbid(unsafe_code)]
 
 mod goal;
+mod job;
+#[cfg(test)]
+mod job_tests;
 
 pub use goal::{CreateGoalTool, GetGoalTool, UpdateGoalTool};
+pub use job::{JobKillTool, JobListTool, JobOutputTool};
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -13,8 +18,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use aox_sandbox::{ConfinedArgv, SandboxOutcome, SandboxPolicy, SandboxProvider};
 use aox_tools::{
-    digest_bytes, digest_file, FileStateError, Tool, ToolCapabilities, ToolContext, ToolError,
-    ToolRegistry, ToolScopeContext, ToolSpec,
+    digest_bytes, digest_file, FileStateError, JobRequest, Tool, ToolCapabilities, ToolContext,
+    ToolError, ToolRegistry, ToolScopeContext, ToolSpec,
 };
 use aox_types::{
     plan_review_question, redact_secrets, ErrorCode, PermissionMode, QuestionIntent,
@@ -1280,7 +1285,8 @@ impl Tool for ShellTool {
                 "additionalProperties": false,
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000}
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000},
+                    "run_in_background": {"type": "boolean"}
                 },
                 "required": ["command"]
             }),
@@ -1295,6 +1301,10 @@ impl Tool for ShellTool {
     ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
         Box::pin(async move {
             let command = required_str(&input, "command")?;
+            let background = input
+                .get("run_in_background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let timeout = Duration::from_millis(
                 input
                     .get("timeout_ms")
@@ -1336,6 +1346,46 @@ impl Tool for ShellTool {
                     ));
                 }
             };
+            if background {
+                let Some(control) = context.job_control.clone() else {
+                    return Ok(tool_error(
+                        &context,
+                        ErrorCode::JobUnavailable,
+                        "no background job service is attached",
+                    ));
+                };
+                let request = JobRequest {
+                    kind: "shell".to_string(),
+                    label: command.trim().to_string(),
+                    argv: confined.argv.clone(),
+                    cwd: context.cwd.clone(),
+                    env: safe_environment(),
+                };
+                return Ok(match control.start(request) {
+                    Ok(view) => {
+                        let mut result = text_result(
+                            &context,
+                            format!("started background job {}\n{}", view.id, view.status_line()),
+                            false,
+                        );
+                        result.meta = Some(json!({
+                            "job_id": view.id.to_string(),
+                            "kind": view.kind,
+                            "label": view.label,
+                            "sandbox": self.sandbox.name(),
+                            "enforcement": format!("{:?}", confined.enforcement),
+                            "unenforced": confined
+                                .unenforced
+                                .iter()
+                                .map(|dimension| dimension.as_str())
+                                .collect::<Vec<_>>(),
+                            "session": context.session_id.map(|session| session.to_string()),
+                        }));
+                        result
+                    }
+                    Err(error) => tool_error(&context, error.code, error.message),
+                });
+            }
             let mut process = tokio::process::Command::new(&confined.argv[0]);
             process
                 .args(&confined.argv[1..])
@@ -1498,12 +1548,16 @@ fn is_safe_env(name: &str) -> bool {
     SAFE_ENV.iter().any(|safe| safe.eq_ignore_ascii_case(name))
 }
 
+fn safe_environment() -> Vec<(OsString, OsString)> {
+    std::env::vars_os()
+        .filter(|(key, _)| is_safe_env(&key.to_string_lossy()))
+        .collect()
+}
+
 fn apply_environment(process: &mut tokio::process::Command) {
     process.env_clear();
-    for (key, value) in std::env::vars_os() {
-        if is_safe_env(&key.to_string_lossy()) {
-            process.env(key, value);
-        }
+    for (key, value) in safe_environment() {
+        process.env(key, value);
     }
     process
         .env("NO_COLOR", "1")
@@ -1830,6 +1884,9 @@ pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxPr
     registry.register(Arc::new(GetGoalTool));
     registry.register(Arc::new(CreateGoalTool));
     registry.register(Arc::new(UpdateGoalTool));
+    registry.register(Arc::new(JobOutputTool));
+    registry.register(Arc::new(JobListTool));
+    registry.register(Arc::new(JobKillTool));
     registry.register(Arc::new(ShellTool::new(sandbox)));
 }
 

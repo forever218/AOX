@@ -2603,3 +2603,36 @@ itself and keeps Plan's mutation denial.
 
 Reason: V2-23 requires one resumable goal per session with compare-and-set
 revisions, bounded automatic continuation, and a user-owned blocker decision.
+
+## D-89 Background jobs are one per-core registry with inbox notices
+
+- DSH separates an abstract job registry from an in-process implementation and
+  adds owner fencing, controller attachment, scope-relative event delivery, and
+  durable `job/registered` and `job/settled` Session events. AOX has one
+  composition per core, so `aox-jobs` is one concrete registry per core: the
+  session boundary is the core boundary, and there are no controllers or scoped
+  subscribers to layer.
+- AOX keeps DSH's ring semantics: absolute byte offsets, a model cursor
+  distinct from observer reads, live and settled retention caps, a UTF-8-safe
+  tail for one oversized chunk, and a lossy read instead of an error. AOX adds
+  per-stream spill files so every read can name where evicted bytes went.
+- AOX does not append durable job lifecycle events. Jobs and their output
+  cannot survive a process restart, so the registry is process state, not a
+  second message store; the completion notice itself is logged as a user
+  message when its turn starts. DSH's Session records are host metadata for
+  archive admission, which AOX computes from the live registry instead.
+- Completion delivery keeps DSH's rules: a settlement that released a live
+  wait, a model kill, and service teardown never notify. AOX has no wake budget
+  or quiet mode; an idle agent is always woken by an uncollected settlement
+  through the existing inbox notice lane. Inline output is bounded by the ring
+  total, not a producer-supplied `outputLimitBytes`.
+- Any `job_kill` request suppresses the notice, not only a model-issued one, so
+  a TUI-initiated stop is not reported back as an event the model did not
+  request. On Windows a kill first runs `taskkill /T /F` on the child, so an
+  unconfined command tree cannot keep inherited pipes open and stall
+  settlement; a sandboxed job additionally closes the helper's
+  kill-on-close job object.
+
+Reason: V2-24 requires jobs that outlive a turn with bounded output, disk
+spill, inbox completion notices, and kill-on-shutdown in one core-owned
+registry.

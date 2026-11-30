@@ -62,6 +62,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         render_diagnostics(frame, area, app);
     } else if app.tasks_open {
         render_tasks(frame, area, app);
+    } else if app.jobs_open {
+        render_jobs(frame, area, app);
     } else if app.error_details {
         render_error_details(frame, area, app);
     } else if app.help_open {
@@ -263,8 +265,14 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
         };
         let runtime_notice = matches!(message.source, MessageSource::WorkingDirectory);
         let goal_round = matches!(message.source, MessageSource::Goal { .. });
+        let job_notice = matches!(
+            &message.source,
+            MessageSource::Plugin { name } if name == "jobs"
+        );
         let role = if goal_round {
             app.i18n.text("role-goal")
+        } else if job_notice {
+            app.i18n.text("role-job")
         } else if plugin_source {
             app.i18n.text("role-subagent")
         } else if runtime_notice {
@@ -279,7 +287,7 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
         };
         let style = if message.is_error {
             Style::default().fg(Color::Red)
-        } else if goal_round {
+        } else if goal_round || job_notice {
             Style::default().fg(Color::Cyan)
         } else if plugin_source {
             Style::default().fg(Color::Magenta)
@@ -1464,6 +1472,80 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
+fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(84, 70, area);
+    frame.render_widget(Clear, popup);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if app.jobs.is_empty() {
+        lines.push(Line::from(app.i18n.text("jobs-empty")));
+    } else {
+        for (index, job) in app.jobs.iter().enumerate() {
+            let marker = if index == app.job_selected {
+                "> "
+            } else {
+                "  "
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!("[{}] ", job.status.as_str()),
+                    Style::default().fg(job_color(job.status)),
+                ),
+                Span::styled(
+                    format!("{} ", job.kind),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    job.label_line(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {}", job.id),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+        }
+        if let Some(job) = app.jobs.get(app.job_selected) {
+            lines.push(Line::from(""));
+            lines.push(Line::from(job.status_line()));
+            if let Some(detail) = &job.detail {
+                lines.push(Line::from(Span::styled(
+                    detail.clone(),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+            if !job.output.spill_paths.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{}: {}",
+                        app.i18n.text("jobs-spill"),
+                        job.output.spill_paths.join(", ")
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("jobs-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("jobs-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn job_color(status: aox_api::JobStatus) -> Color {
+    match status {
+        aox_api::JobStatus::Running | aox_api::JobStatus::Stopping => Color::Yellow,
+        aox_api::JobStatus::Completed => Color::Green,
+        aox_api::JobStatus::Killed => Color::DarkGray,
+        aox_api::JobStatus::Failed => Color::Red,
+    }
+}
+
 fn task_color(status: SubagentTaskStatus) -> Color {
     match status {
         SubagentTaskStatus::Running => Color::Yellow,
@@ -1969,6 +2051,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(app.i18n.text("help-settings")),
         Line::from(app.i18n.text("help-diagnostics")),
         Line::from(app.i18n.text("help-tasks")),
+        Line::from(app.i18n.text("help-jobs")),
         Line::from(app.i18n.text("help-error-details")),
         Line::from(app.i18n.text("help-diff")),
         Line::from(app.i18n.text("help-palette")),

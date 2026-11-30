@@ -119,6 +119,11 @@ error_taxonomy! {
     GoalStateCorrupt => "GOAL_STATE_CORRUPT" : ErrorGoalStateCorrupt => "error-goal-state-corrupt", "The durable goal state is invalid.";
     GoalBusy => "GOAL_BUSY" : ErrorGoalBusy => "error-goal-busy", "The goal cannot change during a turn.";
     GoalUnavailable => "GOAL_UNAVAILABLE" : ErrorGoalUnavailable => "error-goal-unavailable", "No goal service is attached.";
+    JobNotFound => "JOB_NOT_FOUND" : ErrorJobNotFound => "error-job-not-found", "No such background job exists.";
+    JobLimitReached => "JOB_LIMIT_REACHED" : ErrorJobLimitReached => "error-job-limit-reached", "The background job limit was reached.";
+    JobUnavailable => "JOB_UNAVAILABLE" : ErrorJobUnavailable => "error-job-unavailable", "No background job service is attached.";
+    JobSpawnFailed => "JOB_SPAWN_FAILED" : ErrorJobSpawnFailed => "error-job-spawn-failed", "The background command could not be started.";
+    JobInvalid => "JOB_INVALID" : ErrorJobInvalid => "error-job-invalid", "The background job request is invalid.";
     EventLag => "EVENT_LAG" : ErrorEventLag => "error-event-lag", "Some core events were dropped.";
     AcpPrompt => "ACP_PROMPT" : ErrorAcpPrompt => "error-acp-prompt", "The prompt ended before it was admitted.";
     Timeout => "TIMEOUT" : ErrorTimeout => "error-timeout", "The operation timed out.";
@@ -468,6 +473,11 @@ mod tests {
             "GOAL_STATE_CORRUPT",
             "GOAL_BUSY",
             "GOAL_UNAVAILABLE",
+            "JOB_NOT_FOUND",
+            "JOB_LIMIT_REACHED",
+            "JOB_UNAVAILABLE",
+            "JOB_SPAWN_FAILED",
+            "JOB_INVALID",
             "EVENT_LAG",
             "ACP_PROMPT",
             "TIMEOUT",
@@ -601,6 +611,11 @@ mod tests {
             "error-goal-state-corrupt",
             "error-goal-busy",
             "error-goal-unavailable",
+            "error-job-not-found",
+            "error-job-limit-reached",
+            "error-job-unavailable",
+            "error-job-spawn-failed",
+            "error-job-invalid",
             "error-event-lag",
             "error-acp-prompt",
             "error-timeout",

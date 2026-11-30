@@ -1,0 +1,17 @@
+[package]
+name = "aox-jobs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Process-local background jobs with a bounded output ring and disk spill"
+
+[dependencies]
+aox-tools.workspace = true
+aox-types.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -2,7 +2,8 @@
 
 Built-in filesystem, search, shell, todo, question, and plan tools.
 `register_builtins` adds `read_file`, `write_file`, `edit_file`, `list_dir`,
-`glob`, `grep`, `todo_write`, `ask_user`, `exit_plan_mode`, and `shell`.
+`glob`, `grep`, `todo_write`, `ask_user`, `exit_plan_mode`, `job_output`,
+`job_list`, `job_kill`, and `shell`.
 `ask_user` presents one to four structured questions and fails closed with
 `QUESTION_UNAVAILABLE` when no host answerer is attached. `exit_plan_mode` is
 active only in plan mode, requires a Markdown plan starting with `# `, and
@@ -13,4 +14,7 @@ tool; without an answerer the call fails closed. `get_goal`, `create_goal`, and
 `update_goal` expose the same-session goal service; they are active only when a
 goal service is attached, mutations return their durable change in tool
 metadata, and a model-reported blocker asks the user to confirm through the
-question gate.
+question gate. Shell `run_in_background` registers the confined argv with the
+job service and returns at once; `job_output`, `job_list`, and `job_kill` read,
+enumerate, and stop those jobs, and are active only while the service is
+attached.
