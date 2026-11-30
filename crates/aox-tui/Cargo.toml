@@ -8,10 +8,10 @@ description = "Ratatui TUI and the aox binary"
 
 [dependencies]
 aox-api.workspace = true
+aox-attachment.workspace = true
 aox-config.workspace = true
 aox-i18n.workspace = true
 aox-types.workspace = true
-base64.workspace = true
 anyhow.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
@@ -32,6 +32,7 @@ aox-tools.workspace = true
 aox-tools-builtin.workspace = true
 aox-session.workspace = true
 aox-session-jsonl.workspace = true
+image.workspace = true
 insta.workspace = true
 tempfile.workspace = true
 

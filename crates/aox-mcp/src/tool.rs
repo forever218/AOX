@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use aox_sandbox::SandboxMode;
-use aox_tools::{Tool, ToolCapabilities, ToolContext, ToolError, ToolSpec};
+use aox_tools::{AttachmentSink, Tool, ToolCapabilities, ToolContext, ToolError, ToolSpec};
 use aox_types::{
     supported_image_mime, ContentBlock, ErrorCode, PermissionDecision, ToolCallId, ToolErrorInfo,
     ToolResult, ToolSchema, MAX_IMAGE_BASE64_BYTES,
@@ -102,6 +102,7 @@ impl Tool for McpTool {
                 self.client.server_name(),
                 &self.raw_name,
                 call,
+                context.attachment_sink.as_deref(),
             ))
         })
     }
@@ -249,7 +250,10 @@ impl Tool for McpResourceTool {
                         .map_err(mcp_error)?;
                     Ok(ToolResult {
                         call_id: context.call_id,
-                        content: render_resource_contents(&contents),
+                        content: render_resource_contents(
+                            &contents,
+                            context.attachment_sink.as_deref(),
+                        ),
                         is_error: false,
                         meta: Some(json!({
                             "mcp": {"server": self.client.server_name(), "tool": "read_resource"}
@@ -429,7 +433,10 @@ impl Tool for McpPromptTool {
                                 .unwrap_or("user");
                             content.push(ContentBlock::text(format!("{role}:")));
                             if let Some(item) = message.get("content") {
-                                content.extend(render_content(item));
+                                content.extend(render_content(
+                                    item,
+                                    context.attachment_sink.as_deref(),
+                                ));
                             }
                         }
                     }
@@ -454,10 +461,16 @@ impl Tool for McpPromptTool {
     }
 }
 
-fn call_result(call_id: ToolCallId, server: &str, tool: &str, call: McpCallResult) -> ToolResult {
+fn call_result(
+    call_id: ToolCallId,
+    server: &str,
+    tool: &str,
+    call: McpCallResult,
+    sink: Option<&dyn AttachmentSink>,
+) -> ToolResult {
     let mut content = Vec::new();
     for item in call.content {
-        content.extend(render_content(&item));
+        content.extend(render_content(&item, sink));
     }
     if content.is_empty() {
         content.push(ContentBlock::text("MCP tool returned no content."));
@@ -489,7 +502,7 @@ fn call_result(call_id: ToolCallId, server: &str, tool: &str, call: McpCallResul
     }
 }
 
-fn render_content(item: &Value) -> Vec<ContentBlock> {
+fn render_content(item: &Value, sink: Option<&dyn AttachmentSink>) -> Vec<ContentBlock> {
     match item.get("type").and_then(Value::as_str) {
         Some("text") => vec![ContentBlock::text(
             item.get("text")
@@ -503,6 +516,7 @@ fn render_content(item: &Value) -> Vec<ContentBlock> {
                 .unwrap_or("unknown"),
             item.get("data").and_then(Value::as_str).unwrap_or(""),
             "image",
+            sink,
         )],
         Some("audio") => {
             let mime = item
@@ -516,7 +530,7 @@ fn render_content(item: &Value) -> Vec<ContentBlock> {
         }
         Some("resource") => {
             let resource = item.get("resource").cloned().unwrap_or(Value::Null);
-            resource_blocks(&resource)
+            resource_blocks(&resource, sink)
         }
         Some("resource_link") => {
             let uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
@@ -527,7 +541,12 @@ fn render_content(item: &Value) -> Vec<ContentBlock> {
     }
 }
 
-fn image_block(mime: &str, data: &str, label: &str) -> ContentBlock {
+fn image_block(
+    mime: &str,
+    data: &str,
+    label: &str,
+    sink: Option<&dyn AttachmentSink>,
+) -> ContentBlock {
     if !supported_image_mime(mime) {
         ContentBlock::text(format!("[{label} omitted: unsupported mime type {mime}]"))
     } else if data.is_empty() {
@@ -536,6 +555,19 @@ fn image_block(mime: &str, data: &str, label: &str) -> ContentBlock {
         ContentBlock::text(format!(
             "[{label} omitted: exceeds the 5 MiB attachment limit]"
         ))
+    } else if let Some(sink) = sink {
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()
+            .filter(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes) == data);
+        match decoded {
+            Some(bytes) => match sink.save_image(&bytes, Some(mime), None) {
+                Ok(attachment) => ContentBlock::ImageRef { attachment },
+                Err(error) => ContentBlock::text(format!("[{label} omitted: {}]", error.message)),
+            },
+            None => ContentBlock::text(format!("[{label} omitted: invalid base64]")),
+        }
     } else {
         ContentBlock::Image {
             source: data.to_string(),
@@ -544,7 +576,7 @@ fn image_block(mime: &str, data: &str, label: &str) -> ContentBlock {
     }
 }
 
-fn resource_blocks(value: &Value) -> Vec<ContentBlock> {
+fn resource_blocks(value: &Value, sink: Option<&dyn AttachmentSink>) -> Vec<ContentBlock> {
     let uri = value.get("uri").and_then(Value::as_str).unwrap_or("");
     let mime = value.get("mimeType").and_then(Value::as_str).unwrap_or("");
     if let Some(text) = value.get("text").and_then(Value::as_str) {
@@ -552,10 +584,7 @@ fn resource_blocks(value: &Value) -> Vec<ContentBlock> {
     }
     if let Some(blob) = value.get("blob").and_then(Value::as_str) {
         if supported_image_mime(mime) && !blob.is_empty() && blob.len() <= MAX_IMAGE_BASE64_BYTES {
-            return vec![ContentBlock::Image {
-                source: blob.to_string(),
-                media_type: mime.to_string(),
-            }];
+            return vec![image_block(mime, blob, "resource", sink)];
         }
         let reason = if supported_image_mime(mime) {
             "image exceeds the 5 MiB attachment limit"
@@ -572,10 +601,13 @@ fn resource_blocks(value: &Value) -> Vec<ContentBlock> {
     ))]
 }
 
-fn render_resource_contents(contents: &[Value]) -> Vec<ContentBlock> {
+fn render_resource_contents(
+    contents: &[Value],
+    sink: Option<&dyn AttachmentSink>,
+) -> Vec<ContentBlock> {
     let mut blocks = Vec::new();
     for content in contents {
-        blocks.extend(resource_blocks(content));
+        blocks.extend(resource_blocks(content, sink));
     }
     if blocks.is_empty() {
         blocks.push(ContentBlock::text("Resource returned no contents."));
@@ -669,53 +701,101 @@ mod tests {
 
     #[test]
     fn mcp_images_become_image_blocks() {
-        let image = render_content(&serde_json::json!({
-            "type": "image",
-            "data": "AA==",
-            "mimeType": "image/png"
-        }));
+        let image = render_content(
+            &serde_json::json!({
+                "type": "image",
+                "data": "AA==",
+                "mimeType": "image/png"
+            }),
+            None,
+        );
         assert!(matches!(image[0], ContentBlock::Image { .. }));
-        let unsupported = render_content(&serde_json::json!({
-            "type": "image",
-            "data": "AA==",
-            "mimeType": "image/bmp"
-        }));
+        let unsupported = render_content(
+            &serde_json::json!({
+                "type": "image",
+                "data": "AA==",
+                "mimeType": "image/bmp"
+            }),
+            None,
+        );
         assert!(unsupported[0]
             .as_text()
             .unwrap()
             .contains("unsupported mime type"));
-        let empty = render_content(&serde_json::json!({
-            "type": "image",
-            "data": "",
-            "mimeType": "image/png"
-        }));
+        let empty = render_content(
+            &serde_json::json!({
+                "type": "image",
+                "data": "",
+                "mimeType": "image/png"
+            }),
+            None,
+        );
         assert!(empty[0].as_text().unwrap().contains("missing data"));
     }
 
     #[test]
+    fn mcp_images_use_the_attachment_sink_when_attached() {
+        use base64::Engine as _;
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = aox_attachment::AttachmentStore::new(temp.path());
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([1, 2, 3, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        let image = render_content(
+            &serde_json::json!({
+                "type": "image",
+                "data": encoded,
+                "mimeType": "image/png"
+            }),
+            Some(&store),
+        );
+        match &image[0] {
+            ContentBlock::ImageRef { attachment } => {
+                assert!(!store.read_image(attachment).unwrap().is_empty());
+            }
+            other => panic!("expected an image reference, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn resource_images_are_preserved_and_binary_is_explicit() {
-        let image = resource_blocks(&serde_json::json!({
-            "uri": "fixture://image",
-            "mimeType": "image/png",
-            "blob": "AA=="
-        }));
+        let image = resource_blocks(
+            &serde_json::json!({
+                "uri": "fixture://image",
+                "mimeType": "image/png",
+                "blob": "AA=="
+            }),
+            None,
+        );
         assert!(matches!(image[0], ContentBlock::Image { .. }));
 
-        let binary = resource_blocks(&serde_json::json!({
-            "uri": "fixture://blob",
-            "mimeType": "application/octet-stream",
-            "blob": "AAECAw=="
-        }));
+        let binary = resource_blocks(
+            &serde_json::json!({
+                "uri": "fixture://blob",
+                "mimeType": "application/octet-stream",
+                "blob": "AAECAw=="
+            }),
+            None,
+        );
         let text = binary[0].as_text().unwrap();
         assert!(text.contains("binary content is not attached"));
         assert!(text.contains("application/octet-stream"));
         assert!(text.contains("8 base64 bytes"));
 
-        let audio = render_content(&serde_json::json!({
-            "type": "audio",
-            "mimeType": "audio/wav",
-            "data": "AAAA"
-        }));
+        let audio = render_content(
+            &serde_json::json!({
+                "type": "audio",
+                "mimeType": "audio/wav",
+                "data": "AAAA"
+            }),
+            None,
+        );
         assert!(audio[0].as_text().unwrap().contains("audio omitted"));
     }
 }

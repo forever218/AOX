@@ -1,0 +1,19 @@
+[package]
+name = "aox-attachment"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Content-addressed attachment storage with image normalization and request projection"
+
+[dependencies]
+aox-tools.workspace = true
+aox-types.workspace = true
+image.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

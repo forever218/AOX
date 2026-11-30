@@ -28,7 +28,10 @@ pub fn estimate_text(text: &str) -> u64 {
 pub fn estimate_block(block: &ContentBlock) -> u64 {
     match block {
         ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => estimate_text(text),
-        ContentBlock::Image { .. } | ContentBlock::File { .. } => IMAGE_TOKENS,
+        ContentBlock::Image { .. }
+        | ContentBlock::ImageRef { .. }
+        | ContentBlock::File { .. }
+        | ContentBlock::FileRef { .. } => IMAGE_TOKENS,
         ContentBlock::ToolCall {
             name, arguments, ..
         } => (name.chars().count() as u64)

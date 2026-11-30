@@ -64,4 +64,5 @@ The ACP client sends `initialize` first, then `session/new`/`session/resume`,
 `session/prompt`, and `session/close`. Tests in `tests/acp.rs` spawn the binary
 with a mock provider and cover prompt/update delivery, session listing, resume,
 close, unknown sessions, unsupported image prompts, and relative MCP command
-rejection.
+rejection. Prompt images and workspace files are stored as content-addressed
+references; a file URI outside the session workspace is rejected.

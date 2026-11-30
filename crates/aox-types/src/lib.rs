@@ -1,6 +1,7 @@
 //! Core contracts shared by every AOX crate.
 #![forbid(unsafe_code)]
 
+mod attachment;
 mod content;
 mod decision;
 mod error;
@@ -16,6 +17,10 @@ mod todo;
 mod tool;
 mod usage;
 
+pub use attachment::{
+    AttachmentError, AttachmentId, FileAttachmentRef, ImageAttachmentRef, OriginalDimensions,
+    MAX_ATTACHMENT_FILE_BYTES,
+};
 pub use content::{ContentBlock, ToolErrorInfo, ToolResult};
 pub use decision::{
     parse_plan_argument, parse_user_questions, plan_review_question, AbortReason, ApiErrorClass,

@@ -116,4 +116,6 @@ rejected. Grants never persist across operations.
 `cargo test -p aox-sdk` covers framing, prompt receipt, event/status delivery,
 wait ordering, restart/resume for UUID and arbitrary names, cross-workspace
 resume rejection, unsupported methods, prompt validation, session identity
-mapping, permission-mode parsing, and strict approval outcomes.
+mapping, permission-mode parsing, and strict approval outcomes. Prompt images
+and workspace files are admitted into the content-addressed attachment store;
+file paths outside the session workspace are rejected.

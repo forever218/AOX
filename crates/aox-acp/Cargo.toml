@@ -9,6 +9,8 @@ description = "ACP v1 automation server for AOX"
 [dependencies]
 aox-adapter.workspace = true
 aox-api.workspace = true
+aox-attachment.workspace = true
+base64.workspace = true
 aox-types.workspace = true
 anyhow.workspace = true
 lexopt.workspace = true
@@ -22,6 +24,7 @@ tokio-util.workspace = true
 aox-session.workspace = true
 aox-session-jsonl.workspace = true
 serde_json.workspace = true
+image.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 wiremock.workspace = true

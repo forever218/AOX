@@ -20,6 +20,7 @@ use aox_agent::{
     Agent, AgentConfig, AgentError, AgentSession, ApprovalFuture, ApprovalGate, EventObserver,
     Inbox, MemorySession, SessionAppender, StepInbox,
 };
+use aox_attachment::AttachmentStore;
 use aox_config::AoxConfig;
 use aox_goal::{GoalProjection, GoalService};
 use aox_jobs::{job_completion_notice, JobNotifier, JobService};
@@ -2386,6 +2387,7 @@ pub struct CoreHandle {
     goal_round_driver: Arc<AtomicBool>,
     jobs: Arc<JobService>,
     schedule: Arc<ScheduleService>,
+    attachments: Arc<AttachmentStore>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -2773,6 +2775,19 @@ impl CoreHandle {
         if !read_only {
             agent.set_goal_control(goal.clone());
         }
+        let attachment_root = session.session_dir().map_or_else(
+            || {
+                std::env::temp_dir()
+                    .join("aox-attachments")
+                    .join(session_id.to_string())
+            },
+            |dir| {
+                dir.parent()
+                    .map_or_else(|| dir.join("attachments"), |root| root.join("attachments"))
+            },
+        );
+        let attachments = Arc::new(AttachmentStore::new(attachment_root));
+        agent.set_attachment_store(attachments.clone());
         let spill_dir = session.session_dir().map_or_else(
             || std::env::temp_dir().join("aox-jobs"),
             |dir| dir.join("jobs"),
@@ -3095,6 +3110,7 @@ impl CoreHandle {
             goal_round_driver,
             jobs,
             schedule,
+            attachments,
             subagents: subagent_handle,
             mcp: None,
             compact_requested,
@@ -3245,6 +3261,12 @@ impl CoreHandle {
     #[must_use]
     pub fn schedule(&self) -> Arc<ScheduleService> {
         self.schedule.clone()
+    }
+
+    /// The content-addressed attachment store shared by sessions in this root.
+    #[must_use]
+    pub fn attachments(&self) -> Arc<AttachmentStore> {
+        self.attachments.clone()
     }
 
     pub fn stop_task(&self, id: SessionId) -> bool {

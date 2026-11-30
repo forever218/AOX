@@ -28,7 +28,7 @@ pub fn excess_media(messages: &[Message]) -> BTreeMap<usize, BTreeSet<usize>> {
     let mut positions = Vec::new();
     for (message_index, message) in messages.iter().enumerate() {
         for (block_index, block) in message.content.iter().enumerate() {
-            if matches!(block, ContentBlock::Image { .. }) {
+            if block.is_image() {
                 positions.push((message_index, block_index));
             }
         }
@@ -423,7 +423,10 @@ fn block_type(block: &ContentBlock) -> BlockType {
         ContentBlock::Text { .. } => BlockType::Text,
         ContentBlock::Reasoning { .. } => BlockType::Reasoning,
         ContentBlock::ToolCall { .. } => BlockType::ToolCall,
-        ContentBlock::Image { .. } | ContentBlock::File { .. } => BlockType::Text,
+        ContentBlock::Image { .. }
+        | ContentBlock::File { .. }
+        | ContentBlock::ImageRef { .. }
+        | ContentBlock::FileRef { .. } => BlockType::Text,
     }
 }
 

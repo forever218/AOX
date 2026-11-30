@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_types::{
-    ErrorCode, GoalAuthority, GoalBlockReason, GoalError, GoalMutation, GoalRef, GoalView,
-    JobError, JobId, JobKillOutcome, JobRead, JobView, PermissionDecision, PermissionMode,
-    QuestionOutcome, ScheduleCreateRequest, ScheduleError, ScheduleId, SchedulePatch, ScheduleView,
-    SessionId, ToolCallId, ToolResult, ToolSchema, UserQuestionRequest,
+    AttachmentError, ErrorCode, FileAttachmentRef, GoalAuthority, GoalBlockReason, GoalError,
+    GoalMutation, GoalRef, GoalView, ImageAttachmentRef, JobError, JobId, JobKillOutcome, JobRead,
+    JobView, PermissionDecision, PermissionMode, QuestionOutcome, ScheduleCreateRequest,
+    ScheduleError, ScheduleId, SchedulePatch, ScheduleView, SessionId, ToolCallId, ToolResult,
+    ToolSchema, UserQuestionRequest,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -194,6 +195,9 @@ pub struct ToolContext {
     /// The host durable-schedule service. Absent means schedule tools are
     /// unavailable.
     pub schedule_control: Option<Arc<dyn ScheduleControl>>,
+    /// The host content-addressed attachment sink. Tools that receive images
+    /// store them here instead of logging inline bytes.
+    pub attachment_sink: Option<Arc<dyn AttachmentSink>>,
     /// Authority observed in the open turn for goal mutations.
     pub goal_authority: GoalAuthority,
     progress: ProgressSink,
@@ -221,6 +225,7 @@ impl ToolContext {
             goal_control: None,
             job_control: None,
             schedule_control: None,
+            attachment_sink: None,
             goal_authority: GoalAuthority::None,
             progress: ProgressSink::default(),
         }
@@ -331,6 +336,12 @@ impl ToolContext {
     }
 
     #[must_use]
+    pub fn with_attachment_sink(mut self, sink: Arc<dyn AttachmentSink>) -> Self {
+        self.attachment_sink = Some(sink);
+        self
+    }
+
+    #[must_use]
     pub fn with_goal_authority(mut self, authority: GoalAuthority) -> Self {
         self.goal_authority = authority;
         self
@@ -423,6 +434,19 @@ pub trait JobControl: Send + Sync + std::fmt::Debug {
     /// Blocks until settlement or the timeout, without cancelling the job.
     fn wait(&self, id: JobId, timeout: Duration) -> Result<JobView, JobError>;
     fn kill(&self, id: JobId, reason: Option<&str>) -> Result<JobKillOutcome, JobError>;
+}
+
+/// Host storage for attachments produced by tools, such as images returned by
+/// an MCP server. Implementations normalize images and return a durable
+/// content-addressed reference.
+pub trait AttachmentSink: Send + Sync + std::fmt::Debug {
+    fn save_image(
+        &self,
+        data: &[u8],
+        media_type: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<ImageAttachmentRef, AttachmentError>;
+    fn save_file(&self, data: &[u8], name: &str) -> Result<FileAttachmentRef, AttachmentError>;
 }
 
 /// The host durable-schedule service behind the model schedule tools and the

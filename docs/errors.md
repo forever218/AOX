@@ -67,6 +67,11 @@ rename is a breaking data change.
 | `SCHEDULE_TARGET_UNAVAILABLE` | `error-schedule-target-unavailable` | The scheduled task target is not available. |
 | `SCHEDULE_TOO_FREQUENT` | `error-schedule-too-frequent` | The schedule runs more often than the minimum interval. |
 | `SCHEDULE_UNAVAILABLE` | `error-schedule-unavailable` | No schedule service is attached. |
+| `ATTACHMENT_INVALID` | `error-attachment-invalid` | The attachment is invalid. |
+| `ATTACHMENT_TOO_LARGE` | `error-attachment-too-large` | The attachment exceeds its size limit. |
+| `ATTACHMENT_CORRUPT` | `error-attachment-corrupt` | The stored attachment failed verification. |
+| `ATTACHMENT_UNAVAILABLE` | `error-attachment-unavailable` | The attachment store is unavailable. |
+| `ATTACHMENT_UNSUPPORTED` | `error-attachment-unsupported` | The attachment type is not supported. |
 | `EVENT_LAG` | `error-event-lag` | Some core events were dropped. |
 | `ACP_PROMPT` | `error-acp-prompt` | The prompt ended before it was admitted. |
 | `TIMEOUT` | `error-timeout` | The operation timed out. |

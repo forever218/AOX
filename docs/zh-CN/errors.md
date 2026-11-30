@@ -64,6 +64,11 @@
 | `SCHEDULE_TARGET_UNAVAILABLE` | `error-schedule-target-unavailable` | 计划任务目标不可用。 |
 | `SCHEDULE_TOO_FREQUENT` | `error-schedule-too-frequent` | 计划运行频率高于最小间隔。 |
 | `SCHEDULE_UNAVAILABLE` | `error-schedule-unavailable` | 未连接计划任务服务。 |
+| `ATTACHMENT_INVALID` | `error-attachment-invalid` | 附件无效。 |
+| `ATTACHMENT_TOO_LARGE` | `error-attachment-too-large` | 附件超过大小限制。 |
+| `ATTACHMENT_CORRUPT` | `error-attachment-corrupt` | 存储的附件校验失败。 |
+| `ATTACHMENT_UNAVAILABLE` | `error-attachment-unavailable` | 附件存储不可用。 |
+| `ATTACHMENT_UNSUPPORTED` | `error-attachment-unsupported` | 不支持该附件类型。 |
 | `EVENT_LAG` | `error-event-lag` | 部分 core 事件被丢弃。 |
 | `ACP_PROMPT` | `error-acp-prompt` | 提示词在进入回合前已结束。 |
 | `TIMEOUT` | `error-timeout` | 操作超时。 |

@@ -594,6 +594,14 @@ fn user_blocks(content: &[ContentBlock], skipped: Option<&BTreeSet<usize>>) -> V
             ContentBlock::File { path, .. } => {
                 Some(json!({"type": "text", "text": format!("[file: {path}]")}))
             }
+            ContentBlock::ImageRef { attachment } => Some(json!({
+                "type": "text",
+                "text": format!("[image: {}]", attachment.name.as_deref().unwrap_or("attachment")),
+            })),
+            ContentBlock::FileRef { attachment } => Some(json!({
+                "type": "text",
+                "text": format!("[file: {}]", attachment.name),
+            })),
             ContentBlock::Reasoning { text, .. } => Some(json!({"type": "text", "text": text})),
             ContentBlock::ToolCall { .. } => None,
         })
@@ -636,6 +644,14 @@ fn assistant_blocks(content: &[ContentBlock], _skipped: Option<&BTreeSet<usize>>
             ContentBlock::File { path, .. } => {
                 Some(json!({"type": "text", "text": format!("[file: {path}]")}))
             }
+            ContentBlock::ImageRef { .. } => Some(json!({
+                "type": "text",
+                "text": "[image omitted from assistant history]",
+            })),
+            ContentBlock::FileRef { attachment } => Some(json!({
+                "type": "text",
+                "text": format!("[file: {}]", attachment.name),
+            })),
         })
         .collect()
 }
@@ -645,12 +661,10 @@ fn tool_result_block(message: &Message, skipped: Option<&BTreeSet<usize>>) -> Va
         MessageSource::Tool { call_id } => call_id.as_str().to_string(),
         _ => String::new(),
     };
-    let has_media = message.content.iter().any(|block| {
-        matches!(
-            block,
-            ContentBlock::Image { .. } | ContentBlock::File { .. }
-        )
-    });
+    let has_media = message
+        .content
+        .iter()
+        .any(|block| block.is_image() || block.is_file());
     let content = if has_media {
         Value::Array(tool_result_content(&message.content, skipped))
     } else {
@@ -683,6 +697,14 @@ fn tool_result_content(content: &[ContentBlock], skipped: Option<&BTreeSet<usize
             ContentBlock::File { path, .. } => {
                 Some(json!({"type": "text", "text": format!("[file: {path}]")}))
             }
+            ContentBlock::ImageRef { attachment } => Some(json!({
+                "type": "text",
+                "text": format!("[image: {}]", attachment.name.as_deref().unwrap_or("attachment")),
+            })),
+            ContentBlock::FileRef { attachment } => Some(json!({
+                "type": "text",
+                "text": format!("[file: {}]", attachment.name),
+            })),
             _ => None,
         })
         .collect()

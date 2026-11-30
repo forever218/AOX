@@ -70,4 +70,6 @@ cases plus annotation, duplicate-tool, schema, null-capability, server-request,
 crash, and stderr-bound checks. `tests/policy.rs` proves deny/rejected/unavailable
 never execute while allowed-once does. `tests/sandbox.rs` covers the
 restricted-token modes, fail-closed helper/batch cases, status labels, and
-boundaries. Fixtures are not part of the product package.
+boundaries. Fixtures are not part of the product package. MCP image results are stored
+through the tool attachment sink as content-addressed references when a store
+is attached; legacy inline blocks remain the no-store fallback.

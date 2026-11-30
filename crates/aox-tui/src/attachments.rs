@@ -1,15 +1,20 @@
-//! Composer attachments: `@path` tokens become image or file content blocks.
+//! Composer attachments: `@path` tokens become content-addressed image or file
+//! references. The session log never stores inline image bytes or local paths.
 
 use std::path::{Path, PathBuf};
 
 use aox_api::{ContentBlock, Message, MessageRole, MessageSource};
-use aox_types::{supported_image_mime, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQUEST};
-use base64::Engine as _;
+use aox_attachment::AttachmentStore;
+use aox_types::MAX_MEDIA_PER_REQUEST;
 
 /// Builds the user message for the composer. Tokens shaped like `@path` that
-/// resolve to a workspace file become an image (read and base64 encoded) or a
-/// file reference block; other tokens stay in the text unchanged.
-pub fn user_message(input: &str, workspace: &Path) -> Result<Message, String> {
+/// resolve to a workspace file are stored by content address and become an
+/// image or file reference block; other tokens stay in the text unchanged.
+pub fn user_message(
+    input: &str,
+    workspace: &Path,
+    store: Option<&AttachmentStore>,
+) -> Result<Message, String> {
     let mut blocks = vec![ContentBlock::text(input)];
     let mut attachments = 0usize;
     for token in input.split_whitespace() {
@@ -27,23 +32,27 @@ pub fn user_message(input: &str, workspace: &Path) -> Result<Message, String> {
         if !metadata.is_file() {
             continue;
         }
+        let Some(store) = store else {
+            return Err("the attachment store is unavailable".to_string());
+        };
+        let bytes = std::fs::read(&path).map_err(|error| format!("cannot read {raw}: {error}"))?;
+        let name = path.file_name().map_or_else(
+            || raw.to_string(),
+            |name| name.to_string_lossy().to_string(),
+        );
         match image_media_type(&path) {
             Some(media_type) => {
-                let bytes =
-                    std::fs::read(&path).map_err(|error| format!("cannot read {raw}: {error}"))?;
-                let encoded_len = bytes.len().saturating_add(2) / 3 * 4;
-                if encoded_len > MAX_IMAGE_BASE64_BYTES {
-                    return Err(format!("{raw} exceeds the 5 MiB image attachment limit"));
-                }
-                blocks.push(ContentBlock::Image {
-                    source: base64::engine::general_purpose::STANDARD.encode(&bytes),
-                    media_type: media_type.to_string(),
-                });
+                let attachment = store
+                    .save_image(&bytes, Some(media_type), Some(&name))
+                    .map_err(|error| format!("{raw}: {error}"))?;
+                blocks.push(ContentBlock::ImageRef { attachment });
             }
-            None => blocks.push(ContentBlock::File {
-                path: raw.to_string(),
-                media_type: None,
-            }),
+            None => {
+                let attachment = store
+                    .save_file(&bytes, &name)
+                    .map_err(|error| format!("{raw}: {error}"))?;
+                blocks.push(ContentBlock::FileRef { attachment });
+            }
         }
         attachments += 1;
     }
@@ -66,19 +75,19 @@ fn resolve(workspace: &Path, raw: &str) -> PathBuf {
 
 fn image_media_type(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    let media_type = match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        _ => return None,
-    };
-    supported_image_mime(media_type).then_some(media_type)
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     fn write(path: &Path, bytes: &[u8]) {
         if let Some(parent) = path.parent() {
@@ -87,47 +96,58 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
+    fn png() -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
     #[test]
-    fn image_and_file_tokens_become_blocks() {
+    fn image_and_file_tokens_become_content_addressed_refs() {
         let temp = tempfile::TempDir::new().unwrap();
-        write(&temp.path().join("shot.png"), b"\x89PNG\r\n\x1a\n");
+        let store = AttachmentStore::new(temp.path().join("attachments"));
+        write(&temp.path().join("shot.png"), &png());
         write(&temp.path().join("notes.txt"), b"notes");
-        let message = user_message("@shot.png and @notes.txt", temp.path()).unwrap();
+        let message = user_message("@shot.png and @notes.txt", temp.path(), Some(&store)).unwrap();
         assert_eq!(message.content.len(), 3);
         assert_eq!(
             message.content[0].as_text().unwrap(),
             "@shot.png and @notes.txt"
         );
         match &message.content[1] {
-            ContentBlock::Image { source, media_type } => {
-                assert_eq!(media_type, "image/png");
-                assert_eq!(
-                    source,
-                    &base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n")
-                );
+            ContentBlock::ImageRef { attachment } => {
+                assert_eq!(attachment.media_type, "image/png");
+                assert_eq!(attachment.name.as_deref(), Some("shot.png"));
+                assert!(attachment.attachment_id.is_valid());
+                assert!(!store.read_image(attachment).unwrap().is_empty());
             }
-            other => panic!("expected an image block, got {other:?}"),
+            other => panic!("expected an image reference, got {other:?}"),
         }
         match &message.content[2] {
-            ContentBlock::File { path, .. } => assert_eq!(path, "notes.txt"),
-            other => panic!("expected a file block, got {other:?}"),
+            ContentBlock::FileRef { attachment } => {
+                assert_eq!(attachment.name, "notes.txt");
+                assert_eq!(store.read_file(attachment).unwrap(), b"notes");
+            }
+            other => panic!("expected a file reference, got {other:?}"),
         }
     }
 
     #[test]
     fn missing_tokens_stay_text() {
         let temp = tempfile::TempDir::new().unwrap();
-        let message = user_message("@missing.png please", temp.path()).unwrap();
+        let store = AttachmentStore::new(temp.path().join("attachments"));
+        let message = user_message("@missing.png please", temp.path(), Some(&store)).unwrap();
         assert_eq!(message.content.len(), 1);
         assert_eq!(message.text(), "@missing.png please");
     }
 
     #[test]
-    fn oversized_images_and_too_many_attachments_are_rejected() {
+    fn too_many_attachments_are_rejected_and_a_store_is_required() {
         let temp = tempfile::TempDir::new().unwrap();
-        write(&temp.path().join("big.png"), &vec![0u8; 4_000_000]);
-        let error = user_message("@big.png", temp.path()).unwrap_err();
-        assert!(error.contains("5 MiB"), "{error}");
+        let store = AttachmentStore::new(temp.path().join("attachments"));
         for index in 0..=MAX_MEDIA_PER_REQUEST {
             write(&temp.path().join(format!("f{index}.txt")), b"x");
         }
@@ -135,7 +155,10 @@ mod tests {
             .map(|index| format!("@f{index}.txt"))
             .collect::<Vec<_>>()
             .join(" ");
-        let error = user_message(&tokens, temp.path()).unwrap_err();
+        let error = user_message(&tokens, temp.path(), Some(&store)).unwrap_err();
         assert!(error.contains("at most"), "{error}");
+        write(&temp.path().join("file.txt"), b"x");
+        let error = user_message("@file.txt", temp.path(), None).unwrap_err();
+        assert!(error.contains("attachment store"), "{error}");
     }
 }

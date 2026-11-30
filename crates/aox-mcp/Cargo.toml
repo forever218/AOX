@@ -10,6 +10,7 @@ description = "MCP stdio client and tool adapter for AOX"
 aox-sandbox.workspace = true
 aox-tools.workspace = true
 aox-types.workspace = true
+base64.workspace = true
 fs2.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
@@ -23,10 +24,12 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 aox-agent.workspace = true
+aox-attachment.workspace = true
 aox-llm.workspace = true
 aox-policy.workspace = true
 aox-session.workspace = true
 aox-testkit.workspace = true
+image.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true
 

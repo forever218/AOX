@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::attachment::{FileAttachmentRef, ImageAttachmentRef};
 use crate::id::ToolCallId;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -21,6 +22,14 @@ pub enum ContentBlock {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         media_type: Option<String>,
+    },
+    /// A durable, normalized image stored by content address.
+    ImageRef {
+        attachment: ImageAttachmentRef,
+    },
+    /// A durable, verbatim file stored by content address.
+    FileRef {
+        attachment: FileAttachmentRef,
     },
     ToolCall {
         id: ToolCallId,
@@ -46,6 +55,18 @@ impl ContentBlock {
     #[must_use]
     pub fn is_text(&self) -> bool {
         matches!(self, Self::Text { .. })
+    }
+
+    /// Whether this block carries an image, inline or content-addressed.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        matches!(self, Self::Image { .. } | Self::ImageRef { .. })
+    }
+
+    /// Whether this block carries a file, path-based or content-addressed.
+    #[must_use]
+    pub fn is_file(&self) -> bool {
+        matches!(self, Self::File { .. } | Self::FileRef { .. })
     }
 
     #[must_use]

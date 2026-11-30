@@ -899,8 +899,14 @@ async fn session_prompt(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
             return Err(RpcError::invalid_input("timeZone must be a string"));
         }
     }
-    let content = prompt_content(params.get("contentBlocks"))?;
     let session = get_or_create_session(shared, &factory, &session_id).await?;
+    let store = session.core.attachments();
+    let workspace = session.core.working_directory();
+    let content = prompt_content(
+        params.get("contentBlocks"),
+        Some(store.as_ref()),
+        Some(std::path::Path::new(&workspace)),
+    )?;
     let message = Message::new(MessageRole::User, MessageSource::User, content);
     let receipt = session.prompt(message).await?;
     Ok(json!({"messageId": receipt.to_string()}))
@@ -909,8 +915,14 @@ async fn session_prompt(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
 async fn session_query(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
     let factory = shared.factory()?;
     let session_id = session_id(&params)?;
-    let content = prompt_content(params.get("contentBlocks"))?;
     let session = get_or_create_session(shared, &factory, &session_id).await?;
+    let store = session.core.attachments();
+    let workspace = session.core.working_directory();
+    let content = prompt_content(
+        params.get("contentBlocks"),
+        Some(store.as_ref()),
+        Some(std::path::Path::new(&workspace)),
+    )?;
     let mut events = session.core.subscribe();
     let message = Message::new(MessageRole::User, MessageSource::User, content);
     session.prompt(message).await?;
@@ -1148,7 +1160,11 @@ fn session_id(params: &Value) -> Result<String, RpcError> {
     Ok(id.to_string())
 }
 
-fn prompt_content(value: Option<&Value>) -> Result<Vec<ContentBlock>, RpcError> {
+fn prompt_content(
+    value: Option<&Value>,
+    store: Option<&aox_attachment::AttachmentStore>,
+    workspace: Option<&std::path::Path>,
+) -> Result<Vec<ContentBlock>, RpcError> {
     let blocks = value
         .and_then(Value::as_array)
         .ok_or_else(|| RpcError::invalid_input("contentBlocks must be an array"))?;
@@ -1191,10 +1207,29 @@ fn prompt_content(value: Option<&Value>) -> Result<Vec<ContentBlock>, RpcError> 
                         RpcError::invalid_input("image block has an unsupported mimeType")
                     })?;
                 attachments += 1;
-                content.push(ContentBlock::Image {
-                    source: data.to_string(),
-                    media_type: media_type.to_string(),
-                });
+                if let Some(store) = store {
+                    use base64::Engine as _;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|_| {
+                            RpcError::invalid_input("image block is not canonical base64")
+                        })?;
+                    if base64::engine::general_purpose::STANDARD.encode(&bytes) != data {
+                        return Err(RpcError::invalid_input(
+                            "image block is not canonical base64",
+                        ));
+                    }
+                    let name = block.get("name").and_then(Value::as_str);
+                    let attachment = store
+                        .save_image(&bytes, Some(media_type), name)
+                        .map_err(|error| RpcError::invalid_input(error.to_string()))?;
+                    content.push(ContentBlock::ImageRef { attachment });
+                } else {
+                    content.push(ContentBlock::Image {
+                        source: data.to_string(),
+                        media_type: media_type.to_string(),
+                    });
+                }
             }
             "file" => {
                 let path = block
@@ -1213,10 +1248,46 @@ fn prompt_content(value: Option<&Value>) -> Result<Vec<ContentBlock>, RpcError> 
                     .filter(|mime| !mime.is_empty() && !mime.contains(char::is_control))
                     .map(ToOwned::to_owned);
                 attachments += 1;
-                content.push(ContentBlock::File {
-                    path: path.to_string(),
-                    media_type,
-                });
+                if let Some(store) = store {
+                    let allowed = workspace.is_some_and(|workspace| {
+                        let workspace = std::fs::canonicalize(workspace)
+                            .unwrap_or_else(|_| workspace.to_path_buf());
+                        let candidate = std::path::Path::new(path);
+                        let candidate = if candidate.is_absolute() {
+                            candidate.to_path_buf()
+                        } else {
+                            workspace.join(candidate)
+                        };
+                        std::fs::canonicalize(candidate.as_path())
+                            .unwrap_or(candidate)
+                            .starts_with(&workspace)
+                    });
+                    if !allowed {
+                        return Err(RpcError::invalid_input(
+                            "file block path is outside the workspace",
+                        ));
+                    }
+                    match std::fs::read(path) {
+                        Ok(bytes) => {
+                            let name = std::path::Path::new(&path).file_name().map_or_else(
+                                || path.to_string(),
+                                |value| value.to_string_lossy().to_string(),
+                            );
+                            let attachment = store
+                                .save_file(&bytes, &name)
+                                .map_err(|error| RpcError::invalid_input(error.to_string()))?;
+                            content.push(ContentBlock::FileRef { attachment });
+                        }
+                        Err(error) => content.push(ContentBlock::text(format!(
+                            "[file {path}: cannot read: {error}]"
+                        ))),
+                    }
+                } else {
+                    content.push(ContentBlock::File {
+                        path: path.to_string(),
+                        media_type,
+                    });
+                }
             }
             other => {
                 return Err(RpcError::invalid_input(format!(
@@ -1396,39 +1467,63 @@ mod tests {
 
     #[test]
     fn prompt_content_requires_visible_text() {
-        assert!(prompt_content(Some(&json!([
-            {"type": "text", "text": "hello"}
-        ])))
+        assert!(prompt_content(
+            Some(&json!([
+                {"type": "text", "text": "hello"}
+            ])),
+            None,
+            None
+        )
         .is_ok());
-        assert!(prompt_content(Some(&json!([
-            {"type": "text", "text": " "}
-        ])))
+        assert!(prompt_content(
+            Some(&json!([
+                {"type": "text", "text": " "}
+            ])),
+            None,
+            None
+        )
         .is_err());
-        assert!(prompt_content(Some(&json!([
-            {"type": "image", "data": "AA==", "mimeType": "image/png"}
-        ])))
+        assert!(prompt_content(
+            Some(&json!([
+                {"type": "image", "data": "AA==", "mimeType": "image/png"}
+            ])),
+            None,
+            None
+        )
         .is_err());
-        assert!(prompt_content(Some(&json!([
-            {"type": "image", "data": "AA==", "mimeType": "image/png"},
-            {"type": "text", "text": "what is this?"}
-        ])))
+        assert!(prompt_content(
+            Some(&json!([
+                {"type": "image", "data": "AA==", "mimeType": "image/png"},
+                {"type": "text", "text": "what is this?"}
+            ])),
+            None,
+            None
+        )
         .is_ok());
-        assert!(prompt_content(Some(&json!([
-            {"type": "text", "text": "look"},
-            {"type": "file", "path": "src/main.rs", "mimeType": "text/plain"}
-        ])))
+        assert!(prompt_content(
+            Some(&json!([
+                {"type": "text", "text": "look"},
+                {"type": "file", "path": "src/main.rs", "mimeType": "text/plain"}
+            ])),
+            None,
+            None
+        )
         .is_ok());
-        assert!(prompt_content(Some(&json!([
-            {"type": "text", "text": "look"},
-            {"type": "file", "path": ""}
-        ])))
+        assert!(prompt_content(
+            Some(&json!([
+                {"type": "text", "text": "look"},
+                {"type": "file", "path": ""}
+            ])),
+            None,
+            None
+        )
         .is_err());
         let too_many = (0..=MAX_MEDIA_PER_REQUEST)
             .map(|_| json!({"type": "image", "data": "AA==", "mimeType": "image/png"}))
             .collect::<Vec<_>>();
         let mut blocks = vec![json!({"type": "text", "text": "look"})];
         blocks.extend(too_many);
-        assert!(prompt_content(Some(&json!(blocks))).is_err());
+        assert!(prompt_content(Some(&json!(blocks)), None, None).is_err());
     }
 
     #[test]

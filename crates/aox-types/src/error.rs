@@ -193,6 +193,11 @@ error_taxonomy! {
     StreamClosed => "STREAM_CLOSED" : ErrorStreamClosed => "error-stream-closed", "The model provider stream closed unexpectedly.";
     Transport => "TRANSPORT" : ErrorTransport => "error-transport", "The model provider connection failed.";
     UnsupportedContent => "UNSUPPORTED_CONTENT" : ErrorUnsupportedContent => "error-unsupported-content", "The model provider does not support this content.";
+    AttachmentInvalid => "ATTACHMENT_INVALID" : ErrorAttachmentInvalid => "error-attachment-invalid", "The attachment is invalid.";
+    AttachmentTooLarge => "ATTACHMENT_TOO_LARGE" : ErrorAttachmentTooLarge => "error-attachment-too-large", "The attachment exceeds its size limit.";
+    AttachmentCorrupt => "ATTACHMENT_CORRUPT" : ErrorAttachmentCorrupt => "error-attachment-corrupt", "The stored attachment failed verification.";
+    AttachmentUnavailable => "ATTACHMENT_UNAVAILABLE" : ErrorAttachmentUnavailable => "error-attachment-unavailable", "The attachment store is unavailable.";
+    AttachmentUnsupported => "ATTACHMENT_UNSUPPORTED" : ErrorAttachmentUnsupported => "error-attachment-unsupported", "The attachment type is not supported.";
     UnterminatedStream => "UNTERMINATED_STREAM" : ErrorUnterminatedStream => "error-unterminated-stream", "The model stream ended without a completion.";
     McpRpcError => "MCP_RPC_ERROR" : ErrorMcpRpcError => "error-mcp-rpc-error", "The MCP server returned an error.";
     McpTimeout => "MCP_TIMEOUT" : ErrorMcpTimeout => "error-mcp-timeout", "The MCP request timed out.";
@@ -554,6 +559,11 @@ mod tests {
             "STREAM_CLOSED",
             "TRANSPORT",
             "UNSUPPORTED_CONTENT",
+            "ATTACHMENT_INVALID",
+            "ATTACHMENT_TOO_LARGE",
+            "ATTACHMENT_CORRUPT",
+            "ATTACHMENT_UNAVAILABLE",
+            "ATTACHMENT_UNSUPPORTED",
             "UNTERMINATED_STREAM",
             "MCP_RPC_ERROR",
             "MCP_TIMEOUT",
@@ -699,6 +709,11 @@ mod tests {
             "error-stream-closed",
             "error-transport",
             "error-unsupported-content",
+            "error-attachment-invalid",
+            "error-attachment-too-large",
+            "error-attachment-corrupt",
+            "error-attachment-unavailable",
+            "error-attachment-unsupported",
             "error-unterminated-stream",
             "error-mcp-rpc-error",
             "error-mcp-timeout",

@@ -1229,13 +1229,23 @@ async fn session_prompt(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
     let session = shared
         .session(id)
         .ok_or_else(|| RpcError::invalid_input("unknown session"))?;
-    let content = prompt_blocks(params.get("prompt"))?;
+    let store = session.core.attachments();
+    let workspace = session.core.working_directory();
+    let content = prompt_blocks(
+        params.get("prompt"),
+        Some(store.as_ref()),
+        Some(std::path::Path::new(&workspace)),
+    )?;
     let message = Message::new(MessageRole::User, MessageSource::User, content);
     let reason = session.prompt(message).await?;
     Ok(json!({"stopReason": reason}))
 }
 
-fn prompt_blocks(prompt: Option<&Value>) -> Result<Vec<ContentBlock>, RpcError> {
+fn prompt_blocks(
+    prompt: Option<&Value>,
+    store: Option<&aox_attachment::AttachmentStore>,
+    workspace: Option<&std::path::Path>,
+) -> Result<Vec<ContentBlock>, RpcError> {
     let Some(prompt) = prompt.and_then(Value::as_array) else {
         return Err(RpcError::invalid_input("prompt must be an array"));
     };
@@ -1274,20 +1284,79 @@ fn prompt_blocks(prompt: Option<&Value>) -> Result<Vec<ContentBlock>, RpcError> 
                         RpcError::invalid_input("image block has an unsupported mimeType")
                     })?;
                 attachments += 1;
-                content.push(ContentBlock::Image {
-                    source: data.to_string(),
-                    media_type: media_type.to_string(),
-                });
+                if let Some(store) = store {
+                    use base64::Engine as _;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|_| {
+                            RpcError::invalid_input("image block is not canonical base64")
+                        })?;
+                    if base64::engine::general_purpose::STANDARD.encode(&bytes) != data {
+                        return Err(RpcError::invalid_input(
+                            "image block is not canonical base64",
+                        ));
+                    }
+                    let name = block.get("name").and_then(Value::as_str);
+                    let attachment = store
+                        .save_image(&bytes, Some(media_type), name)
+                        .map_err(|error| RpcError::invalid_input(error.to_string()))?;
+                    content.push(ContentBlock::ImageRef { attachment });
+                } else {
+                    content.push(ContentBlock::Image {
+                        source: data.to_string(),
+                        media_type: media_type.to_string(),
+                    });
+                }
             }
             "resource_link" => {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("");
                 let uri = block.get("uri").and_then(Value::as_str).unwrap_or("");
                 if let Some(path) = file_uri_path(uri) {
                     attachments += 1;
-                    content.push(ContentBlock::File {
-                        path,
-                        media_type: None,
-                    });
+                    if let Some(store) = store {
+                        let allowed = workspace.is_some_and(|workspace| {
+                            let workspace = std::fs::canonicalize(workspace)
+                                .unwrap_or_else(|_| workspace.to_path_buf());
+                            let candidate = std::path::Path::new(path.as_str());
+                            let candidate = if candidate.is_absolute() {
+                                candidate.to_path_buf()
+                            } else {
+                                workspace.join(candidate)
+                            };
+                            std::fs::canonicalize(candidate.as_path())
+                                .unwrap_or(candidate)
+                                .starts_with(&workspace)
+                        });
+                        if !allowed {
+                            return Err(RpcError::invalid_input(
+                                "resource_link file is outside the workspace",
+                            ));
+                        }
+                        match std::fs::read(path.as_str()) {
+                            Ok(bytes) => {
+                                let name = if name.is_empty() {
+                                    std::path::Path::new(&path).file_name().map_or_else(
+                                        || path.clone(),
+                                        |value| value.to_string_lossy().to_string(),
+                                    )
+                                } else {
+                                    name.to_string()
+                                };
+                                let attachment = store
+                                    .save_file(&bytes, &name)
+                                    .map_err(|error| RpcError::invalid_input(error.to_string()))?;
+                                content.push(ContentBlock::FileRef { attachment });
+                            }
+                            Err(error) => content.push(ContentBlock::text(format!(
+                                "[resource_link {name}: cannot read {path}: {error}]"
+                            ))),
+                        }
+                    } else {
+                        content.push(ContentBlock::File {
+                            path,
+                            media_type: None,
+                        });
+                    }
                 } else {
                     content.push(ContentBlock::text(format!(
                         "[resource_link name={name} uri={uri}]"
@@ -1384,11 +1453,15 @@ mod tests {
 
     #[test]
     fn prompt_blocks_accept_text_images_and_file_links() {
-        let blocks = prompt_blocks(Some(&json!([
-            {"type": "text", "text": "look"},
-            {"type": "image", "data": "AA==", "mimeType": "image/png"},
-            {"type": "resource_link", "name": "main", "uri": "file:///C:/work/src/main.rs"}
-        ])))
+        let blocks = prompt_blocks(
+            Some(&json!([
+                {"type": "text", "text": "look"},
+                {"type": "image", "data": "AA==", "mimeType": "image/png"},
+                {"type": "resource_link", "name": "main", "uri": "file:///C:/work/src/main.rs"}
+            ])),
+            None,
+            None,
+        )
         .unwrap();
         assert_eq!(blocks.len(), 3);
         assert!(matches!(blocks[1], ContentBlock::Image { .. }));
@@ -1396,28 +1469,71 @@ mod tests {
             ContentBlock::File { path, .. } => assert_eq!(path, "C:/work/src/main.rs"),
             other => panic!("expected a file block, got {other:?}"),
         }
-        let remote = prompt_blocks(Some(&json!([
-            {"type": "text", "text": "look"},
-            {"type": "resource_link", "name": "docs", "uri": "https://example.com/x"}
-        ])))
+        let remote = prompt_blocks(
+            Some(&json!([
+                {"type": "text", "text": "look"},
+                {"type": "resource_link", "name": "docs", "uri": "https://example.com/x"}
+            ])),
+            None,
+            None,
+        )
         .unwrap();
         assert_eq!(
             remote[1].as_text().unwrap(),
             "[resource_link name=docs uri=https://example.com/x]"
         );
-        assert!(prompt_blocks(Some(&json!([
-            {"type": "image", "data": "AA==", "mimeType": "image/png"}
-        ])))
+        assert!(prompt_blocks(
+            Some(&json!([
+                {"type": "image", "data": "AA==", "mimeType": "image/png"}
+            ])),
+            None,
+            None,
+        )
         .is_err());
-        assert!(prompt_blocks(Some(&json!([
-            {"type": "text", "text": "x"},
-            {"type": "image", "data": "AA==", "mimeType": "image/bmp"}
-        ])))
+        assert!(prompt_blocks(
+            Some(&json!([
+                {"type": "text", "text": "x"},
+                {"type": "image", "data": "AA==", "mimeType": "image/bmp"}
+            ])),
+            None,
+            None,
+        )
         .is_err());
         assert_eq!(
             file_uri_path("file:///C:/a%20b.txt").as_deref(),
             Some("C:/a b.txt")
         );
+    }
+
+    #[test]
+    fn prompt_blocks_store_attachments_when_a_store_is_attached() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = aox_attachment::AttachmentStore::new(temp.path().join("attachments"));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([1, 2, 3, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        let blocks = prompt_blocks(
+            Some(&json!([
+                {"type": "text", "text": "look"},
+                {"type": "image", "data": encoded, "mimeType": "image/png"}
+            ])),
+            Some(&store),
+            Some(temp.path()),
+        )
+        .unwrap();
+        match &blocks[1] {
+            ContentBlock::ImageRef { attachment } => {
+                assert!(!store.read_image(attachment).unwrap().is_empty());
+            }
+            other => panic!("expected an image reference, got {other:?}"),
+        }
         assert!(file_uri_path("https://example.com/x").is_none());
     }
 

@@ -352,6 +352,26 @@ that session is next opened. Reminders are `Schedule`-sourced user messages.
 the service is attached; F7 opens the roster with pause/resume, run-now, and
 delete (D-90).
 
+### Content-addressed attachments
+
+Composer and automation frontends admit images and files through the
+per-root attachment store (`<session-root>/attachments`). Images are fully
+decoded, EXIF-oriented, converted to a single 8-bit sRGB frame, stripped of
+metadata, bounded to 4096 px and about 3.5 MB, and published under the SHA-256
+of the normalized bytes; generic files are copied byte-for-byte under their
+digest. Identical bytes deduplicate. A stored reference carries no path and no
+inline bytes, and every read re-verifies digest, length, format, and
+dimensions.
+
+Session messages and MCP tool results store `ImageRef` and `FileRef` blocks
+instead of inline base64 or local paths. At request assembly the agent projects
+each image for the active provider (Anthropic 1568 px/3.75 MB, OpenAI
+2048 px/20 MB, otherwise 1568 px/3.75 MB), base64-encodes the route-sized
+variant, and turns file references into bounded text or a size placeholder.
+References past the 20-image request cap become a text placeholder, and a
+damaged object becomes a visible error placeholder instead of failing the
+turn. Legacy inline blocks from older logs still parse and render (D-91).
+
 ## Agent loop
 
 Before each turn the agent builds a sectioned system prompt: identity,

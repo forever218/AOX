@@ -1,6 +1,7 @@
 //! Turn/step agent loop, inbox, cancellation, and tool orchestration.
 #![forbid(unsafe_code)]
 
+mod attachments;
 mod inbox;
 mod memory;
 mod step_inbox;
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aox_attachment::AttachmentStore;
 use aox_compact::{
     checkpoint_blocks, context_tokens, estimate_message, last_usage_anchor, static_tokens,
     summary_from_blocks, summary_request, CompactionPolicy, CompactionProvider, ContextEstimator,
@@ -672,6 +674,7 @@ pub struct Agent {
     goal_control: Option<Arc<dyn GoalControl>>,
     job_control: Option<Arc<dyn JobControl>>,
     schedule_control: Option<Arc<dyn ScheduleControl>>,
+    attachments: Option<Arc<AttachmentStore>>,
     pipeline: ToolPipeline,
     spiller: Option<Arc<ToolResultSpiller>>,
     inbox: Arc<Mutex<Inbox>>,
@@ -871,6 +874,7 @@ impl Agent {
             goal_control: None,
             job_control: None,
             schedule_control: None,
+            attachments: None,
             pipeline: ToolPipeline::new(),
             spiller: None,
             inbox: Arc::new(Mutex::new(Inbox::new())),
@@ -969,6 +973,16 @@ impl Agent {
 
     pub fn set_schedule_control(&mut self, control: Arc<dyn ScheduleControl>) {
         self.schedule_control = Some(control);
+    }
+
+    #[must_use]
+    pub fn with_attachment_store(mut self, store: Arc<AttachmentStore>) -> Self {
+        self.attachments = Some(store);
+        self
+    }
+
+    pub fn set_attachment_store(&mut self, store: Arc<AttachmentStore>) {
+        self.attachments = Some(store);
     }
 
     pub fn add_session_rule(&self, rule: &str) {
@@ -1669,7 +1683,8 @@ impl Agent {
             surface
                 .sync(&events)
                 .map_err(|error| AgentError::Derive(error.to_string()))?;
-            let messages = normalize_for_request(surface.messages());
+            let mut messages = normalize_for_request(surface.messages());
+            attachments::resolve(self.attachments.as_deref(), &mut messages, &active_provider);
             let request = ModelRequest {
                 provider: active_provider.clone(),
                 model: active_model.clone(),
@@ -2507,6 +2522,7 @@ impl Agent {
         }
 
         let mut prefix = normalize_for_request(plan.prefix.clone());
+        attachments::resolve(self.attachments.as_deref(), &mut prefix, &base.provider);
         let mut model = surface
             .rows()
             .iter()
@@ -2849,12 +2865,9 @@ impl Agent {
         if self.llm.supports_images() && model_allows_images {
             return Ok(());
         }
-        let has_image = messages.iter().any(|message| {
-            message
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::Image { .. }))
-        });
+        let has_image = messages
+            .iter()
+            .any(|message| message.content.iter().any(ContentBlock::is_image));
         if has_image {
             return Err(AgentError::Llm(
                 LlmError::new(
@@ -3260,6 +3273,9 @@ impl Agent {
         }
         if let Some(control) = &self.schedule_control {
             context = context.with_schedule_control(control.clone());
+        }
+        if let Some(store) = &self.attachments {
+            context = context.with_attachment_sink(store.clone());
         }
         if let Some(observer) = &self.tool_progress {
             context = context.with_progress(observer.clone());

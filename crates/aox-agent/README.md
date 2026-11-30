@@ -22,7 +22,10 @@ only while the service is attached. The job service reaches tools the same
 way: `ToolContext.job_control` is live for every call, and a jobs prompt section
 appears only while the service and its tools are admitted. `ScheduleControl`
 reaches tools the same way, and its prompt section appears only while the
-schedule tools are admitted.
+schedule tools are admitted. At request assembly the agent projects
+`ImageRef` blocks for the active provider, base64-encodes the route-sized
+variant, caps images at the request media limit, turns `FileRef` blocks into
+bounded text, and leaves damaged attachments as visible placeholders.
 
 Context arrives as one durable meta user message (`ContextSnapshot`) built from
 runtime providers, a host context source, and the admitted tool set. It is full

@@ -515,6 +515,14 @@ fn assistant_value(message: &Message, _skipped: Option<&BTreeSet<usize>>) -> Opt
                 text.push('\n');
                 text.push_str(&format!("[file: {path}]"));
             }
+            ContentBlock::ImageRef { .. } => {
+                text.push('\n');
+                text.push_str("[image omitted from assistant history]");
+            }
+            ContentBlock::FileRef { attachment } => {
+                text.push('\n');
+                text.push_str(&format!("[file: {}]", attachment.name));
+            }
             _ => {}
         }
     }
@@ -567,11 +575,26 @@ fn tool_value(message: &Message, skipped: Option<&BTreeSet<usize>>) -> Value {
                 omitted = true;
             }
             ContentBlock::Image { .. } => {}
+            ContentBlock::ImageRef { attachment } => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!(
+                    "[image: {}]",
+                    attachment.name.as_deref().unwrap_or("attachment")
+                ));
+            }
             ContentBlock::File { path, .. } => {
                 if !text.is_empty() {
                     text.push('\n');
                 }
                 text.push_str(&format!("[file: {path}]"));
+            }
+            ContentBlock::FileRef { attachment } => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[file: {}]", attachment.name));
             }
             _ => {}
         }
@@ -634,6 +657,14 @@ fn user_content(content: &[ContentBlock], skipped: Option<&BTreeSet<usize>>) -> 
             ContentBlock::File { path, .. } => {
                 Some(json!({"type": "text", "text": format!("[file: {path}]")}))
             }
+            ContentBlock::ImageRef { attachment } => Some(json!({
+                "type": "text",
+                "text": format!("[image: {}]", attachment.name.as_deref().unwrap_or("attachment")),
+            })),
+            ContentBlock::FileRef { attachment } => Some(json!({
+                "type": "text",
+                "text": format!("[file: {}]", attachment.name),
+            })),
             ContentBlock::Reasoning { text, .. } => Some(json!({"type": "text", "text": text})),
             ContentBlock::ToolCall { .. } => None,
         })

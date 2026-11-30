@@ -667,13 +667,15 @@ impl App {
         } else {
             std::path::PathBuf::from(&self.diagnostics.workspace)
         };
-        let message = match crate::attachments::user_message(&message_text, &workspace) {
-            Ok(message) => message,
-            Err(error) => {
-                self.error = Some(Notice::new(aox_api::ErrorCode::InvalidInput, error));
-                return;
-            }
-        };
+        let store = self.core.as_ref().map(|core| core.attachments());
+        let message =
+            match crate::attachments::user_message(&message_text, &workspace, store.as_deref()) {
+                Ok(message) => message,
+                Err(error) => {
+                    self.error = Some(Notice::new(aox_api::ErrorCode::InvalidInput, error));
+                    return;
+                }
+            };
         if let Err(error) = core.submit_message(message) {
             self.error = Some(error.notice());
             return;

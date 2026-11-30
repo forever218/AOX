@@ -26,6 +26,9 @@ the agent inbox; `shutdown` kills every live job before the core thread joins.
 A host-wide `schedules.json` beside the session store backs the schedule
 service. Opening the core catches up each overdue task once; reminders to the
 open session enter its live inbox and wake it, while other targets receive a
-durable inbox splice. The timer stops before the core thread joins.
+durable inbox splice. The timer stops before the core thread joins. One
+content-addressed attachment store per session root is exposed as
+`CoreHandle::attachments`; frontends admit images and files there before a
+message is submitted.
 Session list/fork/prune (age-based) helpers keep directory access inside the
 API.

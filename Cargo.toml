@@ -16,6 +16,7 @@ aox-session-jsonl = { path = "crates/aox-session-jsonl" }
 aox-goal = { path = "crates/aox-goal" }
 aox-jobs = { path = "crates/aox-jobs" }
 aox-schedule = { path = "crates/aox-schedule" }
+aox-attachment = { path = "crates/aox-attachment" }
 aox-config = { path = "crates/aox-config" }
 aox-i18n = { path = "crates/aox-i18n" }
 aox-llm = { path = "crates/aox-llm" }
@@ -78,9 +79,15 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 base64 = "0.22"
 jiff = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+sha2 = "0.10"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+# Full debug info exceeds the MSVC PDB limits for the largest binaries.
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"

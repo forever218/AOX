@@ -2675,3 +2675,31 @@ registry.
 Reason: V2-25 requires durable schedules with seven timing kinds, three
 delivery targets, delivery history, a minimum interval, restart catch-up, and a
 TUI roster.
+
+## D-91 Attachments are content-addressed, and file refs project as text
+
+- DSH separates an abstract attachment store from a local backend and adds
+  streaming writes, directory fsync, hard-link publication, a per-route variant
+  cache, and a provider Files API. AOX keeps the durable contract: SHA-256
+  identity, normalized images, byte-for-byte files, verified reads, and
+  deduplication. It publishes with an atomic rename, keeps files in memory up
+  to 64 MiB, and recomputes route variants per request instead of caching them.
+  Normalized images are PNG when they carry alpha and JPEG otherwise; WebP and
+  GIF sources are decoded first, and an animated GIF is stored as its first
+  frame.
+- AOX has no provider file-upload path, so `FileRef` projects into the request
+  as bounded UTF-8 text (up to 64 KiB) or a `[file: name (N bytes)]` placeholder.
+  Local paths never enter the request. Images beyond the 20-image request cap,
+  and references whose digest verification fails, become text placeholders so
+  one damaged attachment cannot abort an otherwise recoverable turn.
+- `ContentBlock` gains additive `ImageRef` and `FileRef` variants; legacy inline
+  `Image` and path-based `File` blocks remain readable for old logs and for
+  hosts without a store. TUI, ACP, SDK, and MCP admission use the store when it
+  is attached. ACP and SDK file paths are restricted to the session workspace
+  before the host reads them, because those callers are remote.
+- The store lives beside the session root, so sessions share deduplicated
+  objects. There is no garbage collection yet: content-addressed objects are
+  retained, and unreferenced ones can be collected by a later maintenance pass.
+
+Reason: V2-26 requires a content-addressed attachment store, verified reads,
+deduplication, route-sized request images, and reference-only session logs.
