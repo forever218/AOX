@@ -1,73 +1,237 @@
-//! Discovery and progressive disclosure for `SKILL.md` packages.
+//! Discovery, watching, conditional activation, and execution of `SKILL.md`
+//! packages.
 //!
-//! A skill is a directory containing a `SKILL.md` file with `name` and
-//! `description` frontmatter. Only the bounded catalog is injected into the
-//! prompt; the full body is loaded by the `skill` tool on demand.
+//! A skill is a directory containing a `SKILL.md` file with frontmatter. Only
+//! the bounded catalog enters the prompt; the body is loaded on invocation.
+//! Skills that declare `paths` stay out of the catalog until a file operation
+//! touches a matching path. Skill directories are re-scanned when their
+//! modification stamps change, so edits are picked up before the next request
+//! without restarting the session.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::RwLock;
+use std::time::SystemTime;
 
 use aox_tools::{Tool, ToolCapabilities, ToolContext, ToolError, ToolSpec};
-use aox_types::{ErrorCode, ToolResult, ToolSchema};
+use aox_types::{display_path, ErrorCode, ToolResult, ToolSchema};
 use futures_util::future::BoxFuture;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 pub const MAX_SKILLS: usize = 64;
 pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 pub const MAX_CATALOG_BYTES: usize = 8_000;
 pub const MAX_BODY_BYTES: usize = 32_000;
+pub const MAX_ALLOWED_TOOLS: usize = 32;
+pub const MAX_SKILL_PATHS: usize = 32;
+
+/// Where a skill body runs. `Fork` executes in a child session through the
+/// host subagent provider; the child's report becomes the tool result.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SkillContext {
+    #[default]
+    Inline,
+    Fork,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
+    /// Permission rule texts pre-approved while an inline invocation runs.
+    pub allowed_tools: Vec<String>,
+    /// Model override declared by the skill; `None` inherits the session.
+    pub model: Option<String>,
+    pub disable_model_invocation: bool,
+    pub user_invocable: bool,
+    pub context: SkillContext,
+    /// Subagent preset name for `context: fork`.
+    pub agent: Option<String>,
+    /// Gitignore-style patterns that gate activation. Empty means always
+    /// available.
+    pub paths: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SkillCatalog {
-    skills: Vec<Skill>,
+impl Skill {
+    #[must_use]
+    pub fn model_invocable(&self) -> bool {
+        !self.disable_model_invocation
+    }
 }
 
-impl SkillCatalog {
+#[derive(Default)]
+struct RegistryState {
+    available: BTreeMap<String, Skill>,
+    conditional: BTreeMap<String, Skill>,
+    /// Names activated in this session. Activation survives a directory
+    /// rescan so a re-read of the same skill does not deactivate it.
+    activated: BTreeSet<String>,
+    stamps: Vec<FileStamp>,
+}
+
+/// A cheap snapshot of the watched roots. A changed stamp means the catalog
+/// must be rebuilt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileStamp {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+/// Shared skill state. The prompt source, the skill tool, and the file-path
+/// activator all read the same registry, so activation and edits are visible
+/// everywhere within a turn.
+pub struct SkillRegistry {
+    workspace: PathBuf,
+    include_project: bool,
+    state: RwLock<RegistryState>,
+}
+
+impl SkillRegistry {
     /// Discovers user skills and, when `include_project`, workspace skills.
     /// A project skill with the same name replaces the user skill.
     #[must_use]
     pub fn discover(workspace: &Path, include_project: bool) -> Self {
-        let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
-        if let Some(root) = user_skills_root() {
-            collect(&root, &mut by_name);
+        let (available, conditional) = split_skills(collect(workspace, include_project), |_| false);
+        let state = RegistryState {
+            available,
+            conditional,
+            activated: BTreeSet::new(),
+            stamps: watch_stamps(workspace, include_project),
+        };
+        Self {
+            workspace: workspace.to_path_buf(),
+            include_project,
+            state: RwLock::new(state),
         }
-        if include_project {
-            collect(&workspace.join(".aox").join("skills"), &mut by_name);
-        }
-        let mut skills = by_name.into_values().collect::<Vec<_>>();
-        skills.truncate(MAX_SKILLS);
-        Self { skills }
     }
 
+    /// Rebuilds the catalog when a watched SKILL.md or skill directory
+    /// changed. Returns `true` when the catalog was rebuilt.
+    pub fn refresh(&self) -> bool {
+        let stamps = watch_stamps(&self.workspace, self.include_project);
+        {
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.stamps == stamps {
+                return false;
+            }
+        }
+        let skills = collect(&self.workspace, self.include_project);
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let activated = state.activated.clone();
+        let (available, conditional) = split_skills(skills, |name| activated.contains(name));
+        state.available = available;
+        state.conditional = conditional;
+        state.stamps = stamps;
+        true
+    }
+
+    /// Activates conditional skills whose patterns match any of `paths`.
+    /// Absolute paths outside the workspace cannot match workspace-relative
+    /// patterns and are ignored.
+    pub fn activate_for_paths(&self, paths: &[PathBuf]) -> Vec<String> {
+        let mut activated = Vec::new();
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.conditional.is_empty() {
+            return activated;
+        }
+        let matched = state
+            .conditional
+            .iter()
+            .filter(|(_, skill)| skill_matches_paths(skill, &self.workspace, paths))
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        for name in matched {
+            let Some(skill) = state.conditional.remove(&name) else {
+                continue;
+            };
+            state.activated.insert(name.clone());
+            state.available.insert(name.clone(), skill);
+            activated.push(name);
+        }
+        activated.sort();
+        activated
+    }
+
+    /// Skills currently in the model catalog, in name order.
     #[must_use]
-    pub fn skills(&self) -> &[Skill] {
-        &self.skills
+    pub fn skills(&self) -> Vec<Skill> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.available.values().cloned().collect()
+    }
+
+    /// Every discovered skill, including conditional ones not yet activated.
+    #[must_use]
+    pub fn known_skills(&self) -> Vec<Skill> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .available
+            .values()
+            .chain(state.conditional.values())
+            .cloned()
+            .collect()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.skills.is_empty()
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.available.is_empty() && state.conditional.is_empty()
     }
 
-    /// Renders the prompt catalog, or `None` when no skill is available.
+    /// The body of an available skill without its frontmatter.
+    #[must_use]
+    pub fn body(&self, name: &str) -> Option<String> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let skill = state.available.get(name)?;
+        let text = fs::read_to_string(&skill.path).ok()?;
+        let (_, body) = split_frontmatter(&text);
+        Some(truncate_utf8(body.trim(), MAX_BODY_BYTES))
+    }
+
+    /// Renders the model-visible catalog or `None` when no skill is
+    /// model-invocable.
     #[must_use]
     pub fn render_catalog(&self) -> Option<String> {
-        if self.skills.is_empty() {
+        let skills = self
+            .skills()
+            .into_iter()
+            .filter(Skill::model_invocable)
+            .collect::<Vec<_>>();
+        if skills.is_empty() {
             return None;
         }
         let mut output = String::from(
             "Available skills. When a task matches one, call the skill tool with its name to load the full instructions before proceeding.\n",
         );
-        for skill in &self.skills {
+        for skill in skills {
             let line = format!("- {}: {}\n", skill.name, skill.description);
             if output.len() + line.len() > MAX_CATALOG_BYTES {
                 output.push_str("[skill catalog truncated]\n");
@@ -77,18 +241,211 @@ impl SkillCatalog {
         }
         Some(output)
     }
+}
 
-    /// Loads the body of a catalogued skill without its frontmatter.
+/// Runs a forked skill and returns the child's final report. The host wires
+/// this to its subagent provider; without one, `context: fork` fails closed.
+pub struct SkillForkRequest {
+    pub skill: String,
+    pub prompt: String,
+    pub agent: Option<String>,
+    pub cancel: CancellationToken,
+}
+
+pub type SkillForkFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+
+pub trait SkillForker: Send + Sync {
+    fn run<'a>(&'a self, request: SkillForkRequest) -> SkillForkFuture<'a>;
+}
+
+pub struct SkillTool {
+    registry: std::sync::Arc<SkillRegistry>,
+    forker: Option<std::sync::Arc<dyn SkillForker>>,
+}
+
+impl SkillTool {
     #[must_use]
-    pub fn body(&self, name: &str) -> Option<String> {
-        let skill = self.skills.iter().find(|skill| skill.name == name)?;
-        let text = fs::read_to_string(&skill.path).ok()?;
-        let (_, body) = split_frontmatter(&text);
-        Some(truncate_utf8(body.trim(), MAX_BODY_BYTES))
+    pub fn new(registry: std::sync::Arc<SkillRegistry>) -> Self {
+        Self {
+            registry,
+            forker: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_forker(mut self, forker: std::sync::Arc<dyn SkillForker>) -> Self {
+        self.forker = Some(forker);
+        self
     }
 }
 
-fn collect(root: &Path, by_name: &mut BTreeMap<String, Skill>) {
+impl Tool for SkillTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            ToolSchema::new(
+                "skill",
+                "Load the full instructions for a catalogued skill by name. Skills with forked execution run in a subagent and return its report.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "name": {"type": "string", "description": "Skill name from the catalog"},
+                        "args": {"type": "string", "description": "Optional arguments for $ARGUMENTS in the skill body"}
+                    },
+                    "required": ["name"]
+                }),
+            ),
+            false,
+        )
+        .with_capabilities(ToolCapabilities {
+            read_only: true,
+            concurrency_safe: false,
+            destructive: false,
+            open_world: false,
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: serde_json::Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let name = input
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .map(|name| name.strip_prefix('/').unwrap_or(name))
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| {
+                    ToolError::new("skill name is required").with_code(ErrorCode::InvalidArguments)
+                })?;
+            let args = input
+                .get("args")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            self.registry.refresh();
+            let skill = self
+                .registry
+                .skills()
+                .into_iter()
+                .find(|skill| skill.name == name)
+                .ok_or_else(|| {
+                    ToolError::new(format!("unknown skill: {name}"))
+                        .with_code(ErrorCode::InvalidArguments)
+                })?;
+            if !skill.model_invocable() {
+                return Err(ToolError::new(format!(
+                    "skill {name} cannot be invoked by the model due to disable-model-invocation"
+                ))
+                .with_code(ErrorCode::InvalidArguments));
+            }
+            let body = self.registry.body(name).ok_or_else(|| {
+                ToolError::new(format!("skill {name} has no readable body"))
+                    .with_code(ErrorCode::InvalidArguments)
+            })?;
+            let instructions = expand_arguments(&body, &args);
+            let base = display_path(skill.path.parent().unwrap_or_else(|| Path::new("")));
+            let prompt = format!("Base directory for this skill: {base}\n\n{instructions}");
+            if skill.context == SkillContext::Fork {
+                let Some(forker) = &self.forker else {
+                    return Err(ToolError::new(format!(
+                        "skill {name} requires forked execution, but subagents are unavailable"
+                    ))
+                    .with_code(ErrorCode::ToolTaskFailed));
+                };
+                let report = forker
+                    .run(SkillForkRequest {
+                        skill: name.to_string(),
+                        prompt: prompt.clone(),
+                        agent: skill.agent.clone(),
+                        cancel: context.cancel.clone(),
+                    })
+                    .await
+                    .map_err(|message| {
+                        ToolError::new(format!("forked skill {name} failed: {message}"))
+                            .with_code(ErrorCode::ToolTaskFailed)
+                    })?;
+                let mut result = ToolResult::text(
+                    context.call_id,
+                    format!("Skill \"{name}\" completed (forked execution).\n\nResult:\n{report}"),
+                    false,
+                );
+                result.meta = Some(json!({
+                    "skill": {
+                        "name": name,
+                        "forked": true,
+                        "allowed_tools": skill.allowed_tools,
+                        "agent": skill.agent,
+                    }
+                }));
+                return Ok(result);
+            }
+            let mut result = ToolResult::text(
+                context.call_id,
+                format!("Skill {name} instructions:\n\n{prompt}"),
+                false,
+            );
+            result.meta = Some(json!({
+                "skill": {
+                    "name": name,
+                    "forked": false,
+                    "body": prompt,
+                    "allowed_tools": skill.allowed_tools,
+                    "agent": skill.agent,
+                }
+            }));
+            Ok(result)
+        })
+    }
+}
+
+fn expand_arguments(body: &str, args: &str) -> String {
+    if body.contains("$ARGUMENTS") {
+        return body.replace("$ARGUMENTS", args);
+    }
+    if args.is_empty() {
+        body.to_string()
+    } else {
+        format!("{body}\n\n{args}")
+    }
+}
+
+fn split_skills(
+    skills: BTreeMap<String, Skill>,
+    activated: impl Fn(&str) -> bool,
+) -> (BTreeMap<String, Skill>, BTreeMap<String, Skill>) {
+    let mut available = BTreeMap::new();
+    let mut conditional = BTreeMap::new();
+    for (name, skill) in skills {
+        if skill.paths.is_empty() || activated(&name) {
+            available.insert(name, skill);
+        } else {
+            conditional.insert(name, skill);
+        }
+    }
+    (available, conditional)
+}
+
+fn collect(workspace: &Path, include_project: bool) -> BTreeMap<String, Skill> {
+    let mut by_name = BTreeMap::new();
+    if let Some(root) = user_skills_root() {
+        collect_root(&root, &mut by_name);
+    }
+    if include_project {
+        collect_root(&workspace.join(".aox").join("skills"), &mut by_name);
+    }
+    let mut skills = by_name.into_values().collect::<Vec<_>>();
+    skills.truncate(MAX_SKILLS);
+    skills
+        .into_iter()
+        .map(|skill| (skill.name.clone(), skill))
+        .collect()
+}
+
+fn collect_root(root: &Path, by_name: &mut BTreeMap<String, Skill>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -112,23 +469,10 @@ fn collect(root: &Path, by_name: &mut BTreeMap<String, Skill>) {
 
 fn parse_skill(path: &Path, text: &str) -> Option<Skill> {
     let (frontmatter, _) = split_frontmatter(text);
-    let mut name = None;
-    let mut description = None;
-    for line in frontmatter.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value
-            .trim()
-            .trim_matches(|character| character == '"' || character == '\'');
-        match key.trim() {
-            "name" => name = Some(value.to_string()),
-            "description" => description = Some(value.to_string()),
-            _ => {}
-        }
-    }
-    let name = name?.trim().to_string();
-    let description = description?.trim().to_string();
+    let name = frontmatter_value(frontmatter, &["name"])?;
+    let description = frontmatter_value(frontmatter, &["description"])?;
+    let name = name.trim().to_string();
+    let description = description.trim().to_string();
     if name.is_empty()
         || name.chars().count() > MAX_NAME_CHARS
         || name.chars().any(char::is_control)
@@ -141,11 +485,157 @@ fn parse_skill(path: &Path, text: &str) -> Option<Skill> {
         .chars()
         .take(MAX_DESCRIPTION_CHARS)
         .collect::<String>();
+    let allowed_tools = frontmatter_value(
+        frontmatter,
+        &["allowed-tools", "allowed_tools", "allowedTools"],
+    )
+    .map(|value| {
+        parse_list(value)
+            .into_iter()
+            .filter(|tool| valid_tool(tool))
+            .take(MAX_ALLOWED_TOOLS)
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    let model = frontmatter_value(frontmatter, &["model"])
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"))
+        .map(ToString::to_string);
+    let disable_model_invocation = frontmatter_value(
+        frontmatter,
+        &["disable-model-invocation", "disable_model_invocation"],
+    )
+    .is_some_and(parse_bool);
+    let user_invocable = frontmatter_value(frontmatter, &["user-invocable", "user_invocable"])
+        .is_none_or(parse_bool);
+    let context = if frontmatter_value(frontmatter, &["context"])
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("fork"))
+    {
+        SkillContext::Fork
+    } else {
+        SkillContext::Inline
+    };
+    let agent = frontmatter_value(frontmatter, &["agent"])
+        .map(str::trim)
+        .filter(|agent| {
+            !agent.is_empty() && agent.chars().count() <= 64 && !agent.chars().any(char::is_control)
+        })
+        .map(ToString::to_string);
+    let paths = frontmatter_value(frontmatter, &["paths"])
+        .map(parse_paths)
+        .unwrap_or_default();
     Some(Skill {
         name,
         description,
         path: path.to_path_buf(),
+        allowed_tools,
+        model,
+        disable_model_invocation,
+        user_invocable,
+        context,
+        agent,
+        paths,
     })
+}
+
+fn valid_tool(tool: &str) -> bool {
+    !tool.is_empty() && tool.chars().count() <= 128 && !tool.chars().any(char::is_control)
+}
+
+fn parse_paths(value: &str) -> Vec<String> {
+    let patterns = parse_list(value)
+        .into_iter()
+        .map(|pattern| {
+            pattern
+                .strip_suffix("/**")
+                .map_or(pattern.clone(), |stripped| stripped.to_string())
+        })
+        .filter(|pattern| {
+            !pattern.is_empty()
+                && pattern != "**"
+                && pattern.chars().count() <= 256
+                && !pattern.chars().any(char::is_control)
+        })
+        .take(MAX_SKILL_PATHS)
+        .collect::<Vec<_>>();
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+    patterns
+}
+
+fn skill_matches_paths(skill: &Skill, workspace: &Path, paths: &[PathBuf]) -> bool {
+    if skill.paths.is_empty() {
+        return false;
+    }
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(workspace);
+    for pattern in &skill.paths {
+        let _ = builder.add_line(None, pattern);
+    }
+    let Ok(ignore) = builder.build() else {
+        return false;
+    };
+    paths.iter().any(|path| {
+        let relative = if path.is_absolute() {
+            match path.strip_prefix(workspace) {
+                Ok(relative) => relative.to_path_buf(),
+                Err(_) => return false,
+            }
+        } else {
+            path.clone()
+        };
+        if relative
+            .components()
+            .any(|component| component.as_os_str() == "..")
+        {
+            return false;
+        }
+        ignore
+            .matched_path_or_any_parents(&relative, false)
+            .is_ignore()
+    })
+}
+
+fn frontmatter_value<'a>(frontmatter: &'a str, keys: &[&str]) -> Option<&'a str> {
+    frontmatter.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        keys.contains(&key.trim()).then(|| unquote(value))
+    })
+}
+
+fn unquote(value: &str) -> &str {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[bytes.len() - 1] == bytes[0]
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn parse_bool(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "yes" | "1" | "on"
+    )
+}
+
+fn parse_list(value: &str) -> Vec<String> {
+    let value = value.trim();
+    let value = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(value);
+    value
+        .split(',')
+        .map(str::trim)
+        .map(unquote)
+        .filter(|item| !item.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
 fn split_frontmatter(text: &str) -> (&str, &str) {
@@ -167,6 +657,44 @@ fn user_skills_root() -> Option<PathBuf> {
     Some(home.join(".config").join("aox").join("skills"))
 }
 
+fn watch_stamps(workspace: &Path, include_project: bool) -> Vec<FileStamp> {
+    let mut roots = Vec::new();
+    if let Some(root) = user_skills_root() {
+        roots.push(root);
+    }
+    if include_project {
+        roots.push(workspace.join(".aox").join("skills"));
+    }
+    let mut stamps = Vec::new();
+    for root in roots {
+        stamps.push(stamp(&root));
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        let mut directories = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        directories.sort();
+        for directory in directories.into_iter().take(MAX_SKILLS) {
+            stamps.push(stamp(&directory.join("SKILL.md")));
+        }
+    }
+    stamps
+}
+
+fn stamp(path: &Path) -> FileStamp {
+    let metadata = fs::metadata(path).ok();
+    FileStamp {
+        path: path.to_path_buf(),
+        modified: metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok()),
+        len: metadata.map_or(0, |metadata| metadata.len()),
+    }
+}
+
 fn truncate_utf8(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_string();
@@ -181,86 +709,18 @@ fn truncate_utf8(text: &str, limit: usize) -> String {
     format!("{}\n[truncated]", &text[..end])
 }
 
-pub struct SkillTool {
-    workspace: PathBuf,
-    include_project: bool,
-}
-
-impl SkillTool {
-    #[must_use]
-    pub fn new(workspace: impl Into<PathBuf>, include_project: bool) -> Self {
-        Self {
-            workspace: workspace.into(),
-            include_project,
-        }
-    }
-}
-
-impl Tool for SkillTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec::new(
-            ToolSchema::new(
-                "skill",
-                "Load the full instructions for a catalogued skill by name.",
-                serde_json::json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "name": {"type": "string", "description": "Skill name from the catalog"}
-                    },
-                    "required": ["name"]
-                }),
-            ),
-            true,
-        )
-        .with_capabilities(ToolCapabilities {
-            read_only: true,
-            concurrency_safe: true,
-            destructive: false,
-            open_world: false,
-        })
-    }
-
-    fn execute<'a>(
-        &'a self,
-        input: serde_json::Value,
-        context: ToolContext,
-    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
-        Box::pin(async move {
-            let name = input
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| {
-                    ToolError::new("skill name is required").with_code(ErrorCode::InvalidArguments)
-                })?;
-            let catalog = SkillCatalog::discover(&self.workspace, self.include_project);
-            let Some(body) = catalog.body(name) else {
-                return Err(ToolError::new(format!("unknown skill: {name}"))
-                    .with_code(ErrorCode::InvalidArguments));
-            };
-            Ok(ToolResult::text(
-                context.call_id,
-                format!("Skill {name} instructions:\n\n{body}"),
-                false,
-            ))
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn write_skill(root: &Path, directory: &str, name: &str, description: &str, body: &str) {
+    fn write_skill(root: &Path, directory: &str, content: &str) {
         let dir = root.join(directory);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("SKILL.md"),
-            format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n"),
-        )
-        .unwrap();
+        fs::write(dir.join("SKILL.md"), content).unwrap();
+    }
+
+    fn skill(name: &str, description: &str, body: &str) -> String {
+        format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n")
     }
 
     #[test]
@@ -269,19 +729,21 @@ mod tests {
         write_skill(
             &temp.path().join(".aox/skills"),
             "review",
-            "code-review",
-            "Review a diff",
-            "Read the diff and report findings.",
+            &skill(
+                "code-review",
+                "Review a diff",
+                "Read the diff and report findings.",
+            ),
         );
-        let catalog = SkillCatalog::discover(temp.path(), true);
-        assert_eq!(catalog.skills().len(), 1);
-        let rendered = catalog.render_catalog().unwrap();
+        let registry = SkillRegistry::discover(temp.path(), true);
+        assert_eq!(registry.skills().len(), 1);
+        let rendered = registry.render_catalog().unwrap();
         assert!(rendered.contains("code-review: Review a diff"));
         assert_eq!(
-            catalog.body("code-review").as_deref(),
+            registry.body("code-review").as_deref(),
             Some("Read the diff and report findings.")
         );
-        assert!(catalog.body("missing").is_none());
+        assert!(registry.body("missing").is_none());
     }
 
     #[test]
@@ -290,13 +752,11 @@ mod tests {
         write_skill(
             &temp.path().join(".aox/skills"),
             "project",
-            "same",
-            "Project version",
-            "project body",
+            &skill("same", "Project version", "project body"),
         );
-        let untrusted = SkillCatalog::discover(temp.path(), false);
+        let untrusted = SkillRegistry::discover(temp.path(), false);
         assert!(untrusted.is_empty());
-        let trusted = SkillCatalog::discover(temp.path(), true);
+        let trusted = SkillRegistry::discover(temp.path(), true);
         assert_eq!(trusted.skills().len(), 1);
         assert_eq!(trusted.skills()[0].description, "Project version");
     }
@@ -307,7 +767,7 @@ mod tests {
         let dir = temp.path().join(".aox/skills/bad");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("SKILL.md"), "no frontmatter").unwrap();
-        assert!(SkillCatalog::discover(temp.path(), true).is_empty());
+        assert!(SkillRegistry::discover(temp.path(), true).is_empty());
     }
 
     #[test]
@@ -316,13 +776,119 @@ mod tests {
         write_skill(
             &temp.path().join(".aox/skills"),
             "big",
-            "big",
-            "Big skill",
-            &"x".repeat(MAX_BODY_BYTES + 100),
+            &skill("big", "Big skill", &"x".repeat(MAX_BODY_BYTES + 100)),
         );
-        let catalog = SkillCatalog::discover(temp.path(), true);
-        let body = catalog.body("big").unwrap();
+        let registry = SkillRegistry::discover(temp.path(), true);
+        let body = registry.body("big").unwrap();
         assert!(body.ends_with("[truncated]"));
         assert!(body.len() <= MAX_BODY_BYTES + 20);
+    }
+
+    #[test]
+    fn frontmatter_controls_context_tools_and_invocation_policy() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_skill(
+            &temp.path().join(".aox/skills"),
+            "deploy",
+            "---\nname: deploy\ndescription: Deploy the service\n\
+             allowed-tools: read_file, shell(git:*)\nmodel: claude-sonnet-5-5\n\
+             context: fork\nagent: review\ndisable-model-invocation: true\n\
+             user-invocable: false\n---\nShip it.\n",
+        );
+        let registry = SkillRegistry::discover(temp.path(), true);
+        let skill = &registry.skills()[0];
+        assert_eq!(skill.allowed_tools, ["read_file", "shell(git:*)"]);
+        assert_eq!(skill.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(skill.context, SkillContext::Fork);
+        assert_eq!(skill.agent.as_deref(), Some("review"));
+        assert!(!skill.model_invocable());
+        assert!(!skill.user_invocable);
+        assert!(registry.render_catalog().is_none());
+    }
+
+    #[test]
+    fn path_skills_stay_conditional_until_a_matching_file_is_touched() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_skill(
+            &temp.path().join(".aox/skills"),
+            "python",
+            "---\nname: python-review\ndescription: Review Python\n\
+             paths: src/**/*.py\n---\nReview Python.\n",
+        );
+        let registry = SkillRegistry::discover(temp.path(), true);
+        assert!(registry.skills().is_empty());
+        assert_eq!(registry.known_skills().len(), 1);
+        assert!(registry
+            .activate_for_paths(&[temp.path().join("docs/readme.md")])
+            .is_empty());
+        assert_eq!(
+            registry.activate_for_paths(&[temp.path().join("src/app/main.py")]),
+            ["python-review"]
+        );
+        assert_eq!(registry.skills().len(), 1);
+    }
+
+    #[test]
+    fn a_rescan_picks_up_added_and_edited_skills() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join(".aox/skills");
+        fs::create_dir_all(&root).unwrap();
+        let registry = SkillRegistry::discover(temp.path(), true);
+        assert!(registry.is_empty());
+        write_skill(
+            &root,
+            "later",
+            &skill("later", "First description", "Do it."),
+        );
+        assert!(registry.refresh());
+        assert_eq!(registry.skills().len(), 1);
+        assert_eq!(registry.skills()[0].description, "First description");
+        fs::write(
+            root.join("later/SKILL.md"),
+            skill("later", "Second description", "Do it."),
+        )
+        .unwrap();
+        assert!(registry.refresh());
+        assert_eq!(registry.skills()[0].description, "Second description");
+    }
+
+    #[test]
+    fn model_invocation_rejects_disabled_skills_and_inline_skills_return_their_body() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_skill(
+            &temp.path().join(".aox/skills"),
+            "hello",
+            &skill("hello", "Say hello", "Say hello to $ARGUMENTS."),
+        );
+        write_skill(
+            &temp.path().join(".aox/skills"),
+            "secret",
+            "---\nname: secret\ndescription: Hidden\n\
+             disable-model-invocation: true\n---\nHidden body.\n",
+        );
+        let registry = std::sync::Arc::new(SkillRegistry::discover(temp.path(), true));
+        let tool = SkillTool::new(registry);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(tool.execute(
+            json!({"name": "hello", "args": "the user"}),
+            ToolContext::new(aox_types::ToolCallId::new("call-1").unwrap(), temp.path()),
+        ));
+        let result = result.unwrap();
+        let text = result.text_content();
+        assert!(text.contains("Say hello to the user."), "{text}");
+        let meta = result.meta.unwrap();
+        assert_eq!(meta["skill"]["forked"], false);
+        assert!(meta["skill"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Base directory for this skill:"));
+
+        let error = runtime
+            .block_on(tool.execute(
+                json!({"name": "secret"}),
+                ToolContext::new(aox_types::ToolCallId::new("call-2").unwrap(), temp.path()),
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("disable-model-invocation"));
     }
 }

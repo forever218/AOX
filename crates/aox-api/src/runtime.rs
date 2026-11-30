@@ -5,7 +5,7 @@
 //! instead of rebuilding the assembly or using a global.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aox_agent::Agent;
 use aox_compact::{CompactionProvider, StandardCompaction};
@@ -16,6 +16,7 @@ use aox_policy::{ApprovalPolicy, ApprovalService, PolicyEngine};
 use aox_prompt::{ContextItem, ContextSource, PromptProvider, StandardPrompt};
 use aox_sandbox::SandboxProvider;
 use aox_session::ContextItemKind;
+use aox_skills::{SkillForkFuture, SkillForkRequest, SkillForker, SkillRegistry, SkillTool};
 use aox_tools::ToolRegistry;
 use aox_tools_builtin::{register_builtins, MemoryWriteTool};
 
@@ -188,12 +189,12 @@ impl RuntimeBuilder {
         let mut effective = settings.clone();
         effective.workspace = workspace.clone();
         let config = agent_config(&effective);
-        let catalog = aox_skills::SkillCatalog::discover(&workspace, settings.trust_project);
-        if !catalog.is_empty() {
-            registry.register(Arc::new(aox_skills::SkillTool::new(
-                workspace.clone(),
-                settings.trust_project,
-            )));
+        let skills = Arc::new(SkillRegistry::discover(&workspace, settings.trust_project));
+        let skill_forks = Arc::new(SkillForkSlot::default());
+        if !skills.is_empty() {
+            registry.register(Arc::new(
+                SkillTool::new(skills.clone()).with_forker(skill_forks.clone()),
+            ));
         }
         let specs = registry.all_specs();
         let admission = specs.iter().any(|spec| spec.deferred).then(|| {
@@ -213,18 +214,6 @@ impl RuntimeBuilder {
             )));
             admission
         });
-        let skills = catalog
-            .skills()
-            .iter()
-            .map(|skill| {
-                ContextItem::new(
-                    format!("skill:{}", skill.name),
-                    210,
-                    ContextItemKind::Skill,
-                    format!("- {}: {}", skill.name, skill.description),
-                )
-            })
-            .collect::<Vec<_>>();
         let mcp_instructions = mcp
             .as_ref()
             .map(|manager| {
@@ -248,7 +237,7 @@ impl RuntimeBuilder {
         });
         let context_source = SessionContextSource {
             project: project_source,
-            skills,
+            skills: skills.clone(),
             mcp: mcp_instructions,
         };
         let mut agent = Agent::new(adapter.clone(), registry, Arc::new(policy), config)
@@ -257,7 +246,10 @@ impl RuntimeBuilder {
             .with_context_providers(self.providers.prompt.context_registry())
             .with_compaction_provider(self.providers.compaction.clone())
             .with_memory_provider(self.providers.memory.clone())
-            .with_prompt_provider(self.providers.prompt.clone());
+            .with_prompt_provider(self.providers.prompt.clone())
+            .with_skill_activator(Arc::new(SkillActivation {
+                registry: skills.clone(),
+            }));
         if let Some(admission) = admission {
             agent = agent.with_tool_admission(admission);
         }
@@ -266,8 +258,63 @@ impl RuntimeBuilder {
             mcp,
             adapter,
             workspace,
+            skills,
+            skill_forks,
             providers: self.providers.clone(),
         })
+    }
+}
+
+/// Late-bound runner for `context: fork` skills. The session open path builds
+/// the subagent provider after the agent exists, so the tool holds this slot
+/// until the provider is ready. Without a provider, forked skills fail closed.
+#[derive(Default)]
+pub struct SkillForkSlot {
+    inner: Mutex<Option<Arc<dyn SkillForker>>>,
+}
+
+impl SkillForkSlot {
+    pub fn set(&self, forker: Arc<dyn SkillForker>) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(forker);
+    }
+
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+}
+
+impl SkillForker for SkillForkSlot {
+    fn run<'a>(&'a self, request: SkillForkRequest) -> SkillForkFuture<'a> {
+        let forker = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Box::pin(async move {
+            match forker {
+                Some(forker) => forker.run(request).await,
+                None => Err("subagents are unavailable".to_string()),
+            }
+        })
+    }
+}
+
+/// Bridges the shared skill registry into the agent's file-operation path
+/// activation hook.
+struct SkillActivation {
+    registry: Arc<SkillRegistry>,
+}
+
+impl aox_agent::SkillPathActivator for SkillActivation {
+    fn activate_for_paths(&self, paths: &[PathBuf]) -> Vec<String> {
+        self.registry.activate_for_paths(paths)
     }
 }
 
@@ -277,6 +324,8 @@ pub struct Runtime {
     pub mcp: Option<McpManager>,
     pub adapter: Arc<dyn LlmAdapter>,
     pub workspace: PathBuf,
+    pub skills: Arc<SkillRegistry>,
+    pub skill_forks: Arc<SkillForkSlot>,
     pub providers: RuntimeProviders,
 }
 

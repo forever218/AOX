@@ -701,6 +701,23 @@ impl App {
                 message_text = args;
             }
             ParsedCommand::Prompt(text) => message_text = text,
+            ParsedCommand::Skill {
+                name: skill_name,
+                text,
+                allowed_tools,
+            } => {
+                if let Some(core) = &self.core {
+                    if let Err(error) = core.grant_tools(&allowed_tools) {
+                        self.error = Some(error.notice());
+                        return;
+                    }
+                    if let Err(error) = core.record_skill(&skill_name, &text) {
+                        self.error = Some(error.notice());
+                        return;
+                    }
+                }
+                message_text = text;
+            }
             ParsedCommand::Unknown(name) => {
                 self.error = Some(Notice::new(
                     aox_api::ErrorCode::InvalidInput,
@@ -710,6 +727,10 @@ impl App {
             }
             ParsedCommand::None => {}
         }
+        self.submit_message_text(&input, &message_text);
+    }
+
+    fn submit_message_text(&mut self, original: &str, message_text: &str) {
         let Some(core) = &self.core else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
@@ -723,7 +744,7 @@ impl App {
         };
         let store = self.core.as_ref().map(|core| core.attachments());
         let message =
-            match crate::attachments::user_message(&message_text, &workspace, store.as_deref()) {
+            match crate::attachments::user_message(message_text, &workspace, store.as_deref()) {
                 Ok(message) => message,
                 Err(error) => {
                     self.error = Some(Notice::new(aox_api::ErrorCode::InvalidInput, error));
@@ -736,7 +757,7 @@ impl App {
         }
         self.transcript_dirty |= self.recovery_banner;
         self.recovery_banner = false;
-        self.remember_input(&input);
+        self.remember_input(original);
         self.clear_composer();
     }
 
@@ -1068,6 +1089,23 @@ impl App {
             ParsedCommand::Prompt(text) => {
                 self.set_input(text);
                 self.submit();
+            }
+            ParsedCommand::Skill {
+                name,
+                text,
+                allowed_tools,
+            } => {
+                if let Some(core) = &self.core {
+                    if let Err(error) = core.grant_tools(&allowed_tools) {
+                        self.error = Some(error.notice());
+                        return;
+                    }
+                    if let Err(error) = core.record_skill(&name, &text) {
+                        self.error = Some(error.notice());
+                        return;
+                    }
+                }
+                self.submit_message_text(&format!("/{name}"), &text);
             }
             ParsedCommand::Unknown(name) => {
                 self.error = Some(Notice::new(

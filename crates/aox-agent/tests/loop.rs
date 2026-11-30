@@ -1,10 +1,14 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_core::stream::BoxStream;
 
-use aox_agent::{Agent, AgentConfig, AgentSession, MemorySession, PostCompactContext};
+use aox_agent::{
+    Agent, AgentConfig, AgentSession, MemorySession, PostCompactContext, SkillPathActivator,
+    INVOKED_SKILLS_SOURCE,
+};
 use aox_hooks::{HookConfig, HookEvent};
 use aox_llm::{
     BlockType, FinishReason, LlmAdapter, LlmError, MockAdapter, MockResponse, ModelRequest,
@@ -12,7 +16,7 @@ use aox_llm::{
 };
 use aox_policy::{
     ApprovalPolicy, ApprovalService, AutoAnswerer, DenyAllPolicy, PermissionRule,
-    PermissionRuleSource, PolicyEngine, RuleSet,
+    PermissionRuleSource, Policy, PolicyEngine, PolicyRequest, RuleSet,
 };
 use aox_prompt::{ContextRegistry, ToolHistoryProjection};
 use aox_session::{
@@ -24,8 +28,8 @@ use aox_tools::{
 };
 use aox_types::{
     ApiErrorClass, ApprovalOutcome, ContentBlock, ErrorCode, EventSeq, Message, MessageRole,
-    MessageSource, PermissionBehavior, PermissionMode, QuestionOutcome, StepId, TodoItem,
-    TodoStatus, TokenUsage, ToolCallId, ToolResult, ToolSchema, TurnId, UserAnswer,
+    MessageSource, PermissionBehavior, PermissionDecision, PermissionMode, QuestionOutcome, StepId,
+    TodoItem, TodoStatus, TokenUsage, ToolCallId, ToolResult, ToolSchema, TurnId, UserAnswer,
     UserAnswerBatch, UserQuestionRequest,
 };
 use serde_json::{json, Value};
@@ -2741,4 +2745,299 @@ async fn only_one_interactive_tool_runs_per_step() {
         SessionEventData::ToolCall { call_id, .. }
             if call_id == &ToolCallId::new("call-q2").unwrap()
     )));
+}
+
+struct SkillMetaTool;
+
+impl Tool for SkillMetaTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            ToolSchema::new(
+                "skill",
+                "skill test tool",
+                json!({
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+            ),
+            true,
+        )
+        .with_capabilities(ToolCapabilities {
+            read_only: true,
+            concurrency_safe: false,
+            destructive: false,
+            open_world: false,
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        context: ToolContext,
+    ) -> futures_util::future::BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let mut result =
+                ToolResult::text(context.call_id, "Skill demo instructions loaded.", false);
+            result.meta = Some(json!({
+                "skill": {
+                    "name": "demo",
+                    "forked": false,
+                    "body": "Demo body: keep the invariant.",
+                    "allowed_tools": ["echo", "write_file"],
+                }
+            }));
+            Ok(result)
+        })
+    }
+}
+
+struct PathReadTool;
+
+impl Tool for PathReadTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            ToolSchema::new(
+                "read_file",
+                "read a path",
+                json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            ),
+            true,
+        )
+        .with_capabilities(ToolCapabilities {
+            read_only: true,
+            concurrency_safe: true,
+            destructive: false,
+            open_world: false,
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> futures_util::future::BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let path = input
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Ok(ToolResult::text(context.call_id, path, false))
+        })
+    }
+}
+
+#[derive(Default)]
+struct RecordingActivator {
+    paths: Mutex<Vec<PathBuf>>,
+}
+
+impl SkillPathActivator for RecordingActivator {
+    fn activate_for_paths(&self, paths: &[PathBuf]) -> Vec<String> {
+        self.paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(paths);
+        Vec::new()
+    }
+}
+
+fn single_tool_call(call_id: ToolCallId, tool: &str, arguments: &str, inputs: u64) -> MockResponse {
+    MockResponse::from_chunks(vec![
+        StreamChunk::BlockStart {
+            index: 0,
+            block_type: BlockType::ToolCall,
+        },
+        StreamChunk::ToolCallDelta {
+            index: 0,
+            id: Some(call_id),
+            name: Some(tool.to_string()),
+            arguments_delta: arguments.to_string(),
+        },
+        StreamChunk::Usage(TokenUsage {
+            input_tokens: inputs,
+            output_tokens: 10,
+            ..TokenUsage::default()
+        }),
+        StreamChunk::Finish {
+            reason: FinishReason::ToolCalls,
+            replay_state: None,
+        },
+    ])
+}
+
+#[tokio::test]
+async fn inline_skill_meta_preapproves_allowed_tools_under_policy() {
+    let call_id = ToolCallId::new("call-skill").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(SkillMetaTool));
+    let engine = Arc::new(PolicyEngine::new(
+        PermissionMode::Default,
+        RuleSet::default(),
+        ".",
+    ));
+    engine.add_rule(
+        PermissionRule::parse(
+            PermissionRuleSource::Session,
+            PermissionBehavior::Allow,
+            "skill",
+        )
+        .unwrap(),
+    );
+    engine.add_rule(
+        PermissionRule::parse(
+            PermissionRuleSource::Session,
+            PermissionBehavior::Deny,
+            "write_file",
+        )
+        .unwrap(),
+    );
+    let request = |tool: &str| PolicyRequest::new(tool, json!({}), ".");
+    assert!(matches!(
+        engine.check(&request("echo")),
+        PermissionDecision::Ask { .. }
+    ));
+    let responses = vec![
+        single_tool_call(call_id, "skill", r#"{"name":"demo"}"#, 10),
+        MockResponse::text("done"),
+    ];
+    let policy: Arc<dyn Policy> = engine.clone();
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(responses)),
+        tools,
+        policy,
+        AgentConfig {
+            max_retries: 0,
+            ..AgentConfig::default()
+        },
+    );
+    let mut session = MemorySession::new(".");
+    let outcome = agent
+        .run_turn(
+            &mut session,
+            "load the skill",
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert!(matches!(
+        engine.check(&request("echo")),
+        PermissionDecision::Allow { .. }
+    ));
+    assert!(matches!(
+        engine.check(&request("write_file")),
+        PermissionDecision::Deny { .. }
+    ));
+}
+
+#[tokio::test]
+async fn successful_file_operations_activate_path_conditional_skills() {
+    let call_id = ToolCallId::new("call-read").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(PathReadTool));
+    let activator = Arc::new(RecordingActivator::default());
+    let responses = vec![
+        single_tool_call(call_id, "read_file", r#"{"path":"notes/a.py"}"#, 10),
+        MockResponse::text("done"),
+    ];
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(responses)),
+        tools,
+        Arc::new(aox_policy::AllowAllPolicy),
+        AgentConfig {
+            max_retries: 0,
+            ..AgentConfig::default()
+        },
+    )
+    .with_skill_activator(activator.clone());
+    let mut session = MemorySession::new(".");
+    let outcome = agent
+        .run_turn(&mut session, "read it", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert_eq!(
+        activator
+            .paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone(),
+        vec![PathBuf::from("./notes/a.py")]
+    );
+}
+
+#[tokio::test]
+async fn invoked_skills_are_restored_after_compaction() {
+    use aox_compact::CompactionPolicy;
+    let call_id = ToolCallId::new("call-skill").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(SkillMetaTool));
+    let config = AgentConfig {
+        max_retries: 0,
+        compaction: CompactionPolicy {
+            trigger_tokens: Some(900),
+            retain_percent: 0,
+            ..CompactionPolicy::default()
+        },
+        ..AgentConfig::default()
+    };
+    let responses = vec![
+        single_tool_call(call_id, "skill", r#"{"name":"demo"}"#, 900),
+        MockResponse::text("<summary>condensed history</summary>"),
+        MockResponse::text("done"),
+    ];
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(responses)),
+        tools,
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    let outcome = agent
+        .run_turn(&mut session, "load it", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    let events = session.events_snapshot();
+    assert!(events.iter().any(|event| matches!(
+        event.data,
+        SessionEventData::CompactionEnd { error: None, .. }
+    )));
+    let messages = try_derive_messages(events).unwrap();
+    let checkpoint = messages
+        .iter()
+        .position(|message| message.source == MessageSource::CompactCheckpoint)
+        .expect("checkpoint");
+    let restored = messages
+        .iter()
+        .position(|message| {
+            message.source
+                == MessageSource::Plugin {
+                    name: INVOKED_SKILLS_SOURCE.to_string(),
+                }
+        })
+        .expect("restored skill instructions");
+    assert!(restored > checkpoint);
+    assert!(messages[restored]
+        .text()
+        .contains("Demo body: keep the invariant."));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.source
+                == MessageSource::Plugin {
+                    name: INVOKED_SKILLS_SOURCE.to_string(),
+                })
+            .count(),
+        1
+    );
+    assert_eq!(messages.last().unwrap().text(), "done");
 }

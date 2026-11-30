@@ -66,6 +66,15 @@ pub use step_inbox::{LocalStepInbox, StepInbox};
 /// context snapshot.
 pub const CONTEXT_SNAPSHOT_SOURCE: &str = "aox.context.snapshot";
 
+/// Plugin source of the post-compaction reminder that re-states invoked skill
+/// instructions. The `aox.context.` prefix keeps it out of client transcripts.
+pub const INVOKED_SKILLS_SOURCE: &str = "aox.context.skills";
+
+const MAX_INVOKED_SKILLS: usize = 16;
+const MAX_INVOKED_SKILL_CHARS: usize = 8_000;
+const MAX_INVOKED_SKILLS_CHARS: usize = 32_000;
+const MAX_SKILL_ALLOWED_TOOLS: usize = 32;
+
 /// Model-visible notice appended when the user approves leaving plan mode.
 const PLAN_APPROVED_MESSAGE: &str = "Plan mode is off. The user approved the plan shown in the previous tool result; start implementing it now. Do not repeat the plan or ask for approval again.";
 
@@ -272,6 +281,20 @@ pub type ApprovalFuture<'a> = Pin<Box<dyn Future<Output = ApprovalOutcome> + Sen
 pub trait PostCompactContext: Send + Sync {
     /// Messages to re-append when they are missing from the current surface.
     fn messages(&self, events: &[SessionEvent], surface: &[SurfaceRow]) -> Vec<Message>;
+}
+
+/// Receives file paths touched by successful read/write/edit calls so
+/// path-conditional skills can enter the catalog.
+pub trait SkillPathActivator: Send + Sync {
+    fn activate_for_paths(&self, paths: &[PathBuf]) -> Vec<String>;
+}
+
+/// One skill body loaded by the model or the user. Bodies stay here so a
+/// compaction can re-state the instructions the session is still following.
+#[derive(Clone, Debug)]
+struct InvokedSkill {
+    name: String,
+    body: String,
 }
 
 pub trait ApprovalGate: Send + Sync {
@@ -689,6 +712,8 @@ pub struct Agent {
     context: Option<ContextRegistry>,
     context_source: Option<Arc<dyn ContextSource>>,
     post_compact: Option<Arc<dyn PostCompactContext>>,
+    skill_activator: Option<Arc<dyn SkillPathActivator>>,
+    invoked_skills: Arc<Mutex<Vec<InvokedSkill>>>,
     workspace: WorkspaceRecorder,
     hooks: aox_hooks::HookRegistry,
     admission: std::sync::Arc<aox_tools::ToolAdmission>,
@@ -890,6 +915,8 @@ impl Agent {
             context: None,
             context_source: None,
             post_compact: None,
+            skill_activator: None,
+            invoked_skills: Arc::new(Mutex::new(Vec::new())),
             workspace: WorkspaceRecorder::default(),
             hooks,
             admission: std::sync::Arc::new(aox_tools::ToolAdmission::new()),
@@ -1170,6 +1197,37 @@ impl Agent {
         self
     }
 
+    #[must_use]
+    pub fn with_skill_activator(mut self, activator: Arc<dyn SkillPathActivator>) -> Self {
+        self.skill_activator = Some(activator);
+        self
+    }
+
+    /// Records a skill whose instructions this session is following. The body
+    /// is re-stated after compaction while the cap allows.
+    pub fn record_invoked_skill(&self, name: &str, body: &str) {
+        let name = name.trim();
+        if name.is_empty() || body.trim().is_empty() {
+            return;
+        }
+        let body = body
+            .chars()
+            .take(MAX_INVOKED_SKILL_CHARS)
+            .collect::<String>();
+        let mut skills = self
+            .invoked_skills
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        skills.retain(|skill| skill.name != name);
+        skills.push(InvokedSkill {
+            name: name.to_string(),
+            body,
+        });
+        while skills.len() > MAX_INVOKED_SKILLS {
+            skills.remove(0);
+        }
+    }
+
     pub fn with_context_providers(mut self, registry: ContextRegistry) -> Self {
         self.context = Some(registry);
         self
@@ -1334,6 +1392,88 @@ impl Agent {
         Ok(())
     }
 
+    fn invoked_skills_message(&self) -> Option<Message> {
+        let skills = self
+            .invoked_skills
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if skills.is_empty() {
+            return None;
+        }
+        let mut text = String::from(
+            "The following skills were invoked earlier in this session. Their instructions remain in force; follow them unless a later user or developer instruction conflicts.\n",
+        );
+        let mut used = 0usize;
+        for skill in skills.iter().rev() {
+            let entry = format!("\n## Skill: {}\n\n{}\n", skill.name, skill.body);
+            if used + entry.len() > MAX_INVOKED_SKILLS_CHARS {
+                break;
+            }
+            used += entry.len();
+            text.push_str(&entry);
+        }
+        Some(Message::new(
+            MessageRole::User,
+            MessageSource::Plugin {
+                name: INVOKED_SKILLS_SOURCE.to_string(),
+            },
+            vec![ContentBlock::text(text)],
+        ))
+    }
+
+    /// Pre-approves the tools an inline skill declared and keeps its body for
+    /// post-compaction restoration. Forked skills keep their own context and
+    /// never widen the parent.
+    fn apply_skill_result(&self, result: &ToolResult) {
+        if result.is_error {
+            return;
+        }
+        let Some(skill) = result.meta.as_ref().and_then(|meta| meta.get("skill")) else {
+            return;
+        };
+        if skill
+            .get("forked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Some(tools) = skill.get("allowed_tools").and_then(Value::as_array) {
+            for tool in tools
+                .iter()
+                .filter_map(Value::as_str)
+                .take(MAX_SKILL_ALLOWED_TOOLS)
+            {
+                self.add_session_rule(tool);
+            }
+        }
+        if let (Some(name), Some(body)) = (
+            skill.get("name").and_then(Value::as_str),
+            skill.get("body").and_then(Value::as_str),
+        ) {
+            self.record_invoked_skill(name, body);
+        }
+    }
+
+    fn activate_skill_paths(&self, name: Option<&str>, input: &Value, cwd: &str) {
+        let Some(activator) = &self.skill_activator else {
+            return;
+        };
+        if !matches!(name, Some("read_file" | "write_file" | "edit_file")) {
+            return;
+        }
+        let Some(path) = input.get("path").and_then(Value::as_str) else {
+            return;
+        };
+        let path = Path::new(path);
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            Path::new(cwd).join(path)
+        };
+        activator.activate_for_paths(&[absolute]);
+    }
+
     /// Restores runtime context and project context that a compaction may
     /// have shadowed. Runs inside the same turn so the next request keeps its
     /// project constraints.
@@ -1356,22 +1496,35 @@ impl Agent {
             &cwd,
             &projection_todos(events),
         )?;
-        let Some(rebuilder) = &self.post_compact else {
-            return Ok(());
-        };
+        if let Some(rebuilder) = &self.post_compact {
+            surface
+                .sync(events)
+                .map_err(|error| AgentError::Derive(error.to_string()))?;
+            let missing = rebuilder
+                .messages(events, surface.rows())
+                .into_iter()
+                .filter(|message| !surface_contains(surface, message))
+                .map(|message| NewSessionEvent::visible(SessionEventData::UserMessage { message }))
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                append(session, observer, events, missing)?;
+            }
+        }
         surface
             .sync(events)
             .map_err(|error| AgentError::Derive(error.to_string()))?;
-        let missing = rebuilder
-            .messages(events, surface.rows())
-            .into_iter()
-            .filter(|message| !surface_contains(surface, message))
-            .map(|message| NewSessionEvent::visible(SessionEventData::UserMessage { message }))
-            .collect::<Vec<_>>();
-        if missing.is_empty() {
-            return Ok(());
+        if let Some(message) = self.invoked_skills_message() {
+            if !surface_contains(surface, &message) {
+                append(
+                    session,
+                    observer,
+                    events,
+                    vec![NewSessionEvent::visible(SessionEventData::UserMessage {
+                        message,
+                    })],
+                )?;
+            }
         }
-        append(session, observer, events, missing)?;
         Ok(())
     }
 
@@ -1983,6 +2136,10 @@ impl Agent {
             }
 
             let tool_calls = output.tool_calls();
+            let tool_inputs = tool_calls
+                .iter()
+                .map(|call| serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null))
+                .collect::<Vec<_>>();
             if tool_calls.is_empty() {
                 discard_early(
                     &mut early_tools,
@@ -2247,7 +2404,7 @@ impl Agent {
                 }
             }
             let mut plan_review_cancelled = false;
-            for (result, name) in results.into_iter().zip(call_names) {
+            for (index, (result, name)) in results.into_iter().zip(call_names).enumerate() {
                 let plan_exit = if name.as_deref() == Some(EXIT_PLAN_MODE_TOOL) {
                     let meta = result.meta.as_ref();
                     Some((
@@ -2279,6 +2436,12 @@ impl Agent {
                         })
                         .transpose()?
                 };
+                if name.as_deref() == Some("skill") {
+                    self.apply_skill_result(&result);
+                } else if !result.is_error {
+                    let input = tool_inputs.get(index).cloned().unwrap_or(Value::Null);
+                    self.activate_skill_paths(name.as_deref(), &input, &cwd);
+                }
                 let post_hook = name.map(|name| {
                     (
                         name,

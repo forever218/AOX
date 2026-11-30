@@ -11,6 +11,7 @@ aox-api.workspace = true
 aox-attachment.workspace = true
 aox-config.workspace = true
 aox-i18n.workspace = true
+aox-skills.workspace = true
 aox-types.workspace = true
 anyhow.workspace = true
 crossterm.workspace = true

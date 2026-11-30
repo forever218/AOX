@@ -2821,3 +2821,48 @@ mapping, and a management surface.
 Reason: V2-29 requires a versioned searchable index, digest-verified
 install/update/rollback, dependency closure, secret-safe userConfig, orphan GC,
 strict enterprise mode, and a Discover/install surface.
+
+## D-95 Skills add conditional paths, policy-scoped tools, and forked execution
+
+- CC loads skills from skill directories and legacy command directories, parses
+  frontmatter for `paths`, `allowed-tools`, `model`, `effort`, `context: fork`,
+  `agent`, and the two invoke toggles, activates path-filtered skills when file
+  tools touch a match, and re-attaches invoked bodies after compaction. AOX
+  keeps that model with its own file layout and tool names.
+- `SkillRegistry` is shared by the prompt source, the `skill` tool, and the
+  file-path activation hook. Frontmatter adds `allowed-tools`, `model`,
+  `context: fork`, `agent`, `disable-model-invocation`, `user-invocable`, and
+  `paths`. `paths` uses gitignore matching relative to the workspace; an
+  activation survives a directory rescan for the session. Conditional skills
+  are absent from the catalog until activated. `disable-model-invocation` hides
+  a skill from the model catalog and rejects a direct tool call;
+  `user-invocable: false` hides it from the TUI palette while leaving model
+  invocation open.
+- An inline invocation applies its `allowed-tools` as session allow rules only
+  after the skill call itself passed policy. Deny rules still win and the
+  active permission mode still applies; entries are AOX permission rule texts
+  such as `shell(git:*)`. Inline bodies are recorded, and after a successful
+  compaction the agent re-states the most recent bodies in one bounded
+  `aox.context.skills` message (16 skills, 8k characters each, 32k total). The
+  `model` field is parsed and retained on the skill, but an inline invocation
+  does not switch the session model; typed-command model selection is V2-32,
+  and a forked skill uses its agent preset's model.
+- `context: fork` runs the body through the host subagent provider and returns
+  the child report as the tool result. The `agent` field selects a subagent
+  preset; without one the child keeps the default read-only preset, so a fork
+  never widens the parent's privileges. A fork is not recorded for compaction
+  recall because its context is gone.
+- AOX checks skill-directory modification stamps before each context snapshot
+  and skill call instead of running an OS file-notification watcher. Edits,
+  additions, and removals are visible before the next request without a
+  dedicated thread; the trade-off is a small stat cost per turn.
+- The TUI adds built-in prompt commands `/init`, `/review`, `/security-review`,
+  `/commit`, and `/simplify`, and lists user-invocable skills in its command
+  palette. A user invocation submits the expanded body with its skill identity
+  recorded so compaction can restore it. A user-invoked `context: fork` skill
+  currently runs inline in the current session; the model-facing `skill` tool
+  is the fork path.
+
+Reason: V2-30 requires path activation, a watcher, invocation policy,
+policy-scoped allowed tools, fork execution through the subagent registry,
+post-compaction restoration, and built-in commands.

@@ -410,8 +410,16 @@ skill catalog from `~/.config/aox/skills` and, when trusted,
 `<workspace>/.aox/skills`, and MCP server instructions; the full `SKILL.md` body
 is loaded on demand through the `skill` tool. The snapshot is full on the first
 turn, after a checkpoint, and after a directory move, and a delta otherwise, so
-tool and skill changes never alter the cached system prefix (D-82). A turn
-contains steps; each
+tool and skill changes never alter the cached system prefix (D-82). `SKILL.md`
+frontmatter adds `paths` (gitignore patterns that gate activation until a
+read/write/edit touches a match), `allowed-tools` (session allow rules applied
+only after the skill call passed policy, with deny rules still winning),
+`disable-model-invocation`/`user-invocable`, and `context: fork`/`agent` (the
+body runs through the subagent provider with the named preset). Skill directory
+mtime stamps are checked before each snapshot, so edits and new skills are
+picked up without a restart. Inline invocations are recorded and their bounded
+bodies are re-stated after compaction in an `aox.context.skills` message. A
+turn contains steps; each
 step is one model request plus its tool batch. Retries happen at the step's
 request boundary and never repeat user admission or `pre_step` work. Recoverable
 provider errors are withheld until recovery is exhausted; fallback is a

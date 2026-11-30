@@ -301,3 +301,80 @@ async fn a_host_agent_memory_provider_reaches_the_core() {
         "the core used the host agent's memory provider for session memory"
     );
 }
+
+#[tokio::test]
+async fn a_large_skill_catalog_is_bounded_and_unchanged_catalogs_are_not_resent() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let skills = workspace.join(".aox/skills");
+    for index in 0..64 {
+        let directory = skills.join(format!("s{index}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!(
+                "---\nname: skill-{index}\ndescription: {}\n---\nBody {index}.\n",
+                "d".repeat(180)
+            ),
+        )
+        .unwrap();
+    }
+    let adapter = Arc::new(MockAdapter::new(vec![
+        MockResponse::text("first"),
+        MockResponse::text("second"),
+    ]));
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: workspace.clone(),
+        trust_project: true,
+        permission_mode: PermissionMode::BypassPermissions,
+        subagent_enabled: false,
+        ..CoreSettings::default()
+    };
+    let core = CoreHandle::open_local_with_builder(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+        RuntimeBuilder::new().with_adapter(adapter.clone()),
+    )
+    .unwrap();
+    let id = core.session_id();
+    core.submit("one").unwrap();
+    core.when_idle().await.unwrap();
+    assert!(adapter
+        .requests()
+        .first()
+        .is_some_and(|request| request.tools.iter().any(|tool| tool.name == "skill")));
+    core.submit("two").unwrap();
+    core.when_idle().await.unwrap();
+    core.shutdown().unwrap();
+
+    let mut read = JsonlSessionStore::new(temp.path().join("sessions"))
+        .open(id, Access::Read)
+        .unwrap();
+    let events = read.read_all().unwrap();
+    let snapshots = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::ContextSnapshot { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "an unchanged catalog must not produce a second snapshot"
+    );
+    let text = snapshots[0].text();
+    let skill_lines = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("- skill-"))
+        .collect::<Vec<_>>();
+    let bytes = skill_lines.iter().map(|line| line.len() + 1).sum::<usize>();
+    assert!(bytes <= aox_skills::MAX_CATALOG_BYTES, "{bytes}");
+    assert!(text.contains("[skill catalog truncated]"));
+    assert!(text.contains("- skill-0:"));
+}

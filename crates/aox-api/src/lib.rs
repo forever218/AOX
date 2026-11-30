@@ -2412,6 +2412,11 @@ enum Command {
     Wake,
     ReloadPolicy(Vec<PermissionRule>),
     SetPermissionMode(PermissionMode),
+    GrantTools(Vec<String>),
+    RecordSkill {
+        name: String,
+        body: String,
+    },
     Goal {
         command: GoalCommand,
         reply: std::sync::mpsc::SyncSender<Result<Option<GoalView>, GoalError>>,
@@ -2671,6 +2676,8 @@ impl CoreHandle {
             mcp,
             adapter,
             workspace: runtime_workspace,
+            skills: _skill_registry,
+            skill_forks,
             providers,
         } = builder.build_with_adapter(
             &settings,
@@ -2743,6 +2750,10 @@ impl CoreHandle {
         let subagents = provider.clone();
         if settings.subagent_enabled {
             let task: Arc<dyn SubagentProvider> = provider.clone();
+            skill_forks.set(Arc::new(subagents::ProviderSkillForker::new(
+                provider.clone(),
+                agent_presets.clone(),
+            )));
             agent = agent
                 .with_tool(Arc::new(TaskTool::with_catalog(
                     task.clone(),
@@ -3538,6 +3549,27 @@ impl CoreHandle {
         self.submit_with_receipt(input).map(|_| ())
     }
 
+    /// Pre-approves tools a user-invoked skill declared. Deny rules and the
+    /// active permission mode still apply.
+    pub fn grant_tools(&self, tools: &[String]) -> Result<(), CoreError> {
+        if tools.is_empty() {
+            return Ok(());
+        }
+        self.commands
+            .send(Command::GrantTools(tools.to_vec()))
+            .map_err(|_| CoreError::Closed)
+    }
+
+    /// Records a user-invoked skill so compaction can restore its body.
+    pub fn record_skill(&self, name: &str, body: &str) -> Result<(), CoreError> {
+        self.commands
+            .send(Command::RecordSkill {
+                name: name.to_string(),
+                body: body.to_string(),
+            })
+            .map_err(|_| CoreError::Closed)
+    }
+
     /// Queues a user message and returns the identity it will carry in the session log.
     pub fn submit_with_receipt(&self, input: impl Into<String>) -> Result<MessageId, CoreError> {
         self.submit_message(Message::user(input))
@@ -4295,18 +4327,41 @@ impl ContextSource for ProjectContextSource {
 
 struct SessionContextSource {
     project: Option<ProjectContextSource>,
-    skills: Vec<ContextItem>,
+    skills: Arc<aox_skills::SkillRegistry>,
     mcp: Vec<ContextItem>,
 }
 
 impl ContextSource for SessionContextSource {
     fn items(&self, input: &ContextInput) -> Vec<ContextItem> {
+        self.skills.refresh();
         let mut items = self
             .project
             .as_ref()
             .map(|project| project.items(input))
             .unwrap_or_default();
-        items.extend(self.skills.iter().cloned());
+        let mut budget = aox_skills::MAX_CATALOG_BYTES;
+        for skill in self.skills.skills() {
+            if !skill.model_invocable() {
+                continue;
+            }
+            let line = format!("- {}: {}", skill.name, skill.description);
+            if line.len() + 1 > budget {
+                items.push(ContextItem::new(
+                    "skill:truncated",
+                    211,
+                    ContextItemKind::Skill,
+                    "[skill catalog truncated]",
+                ));
+                break;
+            }
+            budget = budget.saturating_sub(line.len() + 1);
+            items.push(ContextItem::new(
+                format!("skill:{}", skill.name),
+                210,
+                ContextItemKind::Skill,
+                line,
+            ));
+        }
         items.extend(self.mcp.iter().cloned());
         items
     }
@@ -4526,6 +4581,14 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     Some(Command::Panic) => panic!("test core panic"),
                     Some(Command::Wake) => {}
                     Some(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
+                    Some(Command::GrantTools(tools)) => {
+                        for tool in tools {
+                            agent.add_session_rule(&tool);
+                        }
+                    }
+                    Some(Command::RecordSkill { name, body }) => {
+                        agent.record_invoked_skill(&name, &body);
+                    }
                     Some(Command::SetPermissionMode(mode)) => {
                         apply_permission_mode(&mut *session, &agent, &io, mode);
                     }
@@ -4700,6 +4763,16 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         }
                         Some(Command::ReloadPolicy(rules)) => {
                             agent.replace_policy_rules(rules);
+                            continue;
+                        }
+                        Some(Command::GrantTools(tools)) => {
+                            for tool in tools {
+                                agent.add_session_rule(&tool);
+                            }
+                            continue;
+                        }
+                        Some(Command::RecordSkill { name, body }) => {
+                            agent.record_invoked_skill(&name, &body);
                             continue;
                         }
                         Some(Command::SetPermissionMode(mode)) => {
@@ -4893,6 +4966,14 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             }
                             Some(Command::ReloadPolicy(rules)) => {
                                 pending_policy_rules = Some(rules);
+                            }
+                            Some(Command::GrantTools(tools)) => {
+                                for tool in tools {
+                                    agent.add_session_rule(&tool);
+                                }
+                            }
+                            Some(Command::RecordSkill { name, body }) => {
+                                agent.record_invoked_skill(&name, &body);
                             }
                             Some(Command::SetPermissionMode(mode)) => {
                                 // The session is borrowed by the running turn,
@@ -5316,6 +5397,14 @@ fn drain_idle_commands(
             Ok(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
             Ok(Command::SetPermissionMode(mode)) => {
                 apply_permission_mode(session, agent, io, mode);
+            }
+            Ok(Command::GrantTools(tools)) => {
+                for tool in tools {
+                    agent.add_session_rule(&tool);
+                }
+            }
+            Ok(Command::RecordSkill { name, body }) => {
+                agent.record_invoked_skill(&name, &body);
             }
             Ok(Command::Goal { command, reply }) => {
                 let result = apply_goal_command(session, io.goal, io, command);

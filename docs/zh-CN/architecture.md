@@ -330,7 +330,13 @@ user 消息承载这些事实、经宿主 `ContextSource` 提供的项目指令�
 工具名、有界技能目录（`~/.config/aox/skills` 与受信任时的
 `<workspace>/.aox/skills`）以及 MCP 服务器说明；完整 `SKILL.md` 由 `skill`
 工具按需加载。首次回合、检查点之后与目录移动之后发送全量快照，其余回合只
-发送增量，因此工具与技能变化不会改变缓存的系统前缀（D-82）。一个 `Agent` 负责一个会话，一次只运行一个 turn。turn 由零个或多个
+发送增量，因此工具与技能变化不会改变缓存的系统前缀（D-82）。`SKILL.md`
+frontmatter 还支持 `paths`（gitignore 模式；只有 read/write/edit 触及匹配
+路径后才进入目录）、`allowed-tools`（技能调用通过策略后作为会话允许规则，
+deny 仍然优先）、`disable-model-invocation`/`user-invocable` 以及
+`context: fork`/`agent`（正文经子代理提供方以指定预设运行）。每次快照前检查
+技能目录的 mtime，编辑与新增无需重启即可生效。内联调用会被记录，压缩后以有界
+的 `aox.context.skills` 消息重新声明其正文。一个 `Agent` 负责一个会话，一次只运行一个 turn。turn 由零个或多个
 step 组成；每个 step 是一次模型请求加一批工具调用。重试发生在 step
 内的请求边界，不重跑 `pre_step` 或用户输入准入。
 

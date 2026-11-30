@@ -14,9 +14,11 @@ use aox_session::{
     SessionOrigin, SessionStore, SessionSummary, TurnEndReason, UsageProjection,
 };
 use aox_session_jsonl::{JsonlSessionHandle, JsonlSessionStore};
+use aox_skills::{SkillForkFuture, SkillForkRequest, SkillForker};
 use aox_subagent::{
-    AgentCatalog, AgentPreset, ChildFactory, ChildSession, SubagentError, SubagentTaskStatus,
-    SubagentTaskView, DEFAULT_CHILD_STEPS, MAX_PRESET_STEPS,
+    AgentCatalog, AgentPreset, ChildFactory, ChildSession, Delivery, SubagentError,
+    SubagentProvider, SubagentStartRequest, SubagentTaskStatus, SubagentTaskView,
+    DEFAULT_CHILD_STEPS, MAX_PRESET_STEPS,
 };
 use aox_tools::ToolRegistry;
 use aox_tools_builtin::{register_read_only_builtins, EditFileTool, ShellTool, WriteFileTool};
@@ -61,6 +63,80 @@ impl Default for ChildProviders {
 
 const READ_ONLY_SUBAGENT_PROMPT: &str = "You are an in-process read-only subagent. Work only on the delegated task, use the available read/search tools, and finish with a concise answer. You cannot edit files, run shell commands, or delegate further.";
 const SCOPED_SUBAGENT_PROMPT: &str = "You are an in-process subagent. Work only on the delegated task. You may use only the provided tools; shell commands must begin with an allowed prefix. Stay inside the workspace, do not delegate, and finish with a concise report.";
+
+/// Runs `context: fork` skills through the same in-process subagent provider
+/// the `task` tool uses. An `agent` frontmatter field selects a preset; without
+/// one the child keeps the default read-only tool set.
+pub struct ProviderSkillForker {
+    provider: Arc<dyn SubagentProvider>,
+    agents: Arc<AgentCatalog>,
+}
+
+impl ProviderSkillForker {
+    #[must_use]
+    pub fn new(provider: Arc<dyn SubagentProvider>, agents: Arc<AgentCatalog>) -> Self {
+        Self { provider, agents }
+    }
+}
+
+impl SkillForker for ProviderSkillForker {
+    fn run<'a>(&'a self, request: SkillForkRequest) -> SkillForkFuture<'a> {
+        Box::pin(async move {
+            let preset = match request.agent.as_deref() {
+                Some(name) => Some(
+                    self.agents
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown skill agent preset: {name}"))?,
+                ),
+                None => None,
+            };
+            let run = self
+                .provider
+                .start(SubagentStartRequest {
+                    prompt: request.prompt,
+                    name: Some(skill_agent_name(&request.skill)),
+                    preset,
+                    delivery: Delivery::Caller,
+                    cancel: request.cancel,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            let result = run
+                .result
+                .await
+                .map_err(|_| "skill subagent terminated".to_string())?;
+            if !result.stop_reason.is_completed() {
+                return Err(format!(
+                    "skill subagent ended: {}",
+                    result.stop_reason.label()
+                ));
+            }
+            Ok(result.output)
+        })
+    }
+}
+
+fn skill_agent_name(skill: &str) -> String {
+    let mut name = String::from("skill-");
+    for character in skill.chars() {
+        if name.len() >= 32 {
+            break;
+        }
+        if character.is_ascii_alphanumeric() {
+            name.push(character.to_ascii_lowercase());
+        } else if !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    while name.ends_with('-') {
+        name.pop();
+    }
+    if name == "skill" {
+        name.push_str("-run");
+    }
+    name
+}
 
 impl LocalChildFactory {
     fn create_child(
@@ -873,6 +949,36 @@ mod resume_tests {
             team: None,
             providers: ChildProviders::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn skill_forks_run_through_the_provider_and_report_the_child_output() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let parent = SessionHeader::new(workspace.to_string_lossy());
+        let provider = Arc::new(InProcessSubagentProvider::new(
+            Arc::new(factory(&temp, vec![MockResponse::text("child report")])),
+            parent,
+            Arc::new(std::sync::Mutex::new(Inbox::new())),
+            1,
+            4,
+        ));
+        let forker = ProviderSkillForker::new(provider.clone(), Arc::new(AgentCatalog::builtins()));
+        let report = forker
+            .run(SkillForkRequest {
+                skill: "deploy".to_string(),
+                prompt: "Ship it.".to_string(),
+                agent: None,
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(report, "child report");
+        let tasks = provider.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].name, "skill-deploy");
+        assert!(tasks[0].prompt.contains("Ship it."));
     }
 
     async fn run(child: &mut ChildSession, prompt: &str) -> aox_agent::TurnOutcome {

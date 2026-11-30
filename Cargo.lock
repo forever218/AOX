@@ -471,9 +471,11 @@ dependencies = [
  "aox-tools",
  "aox-types",
  "futures-util",
+ "ignore",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -568,6 +570,7 @@ dependencies = [
  "aox-sandbox",
  "aox-session",
  "aox-session-jsonl",
+ "aox-skills",
  "aox-tools",
  "aox-tools-builtin",
  "aox-types",

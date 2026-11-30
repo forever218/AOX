@@ -80,7 +80,15 @@ impl Builtin {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandAction {
     Builtin(Builtin),
-    Prompt { body: String },
+    Prompt {
+        body: String,
+    },
+    /// A user-invocable `SKILL.md` package. The body is read when the command
+    /// runs so edits made during the session are picked up.
+    Skill {
+        path: PathBuf,
+        allowed_tools: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,6 +111,11 @@ pub enum ParsedCommand {
     Plan(String),
     Goal(String),
     Prompt(String),
+    Skill {
+        name: String,
+        text: String,
+        allowed_tools: Vec<String>,
+    },
     Unknown(String),
     None,
 }
@@ -135,12 +148,16 @@ impl CommandRegistry {
             description: builtin.description().to_string(),
             action: CommandAction::Builtin(builtin),
         })
-        .collect();
-        Self { commands }
+        .collect::<Vec<_>>();
+        let mut registry = Self { commands };
+        for command in prompt_builtins() {
+            registry.push(command);
+        }
+        registry
     }
 
-    /// Discovers user prompt commands and, when `include_project`, workspace
-    /// prompt commands. Built-ins always take precedence.
+    /// Discovers user prompt commands, workspace prompt commands, and
+    /// user-invocable skills. Built-ins always take precedence.
     #[must_use]
     pub fn discover(workspace: &Path, include_project: bool) -> Self {
         let mut prompt: BTreeMap<String, CommandSpec> = BTreeMap::new();
@@ -150,18 +167,25 @@ impl CommandRegistry {
         if include_project {
             collect(&workspace.join(".aox").join("commands"), &mut prompt);
         }
-        let mut commands = Self::builtins().commands;
-        let builtins = commands
-            .iter()
-            .map(|command| command.name.clone())
-            .collect::<Vec<_>>();
+        let mut registry = Self::builtins();
         for (_, command) in prompt {
-            if !builtins.contains(&command.name) {
-                commands.push(command);
-            }
+            registry.push(command);
         }
-        commands.truncate(MAX_COMMANDS);
-        Self { commands }
+        for skill in aox_skills::SkillRegistry::discover(workspace, include_project).skills() {
+            if !skill.user_invocable {
+                continue;
+            }
+            registry.push(CommandSpec {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                action: CommandAction::Skill {
+                    path: skill.path.clone(),
+                    allowed_tools: skill.allowed_tools.clone(),
+                },
+            });
+        }
+        registry.commands.truncate(MAX_COMMANDS);
+        registry
     }
 
     #[must_use]
@@ -216,8 +240,92 @@ impl CommandRegistry {
         match &command.action {
             CommandAction::Builtin(builtin) => ParsedCommand::Builtin(*builtin),
             CommandAction::Prompt { body } => ParsedCommand::Prompt(expand(body, args)),
+            CommandAction::Skill {
+                path,
+                allowed_tools,
+            } => {
+                let Ok(text) = fs::read_to_string(path) else {
+                    return ParsedCommand::Unknown(command.name.clone());
+                };
+                let (_, body) = split_frontmatter(&text);
+                if body.trim().is_empty() {
+                    return ParsedCommand::Unknown(command.name.clone());
+                }
+                ParsedCommand::Skill {
+                    name: command.name.clone(),
+                    text: expand(truncate_utf8(body.trim(), MAX_BODY_BYTES).as_str(), args),
+                    allowed_tools: allowed_tools.clone(),
+                }
+            }
         }
     }
+}
+
+fn prompt_builtins() -> Vec<CommandSpec> {
+    const COMMANDS: &[(&str, &str, &str)] = &[
+        (
+            "init",
+            "Analyze the repository and update AGENTS.md",
+            r#"Analyze this repository and create or update AGENTS.md at the project root.
+
+Cover the languages, crates or packages, and entry points; the exact build, format, lint, test, and documentation commands; architecture boundaries and generated or read-only directories; and conventions that are not obvious from the code.
+
+Read the existing AGENTS.md first when present and preserve correct user content. Keep the file concise and factual. Do not invent commands; verify them from the repository configuration.
+
+$ARGUMENTS"#,
+        ),
+        (
+            "review",
+            "Review the current change for concrete defects",
+            r#"Review the current change for concrete defects.
+
+Use `git status` and `git diff` (against HEAD, or against the named base) to identify the change, then trace the affected call sites. Report confirmed problems with file paths and line numbers, ordered by severity, and separate speculation from confirmed defects. Do not modify files.
+
+$ARGUMENTS"#,
+        ),
+        (
+            "security-review",
+            "Review the current change for security problems",
+            r#"Run a security review of the pending change.
+
+Read the diff, then check for injection and command construction flaws, path traversal, secret or credential exposure, unsafe or privileged operations, permissive network access, and dependency or supply-chain risks. Report each finding with its file, line, impact, and a concrete fix. Do not modify files.
+
+$ARGUMENTS"#,
+        ),
+        (
+            "commit",
+            "Create a git commit for the current work",
+            r#"Create a git commit for the current work.
+
+1. Run `git status` and `git diff` (staged and unstaged) and inspect recent commit messages for style.
+2. Stage the files that belong to this change; never stage secrets such as .env or credential files.
+3. Write a concise message that explains what changed and why.
+4. Commit. Do not push, amend, rebase, or change branches unless the user asked.
+
+If hooks fail, fix the cause and create a new commit rather than bypassing them.
+
+$ARGUMENTS"#,
+        ),
+        (
+            "simplify",
+            "Review changed code for reuse and simplification",
+            r#"Review the changed code for reuse, simplification, and efficiency, then apply safe improvements.
+
+Look for duplicated logic that an existing helper covers, dead or redundant branches, unnecessary allocations or copies, and error handling that can be expressed more directly. Preserve behavior and public interfaces. Run the project's format, lint, and test gates after editing.
+
+$ARGUMENTS"#,
+        ),
+    ];
+    COMMANDS
+        .iter()
+        .map(|(name, description, body)| CommandSpec {
+            name: (*name).to_string(),
+            description: (*description).to_string(),
+            action: CommandAction::Prompt {
+                body: (*body).to_string(),
+            },
+        })
+        .collect()
 }
 
 fn expand(body: &str, args: &str) -> String {
@@ -364,23 +472,75 @@ mod tests {
         let dir = temp.path().join(".aox/commands");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            dir.join("review.md"),
-            "---\ndescription: Review a change\n---\nReview $ARGUMENTS carefully.\n",
+            dir.join("audit.md"),
+            "---\ndescription: Audit a change\n---\nAudit $ARGUMENTS carefully.\n",
         )
         .unwrap();
         let untrusted = CommandRegistry::discover(temp.path(), false);
         assert!(!untrusted
             .commands()
             .iter()
-            .any(|command| command.name == "review"));
+            .any(|command| command.name == "audit"));
         let trusted = CommandRegistry::discover(temp.path(), true);
         assert_eq!(
-            trusted.parse("/review the diff"),
-            ParsedCommand::Prompt("Review the diff carefully.".to_string())
+            trusted.parse("/audit the diff"),
+            ParsedCommand::Prompt("Audit the diff carefully.".to_string())
         );
         assert_eq!(
-            trusted.parse("/review"),
-            ParsedCommand::Prompt("Review  carefully.".to_string())
+            trusted.parse("/audit"),
+            ParsedCommand::Prompt("Audit  carefully.".to_string())
+        );
+    }
+
+    #[test]
+    fn builtin_prompt_commands_expand() {
+        let registry = CommandRegistry::builtins();
+        for name in ["init", "review", "security-review", "commit", "simplify"] {
+            let ParsedCommand::Prompt(text) = registry.parse(&format!("/{name}")) else {
+                panic!("/{name} must be a prompt command");
+            };
+            assert!(!text.trim().is_empty(), "/{name} body is empty");
+        }
+        let ParsedCommand::Prompt(text) = registry.parse("/commit fix the bug") else {
+            panic!("commit must expand arguments");
+        };
+        assert!(text.contains("fix the bug"), "{text}");
+    }
+
+    #[test]
+    fn user_invocable_skills_become_prompt_commands() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path().join(".aox/skills/auditor");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: audit-skill\ndescription: Audit a change\n\
+             allowed-tools: read_file, shell(git:*)\n---\nAudit $ARGUMENTS.\n",
+        )
+        .unwrap();
+        let hidden = temp.path().join(".aox/skills/hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(
+            hidden.join("SKILL.md"),
+            "---\nname: hidden-skill\ndescription: Hidden\nuser-invocable: false\n---\nHidden.\n",
+        )
+        .unwrap();
+        let registry = CommandRegistry::discover(temp.path(), true);
+        assert!(registry
+            .commands()
+            .iter()
+            .any(|command| command.name == "audit-skill"));
+        assert!(!registry
+            .commands()
+            .iter()
+            .any(|command| command.name == "hidden-skill"));
+        assert_eq!(
+            registry.parse("/audit-skill the patch"),
+            ParsedCommand::Skill {
+                name: "audit-skill".to_string(),
+                text: "Audit the patch.".to_string(),
+                allowed_tools: vec!["read_file".to_string(), "shell(git:*)".to_string()],
+            }
         );
     }
 
@@ -407,7 +567,7 @@ mod tests {
                 body: "shadow".to_string(),
             },
         });
-        assert_eq!(registry.commands().len(), 17);
+        assert_eq!(registry.commands().len(), 22);
         registry.push(CommandSpec {
             name: "deploy".to_string(),
             description: "Deploy the service".to_string(),
