@@ -995,6 +995,16 @@ fn modes_response(current: aox_types::PermissionMode) -> Value {
     })
 }
 
+fn continue_interrupted(params: &Value) -> Result<bool, RpcError> {
+    match params.get("continueInterrupted") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(RpcError::invalid_input(
+            "continueInterrupted must be a boolean",
+        )),
+    }
+}
+
 /// Host-supplied additional roots. ACP hosts are trusted clients, so these
 /// are granted durable trust the same way the session cwd is.
 fn additional_directories(params: &Value) -> Result<Vec<PathBuf>, RpcError> {
@@ -1035,6 +1045,7 @@ fn apply_additional_directories(core: &CoreHandle, roots: &[PathBuf]) -> Result<
 
 async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
     let additional = additional_directories(&params)?;
+    let continue_interrupted = continue_interrupted(&params)?;
     let raw_id = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -1078,15 +1089,30 @@ async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
         return Err(error);
     }
     let id = session.id.clone();
+    let continuation = if continue_interrupted {
+        match session.core.continue_interrupted() {
+            Ok(message) => message,
+            Err(error) => {
+                session.close().await;
+                return Err(RpcError::core_failure(&error));
+            }
+        }
+    } else {
+        None
+    };
     shared
         .sessions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(id.clone(), session);
-    Ok(json!({
+    let mut response = json!({
         "sessionId": id,
         "modes": modes_response(permission_mode)
-    }))
+    });
+    if let Some(message) = continuation {
+        response["continuation"] = json!(message.to_string());
+    }
+    Ok(response)
 }
 
 async fn session_list(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {

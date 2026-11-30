@@ -150,6 +150,143 @@ async fn jsonl_handle_resumes_initial_messages() {
 }
 
 #[tokio::test]
+async fn a_resumed_interrupted_turn_continues_on_request() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let root = temp.path().join("sessions");
+    let store = JsonlSessionStore::new(&root);
+    let header = SessionHeader::new(workspace.to_string_lossy());
+    let id = header.id;
+    {
+        let mut handle = store.create(header).unwrap();
+        let turn = aox_types::TurnId::new(1);
+        let step = aox_types::StepId::new(1);
+        let call = ToolCallId::new("call-1").unwrap();
+        let mut assistant = Message::assistant("", "mock", "mock-1");
+        assistant.content.push(aox_types::ContentBlock::ToolCall {
+            id: call.clone(),
+            name: "echo".to_string(),
+            arguments: "{}".to_string(),
+        });
+        handle
+            .append(&[
+                NewSessionEvent::new(SessionEventData::TurnStart { turn }),
+                NewSessionEvent::new(SessionEventData::StepStart { turn, step }),
+                NewSessionEvent::visible(SessionEventData::UserMessage {
+                    message: Message::user("do the work"),
+                }),
+                NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                    turn,
+                    step,
+                    message: assistant,
+                    usage: None,
+                    interrupted: false,
+                }),
+                NewSessionEvent::new(SessionEventData::ToolStarted {
+                    turn,
+                    step,
+                    call_id: call,
+                }),
+            ])
+            .unwrap();
+        handle.flush().unwrap();
+    }
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: workspace.clone(),
+        ..CoreSettings::default()
+    };
+    let adapter = Arc::new(MockAdapter::echo());
+    let agent = local_agent(adapter.clone(), &settings).unwrap();
+    let handle = store.open(id, Access::Write).unwrap();
+    let core = CoreHandle::from_jsonl_handle(handle, agent).unwrap();
+    assert_eq!(
+        core.resume_state(),
+        aox_session::ResumeState::InterruptedTurn
+    );
+    let continuation = core
+        .continue_interrupted()
+        .unwrap()
+        .expect("an interrupted turn accepts one continuation");
+    assert!(
+        core.continue_interrupted().unwrap().is_none(),
+        "a handle queues its continuation once"
+    );
+    core.when_idle().await.unwrap();
+    core.shutdown().unwrap();
+
+    let requests = adapter.requests();
+    assert!(
+        requests.iter().any(|request| request
+            .messages
+            .iter()
+            .any(|message| message.text() == aox_session::CONTINUATION_TEXT)),
+        "the continuation must reach the provider request"
+    );
+    let mut read = store.open(id, Access::Read).unwrap();
+    let events = read.read_all().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::UserMessage { message }
+            if message.id == continuation
+                && message.text() == aox_session::CONTINUATION_TEXT
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::AssistantMessage { message, .. }
+            if message.text() == format!("Mock reply: {}", aox_session::CONTINUATION_TEXT)
+    )));
+    read.close().unwrap();
+}
+
+#[test]
+fn a_balanced_session_offers_no_continuation() {
+    let turn = aox_types::TurnId::new(1);
+    let step = aox_types::StepId::new(1);
+    let events = vec![
+        aox_session::SessionEvent::materialize_at(
+            NewSessionEvent::new(SessionEventData::TurnStart { turn }),
+            aox_types::EventSeq::new(0),
+            0,
+        ),
+        aox_session::SessionEvent::materialize_at(
+            NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: Message::user("hello"),
+            }),
+            aox_types::EventSeq::new(1),
+            0,
+        ),
+        aox_session::SessionEvent::materialize_at(
+            NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                turn,
+                step,
+                message: Message::assistant("done", "mock", "mock-1"),
+                usage: None,
+                interrupted: false,
+            }),
+            aox_types::EventSeq::new(2),
+            0,
+        ),
+        aox_session::SessionEvent::materialize_at(
+            NewSessionEvent::new(SessionEventData::TurnEnd {
+                turn,
+                reason: aox_api::TurnEndReason::Completed,
+            }),
+            aox_types::EventSeq::new(3),
+            0,
+        ),
+    ];
+    let session = MemorySession::from_events(SessionHeader::new("."), events);
+    let agent = local_agent(Arc::new(MockAdapter::echo()), &CoreSettings::default()).unwrap();
+    let core = CoreHandle::new(Box::new(session), agent).unwrap();
+    assert_eq!(core.resume_state(), aox_session::ResumeState::Balanced);
+    assert!(core.continue_interrupted().unwrap().is_none());
+    core.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn opening_a_missing_session_fails() {
     let temp = TempDir::new().unwrap();
     let store = JsonlSessionStore::new(temp.path().join("sessions"));

@@ -134,6 +134,32 @@ memory use the view; only the turn's shared event read touches disk.
 `aox-bench` records the fold-only append, append-plus-message materialization,
 and one-step context estimation.
 
+### Request normalization, resume continuation, and chain links
+
+Every provider request and the compaction summary prefix passes the materialized
+surface through `aox_session::normalize_for_request`; the log is never modified.
+The passes run in order: merge assistant blocks that share a message id (a
+repair for fragment rows, see D-81), drop reasoning-only messages whose id has
+no non-reasoning partner, strip trailing reasoning from the final assistant,
+then repair tool pairs. Missing results are flushed before the next turn in
+tool-use declaration order; orphan results and whitespace-only user or assistant
+messages are dropped.
+
+`resume_state()` classifies a recovered log. A turn that is open, interrupted,
+aborted, or failed is continuable when the last surface message is not an
+assistant message; an assistant tail means the model already answered.
+`CoreHandle::continue_interrupted`, or `continueInterrupted` on ACP/SDK resume,
+queues one durable, plugin-sourced user message "Continue from where you left
+off." The core never starts work on its own.
+
+`SessionChain` derives parent links from the same events: an append continues
+the previous row, a tool result continues the assistant that declared its call
+(parallel results share a parent), a replacement continues the replaced row, and
+a compaction checkpoint starts a new chain whose logical parent is the last
+summarized row. If a checkpoint preserves a tail, the head row is relinked to
+the checkpoint; a missing head relinks nothing (fail-open). Links are provenance;
+the surface stays authoritative for content and order.
+
 ## Working directory
 
 `header.cwd` is the immutable project origin: it anchors trust, project rules,

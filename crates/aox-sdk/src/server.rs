@@ -857,6 +857,7 @@ async fn session_query(shared: &Arc<Shared>, params: Value) -> Result<Value, Rpc
 async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
     let factory = shared.factory()?;
     let session_id = session_id(&params)?;
+    let continue_interrupted = continue_interrupted(&params)?;
     let permission_mode = match params.get("permissionMode") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) => Some(parse_permission_mode(value)?),
@@ -879,12 +880,37 @@ async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
     ensure_resume_workspace(&factory, &session_id).await?;
     let core = open_core(&factory, &session_id, permission_mode, false).await?;
     let session = Session::start(shared.clone(), core, session_id, factory.approval_requests);
+    let continuation = if continue_interrupted {
+        match session.core.continue_interrupted() {
+            Ok(message) => message,
+            Err(error) => {
+                session.close().await;
+                return Err(RpcError::core_failure(&error));
+            }
+        }
+    } else {
+        None
+    };
     shared
         .sessions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(session.id.clone(), session);
-    Ok(json!({}))
+    let mut response = json!({});
+    if let Some(message) = continuation {
+        response["continuation"] = json!(message.to_string());
+    }
+    Ok(response)
+}
+
+fn continue_interrupted(params: &Value) -> Result<bool, RpcError> {
+    match params.get("continueInterrupted") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(RpcError::invalid_input(
+            "continueInterrupted must be a boolean",
+        )),
+    }
 }
 
 async fn session_wait(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {

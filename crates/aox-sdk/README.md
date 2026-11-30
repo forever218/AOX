@@ -22,13 +22,18 @@ return `-32602`; handler failures return `-32603`.
 |---|---|---|
 | client → server | `initialize` | `{cwd, provider, model, approvalRequests?, maxTokens?, reasoningEffort?, capabilities?}` → `{serverInfo}` |
 | client → server | `session/prompt` | `{sessionId, contentBlocks, timeZone?}` → `{messageId}` |
-| client → server | `session/resume` | `{sessionId, permissionMode?}` → `{}` |
+| client → server | `session/resume` | `{sessionId, permissionMode?, continueInterrupted?}` → `{continuation?}` |
 | client → server | `session/wait` | `{sessionId}` → `{}` |
 | client → server | `session/working-directory/get` | `{sessionId}` → `{cwd}` |
 | client → server | `shutdown` | `{}` |
 | server → client | `session.event` | `{sessionId, event}` |
 | server → client | `session.status` | `{sessionId, status: "idle" \| "running"}` |
 | server → client | `approval/request` | `{sessionId, toolName, callId?, reason?}` → `{outcome}` |
+
+`session/resume` accepts `continueInterrupted: true` when the reopened
+log ended an interrupted turn; the response then carries `continuation`,
+the durable message id of the queued "Continue from where you left off."
+prompt. A balanced session ignores the flag.
 
 `initialize` is required before session calls. `provider` and `model` select the
 route for every session; AOX currently supports `mock`, `openai`,

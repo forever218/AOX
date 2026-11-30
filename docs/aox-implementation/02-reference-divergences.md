@@ -2314,3 +2314,42 @@ making it a project-wide setting.
 
 Reason: V2-11 requires overlap without giving up AOX's single-log ordering or
 its deny/approval guarantees.
+
+## D-81 Message repair is request-local and chain links are derived
+
+- AOX persists at most one complete assistant message per successful model
+  attempt; it never stores per-block fragments. CC's merge-by-id pass is
+  therefore a request-time repair for imported or future fragment rows: same-id
+  assistant blocks merge in stream order across interleaved tool results, and
+  the first fragment keeps its identity and metadata. The log and the derived
+  surface stay untouched, unlike a derive-time merge that would break
+  replacement endpoints and generation-cached views (D-75, D-77).
+- A reasoning-only assistant message is dropped only when no message with the
+  same id carries non-reasoning content, mirroring CC's thinking-only rule with
+  AOX's `ContentBlock::Reasoning`; trailing reasoning is stripped from the final
+  assistant. AOX never injects CC's "No response requested." sentinel because a
+  request is only assembled after a durable user prompt or tool result.
+- Synthetic unknown-outcome results now flush in tool-use declaration order.
+  CC's `ensureToolResultPairing` inserts in discovered order; the earlier
+  lexicographic order was an AOX implementation artifact. A read-time orphan
+  parallel tool-result pass has no analogue: the surface is linear, so every
+  recorded result follows its call in the materialized list, and the request
+  pass drops any result whose call has not been seen yet.
+- Resume continuation is client-opt-in (`continueInterrupted` on ACP/SDK
+  resume, `CoreHandle::continue_interrupted`), not CC's env-gated automatic SDK
+  behavior. The continuation is a durable, plugin-sourced user message with
+  CC's text, queued once per open. DSH has no automatic resume continuation and
+  gates goal continuation on an explicit activation, so opt-in follows DSH.
+- Parent and logical-parent links are not stored per row. AOX's log is linear
+  and surface intents are explicit, so `aox_session::SessionChain` derives them:
+  appends continue the previous row, tool results continue the declaring
+  assistant (a DAG for parallel calls), replacements continue the replaced row,
+  and a checkpoint starts a new chain whose logical parent is the last
+  summarized row while the preserved head is relinked to the checkpoint. CC
+  stores `parentUuid`/`logicalParentUuid` because its log is a tree that must be
+  walked on load; a derived chain cannot drift from the surface and needs no
+  stored fail-open pruning rules. A checkpoint whose preserved head is missing
+  relinks nothing.
+
+Reason: V2-12 needs the repair guarantees and chain provenance without a second
+mutable message store or a stored copy of derivable links.

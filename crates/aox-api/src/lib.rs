@@ -49,7 +49,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use aox_compact::CompactionPolicy;
 pub use aox_session::{
-    ProjectionSnapshot, PrunePreview, SessionEvent, SessionEventData, SessionOrigin,
+    ProjectionSnapshot, PrunePreview, ResumeState, SessionEvent, SessionEventData, SessionOrigin,
     SessionSummary, TurnEndReason,
 };
 pub use aox_session_jsonl::RecoveryReport;
@@ -2101,6 +2101,8 @@ pub struct CoreHandle {
     initial_turn_end: Option<TurnEndReason>,
     initial_tool_cards: std::sync::Arc<Vec<ToolCardView>>,
     initial_recovery: RecoveryReport,
+    resume_state: aox_session::ResumeState,
+    continuation_queued: Arc<std::sync::atomic::AtomicBool>,
     diagnostics: DiagnosticsView,
     runtime_state: Arc<Mutex<RuntimeContext>>,
     trust_store: Option<TrustStore>,
@@ -2412,6 +2414,7 @@ impl CoreHandle {
             AgentError::Derive(message) => CoreError::Derive(message),
             other => CoreError::Session(format!("cannot read session log: {other}")),
         })?;
+        let resume_state = aox_session::resume_state(&initial_events);
         let mut initial_inbox = InboxProjection::default();
         for event in &initial_events {
             if initial_inbox.apply_splice(event).is_err() {
@@ -2657,6 +2660,8 @@ impl CoreHandle {
             initial_turn_end,
             initial_tool_cards,
             initial_recovery: RecoveryReport::default(),
+            resume_state,
+            continuation_queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             diagnostics: DiagnosticsView::default(),
             runtime_state,
             trust_store: None,
@@ -2733,6 +2738,43 @@ impl CoreHandle {
         self.initial_recovery.clone()
     }
 
+    /// Whether the log opened with an interrupted turn that a client may
+    /// continue without authoring new input.
+    #[must_use]
+    pub fn resume_state(&self) -> aox_session::ResumeState {
+        self.resume_state
+    }
+
+    /// Queues the synthetic continuation message for an interrupted turn.
+    ///
+    /// Returns the queued message id, or `None` when the log is balanced or
+    /// this handle already queued its one continuation. The message is durable
+    /// once this returns.
+    pub fn continue_interrupted(&self) -> Result<Option<MessageId>, CoreError> {
+        if self.resume_state != aox_session::ResumeState::InterruptedTurn {
+            return Ok(None);
+        }
+        // Fresh input or a running turn supersedes an automatic continuation.
+        if self.status() != AgentStatus::Idle || !self.inbox.view().next_turn.is_empty() {
+            return Ok(None);
+        }
+        if self
+            .continuation_queued
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        let message = aox_session::continuation_message();
+        match self.enqueue(message) {
+            Ok(id) => Ok(Some(id)),
+            Err(error) => {
+                self.continuation_queued
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                Err(error)
+            }
+        }
+    }
+
     /// Reloads the managed policy file and applies it at the next turn
     /// boundary. A parse failure leaves the running rules unchanged.
     pub fn reload_managed_policy(&mut self) -> Result<(), CoreError> {
@@ -2789,13 +2831,19 @@ impl CoreHandle {
     /// Queues a fully formed user message. The inbox splice is written before
     /// this returns, so the identity and the message are durable together.
     pub fn submit_message(&self, message: Message) -> Result<MessageId, CoreError> {
+        queueable(&message)?;
+        self.enqueue(message)
+    }
+
+    /// Queues a message the runtime authored, such as a continuation. Only the
+    /// source check from [`Self::submit_message`] is bypassed.
+    fn enqueue(&self, message: Message) -> Result<MessageId, CoreError> {
         if self.read_only {
             return Err(CoreError::InvalidInput("session is read-only".to_string()));
         }
         if self.status() == AgentStatus::Disposed {
             return Err(CoreError::Closed);
         }
-        queueable(&message)?;
         let id = message.id;
         self.activity.note_submit();
         self.inbox

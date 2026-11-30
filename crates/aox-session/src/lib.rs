@@ -1,13 +1,17 @@
 //! Session event model, surface derivation, and projections.
 #![forbid(unsafe_code)]
 
+mod chain;
 mod derive;
 mod digest;
 mod event;
+mod normalize;
 mod projection;
+mod resume;
 mod store;
 mod surface;
 
+pub use chain::{ChainLink, SessionChain};
 pub use derive::{
     derive_messages, try_derive_messages, try_derive_surface, DeriveError, SurfaceCache, SurfaceRow,
 };
@@ -17,12 +21,14 @@ pub use event::{
     RequestHeaderReason, SessionEvent, SessionEventData, StreamRecord, StreamRecordKind,
     TurnEndReason,
 };
+pub use normalize::normalize_for_request;
 pub use projection::{
     EventCountProjection, InboxProjection, InboxState, MessageCountProjection,
     PermissionProjection, PolicyAuditProjection, Projection, ProjectionRegistry,
     ProjectionSnapshot, RequestProjection, TodoProjection, TurnProjection, UsageProjection,
     WorkingDirectoryProjection,
 };
+pub use resume::{continuation_message, resume_state, ResumeState, CONTINUATION_TEXT};
 pub use store::{
     Access, PrunePreview, SessionHandle, SessionHeader, SessionOrigin, SessionStore,
     SessionSummary, StoreError, CURRENT_FORMAT_VERSION,

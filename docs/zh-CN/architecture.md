@@ -108,6 +108,25 @@ token 估算把 ASCII 按每 token 四个字符计算，其他文字按每字符
 计算，因此中文与混合会话的压缩时机基本正确。provider 结束流时的 replay
 元数据会作为非 surface 的 `AssistantReplayState` 事件持久化，并在恢复后保留。
 
+每次 provider 请求以及压缩摘要的前缀都会把物化后的 surface 交给
+`aox_session::normalize_for_request`，日志本身不被修改。处理顺序是：先合并
+共享同一 message id 的 assistant 块（面向分片行的修复，见 D-81），再丢弃
+同 id 下没有非 reasoning 伙伴的纯 reasoning 消息，去掉末尾 assistant 的
+尾部 reasoning，最后修复工具配对。缺失结果在下一个回合之前按工具调用声明
+顺序补齐；孤立结果与仅含空白的 user/assistant 消息被丢弃。
+
+`resume_state()` 判定恢复后的日志：回合仍打开、被中断、被取消或失败，且
+surface 最后一条不是 assistant 消息时可以继续；assistant 结尾表示模型已经
+答完。`CoreHandle::continue_interrupted`（或 ACP/SDK resume 的
+`continueInterrupted`）会排入恰好一条持久化的、插件来源的 user 消息
+"Continue from where you left off."；核心从不自行开始回合。
+
+`SessionChain` 从同一批事件推导父子链：追加事件延续上一行；工具结果延续
+声明该调用的 assistant（并行结果共享父节点）；替换事件延续被替换行；压缩
+检查点开启新链，逻辑父节点是最后一条被摘要的行。检查点保留尾部时，尾部
+首行重新链接到检查点；首行缺失时不重链（fail-open）。链只是来源信息，内容与
+顺序仍以 surface 为准。
+
 ## 工作目录
 
 `header.cwd` 是不可变的项目原点：信任、项目规则、会话存储与审批历史都锚定

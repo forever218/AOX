@@ -9,7 +9,8 @@ it directly.
 
 - `initialize`, `authenticate`
 - `session/new` with an absolute `cwd` and optional stdio `mcpServers`
-- `session/list`, `session/resume`, `session/close`
+- `session/list`, `session/resume` (with `continueInterrupted?: boolean`
+  returning an optional `continuation` message id), `session/close`
 - `session/prompt` with text and resource-link prompt blocks
 - `session/cancel` and `$/cancel_request`
 - `session/update` notifications: committed assistant messages and reasoning,
