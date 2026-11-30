@@ -5,6 +5,7 @@ mod inbox;
 mod memory;
 mod step_inbox;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -18,8 +19,8 @@ use aox_compact::{
     ContextEstimator, MAX_CONSECUTIVE_FAILURES,
 };
 use aox_llm::{
-    collect_stream_with, CollectionFailure, FinishReason, LlmAdapter, LlmError, ModelRequest,
-    StreamChunk,
+    collect_stream_with, finalize_collected, Assembler, CollectionFailure, FinishReason,
+    LlmAdapter, LlmError, ModelRequest, StreamChunk,
 };
 use aox_policy::{
     session_rule, suggest_rule, ApprovalService, Policy, PolicyRequest, PolicyToolCapabilities,
@@ -40,6 +41,7 @@ use aox_types::{
     ErrorCode, Message, MessageKey, MessageRole, MessageSource, PermissionDecision, StepId,
     TodoItem, ToolCallId, ToolResult, ToolSchema, TurnId,
 };
+use futures_util::{pin_mut, StreamExt};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -264,6 +266,15 @@ struct PreparedTool {
     tool: Arc<dyn aox_tools::Tool>,
 }
 
+struct PendingTool {
+    call_id: ToolCallId,
+    view: ToolCallView,
+    input: Value,
+    context: ToolContext,
+    tool: Arc<dyn aox_tools::Tool>,
+    decision: PermissionDecision,
+}
+
 struct PrepareFailure {
     call_id: ToolCallId,
     code: ErrorCode,
@@ -312,6 +323,302 @@ impl CompactionOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DiscardReason {
+    StreamFailed,
+    Truncated,
+    Interrupted,
+    Unused,
+}
+
+impl DiscardReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::StreamFailed => "discarded after the model stream failed; the call was reissued",
+            Self::Truncated => "discarded after a truncated model response",
+            Self::Interrupted => "discarded after the turn was interrupted",
+            Self::Unused => "discarded because the response contained no matching tool call",
+        }
+    }
+}
+
+type EarlyTask = (
+    PreparedTool,
+    tokio::task::JoinHandle<Result<ToolResult, ToolError>>,
+);
+
+/// Owns early bodies that have not been awaited. Dropping the set on any error
+/// path aborts them, so a failed turn cannot leave detached tool work running.
+#[derive(Default)]
+struct EarlyTasks {
+    tasks: Vec<Option<EarlyTask>>,
+}
+
+impl EarlyTasks {
+    fn new(len: usize) -> Self {
+        Self {
+            tasks: (0..len).map(|_| None).collect(),
+        }
+    }
+
+    fn put(&mut self, index: usize, task: EarlyTask) {
+        self.tasks[index] = Some(task);
+    }
+}
+
+impl Drop for EarlyTasks {
+    fn drop(&mut self) {
+        for (_, task) in self.tasks.iter_mut().flatten() {
+            task.abort();
+        }
+    }
+}
+
+enum EarlyState {
+    Running {
+        prepared: PreparedTool,
+        task: tokio::task::JoinHandle<Result<ToolResult, ToolError>>,
+    },
+    Pending(PendingTool),
+    Failed(PrepareFailure),
+}
+
+/// Tool calls admitted from completed stream blocks. Admission follows the
+/// leading run of concurrency-safe calls; the first call that needs approval,
+/// is denied, or is not concurrency-safe stops admission for the rest.
+#[derive(Default)]
+struct StreamingTools {
+    states: Vec<(ToolCallId, EarlyState)>,
+    seen: Vec<ToolCallId>,
+    /// Tool blocks in BlockStart order. A completion is admitted only when
+    /// every earlier block has been admitted, so a later interleaved index
+    /// cannot cross an earlier exclusive barrier.
+    order: Vec<u32>,
+    pending: BTreeMap<u32, aox_llm::ToolCall>,
+    next_order: usize,
+    stopped: bool,
+}
+
+impl Drop for StreamingTools {
+    fn drop(&mut self) {
+        for (_, state) in &mut self.states {
+            if let EarlyState::Running { task, .. } = state {
+                task.abort();
+            }
+        }
+    }
+}
+
+impl StreamingTools {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn take(&mut self, call_id: &ToolCallId) -> Option<EarlyState> {
+        let index = self.states.iter().position(|(id, _)| id == call_id)?;
+        Some(self.states.remove(index).1)
+    }
+
+    fn start_block(&mut self, index: u32) {
+        if !self.order.contains(&index) {
+            self.order.push(index);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_block(
+        &mut self,
+        index: u32,
+        call: aox_llm::ToolCall,
+        agent: &Agent,
+        cwd: &str,
+        scope: &ToolScopeContext,
+        cancel: &CancellationToken,
+        sink: &mut EventSink<'_>,
+        turn: TurnId,
+        step: StepId,
+        limit: Arc<tokio::sync::Semaphore>,
+    ) -> Result<(), AgentError> {
+        if self.stopped || !self.order.contains(&index) {
+            return Ok(());
+        }
+        self.pending.insert(index, call);
+        while !self.stopped {
+            let Some(index) = self.order.get(self.next_order).copied() else {
+                break;
+            };
+            let Some(call) = self.pending.remove(&index) else {
+                break;
+            };
+            self.admit(
+                &call,
+                agent,
+                cwd,
+                scope,
+                cancel,
+                sink,
+                turn,
+                step,
+                limit.clone(),
+            )
+            .await?;
+            self.next_order = self.next_order.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn discard(
+        &mut self,
+        sink: &mut EventSink<'_>,
+        turn: TurnId,
+        step: StepId,
+        reason: DiscardReason,
+        visible: bool,
+    ) -> Result<(), AgentError> {
+        self.pending.clear();
+        self.order.clear();
+        self.next_order = 0;
+        // Abort every body before appending closers: a failed append must not
+        // leave a later task running.
+        let mut states = std::mem::take(&mut self.states);
+        for (_, state) in &mut states {
+            if let EarlyState::Running { task, .. } = state {
+                task.abort();
+            }
+        }
+        for (_, state) in states {
+            let result = match state {
+                EarlyState::Running { prepared, .. } => ToolResult::error(
+                    prepared.call_id.clone(),
+                    ErrorCode::ToolOutcomeUnknown,
+                    reason.message(),
+                ),
+                EarlyState::Pending(pending) => ToolResult::error(
+                    pending.call_id.clone(),
+                    ErrorCode::AbortedBeforeDispatch,
+                    reason.message(),
+                ),
+                EarlyState::Failed(failure) => failure.into_result(),
+            };
+            let event = SessionEventData::ToolResult { turn, step, result };
+            sink.append(vec![if visible {
+                NewSessionEvent::visible(event)
+            } else {
+                NewSessionEvent::new(event)
+            }])?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn admit(
+        &mut self,
+        call: &aox_llm::ToolCall,
+        agent: &Agent,
+        cwd: &str,
+        scope: &ToolScopeContext,
+        cancel: &CancellationToken,
+        sink: &mut EventSink<'_>,
+        turn: TurnId,
+        step: StepId,
+        limit: Arc<tokio::sync::Semaphore>,
+    ) -> Result<(), AgentError> {
+        if self.stopped || self.seen.iter().any(|id| id == &call.id) {
+            return Ok(());
+        }
+        self.seen.push(call.id.clone());
+        let Ok(input) = serde_json::from_str::<Value>(&call.arguments) else {
+            self.stopped = true;
+            return Ok(());
+        };
+        let Some(tool) = agent
+            .tools
+            .get_admitted_for(&call.name, scope, &agent.admission)
+        else {
+            self.stopped = true;
+            return Ok(());
+        };
+        let spec = tool.spec();
+        // Only idempotent reads start before the response is durable: a retry
+        // can reissue an early call, and a side-effecting "concurrency-safe"
+        // tool (for example subagent delegation) must not run twice.
+        if !spec.capabilities.read_only
+            || !tool.is_concurrency_safe(&input)
+            || spec.interrupt_behavior != aox_tools::InterruptBehavior::Cancel
+        {
+            self.stopped = true;
+            return Ok(());
+        }
+        // The call is durable before preparation or dispatch, matching the
+        // post-stream path. The assistant message follows at stream end.
+        sink.append(vec![NewSessionEvent::new(SessionEventData::ToolCall {
+            turn,
+            step,
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        })])?;
+        let pending = match agent
+            .prepare_tool_pending(call, cwd, scope, cancel, sink)
+            .await
+        {
+            Ok(pending) => pending,
+            Err(failure) => {
+                self.states
+                    .push((call.id.clone(), EarlyState::Failed(failure)));
+                self.stopped = true;
+                return Ok(());
+            }
+        };
+        match &pending.decision {
+            PermissionDecision::Allow { .. } | PermissionDecision::Passthrough => {
+                match agent.authorize_tool(pending, sink).await {
+                    Ok(prepared) => {
+                        sink.append(vec![NewSessionEvent::new(SessionEventData::ToolStarted {
+                            turn,
+                            step,
+                            call_id: prepared.call_id.clone(),
+                        })])?;
+                        sink.flush()?;
+                        let permit = limit;
+                        let tool = prepared.tool.clone();
+                        let input = prepared.input.clone();
+                        let context = prepared.context.clone();
+                        let task = tokio::spawn(async move {
+                            let _permit = match permit.acquire_owned().await {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    return Err(ToolError::new("tool scheduler is closed")
+                                        .with_code(ErrorCode::ToolTaskFailed));
+                                }
+                            };
+                            tool.execute(input, context).await
+                        });
+                        self.states
+                            .push((call.id.clone(), EarlyState::Running { prepared, task }));
+                    }
+                    Err(failure) => {
+                        self.states
+                            .push((call.id.clone(), EarlyState::Failed(failure)));
+                        self.stopped = true;
+                    }
+                }
+            }
+            PermissionDecision::Ask { .. } | PermissionDecision::Deny { .. } => {
+                self.states
+                    .push((call.id.clone(), EarlyState::Pending(pending)));
+                self.stopped = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum TurnStreamFailure {
+    Collection(CollectionFailure),
+    Agent(AgentError),
+}
+
 pub struct Agent {
     llm: Arc<dyn LlmAdapter>,
     tools: ToolRegistry,
@@ -326,6 +633,7 @@ pub struct Agent {
     file_state: SharedFileState,
     compaction_failures: AtomicU32,
     stream_observer: Option<aox_llm::ChunkObserver>,
+    tool_progress: Option<aox_tools::ToolProgressObserver>,
     context: Option<ContextRegistry>,
     post_compact: Option<Arc<dyn PostCompactContext>>,
     hooks: aox_hooks::HookRegistry,
@@ -381,6 +689,7 @@ impl Agent {
             file_state: Arc::new(Mutex::new(FileState::new())),
             compaction_failures: AtomicU32::new(0),
             stream_observer: None,
+            tool_progress: None,
             context: None,
             post_compact: None,
             hooks,
@@ -403,6 +712,13 @@ impl Agent {
 
     pub fn set_stream_observer(&mut self, observer: Option<aox_llm::ChunkObserver>) {
         self.stream_observer = observer;
+    }
+
+    pub fn set_tool_progress_observer(
+        &mut self,
+        observer: Option<aox_tools::ToolProgressObserver>,
+    ) {
+        self.tool_progress = observer;
     }
 
     #[must_use]
@@ -1053,17 +1369,28 @@ impl Agent {
                 reasoning_effort: effort.clone(),
             };
 
+            let scheduler = ToolScheduler::default();
+            let tool_limit = scheduler.shared_limit();
             let collected = {
                 let mut sink = EventSink {
                     session,
                     observer: observer.as_ref(),
                     events: &mut events,
                 };
-                self.collect_with_retry(&request, &cancel, &mut sink, turn, step)
-                    .await
+                self.collect_with_retry(
+                    &request,
+                    &cancel,
+                    &mut sink,
+                    turn,
+                    step,
+                    &cwd,
+                    &scope,
+                    tool_limit.clone(),
+                )
+                .await
             };
-            let (collected, model_used, provider_used) = match collected {
-                Ok((collected, model, provider)) => (collected, model, provider),
+            let (collected, model_used, provider_used, mut early_tools) = match collected {
+                Ok((collected, model, provider, early)) => (collected, model, provider, early),
                 Err(error) => {
                     if cancel.is_cancelled() {
                         step_end(session, observer.as_ref(), &mut events, turn, step)?;
@@ -1210,6 +1537,16 @@ impl Agent {
             }
 
             if interrupted {
+                discard_early(
+                    &mut early_tools,
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    step,
+                    DiscardReason::Interrupted,
+                    false,
+                )?;
                 step_end(session, observer.as_ref(), &mut events, turn, step)?;
                 return self.end_turn(
                     session,
@@ -1222,6 +1559,16 @@ impl Agent {
                 );
             }
             if output.finish == FinishReason::Length {
+                discard_early(
+                    &mut early_tools,
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    step,
+                    DiscardReason::Truncated,
+                    false,
+                )?;
                 // A pending steer takes precedence over automatic resume so
                 // user input is never delayed behind recovery attempts. The
                 // inbox is checked after the assistant append because an
@@ -1299,6 +1646,16 @@ impl Agent {
 
             let tool_calls = output.tool_calls();
             if tool_calls.is_empty() {
+                discard_early(
+                    &mut early_tools,
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    step,
+                    DiscardReason::Unused,
+                    false,
+                )?;
                 step_end(session, observer.as_ref(), &mut events, turn, step)?;
                 // A steer that arrived during the final model response keeps
                 // the turn open for one more step (DSH turn-ends check).
@@ -1316,44 +1673,105 @@ impl Agent {
                 );
             }
 
-            let mut prepared = Vec::with_capacity(tool_calls.len());
-            for call in &tool_calls {
-                if cancel.is_cancelled() {
-                    step_end(session, observer.as_ref(), &mut events, turn, step)?;
-                    return self.end_turn(
-                        session,
-                        observer.as_ref(),
-                        &mut events,
-                        turn,
-                        TurnEndReason::Aborted {
-                            reason: current_abort_reason(&abort_reason),
-                        },
-                    );
-                }
-                append(
+            if cancel.is_cancelled() {
+                discard_early(
+                    &mut early_tools,
                     session,
                     observer.as_ref(),
                     &mut events,
-                    vec![NewSessionEvent::new(SessionEventData::ToolCall {
-                        turn,
-                        step,
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                    })],
+                    turn,
+                    step,
+                    DiscardReason::Interrupted,
+                    true,
                 )?;
-                prepared.push({
-                    let mut sink = EventSink {
-                        session,
-                        observer: observer.as_ref(),
-                        events: &mut events,
-                    };
-                    self.prepare_tool(call, &cwd, &scope, &cancel, &mut sink)
-                        .await
-                });
+                step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                return self.end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::Aborted {
+                        reason: current_abort_reason(&abort_reason),
+                    },
+                );
             }
 
-            for prepared_call in prepared.iter().filter_map(|item| item.as_ref().ok()) {
+            let mut running = EarlyTasks::new(tool_calls.len());
+            let mut results: Vec<Option<ToolResult>> =
+                (0..tool_calls.len()).map(|_| None).collect();
+            let mut post_prepared: Vec<(usize, PreparedTool)> = Vec::new();
+            let mut hook_names: Vec<Option<String>> = (0..tool_calls.len()).map(|_| None).collect();
+            for (index, call) in tool_calls.iter().enumerate() {
+                match early_tools.take(&call.id) {
+                    Some(EarlyState::Running { prepared, task }) => {
+                        hook_names[index] = Some(call.name.clone());
+                        running.put(index, (prepared, task));
+                    }
+                    Some(EarlyState::Pending(pending)) => {
+                        let result = {
+                            let mut sink = EventSink {
+                                session,
+                                observer: observer.as_ref(),
+                                events: &mut events,
+                            };
+                            self.authorize_tool(pending, &mut sink).await
+                        };
+                        match result {
+                            Ok(prepared) => {
+                                hook_names[index] = Some(call.name.clone());
+                                post_prepared.push((index, prepared));
+                            }
+                            Err(failure) => results[index] = Some(failure.into_result()),
+                        }
+                    }
+                    Some(EarlyState::Failed(failure)) => {
+                        results[index] = Some(failure.into_result());
+                    }
+                    None => {
+                        append(
+                            session,
+                            observer.as_ref(),
+                            &mut events,
+                            vec![NewSessionEvent::new(SessionEventData::ToolCall {
+                                turn,
+                                step,
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                            })],
+                        )?;
+                        let result = {
+                            let mut sink = EventSink {
+                                session,
+                                observer: observer.as_ref(),
+                                events: &mut events,
+                            };
+                            self.prepare_tool(call, &cwd, &scope, &cancel, &mut sink)
+                                .await
+                        };
+                        match result {
+                            Ok(prepared) => {
+                                hook_names[index] = Some(call.name.clone());
+                                post_prepared.push((index, prepared));
+                            }
+                            Err(failure) => results[index] = Some(failure.into_result()),
+                        }
+                    }
+                }
+            }
+
+            discard_early(
+                &mut early_tools,
+                session,
+                observer.as_ref(),
+                &mut events,
+                turn,
+                step,
+                DiscardReason::Unused,
+                false,
+            )?;
+
+            for (_, prepared) in &post_prepared {
                 append(
                     session,
                     observer.as_ref(),
@@ -1361,17 +1779,80 @@ impl Agent {
                     vec![NewSessionEvent::new(SessionEventData::ToolStarted {
                         turn,
                         step,
-                        call_id: prepared_call.call_id.clone(),
+                        call_id: prepared.call_id.clone(),
                     })],
                 )?;
             }
             // A tool body never runs before its durable intent exists.
             session.flush()?;
-            let call_names = prepared
-                .iter()
-                .map(|item| item.as_ref().ok().map(|tool| tool.view.name.clone()))
+
+            // Early bodies are a barrier over everything that follows, so an
+            // exclusive call can never overlap an earlier streamed call.
+            for (index, slot) in running.tasks.iter_mut().enumerate() {
+                let Some((prepared, task)) = slot.as_mut() else {
+                    continue;
+                };
+                let outcome = tokio::select! {
+                    outcome = &mut *task => match outcome {
+                        Ok(outcome) => outcome,
+                        // A panic payload can contain arbitrary data; never
+                        // copy it into a model-visible result.
+                        Err(_) => Err(ToolError::new("tool task failed")
+                            .with_code(ErrorCode::ToolTaskFailed)),
+                    },
+                    _ = cancel.cancelled() => {
+                        task.abort();
+                        Err(ToolError::new("tool cancelled after interrupt")
+                            .with_code(ErrorCode::Aborted))
+                    }
+                };
+                results[index] = Some(finish_tool(
+                    &self.pipeline,
+                    &turn_spiller,
+                    prepared,
+                    outcome,
+                ));
+                slot.take();
+            }
+
+            if !post_prepared.is_empty() {
+                let invocations = post_prepared
+                    .iter()
+                    .map(|(_, prepared)| {
+                        ToolInvocation::new(
+                            prepared.tool.clone(),
+                            prepared.input.clone(),
+                            prepared.context.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let outcomes = scheduler
+                    .run_with_limit(invocations, cancel.clone(), tool_limit.clone())
+                    .await;
+                for ((index, prepared), outcome) in post_prepared.into_iter().zip(outcomes) {
+                    results[index] = Some(finish_tool(
+                        &self.pipeline,
+                        &turn_spiller,
+                        &prepared,
+                        outcome,
+                    ));
+                }
+            }
+
+            let call_names = hook_names;
+            let results = results
+                .into_iter()
+                .enumerate()
+                .map(|(index, slot)| {
+                    slot.unwrap_or_else(|| {
+                        ToolResult::error(
+                            tool_calls[index].id.clone(),
+                            ErrorCode::ToolTaskFailed,
+                            "tool execution did not return a result",
+                        )
+                    })
+                })
                 .collect::<Vec<_>>();
-            let results = self.execute_prepared(prepared, &cwd, &cancel).await;
             for result in &results {
                 if let Some(todos) = result.meta.as_ref().and_then(|meta| meta.get("todos")) {
                     if let Ok(todos) = serde_json::from_value::<Vec<TodoItem>>(todos.clone()) {
@@ -1988,6 +2469,143 @@ impl Agent {
         Ok(())
     }
 
+    /// Collects one main-step attempt and admits completed concurrency-safe
+    /// tool blocks as they arrive. The agent owns this loop, rather than
+    /// `collect_stream_with`, because admission appends durable intent and may
+    /// await hooks while the stream is still open.
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_turn_stream(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancellationToken,
+        sink: &mut EventSink<'_>,
+        early: &mut StreamingTools,
+        cwd: &str,
+        scope: &ToolScopeContext,
+        limit: Arc<tokio::sync::Semaphore>,
+        turn: TurnId,
+        step: StepId,
+    ) -> Result<aox_llm::Collected, TurnStreamFailure> {
+        let stream = self.llm.stream(request, cancel.clone());
+        pin_mut!(stream);
+        let mut assembler = Assembler::new();
+        let mut chunks = Vec::new();
+        let mut saw_finish = false;
+        loop {
+            let idle = async {
+                match self.config.idle_timeout {
+                    duration if !duration.is_zero() => tokio::time::sleep(duration).await,
+                    _ => std::future::pending::<()>().await,
+                }
+            };
+            pin_mut!(idle);
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Ok(aox_llm::Collected {
+                        output: assembler.finish_interrupted(),
+                        chunks,
+                        saw_finish: false,
+                    });
+                }
+                _ = &mut idle => {
+                    return Err(TurnStreamFailure::Collection(CollectionFailure {
+                        error: LlmError::retryable("model stream was idle")
+                            .with_code(ErrorCode::IdleTimeout),
+                        collected: aox_llm::Collected {
+                            output: assembler.finish(),
+                            chunks,
+                            saw_finish,
+                        },
+                    }));
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(chunk)) => {
+                            if let Some(observer) = &self.stream_observer {
+                                observer(&chunk);
+                            }
+                            let started = match &chunk {
+                                StreamChunk::BlockStart {
+                                    index,
+                                    block_type: aox_llm::BlockType::ToolCall,
+                                } => Some(*index),
+                                _ => None,
+                            };
+                            let completed = match &chunk {
+                                StreamChunk::BlockEnd {
+                                    index,
+                                    block:
+                                        ContentBlock::ToolCall {
+                                            id,
+                                            name,
+                                            arguments,
+                                        },
+                                } => Some((
+                                    *index,
+                                    aox_llm::ToolCall {
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        arguments: arguments.clone(),
+                                    },
+                                )),
+                                _ => None,
+                            };
+                            let is_finish = matches!(chunk, StreamChunk::Finish { .. });
+                            if let Err(error) = assembler.push(chunk.clone()) {
+                                return Err(TurnStreamFailure::Collection(CollectionFailure {
+                                    error,
+                                    collected: aox_llm::Collected {
+                                        output: assembler.finish(),
+                                        chunks,
+                                        saw_finish,
+                                    },
+                                }));
+                            }
+                            chunks.push(chunk);
+                            if let Some(index) = started {
+                                early.start_block(index);
+                            }
+                            if let Some((index, call)) = completed {
+                                early
+                                    .complete_block(
+                                        index,
+                                        call,
+                                        self,
+                                        cwd,
+                                        scope,
+                                        cancel,
+                                        sink,
+                                        turn,
+                                        step,
+                                        limit.clone(),
+                                    )
+                                    .await
+                                    .map_err(TurnStreamFailure::Agent)?;
+                            }
+                            if is_finish {
+                                saw_finish = true;
+                                break;
+                            }
+                        }
+                        Some(Err(error)) => {
+                            return Err(TurnStreamFailure::Collection(CollectionFailure {
+                                error,
+                                collected: aox_llm::Collected {
+                                    output: assembler.finish(),
+                                    chunks,
+                                    saw_finish,
+                                },
+                            }));
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        finalize_collected(assembler, chunks, saw_finish).map_err(TurnStreamFailure::Collection)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn collect_with_retry(
         &self,
         request: &ModelRequest,
@@ -1995,25 +2613,44 @@ impl Agent {
         sink: &mut EventSink<'_>,
         turn: TurnId,
         step: StepId,
-    ) -> Result<(aox_llm::Collected, String, String), AgentError> {
+        cwd: &str,
+        scope: &ToolScopeContext,
+        limit: Arc<tokio::sync::Semaphore>,
+    ) -> Result<(aox_llm::Collected, String, String, StreamingTools), AgentError> {
         self.check_modalities(&request.model, &request.messages)?;
         let mut request = request.clone();
         let mut attempt = 0u32;
         let mut fallback_used = false;
         loop {
-            let stream = self.llm.stream(&request, cancel.clone());
-            match collect_stream_with(
-                stream,
-                cancel,
-                Some(self.config.idle_timeout),
-                self.stream_observer.as_ref(),
-            )
-            .await
+            let mut early = StreamingTools::new();
+            match self
+                .collect_turn_stream(
+                    &request,
+                    cancel,
+                    sink,
+                    &mut early,
+                    cwd,
+                    scope,
+                    limit.clone(),
+                    turn,
+                    step,
+                )
+                .await
             {
                 Ok(collected) => {
-                    return Ok((collected, request.model.clone(), request.provider.clone()))
+                    return Ok((
+                        collected,
+                        request.model.clone(),
+                        request.provider.clone(),
+                        early,
+                    ))
                 }
-                Err(failure) => {
+                Err(TurnStreamFailure::Agent(error)) => {
+                    early.discard(sink, turn, step, DiscardReason::StreamFailed, false)?;
+                    return Err(error);
+                }
+                Err(TurnStreamFailure::Collection(failure)) => {
+                    early.discard(sink, turn, step, DiscardReason::StreamFailed, false)?;
                     self.record_failed_attempt(sink, turn, step, &failure)?;
                     if cancel.is_cancelled() {
                         return Err(AgentError::Llm(LlmError::abort("cancelled")));
@@ -2149,6 +2786,23 @@ impl Agent {
         cancel: &CancellationToken,
         sink: &mut EventSink<'_>,
     ) -> Result<PreparedTool, PrepareFailure> {
+        let pending = self
+            .prepare_tool_pending(call, cwd, scope, cancel, sink)
+            .await?;
+        self.authorize_tool(pending, sink).await
+    }
+
+    /// Runs every check up to the policy decision and hook escalation, without
+    /// prompting. Streaming admission uses this before the assistant message is
+    /// durable; the post-stream path uses it unchanged.
+    async fn prepare_tool_pending(
+        &self,
+        call: &aox_llm::ToolCall,
+        cwd: &str,
+        scope: &ToolScopeContext,
+        cancel: &CancellationToken,
+        sink: &mut EventSink<'_>,
+    ) -> Result<PendingTool, PrepareFailure> {
         let call_id = call.id.clone();
         if cancel.is_cancelled() {
             return Err(PrepareFailure::new(
@@ -2181,12 +2835,16 @@ impl Agent {
         if let Err(error) = ToolPipeline::validate_input(&spec, &input) {
             return Err(PrepareFailure::new(&call_id, error.code, error.message));
         }
-        let context = ToolContext::new(call_id.clone(), cwd)
+        let mut context = ToolContext::new(call_id.clone(), cwd)
+            .with_tool_name(spec.schema.name.clone())
             .with_workspace(cwd)
             .with_additional_roots(self.policy.additional_directories())
             .with_sandbox_mode(self.config.sandbox_mode)
             .with_cancel(cancel.clone())
             .with_file_state(self.file_state.clone());
+        if let Some(observer) = &self.tool_progress {
+            context = context.with_progress(observer.clone());
+        }
         let view = ToolCallView::new(call.name.clone(), input.clone(), spec.capabilities);
         let pre = self.pipeline.pre_execute(&view);
         match &pre {
@@ -2278,6 +2936,29 @@ impl Agent {
                 ),
             };
         }
+        Ok(PendingTool {
+            call_id,
+            view,
+            input,
+            context,
+            tool,
+            decision,
+        })
+    }
+
+    async fn authorize_tool(
+        &self,
+        pending: PendingTool,
+        sink: &mut EventSink<'_>,
+    ) -> Result<PreparedTool, PrepareFailure> {
+        let PendingTool {
+            call_id,
+            view,
+            input,
+            context,
+            tool,
+            decision,
+        } = pending;
         let input = match decision {
             PermissionDecision::Allow { .. } | PermissionDecision::Passthrough => input,
             PermissionDecision::Deny { reason } => {
@@ -2296,12 +2977,12 @@ impl Agent {
                     ));
                 }
                 let approval_request =
-                    ApprovalRequest::new(call_id.clone(), call.name.clone(), reason)
+                    ApprovalRequest::new(call_id.clone(), view.name.clone(), reason)
                         .with_preview(input.clone());
                 let gate_future = self
                     .approval_gate
                     .as_ref()
-                    .map(|gate| gate.request(&approval_request, cancel));
+                    .map(|gate| gate.request(&approval_request, &context.cancel));
                 if sink
                     .append(vec![NewSessionEvent::new(
                         SessionEventData::ApprovalAsked {
@@ -2329,7 +3010,7 @@ impl Agent {
                 let mut rule = None;
                 let mut parsed_rule = None;
                 if outcome == ApprovalOutcome::AllowedAlways {
-                    let rule_text = suggest_rule(&call.name, &input);
+                    let rule_text = suggest_rule(&view.name, &input);
                     let Ok(parsed) = session_rule(&rule_text) else {
                         let _ = sink.append(vec![NewSessionEvent::new(
                             SessionEventData::ApprovalDecided {
@@ -2406,59 +3087,6 @@ impl Agent {
         })
     }
 
-    async fn execute_prepared(
-        &self,
-        prepared: Vec<Result<PreparedTool, PrepareFailure>>,
-        cwd: &str,
-        cancel: &CancellationToken,
-    ) -> Vec<ToolResult> {
-        let spiller = self.spiller(cwd);
-        let call_ids = prepared
-            .iter()
-            .map(|item| match item {
-                Ok(tool) => tool.call_id.clone(),
-                Err(result) => result.call_id.clone(),
-            })
-            .collect::<Vec<_>>();
-        let mut slots: Vec<Option<ToolResult>> = (0..prepared.len()).map(|_| None).collect();
-        let mut ready = Vec::new();
-        let mut invocations = Vec::new();
-        for (index, item) in prepared.into_iter().enumerate() {
-            match item {
-                Ok(tool) => {
-                    invocations.push(ToolInvocation::new(
-                        tool.tool.clone(),
-                        tool.input.clone(),
-                        tool.context.clone(),
-                    ));
-                    ready.push((index, tool));
-                }
-                Err(result) => slots[index] = Some(result.into_result()),
-            }
-        }
-        if !invocations.is_empty() {
-            let results = ToolScheduler::default()
-                .run(invocations, cancel.clone())
-                .await;
-            for ((index, tool), outcome) in ready.into_iter().zip(results) {
-                slots[index] = Some(finish_tool(&self.pipeline, &spiller, &tool, outcome));
-            }
-        }
-        slots
-            .into_iter()
-            .enumerate()
-            .map(|(index, slot)| {
-                slot.unwrap_or_else(|| {
-                    ToolResult::error(
-                        call_ids[index].clone(),
-                        ErrorCode::ToolTaskFailed,
-                        "tool execution did not return a result",
-                    )
-                })
-            })
-            .collect::<Vec<_>>()
-    }
-
     fn end_turn(
         &self,
         session: &mut dyn AgentSession,
@@ -2479,6 +3107,25 @@ impl Agent {
         session.flush()?;
         Ok(TurnOutcome { turn, reason })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discard_early(
+    early: &mut StreamingTools,
+    session: &mut dyn AgentSession,
+    observer: Option<&EventObserver>,
+    events: &mut Vec<SessionEvent>,
+    turn: TurnId,
+    step: StepId,
+    reason: DiscardReason,
+    visible: bool,
+) -> Result<(), AgentError> {
+    let mut sink = EventSink {
+        session,
+        observer,
+        events,
+    };
+    early.discard(&mut sink, turn, step, reason, visible)
 }
 
 fn finish_tool(
@@ -2601,7 +3248,7 @@ fn unresolved_tool_calls(events: &[SessionEvent], turn: TurnId, step: StepId) ->
                 turn: event_turn,
                 step: event_step,
                 result,
-            } if *event_turn == turn && *event_step == step => {
+            } if *event_turn == turn && *event_step == step && event.surface.is_some() => {
                 resolved.push(result.call_id.clone());
             }
             _ => {}

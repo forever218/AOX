@@ -67,6 +67,7 @@ dependencies = [
  "aox-tools",
  "aox-tools-builtin",
  "aox-types",
+ "async-stream",
  "futures-core",
  "futures-util",
  "serde_json",

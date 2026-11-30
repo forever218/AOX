@@ -73,6 +73,8 @@ impl MockResponse {
         name: impl Into<String>,
         arguments: impl Into<String>,
     ) -> Self {
+        let name = name.into();
+        let arguments = arguments.into();
         Self::from_chunks(vec![
             StreamChunk::BlockStart {
                 index: 0,
@@ -80,9 +82,17 @@ impl MockResponse {
             },
             StreamChunk::ToolCallDelta {
                 index: 0,
-                id: Some(id),
-                name: Some(name.into()),
-                arguments_delta: arguments.into(),
+                id: Some(id.clone()),
+                name: Some(name.clone()),
+                arguments_delta: arguments.clone(),
+            },
+            StreamChunk::BlockEnd {
+                index: 0,
+                block: ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                },
             },
             StreamChunk::Usage(TokenUsage::default()),
             StreamChunk::Finish {

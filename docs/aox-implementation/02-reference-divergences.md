@@ -2278,3 +2278,39 @@ switching to a destination that cannot hold the request.
 Reason: the user asked for freely selectable working directories; a durable
 session list keeps the widened write scope explicit and auditable without
 making it a project-wide setting.
+
+## D-80 Streaming tool admission is a guarded hybrid of CC and DSH
+
+- CC starts every tool as its content block stops, drains results during the
+  stream, and lets completion order leak into the transcript. DSH explicitly
+  starts no tool until the assistant message is durable. AOX admits only the
+  leading run of read-only concurrency-safe calls while the stream is open; the
+  first non-safe, non-read-only, or prompting call is a barrier; admission
+  follows tool-use order even when provider deltas interleave, and results
+  commit in tool_use order after the durable assistant message.
+- Admission runs the same pre-hook, self-check, deny-first policy, and guard
+  pipeline as the post-stream path. Only an unprompted allow of a read-only
+  concurrency-safe call starts early; approvals are deferred until the stream
+  ends, unlike CC, which can prompt mid-stream. Hook execution happens during
+  collection and therefore pauses stream polling. Side-effecting
+  concurrency-safe tools (for example subagent delegation) stay post-stream so
+  a reissued call cannot duplicate their work.
+- Early intent is durable before the body: `ToolCall`, policy/hook audit, and
+  `ToolStarted` are flushed, but the assistant message is written at stream
+  end. A crash between them leaves a started call with no assistant row;
+  recovery closes it as `TOOL_OUTCOME_UNKNOWN`.
+- A failed, interrupted, or truncated stream cancels started bodies and appends
+  non-surface `TOOL_OUTCOME_UNKNOWN` or `ABORTED_BEFORE_DISPATCH` results; the
+  retried or fallback response reissues its calls. Only pre-approved read-only
+  concurrency-safe tools start early, so re-execution is bounded to idempotent
+  reads. CC's streaming fallback can double execute arbitrary tools.
+- A shell failure skips later shell calls in the same batch
+  (`ABORTED_BEFORE_DISPATCH`) and leaves other tools running. CC cancels every
+  unfinished sibling on a Bash failure; DSH does not cascade tool failures at
+  all. Shell-only sibling cancellation is the V2-11 requirement.
+- Progress is an ephemeral, redacted, capped `StreamDelta::ToolProgress` keyed
+  by call id. It is never a session event and can be dropped under broadcast
+  lag. CC has a ProgressMessage channel; DSH has no generic progress contract.
+
+Reason: V2-11 requires overlap without giving up AOX's single-log ordering or
+its deny/approval guarantees.

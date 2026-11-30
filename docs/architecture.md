@@ -212,6 +212,32 @@ context are flushed before the provider call, an approval request is flushed
 before AOX waits, and each `ToolStarted` is flushed before any tool body runs.
 A flush failure aborts the turn instead of dispatching an unlogged action.
 
+Tool execution overlaps the rest of a model response. Adapters emit a `BlockEnd`
+with the complete tool call when its block stops (Anthropic) or when its
+top-level JSON object closes (OpenAI); incomplete arguments produce no block end
+and fail schema validation at prepare time. The agent admits only the leading
+run of read-only concurrency-safe calls whose hooks and deny-first policy allow
+without a prompt: it appends the durable `ToolCall`, runs the pre-hook and policy audit,
+appends `ToolStarted`, flushes, and spawns the body. The first call that is not
+concurrency-safe, needs approval, is denied, or fails preparation stops
+admission for the rest of the response, so an exclusive call is always a full
+barrier. Admission follows tool-use order, not block arrival order: a completed
+later block waits for every earlier tool block, so an interleaved provider
+cannot start a later call across an earlier barrier. Early bodies are awaited
+before the remaining batch runs; results are
+committed in tool_use order after the durable assistant message, and post-tool
+hooks run in that order. A failed, interrupted, or truncated stream cancels the
+early bodies and appends non-surface outcome-unknown or aborted results that
+recovery treats as resolved; a retried or fallback response reissues its calls.
+Approvals reached during admission are deferred to the post-stream phase, so a
+prompt never blocks stream consumption. A shell failure skips later shell calls
+in the same batch (`ABORTED_BEFORE_DISPATCH`) while other tools continue.
+
+Tools may call `ToolContext::report_progress`; the agent forwards each update to
+the host as an ephemeral `StreamDelta::ToolProgress` keyed by call id, redacted
+and length-capped. Progress is never written to the session log and may be
+dropped under broadcast lag.
+
 Before every provider request the surface messages pass through a repair
 step: a missing tool result for an assistant tool call becomes a synthetic
 unknown-outcome tool message, orphan tool results are dropped, and

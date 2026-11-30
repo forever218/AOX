@@ -4,7 +4,9 @@
 mod collect;
 mod mock;
 
-pub use collect::{collect_stream, collect_stream_with, ChunkObserver, CollectionFailure};
+pub use collect::{
+    collect_stream, collect_stream_with, finalize_collected, ChunkObserver, CollectionFailure,
+};
 pub use mock::{MockAdapter, MockResponse};
 
 use std::collections::{BTreeMap, BTreeSet};

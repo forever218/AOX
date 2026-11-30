@@ -1,7 +1,7 @@
 //! OpenAI-compatible chat-completions adapter.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use aox_llm::{
@@ -146,6 +146,10 @@ impl LlmAdapter for OpenAiAdapter {
             let mut text_started = false;
             let mut reasoning_started = false;
             let mut tool_starts = BTreeSet::new();
+            let mut tool_meta: BTreeMap<u32, (Option<ToolCallId>, String)> = BTreeMap::new();
+            let mut tool_arguments: BTreeMap<u32, String> = BTreeMap::new();
+            let mut tool_json: BTreeMap<u32, JsonScan> = BTreeMap::new();
+            let mut tool_closed = BTreeSet::new();
             let mut pending_finish = None;
             let mut saw_done = false;
 
@@ -254,12 +258,42 @@ impl LlmAdapter for OpenAiAdapter {
                                 .pointer("/function/arguments")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
+                            let meta = tool_meta.entry(block_index).or_default();
+                            if let Some(id) = &id {
+                                meta.0 = Some(id.clone());
+                            }
+                            if let Some(name) = &name {
+                                meta.1 = name.clone();
+                            }
+                            tool_arguments
+                                .entry(block_index)
+                                .or_default()
+                                .push_str(arguments);
                             yield StreamChunk::ToolCallDelta {
                                 index: block_index,
                                 id,
                                 name,
                                 arguments_delta: arguments.to_string(),
                             };
+                            // The closing brace of the top-level object means
+                            // this call's arguments are complete even if the
+                            // provider sends finish_reason later. A linear
+                            // scan avoids re-parsing the accumulated string.
+                            let complete = !tool_closed.contains(&block_index)
+                                && scan_object_complete(
+                                    tool_json.entry(block_index).or_default(),
+                                    arguments,
+                                );
+                            if complete {
+                                if let Some(chunk) = completed_tool_block(
+                                    block_index,
+                                    &tool_meta,
+                                    &tool_arguments,
+                                ) {
+                                    tool_closed.insert(block_index);
+                                    yield chunk;
+                                }
+                            }
                         }
                     }
                 }
@@ -295,6 +329,72 @@ impl LlmAdapter for OpenAiAdapter {
             }
         })
     }
+}
+
+#[derive(Default)]
+struct JsonScan {
+    depth: i32,
+    in_string: bool,
+    escaped: bool,
+    /// True only when the first top-level value is an object.
+    top_level_object: Option<bool>,
+}
+
+/// Returns true when the fragment closes a top-level JSON object. Arrays and
+/// scalars never complete early: tool arguments must be objects, and a late
+/// inner brace must not look like the end of the value.
+fn scan_object_complete(scan: &mut JsonScan, fragment: &str) -> bool {
+    for character in fragment.chars() {
+        if scan.in_string {
+            if scan.escaped {
+                scan.escaped = false;
+            } else if character == '\\' {
+                scan.escaped = true;
+            } else if character == '"' {
+                scan.in_string = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => scan.in_string = true,
+            '{' | '[' => {
+                if scan.depth == 0 && scan.top_level_object.is_none() {
+                    scan.top_level_object = Some(character == '{');
+                }
+                scan.depth += 1;
+            }
+            '}' | ']' => {
+                scan.depth -= 1;
+                if scan.depth == 0 && scan.top_level_object == Some(true) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn completed_tool_block(
+    index: u32,
+    meta: &BTreeMap<u32, (Option<ToolCallId>, String)>,
+    arguments: &BTreeMap<u32, String>,
+) -> Option<StreamChunk> {
+    let (id, name) = meta.get(&index).cloned().unwrap_or_default();
+    let id = id.or_else(|| ToolCallId::new(format!("call-{index}")).ok())?;
+    let arguments = arguments
+        .get(&index)
+        .cloned()
+        .filter(|arguments| !arguments.is_empty())
+        .unwrap_or_else(|| "{}".to_string());
+    Some(StreamChunk::BlockEnd {
+        index,
+        block: ContentBlock::ToolCall {
+            id,
+            name,
+            arguments,
+        },
+    })
 }
 
 fn request_body(request: &ModelRequest) -> Value {

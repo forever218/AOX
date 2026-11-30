@@ -799,6 +799,9 @@ impl App {
                 StreamDelta::Text(text) => self.stream_text.push_str(&text),
                 StreamDelta::Reasoning(text) => self.stream_reasoning.push_str(&text),
                 StreamDelta::ToolCall(name) => self.tool_activity = Some(name),
+                StreamDelta::ToolProgress { tool, message, .. } => {
+                    self.tool_activity = Some(format!("{tool}: {message}"));
+                }
             },
         }
     }

@@ -53,7 +53,12 @@ smoke passed on 2026-11-29 against an Anthropic-compatible local endpoint; the
 adapters are also covered with wire-level HTTP/SSE fixtures. Set
 `provider.base_url` to use any OpenAI- or Anthropic-compatible endpoint.
 
-P4 adds tool and diff cards, a height-cached virtual transcript with follow-tail
+V2 adds streaming tool admission: adapters report a completed tool block, the
+leading run of read-only concurrency-safe calls starts while the response is still
+streaming, and tool progress is shown live. Results still commit in tool_use
+order after the durable assistant message, a failed stream discards and
+reissues started calls, and a shell failure skips only later shell calls. P4
+adds tool and diff cards, a height-cached virtual transcript with follow-tail
 and a stable scrollback anchor, a multiline composer with visual-row wrapping,
 cursor editing, history, paste, and Unicode width,
 the session picker (resume, fork, age-based dry-run prune), a crash-recovery banner, a

@@ -1,4 +1,4 @@
-use aox_llm::{collect_stream, FinishReason, LlmAdapter, ModelRequest};
+use aox_llm::{collect_stream, FinishReason, LlmAdapter, ModelRequest, StreamChunk};
 use aox_llm_openai::{OpenAiAdapter, OpenAiConfig};
 use aox_types::{ApiErrorClass, ContentBlock, ErrorCode, Message, ToolCallId, ToolResult};
 use serde_json::Value;
@@ -83,6 +83,26 @@ async fn maps_tool_call_arguments_and_request_shape() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "read_file");
     assert_eq!(calls[0].arguments, "{\"file_path\":\"a.txt\"}");
+    let block_end = collected.chunks.iter().position(|chunk| {
+        matches!(
+            chunk,
+            StreamChunk::BlockEnd {
+                index: 2,
+                block: ContentBlock::ToolCall { id, name, arguments }
+            } if id.as_str() == "call-1"
+                && name == "read_file"
+                && arguments == "{\"file_path\":\"a.txt\"}"
+        )
+    });
+    let finish = collected
+        .chunks
+        .iter()
+        .position(|chunk| matches!(chunk, StreamChunk::Finish { .. }));
+    assert!(
+        block_end.is_some() && finish.is_some() && block_end < finish,
+        "tool block end must precede the finish chunk: {:?}",
+        collected.chunks
+    );
 
     let received = server.received_requests().await.unwrap();
     let body: Value = serde_json::from_slice(&received[0].body).unwrap();
@@ -462,4 +482,126 @@ async fn http_errors_carry_status_and_request_id() {
     assert_eq!(error.status, Some(429));
     assert_eq!(error.request_id.as_deref(), Some("req-openai-1"));
     assert!(error.message.contains("req-openai-1"));
+}
+
+#[tokio::test]
+async fn a_complete_tool_object_ends_its_block_before_the_stream() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let request = request();
+    let stream = adapter.stream(&request, cancel.clone());
+    let collected = collect_stream(stream, &cancel).await.unwrap();
+    let positions = collected
+        .chunks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, chunk)| match chunk {
+            StreamChunk::ToolCallDelta { .. } => Some(("delta", index)),
+            StreamChunk::BlockEnd { .. } => Some(("end", index)),
+            StreamChunk::Finish { .. } => Some(("finish", index)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        positions,
+        [("delta", 1), ("end", 2), ("finish", 4)],
+        "{:?}",
+        collected.chunks
+    );
+}
+
+#[tokio::test]
+async fn batched_tool_headers_do_not_close_unfinished_arguments() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-0\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}},{\"index\":1,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"file_path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"file_path\\\":\\\"b.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let request = request();
+    let stream = adapter.stream(&request, cancel.clone());
+    let collected = collect_stream(stream, &cancel).await.unwrap();
+    let calls = collected.output.tool_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].arguments, "{\"file_path\":\"a.txt\"}");
+    assert_eq!(calls[1].arguments, "{\"file_path\":\"b.txt\"}");
+    for chunk in &collected.chunks {
+        if let StreamChunk::BlockEnd {
+            block: ContentBlock::ToolCall { arguments, .. },
+            ..
+        } = chunk
+        {
+            assert_ne!(arguments, "{}", "a header-only call was closed early");
+        }
+    }
+    let end_a = collected.chunks.iter().position(|chunk| {
+        matches!(
+            chunk,
+            StreamChunk::BlockEnd {
+                block: ContentBlock::ToolCall { arguments, .. },
+                ..
+            } if arguments == "{\"file_path\":\"a.txt\"}"
+        )
+    });
+    let delta_b = collected.chunks.iter().position(|chunk| {
+        matches!(
+            chunk,
+            StreamChunk::ToolCallDelta { arguments_delta, .. } if arguments_delta.contains("b.txt")
+        )
+    });
+    assert!(
+        end_a.is_some() && delta_b.is_some() && end_a < delta_b,
+        "call 0 must close before call 1's arguments finish: {:?}",
+        collected.chunks
+    );
+}
+
+#[tokio::test]
+async fn array_tool_arguments_are_not_closed_early() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"batch\",\"arguments\":\"[{\\\"path\\\":\\\"a\\\"},\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"b\\\"}]\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let request = request();
+    let stream = adapter.stream(&request, cancel.clone());
+    let collected = collect_stream(stream, &cancel).await.unwrap();
+    assert_eq!(
+        collected.output.tool_calls()[0].arguments,
+        "[{\"path\":\"a\"},{\"path\":\"b\"}]"
+    );
+    assert!(!collected
+        .chunks
+        .iter()
+        .any(|chunk| matches!(chunk, StreamChunk::BlockEnd { .. })));
 }

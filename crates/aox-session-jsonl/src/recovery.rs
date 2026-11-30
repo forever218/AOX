@@ -49,6 +49,12 @@ struct PendingCall {
     step: StepId,
 }
 
+struct StartedCall {
+    id: ToolCallId,
+    turn: TurnId,
+    step: StepId,
+}
+
 pub(crate) fn recovery_events(events: &[SessionEvent]) -> Vec<NewSessionEvent> {
     recovery_events_with_cause(events, RecoveryCause::Interrupted)
 }
@@ -64,8 +70,9 @@ fn recovery_events_with_cause(
     let mut turn: Option<TurnId> = None;
     let mut step: Option<StepId> = None;
     let mut declared: Vec<PendingCall> = Vec::new();
-    let mut started: BTreeSet<ToolCallId> = BTreeSet::new();
+    let mut started: Vec<StartedCall> = Vec::new();
     let mut completed: BTreeSet<ToolCallId> = BTreeSet::new();
+    let mut settled: BTreeSet<ToolCallId> = BTreeSet::new();
     let mut saw_start_marker = false;
     let mut approvals: Vec<ApprovalId> = Vec::new();
     let mut compaction: Option<TurnId> = None;
@@ -80,6 +87,7 @@ fn recovery_events_with_cause(
                 declared.clear();
                 started.clear();
                 completed.clear();
+                settled.clear();
             }
             SessionEventData::TurnEnd { .. } => {
                 turn = None;
@@ -87,6 +95,7 @@ fn recovery_events_with_cause(
                 declared.clear();
                 started.clear();
                 completed.clear();
+                settled.clear();
             }
             SessionEventData::StepStart { step: value, .. } => step = Some(*value),
             SessionEventData::StepEnd { .. } => {
@@ -94,6 +103,7 @@ fn recovery_events_with_cause(
                 declared.clear();
                 started.clear();
                 completed.clear();
+                settled.clear();
             }
             SessionEventData::AssistantMessage {
                 turn: event_turn,
@@ -114,9 +124,19 @@ fn recovery_events_with_cause(
                     }
                 }
             }
-            SessionEventData::ToolStarted { call_id, .. } => {
+            SessionEventData::ToolStarted {
+                turn: event_turn,
+                step: event_step,
+                call_id,
+            } => {
                 saw_start_marker = true;
-                started.insert(call_id.clone());
+                if !started.iter().any(|call| call.id == *call_id) {
+                    started.push(StartedCall {
+                        id: call_id.clone(),
+                        turn: *event_turn,
+                        step: *event_step,
+                    });
+                }
             }
             SessionEventData::ToolResult {
                 turn: event_turn,
@@ -127,12 +147,22 @@ fn recovery_events_with_cause(
                 .as_ref()
                 .is_none_or(|surface| matches!(surface.op, SurfaceOp::Append)) =>
             {
-                if declared.iter().any(|pending| {
+                let matches_declared = declared.iter().any(|pending| {
                     pending.id == result.call_id
                         && pending.turn == *event_turn
                         && pending.step == *event_step
-                }) {
+                });
+                if matches_declared && event.surface.is_some() {
                     completed.insert(result.call_id.clone());
+                }
+                if matches_declared
+                    || started.iter().any(|call| {
+                        call.id == result.call_id
+                            && call.turn == *event_turn
+                            && call.step == *event_step
+                    })
+                {
+                    settled.insert(result.call_id.clone());
                 }
             }
             SessionEventData::ApprovalAsked { request } => {
@@ -165,11 +195,16 @@ fn recovery_events_with_cause(
     let Some(turn) = turn else {
         return out;
     };
+    let declared_ids = declared
+        .iter()
+        .map(|pending| pending.id.clone())
+        .collect::<BTreeSet<_>>();
     for pending in declared {
         if completed.contains(&pending.id) {
             continue;
         }
-        let (code, text) = if started.contains(&pending.id) || !saw_start_marker {
+        let (code, text) = if started.iter().any(|call| call.id == pending.id) || !saw_start_marker
+        {
             (TOOL_OUTCOME_UNKNOWN, cause.unknown_text())
         } else {
             (TOOL_NOT_STARTED, cause.not_started_text())
@@ -178,6 +213,19 @@ fn recovery_events_with_cause(
             turn: pending.turn,
             step: pending.step,
             result: ToolResult::error(pending.id, code, text),
+        }));
+    }
+    // A streamed call can record durable intent before its assistant message
+    // exists. There is no surface tool_use to pair, so close it without a
+    // model-visible row; the outcome is still unknown.
+    for call in started {
+        if declared_ids.contains(&call.id) || settled.contains(&call.id) {
+            continue;
+        }
+        out.push(NewSessionEvent::new(SessionEventData::ToolResult {
+            turn: call.turn,
+            step: call.step,
+            result: ToolResult::error(call.id, TOOL_OUTCOME_UNKNOWN, cause.unknown_text()),
         }));
     }
     if let Some(step) = step {

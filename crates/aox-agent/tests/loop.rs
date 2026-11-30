@@ -1669,7 +1669,10 @@ async fn cancellation_closes_pending_tool_calls() {
         }
     );
     let events = session.events_snapshot();
-    assert!(!events
+    // The call is concurrency-safe, so it starts while the stream is open.
+    // Cancelling after the assistant message closes it with an unknown
+    // outcome rather than claiming it never started.
+    assert!(events
         .iter()
         .any(|event| matches!(&event.data, SessionEventData::ToolStarted { .. })));
     assert!(events.iter().any(|event| matches!(
@@ -1679,7 +1682,7 @@ async fn cancellation_closes_pending_tool_calls() {
                 && result
                     .error
                     .as_ref()
-                    .is_some_and(|error| error.error_code() == Some(aox_agent::TOOL_NOT_STARTED))
+                    .is_some_and(|error| error.error_code() == Some(aox_agent::TOOL_OUTCOME_UNKNOWN))
     )));
     let messages = try_derive_messages(events).unwrap();
     assert!(messages.iter().any(|message| matches!(

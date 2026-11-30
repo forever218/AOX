@@ -126,9 +126,33 @@ impl ToolSpec {
     }
 }
 
+/// One progress update from a running tool. Progress is ephemeral: it is
+/// delivered to the host as it happens and never enters the session log.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolProgress {
+    pub call_id: ToolCallId,
+    pub tool: String,
+    pub message: String,
+}
+
+pub type ToolProgressObserver = Arc<dyn Fn(ToolProgress) + Send + Sync>;
+
+#[derive(Clone, Default)]
+struct ProgressSink(Option<ToolProgressObserver>);
+
+impl std::fmt::Debug for ProgressSink {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("ProgressSink")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolContext {
     pub call_id: ToolCallId,
+    pub tool_name: String,
     pub cwd: PathBuf,
     pub workspace: PathBuf,
     /// Extra directories granted the same access as the workspace.
@@ -136,6 +160,7 @@ pub struct ToolContext {
     pub sandbox_mode: SandboxMode,
     pub cancel: CancellationToken,
     pub file_state: SharedFileState,
+    progress: ProgressSink,
 }
 
 impl ToolContext {
@@ -145,12 +170,40 @@ impl ToolContext {
         let cwd = cwd.canonicalize().unwrap_or(cwd);
         Self {
             call_id,
+            tool_name: String::new(),
             workspace: cwd.clone(),
             cwd,
             additional_roots: Vec::new(),
             sandbox_mode: SandboxMode::WorkspaceWrite,
             cancel: CancellationToken::new(),
             file_state: Arc::new(std::sync::Mutex::new(FileState::new())),
+            progress: ProgressSink::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_tool_name(mut self, name: impl Into<String>) -> Self {
+        self.tool_name = name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_progress(mut self, observer: ToolProgressObserver) -> Self {
+        self.progress = ProgressSink(Some(observer));
+        self
+    }
+
+    /// Reports progress for this call. Without a host observer this is a
+    /// no-op, so tools can call it unconditionally. Progress is diagnostic
+    /// text, so it is redacted before any observer sees it.
+    pub fn report_progress(&self, message: impl Into<String>) {
+        if let Some(observer) = &self.progress.0 {
+            let message = message.into();
+            observer(ToolProgress {
+                call_id: self.call_id.clone(),
+                tool: self.tool_name.clone(),
+                message: aox_types::redact_secrets(&message),
+            });
         }
     }
 

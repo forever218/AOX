@@ -212,6 +212,11 @@ pub enum StreamDelta {
     Text(String),
     Reasoning(String),
     ToolCall(String),
+    ToolProgress {
+        call_id: ToolCallId,
+        tool: String,
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2517,6 +2522,20 @@ impl CoreHandle {
                 let _ = stream_events.send(CoreEvent::Stream(delta));
             }
         })));
+        let progress_events = events.clone();
+        agent.set_tool_progress_observer(Some(Arc::new(
+            move |progress: aox_tools::ToolProgress| {
+                let message: String = aox_types::redact_secrets(&progress.message)
+                    .chars()
+                    .take(240)
+                    .collect();
+                let _ = progress_events.send(CoreEvent::Stream(StreamDelta::ToolProgress {
+                    call_id: progress.call_id,
+                    tool: progress.tool,
+                    message,
+                }));
+            },
+        )));
         let status = Arc::new(Mutex::new(AgentStatus::Idle));
         let activity = Arc::new(ActivityFlags::default());
         if session.session_dir().is_some() {

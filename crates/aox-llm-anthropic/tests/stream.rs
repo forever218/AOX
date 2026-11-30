@@ -1,4 +1,4 @@
-use aox_llm::{collect_stream, FinishReason, LlmAdapter, ModelRequest};
+use aox_llm::{collect_stream, FinishReason, LlmAdapter, ModelRequest, StreamChunk};
 use aox_llm_anthropic::{AnthropicAdapter, AnthropicConfig};
 use aox_types::{ApiErrorClass, ContentBlock, ErrorCode, Message, ToolCallId, ToolResult};
 use serde_json::Value;
@@ -107,6 +107,26 @@ async fn maps_tool_use_input_deltas() {
     assert_eq!(calls[0].name, "read_file");
     assert_eq!(calls[0].arguments, "{\"file_path\":\"a.txt\"}");
     assert_eq!(collected.output.finish, FinishReason::ToolCalls);
+    let block_end = collected.chunks.iter().position(|chunk| {
+        matches!(
+            chunk,
+            StreamChunk::BlockEnd {
+                index: 0,
+                block: ContentBlock::ToolCall { id, name, arguments }
+            } if id.as_str() == "toolu_1"
+                && name == "read_file"
+                && arguments == "{\"file_path\":\"a.txt\"}"
+        )
+    });
+    let finish = collected
+        .chunks
+        .iter()
+        .position(|chunk| matches!(chunk, StreamChunk::Finish { .. }));
+    assert!(
+        block_end.is_some() && finish.is_some() && block_end < finish,
+        "tool block end must precede the finish chunk: {:?}",
+        collected.chunks
+    );
 }
 
 #[tokio::test]

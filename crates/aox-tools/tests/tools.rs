@@ -1,10 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aox_tools::{
     digest_bytes, FileState, Tool, ToolCapabilities, ToolContext, ToolError, ToolInvocation,
-    ToolPipeline, ToolRegistry, ToolResultSpiller, ToolScheduler, ToolSpec,
+    ToolPipeline, ToolProgress, ToolRegistry, ToolResultSpiller, ToolScheduler, ToolSpec,
 };
 use aox_types::{ContentBlock, ToolCallId, ToolResult, ToolSchema};
 use futures_util::future::BoxFuture;
@@ -565,4 +565,30 @@ fn a_pruned_result_shrinks_in_place_without_a_locator() {
         std::fs::read_dir(temp.path()).unwrap().next().is_none(),
         "an in-place replacement must not write an artifact"
     );
+}
+
+#[test]
+fn tool_progress_carries_identity_and_is_redacted() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let seen = seen.clone();
+        Arc::new(move |progress: ToolProgress| {
+            seen.lock().unwrap().push(progress);
+        })
+    };
+    let context = ToolContext::new(ToolCallId::new("call-1").unwrap(), ".")
+        .with_tool_name("shell")
+        .with_progress(sink);
+    context.report_progress("authorization: Bearer sk-test-secret-value");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].call_id.as_str(), "call-1");
+    assert_eq!(seen[0].tool, "shell");
+    assert!(!seen[0].message.contains("sk-test-secret-value"));
+}
+
+#[test]
+fn a_context_without_a_progress_observer_ignores_reports() {
+    let context = ToolContext::new(ToolCallId::new("call-1").unwrap(), ".").with_tool_name("shell");
+    context.report_progress("no observer");
 }

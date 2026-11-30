@@ -154,6 +154,8 @@ impl LlmAdapter for AnthropicAdapter {
             let mut events = response.bytes_stream().eventsource();
             let mut blocks: BTreeMap<u32, BlockType> = BTreeMap::new();
             let mut tool_inputs: BTreeMap<u32, String> = BTreeMap::new();
+            let mut tool_arguments: BTreeMap<u32, String> = BTreeMap::new();
+            let mut tool_meta: BTreeMap<u32, (ToolCallId, String)> = BTreeMap::new();
             let mut tool_args_seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
             let mut usage = TokenUsage::default();
             let mut started = false;
@@ -245,7 +247,9 @@ impl LlmAdapter for AnthropicAdapter {
                                 } else {
                                     initial
                                 };
-                                tool_inputs.insert(index, initial);
+                                tool_inputs.insert(index, initial.clone());
+                                tool_arguments.insert(index, initial);
+                                tool_meta.insert(index, (id.clone(), name.to_string()));
                                 yield StreamChunk::BlockStart {
                                     index,
                                     block_type: BlockType::ToolCall,
@@ -314,7 +318,13 @@ impl LlmAdapter for AnthropicAdapter {
                                 if partial.is_empty() {
                                     yield StreamChunk::Heartbeat;
                                 } else {
-                                    tool_args_seen.insert(index);
+                                    if tool_args_seen.insert(index) {
+                                        tool_arguments.insert(index, String::new());
+                                    }
+                                    tool_arguments
+                                        .entry(index)
+                                        .or_default()
+                                        .push_str(partial);
                                     yield StreamChunk::ToolCallDelta {
                                         index,
                                         id: None,
@@ -332,17 +342,36 @@ impl LlmAdapter for AnthropicAdapter {
                         let block_type = *blocks
                             .get(&index)
                             .ok_or_else(|| malformed("stop for an unknown content block"))?;
-                        if block_type == BlockType::ToolCall && !tool_args_seen.contains(&index) {
-                            let arguments = tool_inputs
-                                .get(&index)
-                                .cloned()
-                                .unwrap_or_else(|| "{}".to_string());
-                            yield StreamChunk::ToolCallDelta {
-                                index,
-                                id: None,
-                                name: None,
-                                arguments_delta: arguments,
+                        if block_type == BlockType::ToolCall {
+                            let seen = tool_args_seen.contains(&index);
+                            let arguments = if seen {
+                                tool_arguments.get(&index).cloned().unwrap_or_default()
+                            } else {
+                                tool_inputs.get(&index).cloned().unwrap_or_default()
                             };
+                            let arguments = if arguments.is_empty() {
+                                "{}".to_string()
+                            } else {
+                                arguments
+                            };
+                            if !seen {
+                                yield StreamChunk::ToolCallDelta {
+                                    index,
+                                    id: None,
+                                    name: None,
+                                    arguments_delta: arguments.clone(),
+                                };
+                            }
+                            if let Some((id, name)) = tool_meta.get(&index) {
+                                yield StreamChunk::BlockEnd {
+                                    index,
+                                    block: ContentBlock::ToolCall {
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        arguments,
+                                    },
+                                };
+                            }
                         }
                     }
                     "message_delta" => {

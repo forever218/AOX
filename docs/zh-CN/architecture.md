@@ -158,6 +158,24 @@ step 组成；每个 step 是一次模型请求加一批工具调用。重试发
 
 - LLM 流按 `StreamChunk` 装配为文本、推理、工具调用和 usage；工具参数
   全程保持原始 JSON 字符串。
+- 工具执行可与模型响应的剩余部分重叠。适配器在工具块结束（Anthropic）或
+  顶层 JSON 对象闭合（OpenAI）时发出携带完整调用的 `BlockEnd`；参数不完整
+  时不发出，并在 prepare 阶段按 schema 校验失败处理。
+  agent 只提前准入开头连续、只读且并发安全、并且钩子与 deny-first 策略无需
+  提示即可放行的调用：先追加持久 `ToolCall`，运行 pre-hook 与策略审计，追加
+  `ToolStarted` 并 flush，然后启动工具体。第一个非并发安全、需要审批、
+  被拒绝或准备失败的调用会停止后续准入，因此独占调用始终是完整屏障。
+  准入按 tool_use 顺序而非块到达顺序进行：后到的完整块必须等待所有更早的
+  工具块，因此交错下发的 provider 不能越过更早的屏障。剩余批次执行前先等待
+  提前启动的工具体；结果按 tool_use 顺序在持久
+  assistant 消息之后提交，post-hook 按同序运行。失败、中断或截断的流会
+  取消已启动的工具体并追加非 surface 的 outcome-unknown/aborted 结果，
+  恢复流程将其视为已解决；重试或 fallback 的响应会重新发出调用。准入阶段
+  遇到的审批推迟到流结束后，因此提示不会阻塞流读取。shell 失败会跳过同一
+  批次中后续的 shell 调用（`ABORTED_BEFORE_DISPATCH`），其他工具继续运行。
+- 工具可调用 `ToolContext::report_progress`；agent 将每次更新以按调用 id
+  索引的临时 `StreamDelta::ToolProgress` 转发给宿主，并做脱敏与长度截断。
+  进度不写入会话日志，广播滞后时可能被丢弃。
 - 可重试错误按 `Retry-After` 与有界指数退避处理；fallback 是控制信号，
   不是普通错误；90 秒空闲看门狗关闭卡死的流。
 - 取消向下传播到工具和流；已有可见内容的取消记录为

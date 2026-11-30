@@ -26,6 +26,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 aox-tools-builtin.workspace = true
+async-stream.workspace = true
 futures-core.workspace = true
 
 [lints]

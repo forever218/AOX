@@ -32,6 +32,14 @@ include live API keys or private session logs in the report.
   only the redacted detail. A core panic is re-reported as a redacted `CORE_PANIC` notice, but the
   process panic hook still writes the raw payload to stderr before that guard
   runs; captured stderr is not secret-free.
+- Streaming tool admission never bypasses approval: only read-only
+  concurrency-safe calls whose hooks and deny-first policy already allow without
+  a prompt start before the response ends, in tool-use order so an interleaved
+  provider cannot cross an earlier barrier. Approval requests are deferred
+  until the stream completes.
+  Tool progress is ephemeral, redacted, length-capped, and never session
+  content; a failed or truncated stream closes early calls with a non-surface
+  unknown-outcome result.
 - The Windows shell sandbox is partial: the workspace, each additional root the
   session was explicitly granted, and a private temp directory are
   write-restricted, and the process tree is owned by a Job Object, but reads and

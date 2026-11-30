@@ -102,6 +102,16 @@ pub async fn collect_stream_with(
         }
     }
 
+    finalize_collected(assembler, chunks, saw_finish)
+}
+
+/// Applies the terminal stream checks shared by every collection path.
+#[allow(clippy::result_large_err)] // returned once per stream, not per chunk
+pub fn finalize_collected(
+    assembler: Assembler,
+    chunks: Vec<StreamChunk>,
+    saw_finish: bool,
+) -> Result<Collected, CollectionFailure> {
     let output = assembler.finish();
     if output.finish == crate::FinishReason::Stop && output.content.is_empty() {
         return Err(CollectionFailure {

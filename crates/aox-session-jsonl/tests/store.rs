@@ -8,8 +8,8 @@ use aox_session::{
 };
 use aox_session_jsonl::JsonlSessionStore;
 use aox_types::{
-    ApprovalRequest, ContentBlock, EventSeq, Message, SessionId, StepId, TokenUsage, ToolCallId,
-    TurnId,
+    ApprovalRequest, ContentBlock, ErrorCode, EventSeq, Message, SessionId, StepId, TokenUsage,
+    ToolCallId, TurnId,
 };
 use tempfile::TempDir;
 
@@ -1033,6 +1033,133 @@ fn recovery_closes_orphan_approvals_and_reports() {
         SessionEventData::ToolResult { result, .. }
             if result.error.as_ref().is_some_and(|error| error.code == "TOOL_OUTCOME_UNKNOWN")
     )));
+    reopened.close().unwrap();
+}
+
+#[test]
+fn recovery_closes_a_started_call_without_an_assistant_message() {
+    let (_temp, store) = setup();
+    let call_id = ToolCallId::new("call-early").unwrap();
+    let mut handle = store.create(SessionHeader::new("E:/work")).unwrap();
+    handle
+        .append(&[
+            NewSessionEvent::new(turn_start(1)),
+            NewSessionEvent::new(SessionEventData::StepStart {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+            }),
+            NewSessionEvent::new(SessionEventData::ToolCall {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                call_id: call_id.clone(),
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            }),
+            NewSessionEvent::new(SessionEventData::ToolStarted {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                call_id: call_id.clone(),
+            }),
+        ])
+        .unwrap();
+    handle.flush().unwrap();
+    let id = handle.header().id;
+    handle.close().unwrap();
+
+    let mut reopened = store.open(id, Access::Write).unwrap();
+    let report = reopened.recovery().clone();
+    assert_eq!(report.closed_tool_calls, 1);
+    assert!(report.interrupted_turn);
+    let events = reopened.read_all().unwrap();
+    let (closer, result) = events
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::ToolResult { result, .. } if result.call_id == call_id => {
+                Some((event, result))
+            }
+            _ => None,
+        })
+        .expect("early call closer");
+    assert!(closer.surface.is_none());
+    assert_eq!(
+        result.error.as_ref().and_then(|error| error.error_code()),
+        Some(ErrorCode::ToolOutcomeUnknown)
+    );
+    let messages = try_derive_messages(&events).unwrap();
+    assert!(!messages
+        .iter()
+        .any(|message| message.role == aox_types::MessageRole::Tool));
+    reopened.close().unwrap();
+}
+
+#[test]
+fn recovery_pairs_a_declared_call_despite_a_non_surface_discard() {
+    let (_temp, store) = setup();
+    let call_id = ToolCallId::new("call-retried").unwrap();
+    let mut handle = store.create(SessionHeader::new("E:/work")).unwrap();
+    handle
+        .append(&[
+            NewSessionEvent::new(turn_start(1)),
+            NewSessionEvent::new(SessionEventData::StepStart {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+            }),
+            NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                message: Message::new(
+                    aox_types::MessageRole::Assistant,
+                    aox_types::MessageSource::Model {
+                        provider: "mock".to_string(),
+                        model: "mock-1".to_string(),
+                    },
+                    vec![ContentBlock::ToolCall {
+                        id: call_id.clone(),
+                        name: "gated_read".to_string(),
+                        arguments: "{}".to_string(),
+                    }],
+                ),
+                usage: None,
+                interrupted: false,
+            }),
+            NewSessionEvent::new(SessionEventData::ToolStarted {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                call_id: call_id.clone(),
+            }),
+            NewSessionEvent::new(SessionEventData::ToolResult {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                result: aox_types::ToolResult::error(
+                    call_id.clone(),
+                    ErrorCode::ToolOutcomeUnknown,
+                    "discarded after the model stream failed",
+                ),
+            }),
+        ])
+        .unwrap();
+    handle.flush().unwrap();
+    let id = handle.header().id;
+    handle.close().unwrap();
+
+    let mut reopened = store.open(id, Access::Write).unwrap();
+    let report = reopened.recovery().clone();
+    assert_eq!(report.closed_tool_calls, 1);
+    let events = reopened.read_all().unwrap();
+    let results = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::ToolResult { result, .. } if result.call_id == call_id => {
+                Some(event.surface.is_some())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results, [false, true]);
+    let messages = try_derive_messages(&events).unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message.role == aox_types::MessageRole::Tool));
     reopened.close().unwrap();
 }
 

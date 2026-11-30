@@ -411,6 +411,11 @@ fn live_stream_text_renders_and_clears_on_commit() {
     app.apply_event(CoreEvent::Stream(StreamDelta::ToolCall(
         "read_file".to_string(),
     )));
+    app.apply_event(CoreEvent::Stream(StreamDelta::ToolProgress {
+        call_id: ToolCallId::new("call-1").unwrap(),
+        tool: "shell".to_string(),
+        message: "halfway".to_string(),
+    }));
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -418,7 +423,7 @@ fn live_stream_text_renders_and_clears_on_commit() {
         .unwrap();
     let text = buffer_text(terminal.backend().buffer());
     assert!(text.contains("live text"));
-    assert!(text.contains("read_file"));
+    assert!(text.contains("shell: halfway"));
     app.apply_event(CoreEvent::Conversation(ConversationView {
         session_id: SessionId::new(),
         messages: vec![Message::assistant("done", "mock", "mock-1")].into(),
