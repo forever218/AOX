@@ -4,15 +4,16 @@ use std::process::Command;
 use aox_api::{
     AgentStatus, ApprovalId, ApprovalView, ContentBlock, ConversationView, CoreEvent, CoreHandle,
     DiagnosticsView, DiffKind, DiffLine, DiffView, ErrorCode, Message, MessageSource, Notice,
-    PermissionMode, RecoveryReport, SessionId, StepId, StreamDelta, SubagentTaskStatus,
-    SubagentTaskView, TokenUsage, ToolCallId, ToolCardError, ToolCardStatus, ToolCardView, TurnId,
+    PermissionMode, QuestionIntent, QuestionView, RecoveryReport, SessionId, StepId, StreamDelta,
+    SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCallId, ToolCardError, ToolCardStatus,
+    ToolCardView, TurnId, UserQuestion, UserQuestionOption,
 };
 use aox_config::AoxConfig;
 use aox_i18n::{I18n, Locale};
 use aox_session::{NewSessionEvent, SessionEventData, SessionHandle, SessionHeader, SessionStore};
 use aox_session_jsonl::JsonlSessionStore;
 use aox_tui::app::App;
-use aox_tui::keymap::{map_key, Action};
+use aox_tui::keymap::{map_key, map_key_with_question, Action};
 use aox_tui::launch::LaunchArgs;
 use aox_tui::screens;
 use aox_tui::startup;
@@ -37,6 +38,7 @@ fn conversation(messages: Vec<Message>) -> ConversationView {
         usage: TokenUsage::default(),
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
+        pending_question: None,
     }
 }
 
@@ -397,6 +399,7 @@ fn conversation_events_update_the_transcript() {
         usage: TokenUsage::default(),
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
+        pending_question: None,
     }));
     assert_eq!(app.messages.len(), 1);
     assert_eq!(app.status, AgentStatus::Running);
@@ -434,6 +437,7 @@ fn live_stream_text_renders_and_clears_on_commit() {
         usage: TokenUsage::default(),
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
+        pending_question: None,
     }));
     assert!(app.stream_text.is_empty());
     assert!(app.tool_activity.is_none());
@@ -454,6 +458,7 @@ fn turn_end_reason_is_visible_after_a_turn() {
         usage: TokenUsage::default(),
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
+        pending_question: None,
     }));
     assert_eq!(app.turn_end_text().as_deref(), Some("Turn cancelled"));
 }
@@ -474,6 +479,7 @@ fn turn_end_error_uses_the_localized_condition_key() {
         usage: TokenUsage::default(),
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
+        pending_question: None,
     }));
     assert_eq!(
         app.turn_end_text().as_deref(),
@@ -503,6 +509,7 @@ fn screens_render_header_and_transcript() {
         usage: TokenUsage::default(),
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
+        pending_question: None,
     }));
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -554,6 +561,7 @@ line two
         usage: TokenUsage::default(),
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
+        pending_question: None,
     }));
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -582,6 +590,7 @@ fn transcript_follows_new_output_at_the_tail() {
         usage: TokenUsage::default(),
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
+        pending_question: None,
     }));
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -779,6 +788,7 @@ fn tool_cards_render_status_and_diffs() {
             }),
         }]),
         pending_approval: None,
+        pending_question: None,
     }));
     let backend = TestBackend::new(80, 30);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -791,6 +801,121 @@ fn tool_cards_render_status_and_diffs() {
     assert!(text.contains("   1 - one"));
     assert!(text.contains("   1 + two"));
     assert!(text.contains("done"));
+}
+
+#[test]
+fn question_modal_renders_and_tracks_selection() {
+    let mut app = app();
+    let mut view = conversation(Vec::new());
+    view.status = AgentStatus::Running;
+    view.pending_question = Some(QuestionView {
+        call_id: aox_api::ToolCallId::new("call-q").unwrap(),
+        intent: QuestionIntent::Plain,
+        detail: None,
+        questions: vec![UserQuestion {
+            id: "q1".to_string(),
+            header: "Pick".to_string(),
+            question: "Which option?".to_string(),
+            multi_select: false,
+            options: vec![
+                UserQuestionOption {
+                    label: "A".to_string(),
+                    description: "first".to_string(),
+                },
+                UserQuestionOption {
+                    label: "B".to_string(),
+                    description: "second".to_string(),
+                },
+            ],
+        }],
+    });
+    app.apply_event(CoreEvent::Conversation(view));
+    assert!(app.pending_question.is_some());
+    app.handle_action(Action::QuestionSelect(1));
+    assert!(app.question_selected[0].contains("B"));
+    let backend = TestBackend::new(90, 28);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Which option?"));
+    assert!(text.contains("[x] 2. B"));
+    assert!(text.contains("second"));
+}
+
+#[test]
+fn question_keys_select_navigate_skip_and_cancel() {
+    let select = KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE);
+    assert_eq!(
+        map_key_with_question(select, false, false, false, true),
+        Action::QuestionSelect(1)
+    );
+    let next = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        map_key_with_question(next, false, false, false, true),
+        Action::QuestionNext
+    );
+    let skip = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+    assert_eq!(
+        map_key_with_question(skip, false, false, false, true),
+        Action::QuestionSkip
+    );
+    let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(
+        map_key_with_question(escape, false, false, false, true),
+        Action::QuestionCancel
+    );
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(
+        map_key_with_question(ctrl_c, false, false, false, true),
+        Action::Cancel,
+        "Ctrl+C aborts the turn like every other modal"
+    );
+}
+
+#[test]
+fn question_modal_navigates_and_skips() {
+    let mut app = app();
+    let question = |id: &str, question: &str| UserQuestion {
+        id: id.to_string(),
+        header: "Pick".to_string(),
+        question: question.to_string(),
+        multi_select: false,
+        options: vec![
+            UserQuestionOption {
+                label: "A".to_string(),
+                description: "first".to_string(),
+            },
+            UserQuestionOption {
+                label: "B".to_string(),
+                description: "second".to_string(),
+            },
+        ],
+    };
+    let mut view = conversation(Vec::new());
+    view.status = AgentStatus::Running;
+    view.pending_question = Some(QuestionView {
+        call_id: aox_api::ToolCallId::new("call-q2").unwrap(),
+        intent: QuestionIntent::Plain,
+        detail: None,
+        questions: vec![question("q1", "First?"), question("q2", "Second?")],
+    });
+    app.apply_event(CoreEvent::Conversation(view));
+    app.handle_action(Action::QuestionSelect(0));
+    app.handle_action(Action::QuestionNext);
+    assert_eq!(app.question_index, 1);
+    assert_eq!(
+        app.question_answers[0].as_ref().unwrap().selected,
+        ["A".to_string()]
+    );
+    app.handle_action(Action::QuestionSkip);
+    assert_eq!(
+        app.question_answers[1].as_ref().unwrap().selected,
+        Vec::<String>::new()
+    );
+    assert!(app.error.is_some(), "no core is attached to answer");
+    assert!(app.pending_question.is_some());
 }
 
 #[test]
@@ -813,6 +938,7 @@ fn approval_modal_renders_and_defaults_to_deny() {
             input: serde_json::json!({"command": "git status --short"}),
             rule_preview: "shell(git status:*)".to_string(),
         }),
+        pending_question: None,
     }));
     assert_eq!(app.approval_choice, 0);
     let backend = TestBackend::new(90, 28);
@@ -858,6 +984,7 @@ fn approval_modal_keeps_choices_visible_for_large_input() {
             input: serde_json::json!({"command": command}),
             rule_preview: "write_file".to_string(),
         }),
+        pending_question: None,
     }));
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -1539,6 +1666,7 @@ fn assistant_markdown_is_rendered_and_markers_disappear() {
         usage: TokenUsage::default(),
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
+        pending_question: None,
     }));
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();

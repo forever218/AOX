@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use aox_api::{
     AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
     DiagnosticsView, Message, MessageRole, Notice, PluginView, ProjectionSnapshot, PrunePreview,
-    QueueEntry, QueueView, RecoveryReport, SessionId, SessionSummary, StreamDelta,
-    SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCardView, TurnEndReason,
+    QuestionOutcome, QuestionView, QueueEntry, QueueView, RecoveryReport, SessionId,
+    SessionSummary, StreamDelta, SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCardView,
+    TurnEndReason, UserAnswer, UserAnswerBatch,
 };
 use aox_i18n::I18n;
 use ratatui::text::Line;
@@ -116,6 +117,10 @@ pub struct App {
     pub recovery_banner: bool,
     pub pending_approval: Option<ApprovalView>,
     pub approval_choice: usize,
+    pub pending_question: Option<QuestionView>,
+    pub question_index: usize,
+    pub question_selected: Vec<BTreeSet<String>>,
+    pub question_answers: Vec<Option<UserAnswer>>,
     pub follow_tail: bool,
     pub scroll_top: usize,
     pub transcript_max_scroll: usize,
@@ -196,6 +201,10 @@ impl App {
             recovery_banner: false,
             pending_approval: None,
             approval_choice: 0,
+            pending_question: None,
+            question_index: 0,
+            question_selected: Vec::new(),
+            question_answers: Vec::new(),
             follow_tail: true,
             scroll_top: 0,
             transcript_max_scroll: 0,
@@ -291,7 +300,7 @@ impl App {
         }
     }
 
-    fn observe_notifications(&mut self, had_approval: bool) {
+    fn observe_notifications(&mut self, had_approval: bool, had_question: bool) {
         let fresh = self
             .messages
             .iter()
@@ -316,6 +325,9 @@ impl App {
         }
         if !had_approval && self.pending_approval.is_some() {
             self.notify("AOX: approval required");
+        }
+        if !had_question && self.pending_question.is_some() {
+            self.notify("AOX: user question waiting");
         }
     }
 
@@ -352,6 +364,10 @@ impl App {
                 Action::Quit => self.should_quit = true,
                 _ => {}
             }
+            return;
+        }
+        if self.pending_approval.is_none() && self.pending_question.is_some() {
+            self.handle_question_action(action);
             return;
         }
         if self.pending_approval.is_none() && self.directory_picker.is_some() {
@@ -425,6 +441,10 @@ impl App {
             Action::ApprovalDeny => self.respond_approval(ApprovalOutcome::Rejected),
             Action::ApprovalAllowOnce => self.respond_approval(ApprovalOutcome::AllowedOnce),
             Action::ApprovalAllowAlways => self.respond_approval(ApprovalOutcome::AllowedAlways),
+            Action::QuestionSelect(_)
+            | Action::QuestionNext
+            | Action::QuestionSkip
+            | Action::QuestionCancel => {}
             Action::OpenSessions => {
                 self.help_open = false;
                 self.open_sessions();
@@ -763,7 +783,28 @@ impl App {
                     self.approval_choice = 0;
                     self.error_details = false;
                 }
-                self.observe_notifications(had_approval);
+                let had_question = self.pending_question.is_some();
+                let previous_question = self
+                    .pending_question
+                    .as_ref()
+                    .map(|question| question.call_id.clone());
+                self.pending_question = view.pending_question;
+                match &self.pending_question {
+                    Some(question) if previous_question.as_ref() != Some(&question.call_id) => {
+                        self.question_index = 0;
+                        self.question_selected =
+                            question.questions.iter().map(|_| BTreeSet::new()).collect();
+                        self.question_answers = question.questions.iter().map(|_| None).collect();
+                        self.error_details = false;
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.question_index = 0;
+                        self.question_selected.clear();
+                        self.question_answers.clear();
+                    }
+                }
+                self.observe_notifications(had_approval, had_question);
                 self.stream_text.clear();
                 self.stream_reasoning.clear();
                 self.tool_activity = pending_tool(&self.messages);
@@ -1846,6 +1887,110 @@ impl App {
         if let Some(picker) = &mut self.picker {
             picker.confirming_prune = false;
             picker.prune = None;
+        }
+    }
+
+    fn handle_question_action(&mut self, action: Action) {
+        match action {
+            Action::Quit => self.should_quit = true,
+            Action::Escape | Action::QuestionCancel => {
+                self.finish_question(QuestionOutcome::Cancelled);
+            }
+            Action::Cancel => self.cancel_turn(),
+            Action::QuestionSelect(index) => {
+                let Some(question) = self.current_question() else {
+                    return;
+                };
+                let Some(option) = question.options.get(index) else {
+                    return;
+                };
+                let multi = question.multi_select;
+                let label = option.label.clone();
+                let selected = &mut self.question_selected[self.question_index];
+                if multi {
+                    if !selected.remove(&label) {
+                        selected.insert(label);
+                    }
+                } else if selected.contains(&label) {
+                    selected.clear();
+                } else {
+                    selected.clear();
+                    selected.insert(label);
+                }
+            }
+            Action::QuestionNext => self.advance_question(),
+            Action::QuestionSkip => {
+                if let Some(selected) = self.question_selected.get_mut(self.question_index) {
+                    selected.clear();
+                }
+                self.advance_question();
+            }
+            _ => {}
+        }
+    }
+
+    fn current_question(&self) -> Option<&aox_api::UserQuestion> {
+        self.pending_question
+            .as_ref()
+            .and_then(|view| view.questions.get(self.question_index))
+    }
+
+    fn advance_question(&mut self) {
+        let Some(view) = self.pending_question.clone() else {
+            return;
+        };
+        let Some(question) = view.questions.get(self.question_index) else {
+            return;
+        };
+        let selected = self
+            .question_selected
+            .get(self.question_index)
+            .map(|selected| selected.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        self.question_answers[self.question_index] = Some(UserAnswer {
+            id: question.id.clone(),
+            selected,
+            custom: None,
+        });
+        if self.question_index + 1 < view.questions.len() {
+            self.question_index += 1;
+        } else {
+            let answers = view
+                .questions
+                .iter()
+                .enumerate()
+                .map(|(index, question)| {
+                    self.question_answers
+                        .get(index)
+                        .cloned()
+                        .flatten()
+                        .unwrap_or(UserAnswer {
+                            id: question.id.clone(),
+                            selected: Vec::new(),
+                            custom: None,
+                        })
+                })
+                .collect();
+            self.finish_question(QuestionOutcome::Answered(UserAnswerBatch { answers }));
+        }
+    }
+
+    fn finish_question(&mut self, outcome: QuestionOutcome) {
+        let Some(question) = self.pending_question.clone() else {
+            return;
+        };
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        match core.respond_question(question.call_id, outcome) {
+            Ok(()) => {
+                self.pending_question = None;
+                self.question_index = 0;
+                self.question_selected.clear();
+                self.question_answers.clear();
+            }
+            Err(error) => self.error = Some(error.notice()),
         }
     }
 

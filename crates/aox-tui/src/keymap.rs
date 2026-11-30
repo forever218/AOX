@@ -27,6 +27,10 @@ pub enum Action {
     ApprovalDeny,
     ApprovalAllowOnce,
     ApprovalAllowAlways,
+    QuestionSelect(usize),
+    QuestionNext,
+    QuestionSkip,
+    QuestionCancel,
     OpenSessions,
     SessionNew,
     SessionFork,
@@ -45,6 +49,17 @@ pub enum Action {
 
 #[must_use]
 pub fn map_key(key: KeyEvent, help_open: bool, approval_open: bool, picker_open: bool) -> Action {
+    map_key_with_question(key, help_open, approval_open, picker_open, false)
+}
+
+#[must_use]
+pub fn map_key_with_question(
+    key: KeyEvent,
+    help_open: bool,
+    approval_open: bool,
+    picker_open: bool,
+    question_open: bool,
+) -> Action {
     if key.kind == KeyEventKind::Release {
         return Action::None;
     }
@@ -61,6 +76,19 @@ pub fn map_key(key: KeyEvent, help_open: bool, approval_open: bool, picker_open:
             KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => Action::ApprovalAllowOnce,
             KeyCode::Char('a') | KeyCode::Char('A') if !ctrl && !alt => Action::ApprovalAllowAlways,
             KeyCode::Char('n') | KeyCode::Char('N') if !ctrl && !alt => Action::ApprovalDeny,
+            _ => Action::None,
+        };
+    }
+    if question_open {
+        return match key.code {
+            KeyCode::Char('q') if ctrl && !alt => Action::Quit,
+            KeyCode::Char('c') if ctrl && !alt => Action::Cancel,
+            KeyCode::Esc => Action::QuestionCancel,
+            KeyCode::Enter => Action::QuestionNext,
+            KeyCode::Char('s') | KeyCode::Char('S') if !ctrl && !alt => Action::QuestionSkip,
+            KeyCode::Char(character @ '1'..='4') if !ctrl && !alt => {
+                Action::QuestionSelect(character as usize - '1' as usize)
+            }
             _ => Action::None,
         };
     }

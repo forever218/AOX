@@ -20,7 +20,7 @@ return `-32602`; handler failures return `-32603`.
 
 | Direction | Method | Shape |
 |---|---|---|
-| client → server | `initialize` | `{cwd, provider, model, approvalRequests?, maxTokens?, reasoningEffort?, capabilities?}` → `{serverInfo}` |
+| client → server | `initialize` | `{cwd, provider, model, approvalRequests?, userQuestions?, maxTokens?, reasoningEffort?, capabilities?}` → `{serverInfo}` |
 | client → server | `session/prompt` | `{sessionId, contentBlocks, timeZone?}` → `{messageId}` |
 | client → server | `session/resume` | `{sessionId, permissionMode?, continueInterrupted?}` → `{continuation?}` |
 | client → server | `session/wait` | `{sessionId}` → `{}` |
@@ -29,6 +29,7 @@ return `-32602`; handler failures return `-32603`.
 | server → client | `session.event` | `{sessionId, event}` |
 | server → client | `session.status` | `{sessionId, status: "idle" \| "running"}` |
 | server → client | `approval/request` | `{sessionId, toolName, callId?, reason?}` → `{outcome}` |
+| server → client | `user-questions/request` | `{sessionId, callId, intent, detail?, questions}` → `{answers}` or `{cancelled: true}` |
 
 `session/resume` accepts `continueInterrupted: true` when the reopened
 log ended an interrupted turn; the response then carries `continuation`,
@@ -97,8 +98,9 @@ rejected. Grants never persist across operations.
 
 ## Deliberate limits
 
-- No user-question bridge, cancel method, or working-directory mutation.
-  `session/working-directory/set` returns `-32601`. `session/query` and
+- No cancel method or working-directory mutation.
+  `session/working-directory/set` returns `-32601`. User questions use the
+  `userQuestions` capability and `user-questions/request`; `session/query` and
   subagent notifications are implemented.
 - `timeZone` is accepted but not recorded. Images require text. DSH's
   image-only prompts are rejected.

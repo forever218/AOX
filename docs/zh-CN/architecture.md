@@ -334,6 +334,21 @@ git 命令不再自动按只读放行：仓库的 `.git/config` 和 attributes �
 进入审批，hook 的 allow 不能削弱拒绝或审批。每次执行记录为非 surface 的
 `hook_result` 事件。
 
+### 用户提问
+
+`ask_user` 向用户呈现 1–4 个结构化问题（id、短标题、正文、2–4 个选项、单选
+或多选），并阻塞等待宿主回答。工具调用是持久的问题，工具结果是持久的答案；
+`aox-api` 的 `QuestionProjection` 折叠 `ToolCall`、`ToolStarted` 与
+`ToolResult` 得出 `pending_question` 视图，因此不存在第二份存储，崩溃恢复
+的调用会以未知结果结算而不是继续可答。宿主 `QuestionGate` 通过
+`ToolContext` 注入；核心 gate 会缓冲在工具等待之前到达的答案并只结算一次。
+缺失或不可达的应答方返回 `QUESTION_UNAVAILABLE`，取消返回中止的工具结果，
+答案批次在进入模型前按请求校验（每题恰好一个答案、选项已知、单选/多选规则）。
+TUI 渲染问题弹窗，SDK 提供 `userQuestions` 能力与 `user-questions/request`
+反向请求，ACP 定义 `session/request_user_question` 扩展。程序化调用方可携带
+呈现意图（plain、plan review、approval）；`ask_user` 工具始终使用 plain
+意图（D-86）。
+
 ## 6. 上下文与记忆
 
 - 工作区默认不受信任。首次进入时 TUI 询问信任，`--trust-project`
@@ -522,8 +537,10 @@ LSP 和 prompt 段的相对路径贡献；每种 contribution 都需要对应的
 不支持音频与 HTTP/SSE MCP。会话返回可用权限模式，
 `session/set_mode`/`session/set_config_option` 可在运行时切换模式。SDK 适配器
 实现 `session/query`（提交、等待、返回最后一条 assistant 文本），并流式发送
-所有会话事件，包括 Plugin 任务通知。ACP 不转发 user/Plugin 更新；两个适配器
-都未实现 `ask_user` 或运行中 cwd 修改。
+所有会话事件，包括 Plugin 任务通知。ACP 不转发 user/Plugin 更新。两个适配器
+都桥接 `ask_user`（ACP 使用 `session/request_user_question` 扩展，SDK 在客户端
+声明 `userQuestions` 后使用 `user-questions/request`），都不支持运行中 cwd
+修改。
 
 ## 10. ACP 自动化适配器
 
@@ -561,8 +578,8 @@ ACP 提供的 MCP 服务器必须使用绝对 stdio 命令。stdout 只包含协
 原点之外的目录要求 `trust: true` 或既有信任。项目配置仍只在信任后
 加载，`--trust-project` 只信任进程目录。
 
-SDK 面比 DSH 小：不支持结构化用户提问；`session/query` 与
-子代理通知已实现；`timeZone`、`reasoningEffort`、`capabilities`
+SDK 面比 DSH 小：不支持运行中 cwd 修改；结构化用户提问通过可选的
+`userQuestions` 能力提供；`session/query` 与子代理通知已实现；`timeZone`、`reasoningEffort`、`capabilities`
 只校验不生效；图片必须附带非空文本；审批只授予单次操作。stdout 只包含
 协议帧。`aox-adapter` 提供两个适配器共用的换行分帧、配置加载与 MCP
 配置校验。

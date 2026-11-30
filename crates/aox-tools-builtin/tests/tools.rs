@@ -577,13 +577,13 @@ fn memory_write_rejects_secrets_and_unsafe_names() {
 }
 
 #[test]
-fn builtins_register_without_ask_user() {
+fn builtins_register_read_search_todo_and_ask_user() {
     let mut registry = ToolRegistry::new();
     register_builtins(&mut registry, Arc::new(LocalSandbox));
     assert!(registry.get("read_file").is_some());
     assert!(registry.get("grep").is_some());
     assert!(registry.get("todo_write").is_some());
-    assert!(registry.get("ask_user").is_none());
+    assert!(registry.get("ask_user").is_some());
 }
 
 #[test]

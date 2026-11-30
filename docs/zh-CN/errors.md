@@ -44,6 +44,7 @@
 | `APPROVAL_MISSING` | `error-approval-missing` | 没有待处理的审批请求。 |
 | `QUEUE_NOT_PENDING` | `error-queue-not-pending` | 消息已不在队列中。 |
 | `APPROVAL_UNAVAILABLE` | `error-approval-unavailable` | 审批响应不可用。 |
+| `QUESTION_UNAVAILABLE` | `error-question-unavailable` | 没有可用的用户提问应答方。 |
 | `EVENT_LAG` | `error-event-lag` | 部分 core 事件被丢弃。 |
 | `ACP_PROMPT` | `error-acp-prompt` | 提示词在进入回合前已结束。 |
 | `TIMEOUT` | `error-timeout` | 操作超时。 |

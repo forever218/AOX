@@ -39,8 +39,9 @@ use aox_session::{
     ToolSetChange, TurnEndReason,
 };
 use aox_tools::{
-    FileState, PreToolDecision, SharedFileState, ToolCallView, ToolContext, ToolError,
-    ToolInvocation, ToolPipeline, ToolRegistry, ToolResultSpiller, ToolScheduler, ToolScopeContext,
+    FileState, PreToolDecision, QuestionGate, SharedFileState, ToolCallView, ToolContext,
+    ToolError, ToolInvocation, ToolPipeline, ToolRegistry, ToolResultSpiller, ToolScheduler,
+    ToolScopeContext,
 };
 use aox_types::{
     redact_secrets, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest, ContentBlock,
@@ -662,6 +663,7 @@ pub struct Agent {
     config: AgentConfig,
     approval: Option<Arc<ApprovalService>>,
     approval_gate: Option<Arc<dyn ApprovalGate>>,
+    question_gate: Option<Arc<dyn QuestionGate>>,
     pipeline: ToolPipeline,
     spiller: Option<Arc<ToolResultSpiller>>,
     inbox: Arc<Mutex<Inbox>>,
@@ -722,6 +724,7 @@ impl Agent {
             config,
             approval: None,
             approval_gate: None,
+            question_gate: None,
             pipeline: ToolPipeline::new(),
             spiller: None,
             inbox: Arc::new(Mutex::new(Inbox::new())),
@@ -779,6 +782,16 @@ impl Agent {
 
     pub fn set_approval_gate(&mut self, gate: Arc<dyn ApprovalGate>) {
         self.approval_gate = Some(gate);
+    }
+
+    #[must_use]
+    pub fn with_question_gate(mut self, gate: Arc<dyn QuestionGate>) -> Self {
+        self.question_gate = Some(gate);
+        self
+    }
+
+    pub fn set_question_gate(&mut self, gate: Arc<dyn QuestionGate>) {
+        self.question_gate = Some(gate);
     }
 
     pub fn add_session_rule(&self, rule: &str) {
@@ -2963,6 +2976,9 @@ impl Agent {
             .with_sandbox_network(self.config.sandbox_network)
             .with_cancel(cancel.clone())
             .with_file_state(self.file_state.clone());
+        if let Some(gate) = &self.question_gate {
+            context = context.with_question_gate(gate.clone());
+        }
         if let Some(observer) = &self.tool_progress {
             context = context.with_progress(observer.clone());
         }
@@ -3019,10 +3035,6 @@ impl Agent {
         if let Some(content) = policy_content(&call.name, &input) {
             request = request.with_content(content);
         }
-        if call.name == "ask_user" {
-            request = request.requires_interaction();
-        }
-
         let (mut decision, audit) = self.policy.decision_with_audit(&request);
         if let Some(audit) = audit {
             let outcome = match audit.behavior {

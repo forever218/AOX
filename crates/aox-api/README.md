@@ -11,6 +11,9 @@ conversation and usage views, transient stream deltas, and tool/approval events.
 Frontends render these views and never fold session events. Provider and rule
 validation run before a session directory is created; resumed handles expose
 initial messages, usage, the last turn end, tool cards, and recovery counts.
-`CoreApprovalGate` resolves interactive approvals, `respond_permission` is
-resolve-once, and session list/fork/prune (age-based) helpers keep directory access inside
-the API.
+`CoreApprovalGate` resolves interactive approvals and `CoreQuestionGate`
+resolves `ask_user` calls; `respond_permission` and `respond_question` are
+resolve-once and only the currently pending question is answerable.
+`pending_question` in the conversation view is projected from the durable tool
+call/start/result events. Session list/fork/prune (age-based)
+helpers keep directory access inside the API.

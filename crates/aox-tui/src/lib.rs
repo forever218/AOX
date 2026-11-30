@@ -33,7 +33,7 @@ use ratatui::Terminal;
 
 use crate::app::App;
 use crate::host::SessionHost;
-use crate::keymap::map_key;
+use crate::keymap::map_key_with_question;
 use crate::launch::LaunchArgs;
 use crate::trust::TrustChoice;
 
@@ -305,14 +305,18 @@ fn event_loop(
                     error,
                 )
             })? {
-                Event::Key(key) => app.handle_action(map_key(
+                Event::Key(key) => app.handle_action(map_key_with_question(
                     key,
                     app.help_open,
                     app.pending_approval.is_some(),
                     app.picker.is_some(),
+                    app.pending_question.is_some(),
                 )),
                 Event::Paste(text) => {
-                    if app.pending_approval.is_none() && !app.help_open {
+                    if app.pending_approval.is_none()
+                        && app.pending_question.is_none()
+                        && !app.help_open
+                    {
                         app.handle_action(crate::keymap::Action::Paste(text));
                     }
                 }

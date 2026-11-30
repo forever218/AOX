@@ -8,6 +8,12 @@ Tools may call `ToolContext::report_progress` from any execution path. The text
 is redacted before observers see it, carries the call id and tool name, and is
 delivered as an ephemeral host event; it never enters the session log.
 
+## Questions
+
+`QuestionGate` is the host answerer behind `ToolContext::question_gate`. A tool
+passes a `UserQuestionRequest` and a cancellation token and receives an answer
+batch, cancellation, or unavailability; the trait never synthesizes an answer.
+
 ## Scheduling
 
 `ToolScheduler` runs consecutive concurrency-safe calls in a bounded rolling

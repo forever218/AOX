@@ -13,10 +13,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
-use aox_types::{ErrorCode, PermissionDecision, SessionId, ToolCallId, ToolResult, ToolSchema};
+use aox_types::{
+    ErrorCode, PermissionDecision, QuestionOutcome, SessionId, ToolCallId, ToolResult, ToolSchema,
+    UserQuestionRequest,
+};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
+pub use tokio_util::sync::CancellationToken;
 
 pub use file_state::{
     digest_bytes, digest_file, FileReadRecord, FileState, FileStateError, SharedFileState,
@@ -137,6 +140,16 @@ pub struct ToolProgress {
 
 pub type ToolProgressObserver = Arc<dyn Fn(ToolProgress) + Send + Sync>;
 
+/// Host-owned answerer for structured user questions. The gate blocks until an
+/// answer, cancellation, or unavailability; it never synthesizes an answer.
+pub trait QuestionGate: Send + Sync + std::fmt::Debug {
+    fn ask<'a>(
+        &'a self,
+        request: &'a UserQuestionRequest,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, QuestionOutcome>;
+}
+
 #[derive(Clone, Default)]
 struct ProgressSink(Option<ToolProgressObserver>);
 
@@ -164,6 +177,8 @@ pub struct ToolContext {
     pub sandbox_network: NetworkPolicy,
     pub cancel: CancellationToken,
     pub file_state: SharedFileState,
+    /// The host answerer for `ask_user`. Absent means no answerer is attached.
+    pub question_gate: Option<Arc<dyn QuestionGate>>,
     progress: ProgressSink,
 }
 
@@ -184,6 +199,7 @@ impl ToolContext {
             sandbox_network: NetworkPolicy::Unconfined,
             cancel: CancellationToken::new(),
             file_state: Arc::new(std::sync::Mutex::new(FileState::new())),
+            question_gate: None,
             progress: ProgressSink::default(),
         }
     }
@@ -259,6 +275,12 @@ impl ToolContext {
     #[must_use]
     pub fn with_file_state(mut self, file_state: SharedFileState) -> Self {
         self.file_state = file_state;
+        self
+    }
+
+    #[must_use]
+    pub fn with_question_gate(mut self, gate: Arc<dyn QuestionGate>) -> Self {
+        self.question_gate = Some(gate);
         self
     }
 }

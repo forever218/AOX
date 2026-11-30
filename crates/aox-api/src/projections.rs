@@ -1,14 +1,14 @@
 //! API-level projections shared by the live core and a replay.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aox_policy::suggest_rule;
 use aox_session::{Projection, SessionEvent, SessionEventData};
-use aox_types::{ApprovalId, ApprovalRequest, ToolCallId};
+use aox_types::{ApprovalId, ApprovalRequest, QuestionIntent, ToolCallId, UserQuestion};
 use serde_json::{json, Value};
 
-use crate::{AgentStatus, ApprovalView, Notice};
+use crate::{AgentStatus, ApprovalView, Notice, QuestionView};
 
 #[derive(Default)]
 pub struct ApprovalProjection {
@@ -73,6 +73,92 @@ impl Projection for ApprovalProjection {
             }
             SessionEventData::ApprovalDecided { id, .. } => {
                 self.pending.remove(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({"pending": self.views()})
+    }
+}
+
+/// Pending and settled `ask_user` calls, derived only from the durable tool
+/// call, start, and result events. A call becomes visible once its tool starts
+/// and disappears when its result (answered, cancelled, or unavailable) lands.
+#[derive(Default)]
+pub struct QuestionProjection {
+    order: Vec<ToolCallId>,
+    questions: BTreeMap<ToolCallId, Vec<UserQuestion>>,
+    started: BTreeSet<ToolCallId>,
+    finished: BTreeSet<ToolCallId>,
+}
+
+impl QuestionProjection {
+    #[must_use]
+    pub fn views(&self) -> Vec<QuestionView> {
+        self.order
+            .iter()
+            .filter(|call_id| self.started.contains(*call_id) && !self.finished.contains(*call_id))
+            .filter_map(|call_id| {
+                self.questions.get(call_id).map(|questions| QuestionView {
+                    call_id: call_id.clone(),
+                    intent: QuestionIntent::Plain,
+                    detail: None,
+                    questions: questions.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The first pending question, matching the single slot in the view.
+    #[must_use]
+    pub fn pending(&self) -> Option<QuestionView> {
+        self.views().into_iter().next()
+    }
+}
+
+fn parse_questions(arguments: &str) -> Option<Vec<UserQuestion>> {
+    let value: Value = serde_json::from_str(arguments).ok()?;
+    aox_types::parse_user_questions(&value).ok()
+}
+
+impl Projection for QuestionProjection {
+    fn key(&self) -> &str {
+        "questions"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn apply(&mut self, event: &SessionEvent) {
+        match &event.data {
+            SessionEventData::ToolCall {
+                call_id,
+                name,
+                arguments,
+                ..
+            } if name == "ask_user" => {
+                // A reused tool-call id starts a new question occurrence.
+                self.started.remove(call_id);
+                self.finished.remove(call_id);
+                self.questions.remove(call_id);
+                self.order.retain(|existing| existing != call_id);
+                if let Some(questions) = parse_questions(arguments) {
+                    self.order.push(call_id.clone());
+                    self.questions.insert(call_id.clone(), questions);
+                }
+            }
+            SessionEventData::ToolStarted { call_id, .. } => {
+                self.started.insert(call_id.clone());
+            }
+            SessionEventData::ToolResult { result, .. } => {
+                self.finished.insert(result.call_id.clone());
             }
             _ => {}
         }
@@ -186,6 +272,114 @@ mod tests {
         ));
         assert_eq!(projection.views().len(), 1);
         assert_eq!(projection.last().unwrap().reason, "two");
+    }
+
+    #[test]
+    fn question_projection_tracks_start_and_result() {
+        let call = ToolCallId::new("call-q").unwrap();
+        let mut projection = QuestionProjection::default();
+        projection.apply(&event(
+            0,
+            SessionEventData::ToolCall {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                call_id: call.clone(),
+                name: "ask_user".to_string(),
+                arguments: json!({
+                    "questions": [{
+                        "id": "q1",
+                        "header": "Pick",
+                        "question": "Which?",
+                        "options": [
+                            {"label": "A", "description": "first"},
+                            {"label": "B", "description": "second"}
+                        ]
+                    }]
+                })
+                .to_string(),
+            },
+        ));
+        assert!(
+            projection.pending().is_none(),
+            "not visible before it starts"
+        );
+        projection.apply(&event(
+            1,
+            SessionEventData::ToolStarted {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                call_id: call.clone(),
+            },
+        ));
+        let pending = projection.pending().expect("pending question");
+        assert_eq!(pending.questions[0].id, "q1");
+        assert_eq!(pending.questions[0].options.len(), 2);
+        projection.apply(&event(
+            2,
+            SessionEventData::ToolResult {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                result: aox_types::ToolResult::text(call, "answered", false),
+            },
+        ));
+        assert!(projection.pending().is_none());
+    }
+
+    #[test]
+    fn a_reused_call_id_starts_a_new_question() {
+        let call = ToolCallId::new("call-0").unwrap();
+        let arguments = |id: &str| {
+            json!({
+                "questions": [{
+                    "id": id,
+                    "header": "Pick",
+                    "question": "Which?",
+                    "options": [
+                        {"label": "A", "description": "first"},
+                        {"label": "B", "description": "second"}
+                    ]
+                }]
+            })
+            .to_string()
+        };
+        let call_event = |seq: u64, id: &str| {
+            event(
+                seq,
+                SessionEventData::ToolCall {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    call_id: call.clone(),
+                    name: "ask_user".to_string(),
+                    arguments: arguments(id),
+                },
+            )
+        };
+        let started = |seq: u64| {
+            event(
+                seq,
+                SessionEventData::ToolStarted {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    call_id: call.clone(),
+                },
+            )
+        };
+        let mut projection = QuestionProjection::default();
+        projection.apply(&call_event(0, "q1"));
+        projection.apply(&started(1));
+        assert_eq!(projection.pending().unwrap().questions[0].id, "q1");
+        projection.apply(&event(
+            2,
+            SessionEventData::ToolResult {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                result: aox_types::ToolResult::text(call.clone(), "done", false),
+            },
+        ));
+        assert!(projection.pending().is_none());
+        projection.apply(&call_event(3, "q2"));
+        projection.apply(&started(4));
+        assert_eq!(projection.pending().unwrap().questions[0].id, "q2");
     }
 
     #[test]

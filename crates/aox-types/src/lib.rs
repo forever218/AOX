@@ -15,8 +15,9 @@ mod usage;
 
 pub use content::{ContentBlock, ToolErrorInfo, ToolResult};
 pub use decision::{
-    AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest, PermissionBehavior,
-    PermissionDecision, PermissionMode,
+    parse_user_questions, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest,
+    PermissionBehavior, PermissionDecision, PermissionMode, QuestionIntent, QuestionOutcome,
+    UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption, UserQuestionRequest,
 };
 pub use error::{AoxError, ErrorCode, MessageKey};
 pub use id::{ApprovalId, EventSeq, IdError, MessageId, SessionId, StepId, ToolCallId, TurnId};

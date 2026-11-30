@@ -111,6 +111,7 @@ error_taxonomy! {
     ApprovalMissing => "APPROVAL_MISSING" : ErrorApprovalMissing => "error-approval-missing", "No approval request is pending.";
     QueueNotPending => "QUEUE_NOT_PENDING" : ErrorQueueNotPending => "error-queue-not-pending", "The message is no longer queued.";
     ApprovalUnavailable => "APPROVAL_UNAVAILABLE" : ErrorApprovalUnavailable => "error-approval-unavailable", "The approval response was unavailable.";
+    QuestionUnavailable => "QUESTION_UNAVAILABLE" : ErrorQuestionUnavailable => "error-question-unavailable", "No answerer is available for the user question.";
     EventLag => "EVENT_LAG" : ErrorEventLag => "error-event-lag", "Some core events were dropped.";
     AcpPrompt => "ACP_PROMPT" : ErrorAcpPrompt => "error-acp-prompt", "The prompt ended before it was admitted.";
     Timeout => "TIMEOUT" : ErrorTimeout => "error-timeout", "The operation timed out.";
@@ -452,6 +453,7 @@ mod tests {
             "APPROVAL_MISSING",
             "QUEUE_NOT_PENDING",
             "APPROVAL_UNAVAILABLE",
+            "QUESTION_UNAVAILABLE",
             "EVENT_LAG",
             "ACP_PROMPT",
             "TIMEOUT",
@@ -577,6 +579,7 @@ mod tests {
             "error-approval-missing",
             "error-queue-not-pending",
             "error-approval-unavailable",
+            "error-question-unavailable",
             "error-event-lag",
             "error-acp-prompt",
             "error-timeout",

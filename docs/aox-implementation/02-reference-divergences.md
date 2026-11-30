@@ -14,14 +14,16 @@ Reason: silently executing a confined-mode command without confinement would
 violate the safety contract and the P2 exit criterion. A real backend is P7
 work.
 
-## D-02 `ask_user` is not advertised
+## D-02 `ask_user` was not advertised (superseded by D-86)
 
-The built-in registry omits `ask_user`. The references expose interaction tools
-that block for a user answer. AOX has the approval seam but not the
-question/answer protocol for tool calls.
+The built-in registry originally omitted `ask_user` because AOX had the
+approval seam but not the question/answer protocol for tool calls. V2-21
+implements the tool, the host gate, durable projection, and the TUI/SDK/ACP
+bridges; see D-86.
 
 Reason: a model-visible tool that always fails is worse than an absent tool.
-The interaction contract, queue integration, and timeout behavior belong to P4.
+The tool was added together with the interaction contract and fail-closed
+answer path.
 
 ## D-03 Approval is unavailable until the P4 modal
 
@@ -424,8 +426,9 @@ and approval outcome strings but not its event vocabulary or server identity:
 `session.event` carries the AOX `SessionEvent` envelope and `serverInfo.name` is
 `aox-sdk-runtime`.
 
-The subset omits working-directory mutation, user questions, and a session
-close/cancel method. `session/query` and subagent notifications are implemented
+The subset omits working-directory mutation and a session close/cancel method;
+user questions use `user-questions/request` when the client opts in with
+`userQuestions`. `session/query` and subagent notifications are implemented
 (F5-04). `timeZone`, `reasoningEffort`, and `capabilities` are validated but not
 applied.
 `session/resume.permissionMode` applies to the opened process session only and
@@ -2490,3 +2493,41 @@ adapter without global defaults.
 Reason: V2-20 requires the change to be durable and attributable to a header
 without rewriting history, and a projection that reconstructs the exact
 per-route schema set from the log alone.
+
+## D-86 User questions are tool-centric and fail closed
+
+- DSH exposes `ctx.userQuestions.ask` as a service with a waterfall of
+  answerers, timed waits, late replies, and a dedicated durable projection.
+  AOX V2-21 makes the interaction a tool: `ask_user` carries one to four
+  structured questions (id, header, text, two to four options, multi-select)
+  and blocks on a host `QuestionGate` until an answer, cancellation, or
+  unavailability. The question is the durable `ToolCall` arguments and the
+  answer is the durable `ToolResult`; `QuestionProjection` derives the pending
+  view from those events plus `ToolStarted`. No new session event or format
+  bump is needed, and the log remains the only store.
+- Answers are validated at three layers: the SDK/ACP response parser rejects
+  malformed batches, `UserAnswerBatch::validate` enforces one answer per
+  question with known options and select/multi-select rules, and the tool
+  rejects a gate-returned batch that does not match its request. An unknown or
+  unreachable answerer yields `QUESTION_UNAVAILABLE`; cancellation yields an
+  aborted tool result. No layer synthesizes an empty answer.
+- The core answerer accepts an answer only for the call the projection
+  currently reports pending, and it resolves once under a single lock: an
+  answer arriving between the durable tool-start event and the tool awaiting
+  the gate is buffered for that question, a duplicate answer is rejected, and
+  a late answer after settlement returns `NoPendingQuestion`. A reused
+  tool-call id resets the gate and the projection at its new `ToolCall`.
+- Frontends: the TUI renders a modal and answers with selected labels; the SDK
+  exposes a `userQuestions` initialize capability and a
+  `user-questions/request` reverse request; ACP has no standard question
+  method, so AOX defines the `session/request_user_question` extension and
+  treats an unsupported method as unavailable. Timed/pending questions and
+  headerless late replies are deferred; a blocking question is closed by
+  cancellation or crash recovery.
+- `ask_user` is allowed by policy like any read-only tool instead of being
+  forced through an approval: the question gate is the interaction, and a
+  permission prompt before it would add a redundant step. The policy
+  `requires_interaction` capability remains available for other tools.
+
+Reason: V2-21 requires a structured, cancellable question round-trip that never
+fabricates an answer and stays reconstructible from the session log.

@@ -44,6 +44,7 @@ use aox_subagent::{
     InProcessSubagentProvider, SubagentProvider, TaskTool, DEFAULT_MAX_ACTIVE, DEFAULT_MAX_DEPTH,
 };
 pub use aox_subagent::{SubagentTaskStatus, SubagentTaskView};
+use aox_tools::QuestionGate;
 use aox_types::PermissionBehavior;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -59,7 +60,9 @@ pub use aox_session_jsonl::RecoveryReport;
 pub use aox_types::{
     AbortReason, AoxError as Notice, ApprovalId, ApprovalOutcome, ApprovalRequest, ContentBlock,
     ErrorCode, Message, MessageId, MessageKey, MessageRole, MessageSource, PermissionMode,
-    SessionId, StepId, TodoItem, TodoStatus, TokenUsage, ToolCallId, TurnId,
+    QuestionIntent, QuestionOutcome, SessionId, StepId, TodoItem, TodoStatus, TokenUsage,
+    ToolCallId, TurnId, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption,
+    UserQuestionRequest,
 };
 pub use cards::{
     derive_tool_cards, DiffKind, DiffLine, DiffView, ToolCardError, ToolCardStatus, ToolCardView,
@@ -68,7 +71,7 @@ pub use metrics::MetricsView;
 pub use runtime::{Runtime, RuntimeBuilder, RuntimeProviders, SessionWorkspace, WorkspaceProvider};
 
 use crate::metrics::Metrics;
-pub use projections::{ApprovalProjection, StatusProjection};
+pub use projections::{ApprovalProjection, QuestionProjection, StatusProjection};
 pub use trace::{TraceSink, TraceSpan, TRACE_FILE_ENV};
 pub use trust::{default_trust_store, TrustStore};
 use view::SessionView;
@@ -198,6 +201,15 @@ pub struct ApprovalView {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionView {
+    pub call_id: ToolCallId,
+    pub intent: QuestionIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub questions: Vec<UserQuestion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConversationView {
     pub session_id: SessionId,
     pub messages: std::sync::Arc<Vec<Message>>,
@@ -214,6 +226,8 @@ pub struct ConversationView {
     pub tool_cards: std::sync::Arc<Vec<ToolCardView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_approval: Option<ApprovalView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<QuestionView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -258,6 +272,8 @@ pub enum CoreError {
     Config(String),
     #[error("no approval request is pending")]
     NoPendingApproval,
+    #[error("no question is pending")]
+    NoPendingQuestion,
     #[error("message is not pending")]
     NotPending,
     #[error("invalid input: {0}")]
@@ -313,6 +329,9 @@ impl CoreError {
             Self::Derive(message) => Notice::new(ErrorCode::SessionDerive, message.clone()),
             Self::Config(message) => Notice::new(ErrorCode::CoreConfig, message.clone()),
             Self::NoPendingApproval => Notice::plain(ErrorCode::ApprovalMissing),
+            Self::NoPendingQuestion => {
+                Notice::new(ErrorCode::InvalidInput, "no question is pending")
+            }
             Self::NotPending => Notice::plain(ErrorCode::QueueNotPending),
             Self::InvalidInput(message) => Notice::new(ErrorCode::InvalidInput, message.clone()),
             Self::Inbox(message) => Notice::new(ErrorCode::CoreInbox, message.clone()),
@@ -865,6 +884,7 @@ pub const DEFAULT_ALLOWED_TOOLS: &[&str] = &[
     "glob",
     "grep",
     "todo_write",
+    "ask_user",
     "memory_write",
     "skill",
     "team",
@@ -1428,6 +1448,87 @@ impl ApprovalGate for CoreApprovalGate {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&id);
+            outcome
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CoreQuestionGate {
+    state: Arc<Mutex<QuestionGateState>>,
+}
+
+#[derive(Debug, Default)]
+struct QuestionGateState {
+    pending: BTreeMap<ToolCallId, oneshot::Sender<QuestionOutcome>>,
+    /// Answers that arrived after the tool start and before the tool awaited
+    /// the gate, all for questions the projection currently reports pending.
+    early: BTreeMap<ToolCallId, QuestionOutcome>,
+    /// Call ids already answered; a duplicate response is rejected.
+    answered: std::collections::BTreeSet<ToolCallId>,
+}
+
+impl CoreQuestionGate {
+    fn resolve(&self, call_id: ToolCallId, outcome: QuestionOutcome) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.answered.contains(&call_id) {
+            return false;
+        }
+        if let Some(sender) = state.pending.remove(&call_id) {
+            state.answered.insert(call_id);
+            return sender.send(outcome).is_ok();
+        }
+        if state.early.len() >= 16 {
+            return false;
+        }
+        state.answered.insert(call_id.clone());
+        state.early.insert(call_id, outcome);
+        true
+    }
+
+    /// Starts a new question occurrence for a reused tool-call id.
+    fn reset(&self, call_id: &ToolCallId) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.early.remove(call_id);
+        state.answered.remove(call_id);
+    }
+}
+
+impl QuestionGate for CoreQuestionGate {
+    fn ask<'a>(
+        &'a self,
+        request: &'a UserQuestionRequest,
+        cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = QuestionOutcome> + Send + 'a>> {
+        let call_id = request.call_id.clone();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(outcome) = state.early.remove(&call_id) {
+                return Box::pin(async move { outcome });
+            }
+            state.pending.insert(call_id.clone(), sender);
+        }
+        Box::pin(async move {
+            let outcome = tokio::select! {
+                biased;
+                outcome = receiver => outcome.unwrap_or(QuestionOutcome::Unavailable),
+                _ = cancel.cancelled() => QuestionOutcome::Cancelled,
+            };
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending
+                .remove(&call_id);
             outcome
         })
     }
@@ -2054,6 +2155,7 @@ pub struct CoreHandle {
     runtime_state: Arc<Mutex<RuntimeContext>>,
     trust_store: Option<TrustStore>,
     approval_gate: Arc<CoreApprovalGate>,
+    question_gate: Arc<CoreQuestionGate>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -2454,6 +2556,7 @@ impl CoreHandle {
         projections.register(Box::new(RequestProjection::default()));
         projections.register(Box::new(TurnProjection::default()));
         projections.register(Box::new(ApprovalProjection::default()));
+        projections.register(Box::new(QuestionProjection::default()));
         projections.register(Box::new(PolicyAuditProjection::default()));
         projections.register(Box::new(PermissionProjection::new(
             configured_mode.unwrap_or(PermissionMode::Auto),
@@ -2532,6 +2635,9 @@ impl CoreHandle {
         inbox.attach_view(view.clone());
         let approval_gate = Arc::new(CoreApprovalGate::default());
         agent.set_approval_gate(approval_gate.clone());
+        let question_gate = Arc::new(CoreQuestionGate::default());
+        agent.set_question_gate(question_gate.clone());
+        let thread_question_gate = question_gate.clone();
         let subagent_handle: Option<Arc<dyn SubagentProvider>> = subagents
             .as_ref()
             .map(|provider| provider.clone() as Arc<dyn SubagentProvider>);
@@ -2648,6 +2754,7 @@ impl CoreHandle {
                             compact_requested: thread_compact,
                             metrics: thread_metrics,
                             trace: thread_trace,
+                            question_gate: thread_question_gate,
                         },
                     ));
                 }));
@@ -2685,6 +2792,7 @@ impl CoreHandle {
             runtime_state,
             trust_store: None,
             approval_gate,
+            question_gate,
             subagents: subagent_handle,
             mcp: None,
             compact_requested,
@@ -3295,6 +3403,34 @@ impl CoreHandle {
         }
     }
 
+    /// Resolves one pending `ask_user` call. An answer that arrives before the
+    /// tool awaits the gate is retained for it. Only the question the
+    /// projection currently reports as pending is answerable, and the first
+    /// answer wins.
+    pub fn respond_question(
+        &self,
+        call_id: ToolCallId,
+        outcome: QuestionOutcome,
+    ) -> Result<(), CoreError> {
+        let pending = {
+            let registry = self
+                .projections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry
+                .projection::<QuestionProjection>("questions")
+                .and_then(QuestionProjection::pending)
+        };
+        if pending.as_ref().map(|question| &question.call_id) != Some(&call_id) {
+            return Err(CoreError::NoPendingQuestion);
+        }
+        if self.question_gate.resolve(call_id, outcome) {
+            Ok(())
+        } else {
+            Err(CoreError::NoPendingQuestion)
+        }
+    }
+
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         let receiver = self.events.subscribe();
@@ -3680,6 +3816,7 @@ struct CoreLoop {
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
     metrics: Metrics,
     trace: TraceSink,
+    question_gate: Arc<CoreQuestionGate>,
 }
 
 async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreLoop) {
@@ -3699,6 +3836,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         compact_requested,
         metrics,
         trace,
+        question_gate,
     } = core;
     let _core_span = trace.span(
         "core.loop",
@@ -4028,6 +4166,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             inbox.clone(),
             metrics.clone(),
             trace.clone(),
+            question_gate.clone(),
         );
         let turn_span = trace.span(
             "turn",
@@ -4226,6 +4365,7 @@ fn turn_reason_name(reason: &aox_session::TurnEndReason) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_observer(
     view: SharedView,
     events: broadcast::Sender<CoreEvent>,
@@ -4234,10 +4374,16 @@ fn make_observer(
     inbox: Arc<InboxWriter>,
     metrics: Metrics,
     trace: TraceSink,
+    question_gate: Arc<CoreQuestionGate>,
 ) -> EventObserver {
     Arc::new(move |event| {
         metrics.apply(event);
         record_event(&trace, event);
+        if let SessionEventData::ToolCall { call_id, name, .. } = &event.data {
+            if name == "ask_user" {
+                question_gate.reset(call_id);
+            }
+        }
         let _ = events.send(CoreEvent::Session(event.clone()));
         let changed = view_changed(event);
         // Lock order is view then projections, matching send_conversation.
@@ -4252,7 +4398,7 @@ fn make_observer(
                 }
             }
         }
-        let (snapshot, usage, turn_end, pending) = {
+        let (snapshot, usage, turn_end, pending, pending_question) = {
             let mut registry = projections
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -4269,7 +4415,16 @@ fn make_observer(
             let pending = registry
                 .projection::<ApprovalProjection>("approvals")
                 .and_then(ApprovalProjection::last);
-            (registry.snapshot(), usage, turn_end, pending)
+            let pending_question = registry
+                .projection::<QuestionProjection>("questions")
+                .and_then(QuestionProjection::pending);
+            (
+                registry.snapshot(),
+                usage,
+                turn_end,
+                pending,
+                pending_question,
+            )
         };
         let view_result = if changed && derive_error.is_none() {
             match &mut *slot {
@@ -4298,6 +4453,7 @@ fn make_observer(
             usage,
             tool_cards,
             pending_approval: pending,
+            pending_question,
         }));
     })
 }
@@ -4309,6 +4465,7 @@ fn view_changed(event: &SessionEvent) -> bool {
         || matches!(
             &event.data,
             SessionEventData::ToolCall { .. }
+                | SessionEventData::ToolStarted { .. }
                 | SessionEventData::ToolResult { .. }
                 | SessionEventData::AssistantMessage { .. }
                 | SessionEventData::AssistantAttempt { .. }
@@ -4616,7 +4773,7 @@ fn send_conversation(
             return;
         }
     };
-    let (usage, last_turn_end, pending, snapshot) = {
+    let (usage, last_turn_end, pending, pending_question, snapshot) = {
         let mut registry = projections
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -4642,7 +4799,16 @@ fn send_conversation(
         let pending = registry
             .projection::<ApprovalProjection>("approvals")
             .and_then(ApprovalProjection::last);
-        (usage, last_turn_end, pending, registry.snapshot())
+        let pending_question = registry
+            .projection::<QuestionProjection>("questions")
+            .and_then(QuestionProjection::pending);
+        (
+            usage,
+            last_turn_end,
+            pending,
+            pending_question,
+            registry.snapshot(),
+        )
     };
     let messages = session_view.messages();
     let tool_cards = session_view.cards();
@@ -4658,12 +4824,50 @@ fn send_conversation(
         usage,
         tool_cards,
         pending_approval: pending,
+        pending_question,
     }));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_question_gate_does_not_lose_a_resolve_race() {
+        for iteration in 0..50 {
+            let gate = Arc::new(CoreQuestionGate::default());
+            let request = UserQuestionRequest {
+                call_id: ToolCallId::new("call-race").unwrap(),
+                intent: QuestionIntent::Plain,
+                detail: None,
+                questions: vec![UserQuestion {
+                    id: "q1".to_string(),
+                    header: "H".to_string(),
+                    question: "Q".to_string(),
+                    options: Vec::new(),
+                    multi_select: false,
+                }],
+            };
+            let ask = {
+                let gate = gate.clone();
+                let request = request.clone();
+                tokio::spawn(async move {
+                    let cancel = CancellationToken::new();
+                    gate.ask(&request, &cancel).await
+                })
+            };
+            if iteration % 2 == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(gate.resolve(request.call_id.clone(), QuestionOutcome::Cancelled));
+            let outcome = ask.await.unwrap();
+            assert_eq!(outcome, QuestionOutcome::Cancelled);
+            assert!(
+                !gate.resolve(request.call_id, QuestionOutcome::Unavailable),
+                "a second answer is rejected"
+            );
+        }
+    }
     use aox_policy::{Policy, PolicyRequest};
     use aox_types::PermissionDecision;
 

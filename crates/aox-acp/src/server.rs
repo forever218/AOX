@@ -426,6 +426,7 @@ async fn pump_events(
         .map(|card| (card.call_id.clone(), card.clone()))
         .collect();
     let mut requested_approvals: HashSet<ApprovalId> = HashSet::new();
+    let mut requested_question: Option<aox_api::ToolCallId> = None;
     loop {
         tokio::select! {
             _ = closed.cancelled() => break,
@@ -452,6 +453,22 @@ async fn pump_events(
                             let session_id = session_id.clone();
                             tokio::spawn(async move {
                                 request_permission(shared, core, session_id, approval).await;
+                            });
+                        }
+                    }
+                    let pending_question = view
+                        .pending_question
+                        .as_ref()
+                        .map(|question| question.call_id.clone());
+                    if pending_question != requested_question {
+                        requested_question = pending_question;
+                        if let Some(question) = &view.pending_question {
+                            let shared = shared.clone();
+                            let core = core.clone();
+                            let question = question.clone();
+                            let session_id = session_id.clone();
+                            tokio::spawn(async move {
+                                request_user_question(shared, core, session_id, question).await;
                             });
                         }
                     }
@@ -743,6 +760,53 @@ async fn ask_client_permission(shared: &Arc<Shared>, params: Value) -> ApprovalO
         Ok(value) => permission_outcome(&value),
         Err(_) => ApprovalOutcome::Unavailable,
     }
+}
+
+/// AOX extension: structured user questions over the ACP reverse channel.
+/// Clients that do not implement it fail the request, which resolves as
+/// unavailable.
+async fn request_user_question(
+    shared: Arc<Shared>,
+    core: CoreHandle,
+    session_id: String,
+    question: aox_api::QuestionView,
+) {
+    let params = json!({
+        "sessionId": session_id,
+        "toolCallId": question.call_id.to_string(),
+        "intent": question.intent,
+        "detail": question.detail,
+        "questions": question.questions,
+    });
+    let outcome = match shared
+        .request_client("session/request_user_question", params, PERMISSION_TIMEOUT)
+        .await
+    {
+        Ok(value) => question_outcome(&value, &question.questions),
+        Err(_) => aox_api::QuestionOutcome::Unavailable,
+    };
+    let _ = core.respond_question(question.call_id, outcome);
+}
+
+fn question_outcome(
+    value: &Value,
+    questions: &[aox_api::UserQuestion],
+) -> aox_api::QuestionOutcome {
+    if value.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        return aox_api::QuestionOutcome::Cancelled;
+    }
+    let Some(answers) = value.get("answers") else {
+        return aox_api::QuestionOutcome::Unavailable;
+    };
+    let batch: aox_api::UserAnswerBatch = match serde_json::from_value(json!({"answers": answers}))
+    {
+        Ok(batch) => batch,
+        Err(_) => return aox_api::QuestionOutcome::Unavailable,
+    };
+    if batch.validate(questions).is_err() {
+        return aox_api::QuestionOutcome::Unavailable;
+    }
+    aox_api::QuestionOutcome::Answered(batch)
 }
 
 fn permission_outcome(value: &Value) -> ApprovalOutcome {
@@ -1377,6 +1441,103 @@ mod tests {
             })),
             "refusal"
         );
+    }
+
+    #[tokio::test]
+    async fn a_user_question_request_round_trips_answers() {
+        let (writer, mut receiver) = mpsc::channel(8);
+        let shared = Arc::new(Shared {
+            writer,
+            sessions: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            next_request: AtomicU64::new(1),
+            loader: Arc::new(Loader {
+                config_path: None,
+                trust_store: None,
+                process_cwd: std::env::current_dir().unwrap(),
+                trust_project: false,
+            }),
+            closed: CancellationToken::new(),
+        });
+        let core = CoreHandle::mock().unwrap();
+        let question = aox_api::QuestionView {
+            call_id: aox_api::ToolCallId::new("call-q").unwrap(),
+            intent: aox_api::QuestionIntent::Plain,
+            detail: None,
+            questions: vec![aox_api::UserQuestion {
+                id: "q1".to_string(),
+                header: "Pick".to_string(),
+                question: "Which?".to_string(),
+                multi_select: false,
+                options: vec![
+                    aox_api::UserQuestionOption {
+                        label: "A".to_string(),
+                        description: "first".to_string(),
+                    },
+                    aox_api::UserQuestionOption {
+                        label: "B".to_string(),
+                        description: "second".to_string(),
+                    },
+                ],
+            }],
+        };
+        let task = tokio::spawn({
+            let shared = shared.clone();
+            async move { request_user_question(shared, core, "session-1".to_string(), question).await }
+        });
+        let request = receiver.recv().await.unwrap();
+        assert_eq!(request["method"], "session/request_user_question");
+        assert_eq!(request["params"]["toolCallId"], "call-q");
+        assert_eq!(request["params"]["questions"][0]["id"], "q1");
+        let id = request["id"].as_u64().unwrap();
+        let sender = shared
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id)
+            .expect("pending question request");
+        sender
+            .send(Ok(json!({"answers": [{"id": "q1", "selected": ["A"]}]})))
+            .unwrap();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn question_answers_are_validated_or_declined() {
+        let question = aox_api::UserQuestion {
+            id: "q1".to_string(),
+            header: "Pick".to_string(),
+            question: "Which?".to_string(),
+            multi_select: false,
+            options: vec![
+                aox_api::UserQuestionOption {
+                    label: "A".to_string(),
+                    description: "first".to_string(),
+                },
+                aox_api::UserQuestionOption {
+                    label: "B".to_string(),
+                    description: "second".to_string(),
+                },
+            ],
+        };
+        let answered = json!({"answers": [{"id": "q1", "selected": ["B"]}]});
+        assert!(matches!(
+            question_outcome(&answered, std::slice::from_ref(&question)),
+            aox_api::QuestionOutcome::Answered(_)
+        ));
+        assert!(matches!(
+            question_outcome(&json!({"cancelled": true}), std::slice::from_ref(&question)),
+            aox_api::QuestionOutcome::Cancelled
+        ));
+        let bad = json!({"answers": [{"id": "q1", "selected": ["Z"]}]});
+        assert!(matches!(
+            question_outcome(&bad, std::slice::from_ref(&question)),
+            aox_api::QuestionOutcome::Unavailable
+        ));
+        assert!(matches!(
+            question_outcome(&json!({"answers": []}), &[question]),
+            aox_api::QuestionOutcome::Unavailable
+        ));
     }
 
     #[tokio::test]

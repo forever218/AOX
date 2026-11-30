@@ -469,6 +469,25 @@ servers, the git-status probe, MCP HTTP/WebSocket transports, and proxied MCP
 tool bodies are explicitly outside this seam (see `SECURITY.md`). The internal
 review is in [`security-review-2026-11-26.md`](security-review-2026-11-26.md).
 
+### User questions
+
+`ask_user` presents one to four structured questions (id, short header, text,
+two to four options, single or multi select) and blocks until the host answers.
+The tool call is the durable question and its tool result is the durable
+answer; `QuestionProjection` in `aox-api` folds `ToolCall`, `ToolStarted`, and
+`ToolResult` into a `pending_question` view, so nothing is stored twice and a
+crash-recovered call settles as unknown instead of staying answerable. The host
+`QuestionGate` is injected through `ToolContext`; the core gate buffers an
+answer that arrives before the tool awaits it and resolves once. A missing or
+unreachable answerer returns `QUESTION_UNAVAILABLE`, cancellation returns an
+aborted tool result, and an answer batch is validated against the request (one
+answer per question, known options, single/multi-select rules) before the
+model sees it. The TUI renders a question modal, the SDK exposes the
+`userQuestions` capability and a `user-questions/request` reverse request, and
+ACP defines the `session/request_user_question` extension. A question request
+can carry a presentation intent (plain, plan review, approval) for programmatic
+callers; the `ask_user` tool always uses the plain intent (D-86).
+
 ## Context and memory
 
 Workspace trust is explicit and persisted in `~/.config/aox/trust.json`;
@@ -689,7 +708,9 @@ not. Sessions return the available permission modes, and
 `session/set_mode`/`session/set_config_option` apply a mode at runtime. The SDK
 adapter implements `session/query` as prompt, wait, and final assistant text; it
 streams every session event, including Plugin task notifications. ACP does not
-surface user/Plugin updates, and neither adapter implements `ask_user` or a live
+surface user/Plugin updates. Both adapters bridge `ask_user` (ACP via the
+`session/request_user_question` extension, the SDK via `user-questions/request`
+after the client opts in with `userQuestions`), and neither implements a live
 working-directory change.
 
 `aox-acp` is a separate binary, not a subcommand of `aox`. It speaks
@@ -733,8 +754,8 @@ loads only after workspace trust, and `--trust-project` names the process
 directory.
 
 The SDK surface is deliberately smaller than DSH: working-directory changes
-and user questions are absent; `session/query` and subagent notifications are
-implemented; `timeZone`, `reasoningEffort`, and `capabilities` are validated but
+are absent; user questions use the opt-in `userQuestions` capability;
+`session/query` and subagent notifications are implemented; `timeZone`, `reasoningEffort`, and `capabilities` are validated but
 not applied; images require non-empty accompanying text; and an
 approval grants only one operation. stdout is protocol-only.
 `crates/aox-adapter` holds the shared newline framing, config loader, and MCP

@@ -17,6 +17,9 @@ it directly.
   generic tool call lifecycle
 - `session/request_permission` with allow-once, always-allow, and reject
   options
+- `session/request_user_question` (AOX extension): `{sessionId, toolCallId,
+  intent, detail?, questions}` → `{answers}` or `{cancelled: true}`; a client
+  that does not implement it resolves the question as unavailable
 
 Each session permits one prompt in flight. Updates are serialized per session;
 the pump sends committed messages and tool-card transitions, not raw provider

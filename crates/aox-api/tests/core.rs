@@ -5,7 +5,7 @@ use std::time::Duration;
 use aox_agent::{Agent, AgentConfig, AgentSession, MemorySession};
 use aox_api::{
     local_agent, AgentStatus, ApprovalOutcome, ApprovalProjection, ApprovalRequest, CoreEvent,
-    CoreHandle, CoreSettings, Message, StatusProjection,
+    CoreHandle, CoreSettings, Message, QuestionProjection, StatusProjection,
 };
 use aox_llm::{MockAdapter, MockResponse};
 use aox_policy::{
@@ -2406,6 +2406,7 @@ async fn projections_match_a_replay_and_drive_the_view() {
     replay.register(Box::new(RequestProjection::default()));
     replay.register(Box::new(TurnProjection::default()));
     replay.register(Box::new(ApprovalProjection::default()));
+    replay.register(Box::new(QuestionProjection::default()));
     replay.register(Box::new(PermissionProjection::new(PermissionMode::Auto)));
     replay.register(Box::new(aox_session::PolicyAuditProjection::default()));
     replay.register(Box::new(WorkingDirectoryProjection::new("E:/work")));

@@ -13,7 +13,8 @@ use aox_tools::{
     ToolRegistry, ToolSpec,
 };
 use aox_types::{
-    redact_secrets, ErrorCode, TodoCounts, TodoItem, TodoStatus, ToolResult, ToolSchema,
+    redact_secrets, ErrorCode, QuestionIntent, QuestionOutcome, TodoCounts, TodoItem, TodoStatus,
+    ToolResult, ToolSchema, UserQuestionRequest,
 };
 use futures_util::future::BoxFuture;
 use globset::GlobBuilder;
@@ -1563,6 +1564,115 @@ pub fn register_read_only_builtins(registry: &mut ToolRegistry) {
     registry.register(Arc::new(TodoWriteTool));
 }
 
+/// Asks the user one to four structured questions and returns the answer batch
+/// as JSON. Without a host answerer the call fails closed instead of inventing
+/// an answer.
+pub struct AskUserTool;
+
+impl Tool for AskUserTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "ask_user",
+            "Ask the user one to four structured questions and wait for the answers.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": {"type": "string"},
+                                "header": {"type": "string", "maxLength": 12},
+                                "question": {"type": "string"},
+                                "multiSelect": {"type": "boolean"},
+                                "options": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 4,
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "properties": {
+                                            "label": {"type": "string"},
+                                            "description": {"type": "string"}
+                                        },
+                                        "required": ["label", "description"]
+                                    }
+                                }
+                            },
+                            "required": ["id", "header", "question", "options"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }),
+            ToolCapabilities {
+                read_only: true,
+                concurrency_safe: false,
+                destructive: false,
+                open_world: false,
+            },
+        )
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let questions = aox_types::parse_user_questions(&input)
+                .map_err(|error| ToolError::new(error).with_code(ErrorCode::InvalidArguments))?;
+            let Some(gate) = &context.question_gate else {
+                return Ok(tool_error(
+                    &context,
+                    ErrorCode::QuestionUnavailable,
+                    "no answerer is available for user questions",
+                ));
+            };
+            let request = UserQuestionRequest {
+                call_id: context.call_id.clone(),
+                intent: QuestionIntent::Plain,
+                detail: None,
+                questions,
+            };
+            match gate.ask(&request, &context.cancel).await {
+                QuestionOutcome::Answered(batch) => match batch.validate(&request.questions) {
+                    Ok(()) => {
+                        let json =
+                            serde_json::to_string(&batch).unwrap_or_else(|_| "{}".to_string());
+                        Ok(text_result(
+                            &context,
+                            format!("User answered the questions: {json}"),
+                            false,
+                        ))
+                    }
+                    Err(error) => Ok(tool_error(
+                        &context,
+                        ErrorCode::InvalidInput,
+                        format!("invalid answer to user question: {error}"),
+                    )),
+                },
+                QuestionOutcome::Cancelled => Ok(tool_error(
+                    &context,
+                    ErrorCode::Aborted,
+                    "the user cancelled the question",
+                )),
+                QuestionOutcome::Unavailable => Ok(tool_error(
+                    &context,
+                    ErrorCode::QuestionUnavailable,
+                    "no answerer is available for user questions",
+                )),
+            }
+        })
+    }
+}
+
 pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxProvider>) {
     registry.register(Arc::new(ReadFileTool));
     registry.register(Arc::new(WriteFileTool));
@@ -1571,6 +1681,7 @@ pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxPr
     registry.register(Arc::new(GlobTool));
     registry.register(Arc::new(GrepTool));
     registry.register(Arc::new(TodoWriteTool));
+    registry.register(Arc::new(AskUserTool));
     registry.register(Arc::new(ShellTool::new(sandbox)));
 }
 
@@ -1623,5 +1734,163 @@ mod tests {
         ] {
             assert!(!is_safe_env(name), "{name} should not pass");
         }
+    }
+
+    #[derive(Debug)]
+    struct FixedGate(QuestionOutcome);
+
+    impl aox_tools::QuestionGate for FixedGate {
+        fn ask<'a>(
+            &'a self,
+            _request: &'a UserQuestionRequest,
+            _cancel: &'a aox_tools::CancellationToken,
+        ) -> BoxFuture<'a, QuestionOutcome> {
+            let outcome = self.0.clone();
+            Box::pin(async move { outcome })
+        }
+    }
+
+    fn ask_context(outcome: Option<QuestionOutcome>) -> ToolContext {
+        let context = ToolContext::new(aox_types::ToolCallId::new("call-q").unwrap(), ".");
+        match outcome {
+            Some(outcome) => context.with_question_gate(Arc::new(FixedGate(outcome))),
+            None => context,
+        }
+    }
+
+    fn question_input(questions: Value) -> Value {
+        json!({"questions": questions})
+    }
+
+    fn single_question() -> Value {
+        json!({
+            "id": "q1",
+            "header": "Pick",
+            "question": "Which option?",
+            "options": [
+                {"label": "A", "description": "first"},
+                {"label": "B", "description": "second"}
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn ask_user_round_trips_a_single_choice() {
+        let batch = aox_types::UserAnswerBatch {
+            answers: vec![aox_types::UserAnswer {
+                id: "q1".to_string(),
+                selected: vec!["A".to_string()],
+                custom: None,
+            }],
+        };
+        let context = ask_context(Some(QuestionOutcome::Answered(batch)));
+        let result = AskUserTool
+            .execute(question_input(json!([single_question()])), context)
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(result.text_content().contains(r#""selected":["A"]"#));
+    }
+
+    #[tokio::test]
+    async fn ask_user_round_trips_multiple_questions_and_multiselect() {
+        let batch = aox_types::UserAnswerBatch {
+            answers: vec![
+                aox_types::UserAnswer {
+                    id: "q1".to_string(),
+                    selected: vec!["A".to_string(), "B".to_string()],
+                    custom: None,
+                },
+                aox_types::UserAnswer {
+                    id: "q2".to_string(),
+                    selected: Vec::new(),
+                    custom: None,
+                },
+            ],
+        };
+        let context = ask_context(Some(QuestionOutcome::Answered(batch)));
+        let mut second = single_question();
+        second["id"] = json!("q2");
+        let input = question_input(json!([
+            {
+                "id": "q1",
+                "header": "Many",
+                "question": "Pick any",
+                "multiSelect": true,
+                "options": [
+                    {"label": "A", "description": "first"},
+                    {"label": "B", "description": "second"}
+                ]
+            },
+            second
+        ]));
+        let result = AskUserTool.execute(input, context).await.unwrap();
+        assert!(!result.is_error);
+        assert!(result.text_content().contains(r#""id":"q1""#));
+        assert!(result.text_content().contains(r#""id":"q2""#));
+    }
+
+    #[tokio::test]
+    async fn ask_user_without_a_gate_is_unavailable() {
+        let result = AskUserTool
+            .execute(
+                question_input(json!([single_question()])),
+                ask_context(None),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(result.text_content().contains("no answerer"));
+        assert_eq!(
+            result
+                .error
+                .as_ref()
+                .and_then(aox_types::ToolErrorInfo::error_code),
+            Some(ErrorCode::QuestionUnavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_user_cancellation_is_an_error() {
+        let result = AskUserTool
+            .execute(
+                question_input(json!([single_question()])),
+                ask_context(Some(QuestionOutcome::Cancelled)),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(result.text_content().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn ask_user_rejects_an_invalid_answer_batch() {
+        let batch = aox_types::UserAnswerBatch {
+            answers: vec![aox_types::UserAnswer {
+                id: "q1".to_string(),
+                selected: vec!["Z".to_string()],
+                custom: None,
+            }],
+        };
+        let result = AskUserTool
+            .execute(
+                question_input(json!([single_question()])),
+                ask_context(Some(QuestionOutcome::Answered(batch))),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(result.text_content().contains("invalid answer"));
+    }
+
+    #[tokio::test]
+    async fn ask_user_rejects_malformed_questions() {
+        let mut question = single_question();
+        question["options"] = json!([{"label": "only", "description": "one"}]);
+        let error = AskUserTool
+            .execute(question_input(json!([question])), ask_context(None))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("two to four options"));
     }
 }

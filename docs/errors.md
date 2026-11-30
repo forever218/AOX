@@ -47,6 +47,7 @@ rename is a breaking data change.
 | `APPROVAL_MISSING` | `error-approval-missing` | No approval request is pending. |
 | `QUEUE_NOT_PENDING` | `error-queue-not-pending` | The message is no longer queued. |
 | `APPROVAL_UNAVAILABLE` | `error-approval-unavailable` | The approval response was unavailable. |
+| `QUESTION_UNAVAILABLE` | `error-question-unavailable` | No answerer is available for the user question. |
 | `EVENT_LAG` | `error-event-lag` | Some core events were dropped. |
 | `ACP_PROMPT` | `error-acp-prompt` | The prompt ended before it was admitted. |
 | `TIMEOUT` | `error-timeout` | The operation timed out. |

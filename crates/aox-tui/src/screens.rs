@@ -43,6 +43,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_footer(frame, chunks[3], app);
     if app.pending_approval.is_some() {
         render_approval(frame, area, app);
+    } else if app.pending_question.is_some() {
+        render_question(frame, area, app);
     } else if app.directory_picker.is_some() {
         render_directory_picker(frame, area, app);
     } else if app.picker.is_some() {
@@ -872,6 +874,78 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("approval-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn render_question(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(view) = &app.pending_question else {
+        return;
+    };
+    let Some(question) = view.questions.get(app.question_index) else {
+        return;
+    };
+    let popup = centered_rect(80, 75, area);
+    frame.render_widget(Clear, popup);
+    let width = usize::from(popup.width.saturating_sub(4)).max(8);
+    let progress = app.i18n.text_args(
+        "question-progress",
+        &[
+            ("current", &(app.question_index + 1).to_string()),
+            ("total", &view.questions.len().to_string()),
+        ],
+    );
+    let title = format!("{}: {}", question.header, progress);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate_display(&title, width),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    for row in wrap_composer_line(&question.question, width) {
+        lines.push(Line::from(row));
+    }
+    lines.push(Line::from(""));
+    let selected = app
+        .question_selected
+        .get(app.question_index)
+        .cloned()
+        .unwrap_or_default();
+    for (index, option) in question.options.iter().enumerate() {
+        let checked = selected.contains(&option.label);
+        let marker = if checked { "[x]" } else { "[ ]" };
+        let style = if checked {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let line = format!("{marker} {}. {}", index + 1, option.label);
+        lines.push(Line::from(Span::styled(
+            truncate_display(&line, width),
+            style,
+        )));
+        if !option.description.is_empty() {
+            lines.push(Line::from(Span::styled(
+                truncate_display(&format!("      {}", option.description), width),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    for row in wrap_composer_line(&app.i18n.text("question-hint"), width) {
+        lines.push(Line::from(Span::styled(
+            row,
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("question-title")))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
 }
