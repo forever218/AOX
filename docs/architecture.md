@@ -848,6 +848,17 @@ is write confinement only. The plugin mechanism choice is
 [p8-plugin-security.md](p8-plugin-security.md).
 
 `aox-plugin` adds a data-only `plugin.json` layer over the same MCP transport.
+A local market index format 1 lists exact SemVer versions with relative package
+paths, declared manifest/tree/entrypoint digests, exact dependency edges, and
+user-config declarations. Install copies a version into the registry-owned
+package store, verifies its digests, and replaces the active entry; rollback
+re-verifies the recorded previous version. Dependency closures resolve before
+any copy, enterprise strict mode requires digests and confines sources, orphan
+collection keeps the active version plus a bounded number of newer ones, and
+userConfig secrets reach the child environment while views and Debug output
+expose only names. The `/discover` panel searches the configured index and
+installs, rolls back, or collects versions (D-94).
+
 A plugin is installed by reference, disabled by default, and enabled only with a
 grant no broader than its manifest. The registry is strict and fail-closed;
 every load re-hashes the canonical manifest, entrypoint, and a bounded tree.
@@ -860,8 +871,10 @@ each surface needs its capability and grant, and contribution-only plugins need
 no executable. The `/plugin` panel lists installed plugins with digest status,
 declared and granted surfaces, contribution counts, and MCP server status;
 install, enable, disable, uninstall, and refresh call the same registry, and an
-installed plugin stays disabled until enabled. There is no CLI subcommand,
-`[plugins]` config section, marketplace, or in-process loader.
+installed plugin stays disabled until enabled. `[plugins]` selects a local
+market index and strict mode; the `/discover` panel searches that index,
+installs or rolls back exact versions, and collects orphans. There is no CLI
+subcommand, remote registry protocol, or in-process loader.
 See [p8-plugin-host.md](p8-plugin-host.md). The offline P8-06 classifier
 evaluation is in [p8-classifier.md](p8-classifier.md); it is not connected to
 the policy engine.

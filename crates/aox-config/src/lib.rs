@@ -29,8 +29,38 @@ pub struct AoxConfig {
     pub lsp: LspSettings,
     #[serde(default)]
     pub subagent: SubagentSettings,
+    #[serde(default)]
+    pub plugins: PluginSettings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<aox_hooks::HookConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettings {
+    /// Local plugin market index. Relative paths resolve against the working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_index: Option<String>,
+    /// Require declared digests and confine sources to the index directory.
+    #[serde(default)]
+    pub market_strict: bool,
+    /// Versions kept per plugin by orphan collection, including the active one.
+    #[serde(default = "default_plugin_versions")]
+    pub keep_versions: usize,
+}
+
+fn default_plugin_versions() -> usize {
+    5
+}
+
+impl Default for PluginSettings {
+    fn default() -> Self {
+        Self {
+            market_index: None,
+            market_strict: false,
+            keep_versions: default_plugin_versions(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

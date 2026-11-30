@@ -193,6 +193,54 @@ fn enabled_server_configs_are_grant_limited() {
 }
 
 #[test]
+fn configured_secrets_enter_the_environment_but_not_debug_views() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        &fixture.manifest_path,
+        r#"{
+  "schema_version": 1,
+  "id": "fixture",
+  "name": "Fixture plugin",
+  "version": "1.0.0",
+  "entrypoint": "plugin.exe",
+  "sandbox": "off",
+  "capabilities": {"tools": true, "resources": false, "instructions": true},
+  "user_config": {"TOKEN": {"description": "token", "secret": true, "required": true}}
+}"#,
+    )
+    .unwrap();
+    fixture.installer().install(&fixture.manifest_path).unwrap();
+    let error = fixture
+        .installer()
+        .enable("fixture", fixture.grant())
+        .unwrap();
+    assert_eq!(error.user_config().len(), 0);
+    fixture
+        .installer()
+        .configure(
+            "fixture",
+            std::collections::BTreeMap::from([("TOKEN".to_string(), "s3cret".to_string())]),
+        )
+        .unwrap();
+    let loaded = fixture
+        .installer()
+        .enable("fixture", fixture.grant())
+        .unwrap();
+    assert_eq!(
+        loaded.user_config().get("TOKEN").map(String::as_str),
+        Some("s3cret")
+    );
+    let configs = fixture.installer().server_configs().unwrap();
+    assert_eq!(configs.len(), 1);
+    assert_eq!(
+        configs[0].env.get("TOKEN").map(String::as_str),
+        Some("s3cret")
+    );
+    assert!(!format!("{:?}", configs[0]).contains("s3cret"));
+    assert!(!format!("{loaded:?}").contains("s3cret"));
+}
+
+#[test]
 fn malformed_registry_fails_closed() {
     let fixture = Fixture::new();
     std::fs::create_dir_all(fixture.installer().root()).unwrap();

@@ -126,9 +126,11 @@ validated MCP configs to the core settings. A registry or digest failure is logg
 TUI starts without plugin configs; a plugin whose process starts but fails its
 handshake is listed in the MCP diagnostics line. The `PluginHost` API remains
 fail-closed and refuses to start if any requested plugin fails. Installation
-and enablement are available only through the Rust API in this slice. There is
-deliberately no `--plugin-install` flag, `[plugins]` config section,
-project-scoped enablement, or model-facing install tool.
+and enablement are available through the Rust API and the TUI panels. The
+`[plugins]` section selects a local market index, strict mode, and the orphan
+version bound; `/discover` installs exact versions. There is deliberately no
+`--plugin-install` flag, remote registry protocol, project-scoped enablement, or
+model-facing install tool.
 
 `PluginHost::start` starts trusted plugins through `McpManager`, injects
 `AOX_PLUGIN_ID` and `AOX_PLUGIN_ROOT`, filters tools/resources/instructions by
@@ -181,14 +183,15 @@ offline manifest corpus. The `aox-plugin-fixture` binary is test-only.
   are not a same-user boundary.
 - There is no signature or publisher identity; SHA-256 proves consistency with
   the install decision, not who authored the plugin.
-- Install-by-reference leaves the source directory mutable and does not provide
-  a quarantine copy or staging directory. A future installer slice should copy
-  into a per-version directory and verify before enabling.
+- Direct `install` remains install-by-reference and leaves the source directory
+  mutable. The L4 market path copies each version into a registry-owned
+  package directory and verifies declared digests before replacing the active
+  entry; direct installs do not get that quarantine copy.
 - A plugin is trusted code once started. The MCP sandbox confines writes only;
   reads, network, and same-user IPC remain available. A plugin can also read
   the workspace and its own manifest env values.
 - A registry edit while a session is running affects the next startup, not the
   already-running process. Disable does not kill a live plugin.
-- There is no per-workspace grant, update/rollback path, or signature. The TUI
-  install flow exists, but grants are all-or-nothing per plugin; a per-surface
-  grant editor remains deferred.
+- There is no per-workspace grant or signature. The market path provides
+  digest-bound updates and rollback; grants are all-or-nothing per plugin, and a
+  per-surface grant editor remains deferred.

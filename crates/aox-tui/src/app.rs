@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use aox_api::{
     AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
-    DeliverableView, DiagnosticsView, GoalCommand, GoalView, McpServerView, Message, MessageRole,
-    Notice, PluginView, ProjectionSnapshot, PrunePreview, QuestionOutcome, QuestionView,
-    QueueEntry, QueueView, RecoveryReport, SessionId, SessionSummary, StreamDelta,
+    DeliverableView, DiagnosticsView, GoalCommand, GoalView, MarketPluginView, McpServerView,
+    Message, MessageRole, Notice, PluginView, ProjectionSnapshot, PrunePreview, QuestionOutcome,
+    QuestionView, QueueEntry, QueueView, RecoveryReport, SessionId, SessionSummary, StreamDelta,
     SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCardView, TurnEndReason, UserAnswer,
     UserAnswerBatch, WorkspaceChangesSummary,
 };
@@ -176,6 +176,11 @@ pub struct App {
     pub mcp_notice: Option<String>,
     pub mcp_error: Option<String>,
     mcp_refresh_at: std::time::Instant,
+    pub discover_open: bool,
+    pub discover: Vec<MarketPluginView>,
+    pub discover_selected: usize,
+    pub discover_notice: Option<String>,
+    pub discover_error: Option<String>,
     pub plugins: Vec<PluginView>,
     pub plugin_selected: usize,
     pub plugin_input: Option<String>,
@@ -280,6 +285,11 @@ impl App {
             mcp_notice: None,
             mcp_error: None,
             mcp_refresh_at: std::time::Instant::now(),
+            discover_open: false,
+            discover: Vec::new(),
+            discover_selected: 0,
+            discover_notice: None,
+            discover_error: None,
             plugins: Vec::new(),
             plugin_selected: 0,
             plugin_input: None,
@@ -453,6 +463,17 @@ impl App {
             && self.mcp_open
         {
             self.handle_mcp_action(action);
+            return;
+        }
+        if self.pending_approval.is_none()
+            && self.picker.is_none()
+            && !self.tasks_open
+            && !self.jobs_open
+            && !self.schedule_open
+            && !self.mcp_open
+            && self.discover_open
+        {
+            self.handle_discover_action(action);
             return;
         }
         if self.pending_approval.is_none() && self.picker.is_none() {
@@ -1080,6 +1101,7 @@ impl App {
             }
             Builtin::Plugin => self.open_plugins(),
             Builtin::Mcp => self.open_mcp(),
+            Builtin::Discover => self.open_discover(),
             Builtin::Compact => self.handle_action(Action::CompactSession),
             Builtin::Help => self.help_open = !self.help_open,
             Builtin::Cancel => self.cancel_turn(),
@@ -1710,11 +1732,122 @@ impl App {
         self.jobs_open = false;
         self.schedule_open = false;
         self.mcp_open = false;
+        self.discover_open = false;
         self.plugins_open = true;
         self.plugin_input = None;
         self.plugin_error = None;
         self.plugin_notice = None;
         self.refresh_plugins();
+    }
+
+    fn open_discover(&mut self) {
+        self.help_open = false;
+        self.settings_open = false;
+        self.diagnostics_open = false;
+        self.tasks_open = false;
+        self.jobs_open = false;
+        self.schedule_open = false;
+        self.plugins_open = false;
+        self.mcp_open = false;
+        self.discover_open = true;
+        self.discover_notice = None;
+        self.discover_error = None;
+        self.refresh_discover();
+    }
+
+    fn refresh_discover(&mut self) {
+        let Some(core) = &self.core else {
+            self.discover.clear();
+            return;
+        };
+        match core.plugin_market_search("") {
+            Ok(plugins) => {
+                self.discover = plugins;
+                self.discover_selected = if self.discover.is_empty() {
+                    0
+                } else {
+                    self.discover_selected.min(self.discover.len() - 1)
+                };
+                self.discover_error = None;
+            }
+            Err(error) => {
+                self.discover.clear();
+                self.discover_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn handle_discover_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp => self.discover_open = false,
+            Action::Quit => self.should_quit = true,
+            Action::Up => self.discover_selected = self.discover_selected.saturating_sub(1),
+            Action::Down => {
+                if !self.discover.is_empty() {
+                    self.discover_selected =
+                        (self.discover_selected + 1).min(self.discover.len() - 1);
+                }
+            }
+            Action::Char('i') | Action::Char('I') => {
+                let Some(plugin) = self.discover.get(self.discover_selected).cloned() else {
+                    return;
+                };
+                let Some(version) = plugin.versions.first().cloned() else {
+                    return;
+                };
+                match self
+                    .core
+                    .as_ref()
+                    .map(|core| core.plugin_market_install(&plugin.id, &version))
+                {
+                    Some(Ok(installed)) => {
+                        self.discover_notice = Some(format!("installed: {}", installed.join(", ")));
+                        self.discover_error = None;
+                    }
+                    Some(Err(error)) => self.discover_error = Some(error.to_string()),
+                    None => self.discover_error = Some("no core is attached".to_string()),
+                }
+                self.refresh_discover();
+            }
+            Action::Char('b') | Action::Char('B') => {
+                let Some(plugin) = self.discover.get(self.discover_selected).cloned() else {
+                    return;
+                };
+                match self
+                    .core
+                    .as_ref()
+                    .map(|core| core.plugin_market_rollback(&plugin.id))
+                {
+                    Some(Ok(version)) => {
+                        self.discover_notice = Some(format!("rolled back to {version}"));
+                        self.discover_error = None;
+                    }
+                    Some(Err(error)) => self.discover_error = Some(error.to_string()),
+                    None => self.discover_error = Some("no core is attached".to_string()),
+                }
+                self.refresh_discover();
+            }
+            Action::Char('g') | Action::Char('G') => {
+                match self
+                    .core
+                    .as_ref()
+                    .map(|core| core.plugin_market_collect_orphans())
+                {
+                    Some(Ok(removed)) if removed.is_empty() => {
+                        self.discover_notice = Some("no orphan versions".to_string());
+                        self.discover_error = None;
+                    }
+                    Some(Ok(removed)) => {
+                        self.discover_notice = Some(format!("collected: {}", removed.join(", ")));
+                        self.discover_error = None;
+                    }
+                    Some(Err(error)) => self.discover_error = Some(error.to_string()),
+                    None => self.discover_error = Some("no core is attached".to_string()),
+                }
+                self.refresh_discover();
+            }
+            _ => {}
+        }
     }
 
     fn open_mcp(&mut self) {
@@ -1725,6 +1858,7 @@ impl App {
         self.jobs_open = false;
         self.schedule_open = false;
         self.plugins_open = false;
+        self.discover_open = false;
         self.mcp_open = true;
         self.mcp_notice = None;
         self.mcp_error = None;

@@ -1647,6 +1647,7 @@ fn plugin_panel_shows_status_grants_and_mcp_servers() {
             prompt_sections: 1,
             ..aox_api::PluginContributionView::default()
         },
+        user_config: Vec::new(),
     }];
     app.diagnostics.mcp_servers = vec![aox_api::McpServerView {
         name: "fixture-mcp".to_string(),
@@ -1732,6 +1733,30 @@ fn http_mcp_config_maps_to_core_settings() {
     assert_eq!(server.retry_backoff, std::time::Duration::from_millis(100));
     assert_eq!(server.headers["X-Api-Key"], "value");
     assert!(server.sandbox.is_none());
+}
+
+#[test]
+fn discover_panel_lists_market_versions_and_installed_state() {
+    let mut app = app();
+    app.discover_open = true;
+    app.discover = vec![aox_api::MarketPluginView {
+        id: "app".to_string(),
+        name: "Application".to_string(),
+        description: Some("An application plugin".to_string()),
+        versions: vec!["1.1.0".to_string(), "1.0.0".to_string()],
+        installed_version: Some("1.0.0".to_string()),
+        can_rollback: true,
+    }];
+    let backend = TestBackend::new(100, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Discover plugins"));
+    assert!(text.contains("app  Application  installed=1.0.0"));
+    assert!(text.contains("1.1.0, 1.0.0"));
+    assert!(text.contains("i install latest"));
 }
 
 #[test]

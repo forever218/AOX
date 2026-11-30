@@ -138,8 +138,9 @@ Plugin state is not read from project configuration. A repository cannot
 install, enable, or grant a plugin. The TUI startup path auto-loads only
 enabled records into ordinary MCP configs; a registry or digest failure is
 logged and plugin loading is skipped, while a process handshake failure appears
-in the MCP diagnostics line. The host API remains fail-closed. Installation UI,
-signatures, marketplace, updates, and project-scoped grants are deferred.
+in the MCP diagnostics line. The host API remains fail-closed. The L4 market
+adds a local index, digest-verified updates/rollback, and a Discover panel;
+signatures and project-scoped grants remain deferred.
 
 See [p8-plugin-host.md](p8-plugin-host.md) for the manifest fields, registry
 layout, install-by-reference rule, and residual same-user risks.
@@ -172,9 +173,10 @@ tampering, grant narrowing, and filtered host startup.
 ## Non-goals and deferred work
 
 - The general plugin manifest, install registry, grants, and host are
-  implemented as an API-only slice; a TUI installation UI, marketplace,
-  signatures, publisher trust, automatic updates, hooks, skills, commands, and
-  in-process plugins are not implemented.
+  implemented; the TUI has install and Discover panels and a local market with
+  digest-verified updates/rollback. Signatures, publisher trust, remote
+  registries, hooks, skills, commands, and in-process plugins are not
+  implemented.
 - HTTP/SSE/WebSocket MCP, OAuth, reconnect, list-changed subscriptions,
   resource templates, binary/image content, prompt UI, and on-demand tool
   loading are not implemented.

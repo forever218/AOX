@@ -37,7 +37,9 @@ impl PluginHost {
         }
         let configs = plugins
             .iter()
-            .map(|plugin| server_config(plugin.loaded(), plugin.grant(), true))
+            .map(|plugin| {
+                server_config(plugin.loaded(), plugin.grant(), plugin.user_config(), true)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let manager = match sandbox {
             Some(provider) => McpManager::start_with_sandbox(&configs, workspace, provider),
@@ -101,6 +103,7 @@ impl PluginHost {
 pub(crate) fn server_config(
     plugin: &LoadedPlugin,
     grant: crate::trust::PluginGrant,
+    user_config: &BTreeMap<String, String>,
     fail_on_startup: bool,
 ) -> Result<ServerConfig, PluginError> {
     let manifest = &plugin.manifest;
@@ -110,7 +113,59 @@ pub(crate) fn server_config(
             manifest.id
         ))
     })?;
-    let mut env = manifest.env.clone();
+    for field in manifest.user_config.values() {
+        if field.required {
+            let missing = manifest
+                .user_config
+                .iter()
+                .filter(|(key, field)| field.required && !user_config.contains_key(key.as_str()))
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                return Err(PluginError::Host(format!(
+                    "plugin {} is missing required user config: {}",
+                    manifest.id,
+                    missing.join(", ")
+                )));
+            }
+            break;
+        }
+    }
+    let expand = |value: &str| -> Result<String, PluginError> {
+        let mut output = String::with_capacity(value.len());
+        let mut rest = value;
+        while let Some(start) = rest.find("${userConfig:") {
+            output.push_str(&rest[..start]);
+            let after = &rest[start + "${userConfig:".len()..];
+            let Some(end) = after.find('}') else {
+                return Err(PluginError::Host(
+                    "unterminated userConfig template".to_string(),
+                ));
+            };
+            let key = &after[..end];
+            let Some(value) = user_config.get(key) else {
+                return Err(PluginError::Host(format!(
+                    "plugin {} has no user config {key}",
+                    manifest.id
+                )));
+            };
+            output.push_str(value);
+            rest = &after[end + 1..];
+        }
+        output.push_str(rest);
+        Ok(output)
+    };
+    let mut env = manifest
+        .env
+        .iter()
+        .map(|(key, value)| Ok((key.clone(), expand(value)?)))
+        .collect::<Result<BTreeMap<_, _>, PluginError>>()?;
+    env.extend(user_config.clone());
+    let args = manifest
+        .args
+        .iter()
+        .map(|argument| expand(argument))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut extra = BTreeMap::new();
     extra.insert("AOX_PLUGIN_ID".to_string(), manifest.id.clone());
     extra.insert(
@@ -122,7 +177,7 @@ pub(crate) fn server_config(
         manifest.id.clone(),
         entrypoint.to_string_lossy().to_string(),
     )
-    .with_args(manifest.args.clone())
+    .with_args(args)
     .with_env(env)
     .with_fail_on_startup(fail_on_startup)
     .with_tool_surface(grant.tools)

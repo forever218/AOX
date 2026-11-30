@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -189,6 +189,7 @@ impl PluginRegistry {
                     tree_sha256: loaded.identity.tree_sha256.clone(),
                     enabled: false,
                     grant: None,
+                    user_config: BTreeMap::new(),
                 },
             );
             Ok(InstalledPlugin {
@@ -196,6 +197,82 @@ impl PluginRegistry {
                 enabled: false,
                 grant: None,
             })
+        })
+    }
+
+    /// Installs or replaces the active content of a plugin without changing its
+    /// enabled state, grant, or user configuration. Market updates and
+    /// rollbacks verify digests before calling this.
+    pub fn replace(&self, manifest: &Path) -> Result<InstalledPlugin, PluginError> {
+        let loaded = PluginManifest::load(manifest)?;
+        let manifest = manifest
+            .canonicalize()
+            .map_err(|error| PluginError::Install(error.to_string()))?;
+        self.with_registry(|file| {
+            let enabled = file
+                .plugins
+                .get(&loaded.identity.id)
+                .is_some_and(|entry| entry.enabled);
+            let grant = file
+                .plugins
+                .get(&loaded.identity.id)
+                .and_then(|entry| entry.grant);
+            file.plugins.insert(
+                loaded.identity.id.clone(),
+                RegistryEntry {
+                    version: loaded.manifest.version.clone(),
+                    manifest,
+                    manifest_sha256: loaded.identity.manifest_sha256.clone(),
+                    entrypoint_sha256: loaded.identity.entrypoint_sha256.clone(),
+                    tree_sha256: loaded.identity.tree_sha256.clone(),
+                    enabled,
+                    grant,
+                    user_config: file
+                        .plugins
+                        .get(&loaded.identity.id)
+                        .map(|entry| entry.user_config.clone())
+                        .unwrap_or_default(),
+                },
+            );
+            Ok(InstalledPlugin {
+                loaded,
+                enabled,
+                grant,
+            })
+        })
+    }
+
+    /// Stores host-provided user configuration. Every key must be declared by
+    /// the manifest; required keys must be present.
+    pub fn configure(&self, id: &str, values: BTreeMap<String, String>) -> Result<(), PluginError> {
+        self.with_registry(|file| {
+            let entry = file
+                .plugins
+                .get_mut(id)
+                .ok_or_else(|| PluginError::NotInstalled(id.to_string()))?;
+            let loaded = load_entry(id, entry)?;
+            let declared = &loaded.manifest.user_config;
+            for (key, value) in &values {
+                if !declared.contains_key(key) {
+                    return Err(PluginError::Install(format!(
+                        "plugin {id} does not declare user config {key}"
+                    )));
+                }
+                if value.len() > 8_192 || value.contains(' ') {
+                    return Err(PluginError::Install(format!(
+                        "invalid value for user config {key}"
+                    )));
+                }
+            }
+            for (key, field) in declared {
+                if field.required && !values.contains_key(key) {
+                    return Err(PluginError::Install(format!(
+                        "plugin {id} requires user config {key}"
+                    )));
+                }
+            }
+            entry.user_config = values;
+            Ok(())
         })
     }
 
@@ -210,7 +287,11 @@ impl PluginRegistry {
             grant.validate(&loaded.manifest)?;
             entry.enabled = true;
             entry.grant = Some(grant);
-            Ok(TrustedPlugin { loaded, grant })
+            Ok(TrustedPlugin {
+                loaded,
+                grant,
+                user_config: entry.user_config.clone(),
+            })
         })
     }
 
@@ -266,7 +347,11 @@ impl PluginRegistry {
             .ok_or_else(|| PluginError::Disabled(id.to_string()))?;
         let loaded = load_entry(id, entry)?;
         grant.validate(&loaded.manifest)?;
-        Ok(TrustedPlugin { loaded, grant })
+        Ok(TrustedPlugin {
+            loaded,
+            grant,
+            user_config: entry.user_config.clone(),
+        })
     }
 
     pub fn load_enabled(&self) -> Result<Vec<TrustedPlugin>, PluginError> {
@@ -281,7 +366,11 @@ impl PluginRegistry {
                 .ok_or_else(|| PluginError::Disabled(id.clone()))?;
             let loaded = load_entry(id, entry)?;
             grant.validate(&loaded.manifest)?;
-            plugins.push(TrustedPlugin { loaded, grant });
+            plugins.push(TrustedPlugin {
+                loaded,
+                grant,
+                user_config: entry.user_config.clone(),
+            });
         }
         Ok(plugins)
     }
@@ -297,6 +386,7 @@ impl PluginRegistry {
                 manifest: entry.manifest,
                 enabled: entry.enabled,
                 grant: entry.grant,
+                configured_user_config: entry.user_config.keys().cloned().collect::<BTreeSet<_>>(),
             })
             .collect())
     }
@@ -309,7 +399,14 @@ impl PluginRegistry {
         plugins
             .iter()
             .filter(|plugin| plugin.is_executable())
-            .map(|plugin| crate::host::server_config(plugin.loaded(), plugin.grant(), false))
+            .map(|plugin| {
+                crate::host::server_config(
+                    plugin.loaded(),
+                    plugin.grant(),
+                    &plugin.user_config,
+                    false,
+                )
+            })
             .collect()
     }
 
@@ -400,7 +497,7 @@ struct RegistryFile {
     plugins: BTreeMap<String, RegistryEntry>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegistryEntry {
     version: String,
@@ -412,6 +509,25 @@ struct RegistryEntry {
     enabled: bool,
     #[serde(default)]
     grant: Option<PluginGrant>,
+    /// Host-provided values, including secrets. Never exposed through views.
+    #[serde(default)]
+    user_config: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for RegistryEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RegistryEntry")
+            .field("version", &self.version)
+            .field("manifest", &self.manifest)
+            .field("enabled", &self.enabled)
+            .field("grant", &self.grant)
+            .field(
+                "user_config_keys",
+                &self.user_config.keys().collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 fn registry_version() -> u32 {
@@ -467,12 +583,30 @@ pub struct InstalledPluginInfo {
     pub manifest: PathBuf,
     pub enabled: bool,
     pub grant: Option<PluginGrant>,
+    /// Names of configured fields; values, including secrets, stay in the registry.
+    pub configured_user_config: BTreeSet<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TrustedPlugin {
     loaded: LoadedPlugin,
     grant: PluginGrant,
+    user_config: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for TrustedPlugin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TrustedPlugin")
+            .field("id", &self.loaded.identity.id)
+            .field("version", &self.loaded.manifest.version)
+            .field("grant", &self.grant)
+            .field(
+                "user_config_keys",
+                &self.user_config.keys().collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl TrustedPlugin {
@@ -494,6 +628,13 @@ impl TrustedPlugin {
     #[must_use]
     pub fn grant(&self) -> PluginGrant {
         self.grant
+    }
+
+    /// Host-provided values for the child environment. Never log or render
+    /// these values; secret fields are included.
+    #[must_use]
+    pub fn user_config(&self) -> &BTreeMap<String, String> {
+        &self.user_config
     }
 
     /// True when the plugin exposes an executable MCP-backed surface.

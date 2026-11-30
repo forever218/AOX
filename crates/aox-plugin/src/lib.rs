@@ -3,15 +3,20 @@
 
 mod host;
 mod manifest;
+mod market;
 mod trust;
 
 pub use host::PluginHost;
 pub use manifest::{
     LoadedPlugin, PluginCapabilities, PluginContributions, PluginIdentity, PluginManifest,
-    PluginPromptSection, PluginSandbox, ResolvedContributions, MANIFEST_FILE,
+    PluginPromptSection, PluginSandbox, ResolvedContributions, UserConfigField, MANIFEST_FILE,
     MANIFEST_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION_V2, MAX_CONTRIBUTIONS_PER_KIND,
     MAX_CONTRIBUTION_REFS, MAX_ENTRYPOINT_BYTES, MAX_MANIFEST_BYTES, MAX_PROMPT_SECTIONS_BYTES,
     MAX_PROMPT_SECTION_BYTES, MAX_TREE_BYTES, MAX_TREE_FILES, PLUGIN_API_VERSION,
+};
+pub use market::{
+    digest_bytes, Market, MarketDependency, MarketIndex, MarketPlugin, MarketPolicy,
+    MarketUserConfig, MarketVersion, MARKET_FILE, MARKET_FORMAT,
 };
 pub use trust::{
     default_plugin_registry, InstalledPlugin, InstalledPluginInfo, PluginGrant, PluginRegistry,

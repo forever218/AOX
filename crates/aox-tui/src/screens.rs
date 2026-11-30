@@ -54,6 +54,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         render_palette(frame, area, app);
     } else if app.queue_open {
         render_queue(frame, area, app);
+    } else if app.discover_open {
+        render_discover(frame, area, app);
     } else if app.mcp_open {
         render_mcp(frame, area, app);
     } else if app.plugins_open {
@@ -1809,6 +1811,90 @@ fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("queue-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(80, 70, area);
+    frame.render_widget(Clear, popup);
+    let width = usize::from(popup.width.saturating_sub(4)).max(8);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            app.i18n.text("discover-title"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    if app.discover.is_empty() {
+        lines.push(Line::from(app.i18n.text("discover-empty")));
+    }
+    for (index, plugin) in app.discover.iter().enumerate() {
+        let selected = index == app.discover_selected;
+        let marker = if selected { ">" } else { " " };
+        let installed = plugin.installed_version.as_deref().unwrap_or("-");
+        let style = if selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_display(
+                &format!(
+                    "{marker} {}  {}  installed={installed}",
+                    plugin.id, plugin.name
+                ),
+                width,
+            ),
+            style,
+        )));
+        if selected {
+            if let Some(description) = &plugin.description {
+                lines.push(Line::from(Span::styled(
+                    truncate_display(&format!("    {description}"), width),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                truncate_display(
+                    &app.i18n.text_args(
+                        "discover-versions",
+                        &[("versions", &plugin.versions.join(", "))],
+                    ),
+                    width,
+                ),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    if let Some(notice) = &app.discover_notice {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            truncate_display(notice, width),
+            Style::default().fg(Color::Green),
+        )));
+    }
+    if let Some(error) = &app.discover_error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            truncate_display(error, width),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(""));
+    for row in wrap_composer_line(&app.i18n.text("discover-hint"), width) {
+        lines.push(Line::from(Span::styled(
+            row,
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("discover-title")))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
 }

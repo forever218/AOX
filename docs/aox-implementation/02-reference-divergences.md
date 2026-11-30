@@ -2780,3 +2780,44 @@ whole-file captures, and rendered TUI cards without a second mutable store.
 Reason: V2-28 requires PKCE, refresh, step-up, form and URL elicitation with
 hook interception, needs-auth/reconnect state, on-demand loading, annotation
 mapping, and a management surface.
+
+## D-94 The plugin market is a local, digest-bound index with versioned installs
+
+- DSH's market installs npm packages or git commits through pnpm, with a
+  registry-backed index and repository cache. AOX plugins are data-only
+  directories, so AOX defines a local market index format 1: plugins carry
+  exact SemVer versions, a relative package path, declared manifest/tree/
+  entrypoint SHA-256 digests, exact dependency versions, and optional
+  user-config declarations. There is no npm/git fetch, semver solving, archive
+  extraction, or remote registry protocol.
+- Install copies a package into the registry-owned `packages/<id>/<version>`
+  store, loads the copied manifest, verifies every declared digest, and only
+  then replaces the active registry entry. The active entry keeps its enabled
+  state, grant, and user configuration. Rollback activates the previous version
+  from the recorded history after re-verifying its stored digests; a tampered
+  copy leaves the current version authoritative. Updates replace one active
+  version per plugin; there is no side-by-side runtime.
+- Dependencies are exact-version edges resolved to a topological closure before
+  installation; missing targets and cycles fail closed before any package is
+  copied. An already-installed dependency is replaced at the exact version the
+  closure names.
+- Enterprise strict mode requires manifest and tree digests, confines every
+  package source to the index directory, and is enabled by
+  `[plugins] market_strict = true`. Non-strict mode may omit declared digests;
+  the copied digests are still recorded and verified on rollback.
+- `userConfig` fields are declared in the manifest. Required fields must be
+  configured before an executable plugin starts. Secret and non-secret values
+  are stored in the registry and passed to the child environment (or expanded
+  through `${userConfig:NAME}` in manifest env/args); views, Debug output,
+  prompts, and diagnostics expose only names and configured flags. V2-36 may
+  move secret storage into the credential store.
+- Orphan collection keeps the active version plus the newest configured number
+  of versions and removes the remaining package directories. A live enabled
+  plugin's tools change at the next core assembly, matching the MCP manager
+  limitation.
+- The TUI adds `/discover`: search the configured index, install the latest
+  version of the selected plugin, roll back, and collect orphan versions.
+
+Reason: V2-29 requires a versioned searchable index, digest-verified
+install/update/rollback, dependency closure, secret-safe userConfig, orphan GC,
+strict enterprise mode, and a Discover/install surface.

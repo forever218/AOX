@@ -49,6 +49,22 @@ pub struct PluginManifest {
     pub api_version: Option<u32>,
     #[serde(default, skip_serializing_if = "PluginContributions::is_empty")]
     pub contributions: PluginContributions,
+    /// Values the host asks the user for before starting the plugin. Secret
+    /// values are stored in the registry and passed to the child environment,
+    /// but never enter views, prompts, or diagnostics.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub user_config: BTreeMap<String, UserConfigField>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfigField {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub required: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -323,6 +339,26 @@ impl PluginManifest {
             return Err(PluginError::Manifest(
                 "plugin declares no capabilities".to_string(),
             ));
+        }
+        if self.user_config.len() > 32 {
+            return Err(PluginError::Manifest(
+                "plugin user config has too many entries".to_string(),
+            ));
+        }
+        for (key, field) in &self.user_config {
+            if key.is_empty()
+                || key.len() > 128
+                || !key
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
+                || key.starts_with(|character: char| character.is_ascii_digit())
+                || field.description.len() > 512
+                || field.description.chars().any(char::is_control)
+            {
+                return Err(PluginError::Manifest(format!(
+                    "invalid plugin user config field {key:?}"
+                )));
+            }
         }
         if self.capabilities.has_executable_surface() && self.entrypoint.is_none() {
             return Err(PluginError::Manifest(

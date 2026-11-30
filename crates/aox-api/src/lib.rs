@@ -208,6 +208,31 @@ pub struct PluginView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<PluginSurfaceView>,
     pub contributions: PluginContributionView,
+    /// Declared config fields; secret values are never present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_config: Vec<PluginUserConfigView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUserConfigView {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub secret: bool,
+    pub required: bool,
+    pub configured: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketPluginView {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    pub can_rollback: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -416,6 +441,9 @@ pub struct CoreSettings {
     pub subagent_prompt: Option<String>,
     pub team: Option<aox_team::TeamHandle>,
     pub plugin_errors: Vec<String>,
+    pub plugin_market_index: Option<PathBuf>,
+    pub plugin_market_strict: bool,
+    pub plugin_keep_versions: usize,
     pub hooks: Vec<aox_hooks::HookConfig>,
     pub managed_policy: aox_config::ManagedPolicy,
     pub managed_policy_source: Option<String>,
@@ -471,6 +499,9 @@ impl Default for CoreSettings {
             subagent_prompt: None,
             team: None,
             plugin_errors: Vec::new(),
+            plugin_market_index: None,
+            plugin_market_strict: false,
+            plugin_keep_versions: 5,
             hooks: Vec::new(),
             managed_policy: aox_config::ManagedPolicy::default(),
             managed_policy_source: None,
@@ -500,6 +531,14 @@ impl CoreSettings {
                     Some(error.to_string()),
                 ),
             };
+        let plugin_market_index = config.plugins.market_index.as_ref().map(|path| {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace.join(path)
+            }
+        });
         let mut settings = Self {
             workspace,
             permission_mode: if config.permissions.mode == PermissionMode::Auto
@@ -558,6 +597,9 @@ impl CoreSettings {
             subagent_prompt: config.subagent.prompt.clone(),
             team: None,
             plugin_errors: Vec::new(),
+            plugin_market_index,
+            plugin_market_strict: config.plugins.market_strict,
+            plugin_keep_versions: config.plugins.keep_versions.clamp(1, 50),
             hooks: config.hooks.clone(),
             managed_policy,
             managed_policy_source,
@@ -652,6 +694,17 @@ fn plugin_view(
                     lsp: loaded.contributions.lsp.len(),
                     prompt_sections: loaded.contributions.prompt_sections.len(),
                 },
+                user_config: manifest
+                    .user_config
+                    .iter()
+                    .map(|(key, field)| PluginUserConfigView {
+                        name: key.clone(),
+                        description: field.description.clone(),
+                        secret: field.secret,
+                        required: field.required,
+                        configured: info.configured_user_config.contains(key),
+                    })
+                    .collect(),
             }
         }
         Err(error) => PluginView {
@@ -665,6 +718,7 @@ fn plugin_view(
             declared: PluginSurfaceView::default(),
             grant: info.grant.map(grant_surface),
             contributions: PluginContributionView::default(),
+            user_config: Vec::new(),
         },
     }
 }
@@ -2431,6 +2485,9 @@ pub struct CoreHandle {
     attachments: Arc<AttachmentStore>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
+    plugin_market_index: Option<PathBuf>,
+    plugin_market_strict: bool,
+    plugin_keep_versions: usize,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     read_only: bool,
@@ -2723,6 +2780,9 @@ impl CoreHandle {
         core.goal_round_driver
             .store(settings.goal_round_driver, Ordering::Relaxed);
         core.mcp = mcp;
+        core.plugin_market_index = settings.plugin_market_index.clone();
+        core.plugin_market_strict = settings.plugin_market_strict;
+        core.plugin_keep_versions = settings.plugin_keep_versions;
         core.diagnostics = DiagnosticsView {
             session_id: core.session_id,
             provider: settings.provider.clone(),
@@ -3164,6 +3224,9 @@ impl CoreHandle {
             attachments,
             subagents: subagent_handle,
             mcp: None,
+            plugin_market_index: None,
+            plugin_market_strict: false,
+            plugin_keep_versions: 5,
             compact_requested,
             thread: Arc::new(Mutex::new(Some(thread))),
             read_only: false,
@@ -3299,6 +3362,87 @@ impl CoreHandle {
         self.subagents
             .as_ref()
             .map_or_else(Vec::new, |provider| provider.tasks())
+    }
+
+    fn plugin_market(&self) -> Result<(aox_plugin::Market, aox_plugin::PluginRegistry), CoreError> {
+        let index = self
+            .plugin_market_index
+            .as_ref()
+            .ok_or_else(|| CoreError::Plugin("no plugin market index is configured".to_string()))?;
+        let registry = aox_plugin::default_plugin_registry().ok_or_else(|| {
+            CoreError::Plugin("no home directory for the plugin registry".to_string())
+        })?;
+        let market = aox_plugin::Market::load(
+            index,
+            aox_plugin::MarketPolicy {
+                strict: self.plugin_market_strict,
+            },
+        )
+        .map_err(|error| CoreError::Plugin(error.to_string()))?;
+        Ok((market, registry))
+    }
+
+    /// Searches the configured market and annotates installed state.
+    pub fn plugin_market_search(&self, query: &str) -> Result<Vec<MarketPluginView>, CoreError> {
+        let (market, registry) = self.plugin_market()?;
+        Ok(market
+            .search(query)
+            .into_iter()
+            .map(|plugin| {
+                let installed = market.installed_versions(&registry, &plugin.id);
+                MarketPluginView {
+                    id: plugin.id.clone(),
+                    name: plugin.name.clone(),
+                    description: plugin.description.clone(),
+                    versions: plugin
+                        .versions
+                        .iter()
+                        .map(|version| version.version.clone())
+                        .collect(),
+                    installed_version: installed.as_ref().map(|(active, _, _)| active.clone()),
+                    can_rollback: installed
+                        .as_ref()
+                        .is_some_and(|(_, _, history)| history.len() >= 2),
+                }
+            })
+            .collect())
+    }
+
+    /// Installs one exact market version and its dependency closure.
+    pub fn plugin_market_install(&self, id: &str, version: &str) -> Result<Vec<String>, CoreError> {
+        let (market, registry) = self.plugin_market()?;
+        market
+            .install(&registry, id, version)
+            .map_err(|error| CoreError::Plugin(error.to_string()))
+    }
+
+    pub fn plugin_market_rollback(&self, id: &str) -> Result<String, CoreError> {
+        let (market, registry) = self.plugin_market()?;
+        market
+            .rollback(&registry, id)
+            .map_err(|error| CoreError::Plugin(error.to_string()))
+    }
+
+    pub fn plugin_market_collect_orphans(&self) -> Result<Vec<String>, CoreError> {
+        let (market, registry) = self.plugin_market()?;
+        market
+            .collect_orphans(&registry, self.plugin_keep_versions)
+            .map_err(|error| CoreError::Plugin(error.to_string()))
+    }
+
+    /// Stores declared user configuration, including secrets, without exposing
+    /// any value through a view.
+    pub fn plugin_configure(
+        &self,
+        id: &str,
+        values: BTreeMap<String, String>,
+    ) -> Result<(), CoreError> {
+        let registry = aox_plugin::default_plugin_registry().ok_or_else(|| {
+            CoreError::Plugin("no home directory for the plugin registry".to_string())
+        })?;
+        registry
+            .configure(id, values)
+            .map_err(|error| CoreError::Plugin(error.to_string()))
     }
 
     /// Managed MCP servers with their live state and OAuth phase.
