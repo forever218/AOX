@@ -83,6 +83,7 @@ uuid_id!(MessageId);
 uuid_id!(ApprovalId);
 uuid_id!(GoalId);
 uuid_id!(JobId);
+uuid_id!(ScheduleId);
 
 macro_rules! numeric_id {
     ($name:ident, $type:ty) => {

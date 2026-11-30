@@ -18,7 +18,8 @@ use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_types::{
     ErrorCode, GoalAuthority, GoalBlockReason, GoalError, GoalMutation, GoalRef, GoalView,
     JobError, JobId, JobKillOutcome, JobRead, JobView, PermissionDecision, PermissionMode,
-    QuestionOutcome, SessionId, ToolCallId, ToolResult, ToolSchema, UserQuestionRequest,
+    QuestionOutcome, ScheduleCreateRequest, ScheduleError, ScheduleId, SchedulePatch, ScheduleView,
+    SessionId, ToolCallId, ToolResult, ToolSchema, UserQuestionRequest,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -190,6 +191,9 @@ pub struct ToolContext {
     /// The host background-job service. Absent means background work and the
     /// job tools are unavailable.
     pub job_control: Option<Arc<dyn JobControl>>,
+    /// The host durable-schedule service. Absent means schedule tools are
+    /// unavailable.
+    pub schedule_control: Option<Arc<dyn ScheduleControl>>,
     /// Authority observed in the open turn for goal mutations.
     pub goal_authority: GoalAuthority,
     progress: ProgressSink,
@@ -216,6 +220,7 @@ impl ToolContext {
             question_gate: None,
             goal_control: None,
             job_control: None,
+            schedule_control: None,
             goal_authority: GoalAuthority::None,
             progress: ProgressSink::default(),
         }
@@ -320,6 +325,12 @@ impl ToolContext {
     }
 
     #[must_use]
+    pub fn with_schedule_control(mut self, control: Arc<dyn ScheduleControl>) -> Self {
+        self.schedule_control = Some(control);
+        self
+    }
+
+    #[must_use]
     pub fn with_goal_authority(mut self, authority: GoalAuthority) -> Self {
         self.goal_authority = authority;
         self
@@ -336,6 +347,8 @@ pub struct ToolScopeContext {
     pub goal_available: bool,
     /// Whether the owning agent has a background-job service attached.
     pub jobs_available: bool,
+    /// Whether the owning agent has a durable-schedule service attached.
+    pub schedules_available: bool,
 }
 
 impl ToolScopeContext {
@@ -349,12 +362,19 @@ impl ToolScopeContext {
             permission_mode: PermissionMode::Auto,
             goal_available: false,
             jobs_available: false,
+            schedules_available: false,
         }
     }
 
     #[must_use]
     pub fn with_jobs_available(mut self, available: bool) -> Self {
         self.jobs_available = available;
+        self
+    }
+
+    #[must_use]
+    pub fn with_schedules_available(mut self, available: bool) -> Self {
+        self.schedules_available = available;
         self
     }
 
@@ -403,6 +423,37 @@ pub trait JobControl: Send + Sync + std::fmt::Debug {
     /// Blocks until settlement or the timeout, without cancelling the job.
     fn wait(&self, id: JobId, timeout: Duration) -> Result<JobView, JobError>;
     fn kill(&self, id: JobId, reason: Option<&str>) -> Result<JobKillOutcome, JobError>;
+}
+
+/// The host durable-schedule service behind the model schedule tools and the
+/// TUI schedule panel. Actors are the session that submitted a human request;
+/// the service resolves a missing target to that session.
+pub trait ScheduleControl: Send + Sync + std::fmt::Debug {
+    fn create(
+        &self,
+        request: ScheduleCreateRequest,
+        actor: Option<SessionId>,
+    ) -> Result<ScheduleView, ScheduleError>;
+    fn list(&self) -> Vec<ScheduleView>;
+    fn view(&self, id: ScheduleId) -> Result<ScheduleView, ScheduleError>;
+    fn edit(
+        &self,
+        id: ScheduleId,
+        patch: SchedulePatch,
+        expected_updated_at_ms: Option<i64>,
+    ) -> Result<ScheduleView, ScheduleError>;
+    fn delete(
+        &self,
+        id: ScheduleId,
+        expected_updated_at_ms: Option<i64>,
+    ) -> Result<(), ScheduleError>;
+    fn set_active(
+        &self,
+        id: ScheduleId,
+        active: bool,
+        expected_updated_at_ms: Option<i64>,
+    ) -> Result<ScheduleView, ScheduleError>;
+    fn run_now(&self, id: ScheduleId) -> Result<ScheduleView, ScheduleError>;
 }
 
 pub trait GoalControl: Send + Sync + std::fmt::Debug {

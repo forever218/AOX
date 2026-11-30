@@ -154,6 +154,11 @@ pub struct App {
     pub jobs_open: bool,
     pub jobs: Vec<aox_api::JobView>,
     pub job_selected: usize,
+    pub schedule_open: bool,
+    pub schedules: Vec<aox_api::ScheduleView>,
+    pub schedule_selected: usize,
+    pub schedule_notice: Option<String>,
+    pub schedule_error: Option<String>,
     pub queue_open: bool,
     pub queue: QueueView,
     pub queue_selected: usize,
@@ -244,6 +249,11 @@ impl App {
             jobs_open: false,
             jobs: Vec::new(),
             job_selected: 0,
+            schedule_open: false,
+            schedules: Vec::new(),
+            schedule_selected: 0,
+            schedule_notice: None,
+            schedule_error: None,
             queue_open: false,
             queue: QueueView::default(),
             queue_selected: 0,
@@ -405,6 +415,15 @@ impl App {
             self.handle_jobs_action(action);
             return;
         }
+        if self.pending_approval.is_none()
+            && self.picker.is_none()
+            && !self.tasks_open
+            && !self.jobs_open
+            && self.schedule_open
+        {
+            self.handle_schedule_action(action);
+            return;
+        }
         if self.pending_approval.is_none() && self.picker.is_none() {
             if self.palette.is_some() {
                 self.handle_palette_action(action);
@@ -485,6 +504,7 @@ impl App {
                 self.settings_notice = None;
                 self.diagnostics_open = false;
                 self.jobs_open = false;
+                self.schedule_open = false;
             }
             Action::DiagnosticsOpen => {
                 self.help_open = false;
@@ -492,6 +512,7 @@ impl App {
                 self.settings_open = false;
                 self.tasks_open = false;
                 self.jobs_open = false;
+                self.schedule_open = false;
                 self.diagnostics_notice = None;
             }
             Action::QueueOpen => self.open_queue(),
@@ -499,6 +520,7 @@ impl App {
                 self.help_open = false;
                 self.tasks_open = true;
                 self.jobs_open = false;
+                self.schedule_open = false;
                 self.settings_open = false;
                 self.diagnostics_open = false;
                 self.task_selected = 0;
@@ -508,10 +530,23 @@ impl App {
                 self.help_open = false;
                 self.jobs_open = true;
                 self.tasks_open = false;
+                self.schedule_open = false;
                 self.settings_open = false;
                 self.diagnostics_open = false;
                 self.job_selected = 0;
                 self.refresh_jobs();
+            }
+            Action::ScheduleOpen => {
+                self.help_open = false;
+                self.schedule_open = true;
+                self.tasks_open = false;
+                self.jobs_open = false;
+                self.settings_open = false;
+                self.diagnostics_open = false;
+                self.schedule_selected = 0;
+                self.schedule_notice = None;
+                self.schedule_error = None;
+                self.refresh_schedules();
             }
             Action::ErrorDetails => {
                 self.error_details = self.error.is_some();
@@ -1465,6 +1500,80 @@ impl App {
         }
     }
 
+    fn refresh_schedules(&mut self) {
+        let service = self.core.as_ref().map(|core| core.schedule());
+        self.schedules = service
+            .as_ref()
+            .map_or_else(Vec::new, |service| service.list());
+        self.schedule_error = service.as_ref().and_then(|service| service.last_error());
+        self.schedule_selected = self
+            .schedule_selected
+            .min(self.schedules.len().saturating_sub(1));
+    }
+
+    fn handle_schedule_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp | Action::ScheduleOpen => {
+                self.schedule_open = false;
+            }
+            Action::Up => {
+                self.schedule_selected = self.schedule_selected.saturating_sub(1);
+            }
+            Action::Down => {
+                if !self.schedules.is_empty() {
+                    self.schedule_selected =
+                        (self.schedule_selected + 1).min(self.schedules.len() - 1);
+                }
+            }
+            Action::Char('p') => {
+                if let (Some(core), Some(task)) =
+                    (&self.core, self.schedules.get(self.schedule_selected))
+                {
+                    let active = task.status != aox_api::ScheduleStatus::Active;
+                    match core
+                        .schedule()
+                        .set_active(task.id, active, Some(task.updated_at_ms))
+                    {
+                        Ok(_) => {
+                            self.schedule_notice =
+                                Some(if active { "resumed" } else { "paused" }.to_string())
+                        }
+                        Err(error) => self.schedule_notice = Some(error.to_string()),
+                    }
+                    self.refresh_schedules();
+                }
+            }
+            Action::Char('r') => {
+                if let (Some(core), Some(task)) =
+                    (&self.core, self.schedules.get(self.schedule_selected))
+                {
+                    match core.schedule().run_now(task.id) {
+                        Ok(_) => self.schedule_notice = Some("delivery requested".to_string()),
+                        Err(error) => self.schedule_notice = Some(error.to_string()),
+                    }
+                    self.refresh_schedules();
+                }
+            }
+            Action::Char('d') => {
+                if let (Some(core), Some(task)) =
+                    (&self.core, self.schedules.get(self.schedule_selected))
+                {
+                    match core.schedule().delete(task.id, Some(task.updated_at_ms)) {
+                        Ok(()) => self.schedule_notice = Some("deleted".to_string()),
+                        Err(error) => self.schedule_notice = Some(error.to_string()),
+                    }
+                    self.refresh_schedules();
+                }
+            }
+            Action::Quit => self.should_quit = true,
+            Action::Cancel => {
+                self.cancel_turn();
+                self.schedule_open = false;
+            }
+            _ => {}
+        }
+    }
+
     fn refresh_jobs(&mut self) {
         self.jobs = self
             .core
@@ -1539,6 +1648,7 @@ impl App {
         self.diagnostics_open = false;
         self.tasks_open = false;
         self.jobs_open = false;
+        self.schedule_open = false;
         self.plugins_open = true;
         self.plugin_input = None;
         self.plugin_error = None;
@@ -1571,6 +1681,7 @@ impl App {
         self.diagnostics_open = false;
         self.tasks_open = false;
         self.jobs_open = false;
+        self.schedule_open = false;
         self.queue_open = true;
         self.queue_edit = None;
         self.queue_edit_id = None;
@@ -1898,6 +2009,7 @@ impl App {
         self.picker = Some(SessionPicker::default());
         self.picker_filter.clear();
         self.jobs_open = false;
+        self.schedule_open = false;
     }
 
     fn reload_sessions(&mut self) -> bool {

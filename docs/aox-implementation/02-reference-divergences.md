@@ -2636,3 +2636,42 @@ revisions, bounded automatic continuation, and a user-owned blocker decision.
 Reason: V2-24 requires jobs that outlive a turn with bounded output, disk
 spill, inbox completion notices, and kill-on-shutdown in one core-owned
 registry.
+
+## D-90 Schedules are a host-wide JSON store with durable inbox delivery
+
+- DSH keeps Schedule tasks in a versioned storage domain, can activate any
+  Session to run a reminder, and batches due recurring reminders per target.
+  AOX keeps one versioned JSON file beside the session store, loaded and
+  atomically replaced by the process that owns it. Delivery to the open session
+  inserts into its live durable inbox and wakes it; delivery to another existing
+  session or to a reserved/new session appends the same inbox splice to that
+  session's log. Such a session runs the reminder when it is next opened, since
+  the TUI has one open core at a time. This is the product's durable-delivery
+  boundary, not a claim of background multi-session execution.
+- Timing uses Jiff's bundled IANA database. `after`, `at`, `every`, `daily`,
+  `weekly`, Vixie five-field `cron`, and an RRULE profile with
+  HOURLY/DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL, COUNT, UNTIL, BYDAY, and
+  BYMONTHDAY are supported. MINUTELY/SECONDLY RRULEs, ordinal BYDAY, and
+  BYSETPOS are rejected because they cannot honor the 60-second delivery floor.
+  One-shots may fire sooner than 60 seconds; recurring delivery never does, and
+  a manual run also respects the floor.
+- Opening the service catches up each overdue task once with its latest missed
+  occurrence, then advances to the next future occurrence rather than replaying
+  every missed slot. Delivery failure keeps the task, records the error, and
+  retries after 60 seconds; it never advances the occurrence. A corrupt store
+  fails closed and is never overwritten.
+- Delivery history keeps the newest 200 receipts within 30 days and snapshots
+  the prompt actually sent. Reminders are typed `Schedule` messages rather than
+  plugin notices, so the model and TUI can identify their origin. The model
+  tools default an omitted target to the acting session and are in the default
+  allowed set; the TUI F7 roster can pause/resume, run now, and delete tasks.
+
+- The inbox insert and the task-advance store write are separate commits, so a
+  crash between them can repeat one reminder after restart; a receipt confirms
+  durable inbox delivery, not model completion. One live core should own the
+  store at a time; the TUI opens one core, and a second process sharing the
+  directory would race the file even though each write is atomic.
+
+Reason: V2-25 requires durable schedules with seven timing kinds, three
+delivery targets, delivery history, a minimum interval, restart catch-up, and a
+TUI roster.

@@ -335,6 +335,23 @@ while the service is attached; the tools are in the default allowed set.
 `shutdown` kills every live job tree and waits a bounded time for settlement.
 The TUI opens the job roster with Ctrl+B (D-89).
 
+### Durable schedules
+
+The core owns a host-wide schedule store at `<session-root>/schedules.json`.
+Each task has a title, an instruction, one timing kind (`after`, `at`, `every`,
+`daily`, `weekly`, five-field `cron`, or a bounded `RRULE`), a target (existing
+session, one reserved-and-reused new session, or a fresh session per delivery),
+one committed occurrence, a status, and bounded delivery history. Opening the
+service delivers every overdue task once, the latest missed occurrence, before
+the timer starts; recurring delivery keeps the rule anchor and enforces a
+60-second floor. A target is a durable session inbox: the current session is
+queued through the live inbox and woken, while another existing or newly
+created session receives the same reminder as an inbox splice and runs it when
+that session is next opened. Reminders are `Schedule`-sourced user messages.
+`schedule_create`, `schedule_list`, and `schedule_edit` are active only while
+the service is attached; F7 opens the roster with pause/resume, run-now, and
+delete (D-90).
+
 ## Agent loop
 
 Before each turn the agent builds a sectioned system prompt: identity,

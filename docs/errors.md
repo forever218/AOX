@@ -60,6 +60,13 @@ rename is a breaking data change.
 | `JOB_UNAVAILABLE` | `error-job-unavailable` | No background job service is attached. |
 | `JOB_SPAWN_FAILED` | `error-job-spawn-failed` | The background command could not be started. |
 | `JOB_INVALID` | `error-job-invalid` | The background job request is invalid. |
+| `SCHEDULE_NOT_FOUND` | `error-schedule-not-found` | No such scheduled task exists. |
+| `SCHEDULE_INVALID` | `error-schedule-invalid` | The scheduled task request is invalid. |
+| `SCHEDULE_CONFLICT` | `error-schedule-conflict` | The scheduled task changed since it was read. |
+| `SCHEDULE_STORE` | `error-schedule-store` | The schedule store could not be read or written. |
+| `SCHEDULE_TARGET_UNAVAILABLE` | `error-schedule-target-unavailable` | The scheduled task target is not available. |
+| `SCHEDULE_TOO_FREQUENT` | `error-schedule-too-frequent` | The schedule runs more often than the minimum interval. |
+| `SCHEDULE_UNAVAILABLE` | `error-schedule-unavailable` | No schedule service is attached. |
 | `EVENT_LAG` | `error-event-lag` | Some core events were dropped. |
 | `ACP_PROMPT` | `error-acp-prompt` | The prompt ended before it was admitted. |
 | `TIMEOUT` | `error-timeout` | The operation timed out. |

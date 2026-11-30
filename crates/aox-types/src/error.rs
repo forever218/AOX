@@ -124,6 +124,13 @@ error_taxonomy! {
     JobUnavailable => "JOB_UNAVAILABLE" : ErrorJobUnavailable => "error-job-unavailable", "No background job service is attached.";
     JobSpawnFailed => "JOB_SPAWN_FAILED" : ErrorJobSpawnFailed => "error-job-spawn-failed", "The background command could not be started.";
     JobInvalid => "JOB_INVALID" : ErrorJobInvalid => "error-job-invalid", "The background job request is invalid.";
+    ScheduleNotFound => "SCHEDULE_NOT_FOUND" : ErrorScheduleNotFound => "error-schedule-not-found", "No such scheduled task exists.";
+    ScheduleInvalid => "SCHEDULE_INVALID" : ErrorScheduleInvalid => "error-schedule-invalid", "The scheduled task request is invalid.";
+    ScheduleConflict => "SCHEDULE_CONFLICT" : ErrorScheduleConflict => "error-schedule-conflict", "The scheduled task changed since it was read.";
+    ScheduleStore => "SCHEDULE_STORE" : ErrorScheduleStore => "error-schedule-store", "The schedule store could not be read or written.";
+    ScheduleTargetUnavailable => "SCHEDULE_TARGET_UNAVAILABLE" : ErrorScheduleTargetUnavailable => "error-schedule-target-unavailable", "The scheduled task target is not available.";
+    ScheduleTooFrequent => "SCHEDULE_TOO_FREQUENT" : ErrorScheduleTooFrequent => "error-schedule-too-frequent", "The schedule runs more often than the minimum interval.";
+    ScheduleUnavailable => "SCHEDULE_UNAVAILABLE" : ErrorScheduleUnavailable => "error-schedule-unavailable", "No schedule service is attached.";
     EventLag => "EVENT_LAG" : ErrorEventLag => "error-event-lag", "Some core events were dropped.";
     AcpPrompt => "ACP_PROMPT" : ErrorAcpPrompt => "error-acp-prompt", "The prompt ended before it was admitted.";
     Timeout => "TIMEOUT" : ErrorTimeout => "error-timeout", "The operation timed out.";
@@ -478,6 +485,13 @@ mod tests {
             "JOB_UNAVAILABLE",
             "JOB_SPAWN_FAILED",
             "JOB_INVALID",
+            "SCHEDULE_NOT_FOUND",
+            "SCHEDULE_INVALID",
+            "SCHEDULE_CONFLICT",
+            "SCHEDULE_STORE",
+            "SCHEDULE_TARGET_UNAVAILABLE",
+            "SCHEDULE_TOO_FREQUENT",
+            "SCHEDULE_UNAVAILABLE",
             "EVENT_LAG",
             "ACP_PROMPT",
             "TIMEOUT",
@@ -616,6 +630,13 @@ mod tests {
             "error-job-unavailable",
             "error-job-spawn-failed",
             "error-job-invalid",
+            "error-schedule-not-found",
+            "error-schedule-invalid",
+            "error-schedule-conflict",
+            "error-schedule-store",
+            "error-schedule-target-unavailable",
+            "error-schedule-too-frequent",
+            "error-schedule-unavailable",
             "error-event-lag",
             "error-acp-prompt",
             "error-timeout",

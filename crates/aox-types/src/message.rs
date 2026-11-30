@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::content::{ContentBlock, ToolResult};
-use crate::id::{GoalId, MessageId, ToolCallId};
+use crate::id::{GoalId, MessageId, ScheduleId, ToolCallId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +37,11 @@ pub enum MessageSource {
         goal_id: GoalId,
         revision: u32,
         round: u32,
+    },
+    /// One delivered scheduled occurrence.
+    Schedule {
+        schedule_id: ScheduleId,
+        occurrence_at_ms: i64,
     },
 }
 

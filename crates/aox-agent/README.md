@@ -20,7 +20,9 @@ turn's `GoalAuthority`; their result metadata carries a durable goal change that
 the agent appends before the tool result, and the goal prompt section appears
 only while the service is attached. The job service reaches tools the same
 way: `ToolContext.job_control` is live for every call, and a jobs prompt section
-appears only while the service and its tools are admitted.
+appears only while the service and its tools are admitted. `ScheduleControl`
+reaches tools the same way, and its prompt section appears only while the
+schedule tools are admitted.
 
 Context arrives as one durable meta user message (`ContextSnapshot`) built from
 runtime providers, a host context source, and the admitted tool set. It is full

@@ -114,6 +114,17 @@ fn function_keys_open_overlays() {
     assert_eq!(map_key(ctrl_k, false, false, false), Action::PaletteOpen);
     let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
     assert_eq!(map_key(ctrl_b, false, false, false), Action::JobsOpen);
+    let f7 = KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE);
+    assert_eq!(map_key(f7, false, false, false), Action::ScheduleOpen);
+}
+
+#[test]
+fn schedule_panel_opens_and_closes() {
+    let mut app = app();
+    app.handle_action(Action::ScheduleOpen);
+    assert!(app.schedule_open);
+    app.handle_action(Action::Escape);
+    assert!(!app.schedule_open);
 }
 
 #[test]

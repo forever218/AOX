@@ -10,6 +10,7 @@ description = "Core handle, events, and frontend view models"
 aox-agent.workspace = true
 aox-goal.workspace = true
 aox-jobs.workspace = true
+aox-schedule.workspace = true
 aox-prompt.workspace = true
 aox-config.workspace = true
 aox-memory.workspace = true

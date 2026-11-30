@@ -64,6 +64,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         render_tasks(frame, area, app);
     } else if app.jobs_open {
         render_jobs(frame, area, app);
+    } else if app.schedule_open {
+        render_schedules(frame, area, app);
     } else if app.error_details {
         render_error_details(frame, area, app);
     } else if app.help_open {
@@ -269,8 +271,11 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
             &message.source,
             MessageSource::Plugin { name } if name == "jobs"
         );
+        let schedule_notice = matches!(message.source, MessageSource::Schedule { .. });
         let role = if goal_round {
             app.i18n.text("role-goal")
+        } else if schedule_notice {
+            app.i18n.text("role-schedule")
         } else if job_notice {
             app.i18n.text("role-job")
         } else if plugin_source {
@@ -287,7 +292,7 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
         };
         let style = if message.is_error {
             Style::default().fg(Color::Red)
-        } else if goal_round || job_notice {
+        } else if goal_round || job_notice || schedule_notice {
             Style::default().fg(Color::Cyan)
         } else if plugin_source {
             Style::default().fg(Color::Magenta)
@@ -748,13 +753,14 @@ fn place_cursor(frame: &mut Frame<'_>, area: Rect, layout: &ComposerLayout) {
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines = vec![Line::from(format!(
-        "{} | F1 {} | F2 {} | F3 {} | F4 {} | F5 {} | Ctrl+K {} | Ctrl+C {} | Ctrl+Q {}",
+        "{} | F1 {} | F2 {} | F3 {} | F4 {} | F5 {} | F7 {} | Ctrl+K {} | Ctrl+C {} | Ctrl+Q {}",
         app.status_text(),
         app.i18n.text("help-title"),
         app.i18n.text("sessions-title"),
         app.i18n.text("diagnostics-title"),
         app.i18n.text("settings-title"),
         app.i18n.text("tasks-title"),
+        app.i18n.text("schedule-title"),
         app.i18n.text("palette-title"),
         app.i18n.text("footer-cancel"),
         app.i18n.text("footer-quit"),
@@ -1537,6 +1543,101 @@ fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
+fn render_schedules(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let popup = centered_rect(84, 70, area);
+    frame.render_widget(Clear, popup);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if app.schedules.is_empty() {
+        lines.push(Line::from(app.i18n.text("schedule-empty")));
+    } else {
+        for (index, task) in app.schedules.iter().enumerate() {
+            let marker = if index == app.schedule_selected {
+                "> "
+            } else {
+                "  "
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!("[{}] ", task.status.as_str()),
+                    Style::default().fg(schedule_color(task.status)),
+                ),
+                Span::styled(
+                    task.title.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {}", task.scheduled_at),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+        }
+        if let Some(task) = app.schedules.get(app.schedule_selected) {
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "{}: {}",
+                app.i18n.text("schedule-kind"),
+                task.timing.kind()
+            )));
+            lines.push(Line::from(format!(
+                "{}: {}",
+                app.i18n.text("schedule-target"),
+                task.target.summary()
+            )));
+            if let Some(receipt) = &task.last_delivery {
+                lines.push(Line::from(format!(
+                    "{}: {} -> {}",
+                    app.i18n.text("schedule-last"),
+                    aox_api::format_instant(receipt.scheduled_at_ms),
+                    receipt.target_session_id
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                task.prompt.clone(),
+                Style::default().fg(Color::Gray),
+            )));
+            if let Some(error) = &task.last_error {
+                lines.push(Line::from(Span::styled(
+                    error.clone(),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+        }
+    }
+    if let Some(error) = &app.schedule_error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    if let Some(notice) = &app.schedule_notice {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            notice.clone(),
+            Style::default().fg(Color::Green),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("schedule-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("schedule-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn schedule_color(status: aox_api::ScheduleStatus) -> Color {
+    match status {
+        aox_api::ScheduleStatus::Active => Color::Green,
+        aox_api::ScheduleStatus::Paused => Color::Yellow,
+        aox_api::ScheduleStatus::Ended => Color::DarkGray,
+    }
+}
+
 fn job_color(status: aox_api::JobStatus) -> Color {
     match status {
         aox_api::JobStatus::Running | aox_api::JobStatus::Stopping => Color::Yellow,
@@ -2052,6 +2153,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(app.i18n.text("help-diagnostics")),
         Line::from(app.i18n.text("help-tasks")),
         Line::from(app.i18n.text("help-jobs")),
+        Line::from(app.i18n.text("help-schedules")),
         Line::from(app.i18n.text("help-error-details")),
         Line::from(app.i18n.text("help-diff")),
         Line::from(app.i18n.text("help-palette")),

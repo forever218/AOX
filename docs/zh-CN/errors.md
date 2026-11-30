@@ -57,6 +57,13 @@
 | `JOB_UNAVAILABLE` | `error-job-unavailable` | 未连接后台作业服务。 |
 | `JOB_SPAWN_FAILED` | `error-job-spawn-failed` | 后台命令无法启动。 |
 | `JOB_INVALID` | `error-job-invalid` | 后台作业请求无效。 |
+| `SCHEDULE_NOT_FOUND` | `error-schedule-not-found` | 不存在该计划任务。 |
+| `SCHEDULE_INVALID` | `error-schedule-invalid` | 计划任务请求无效。 |
+| `SCHEDULE_CONFLICT` | `error-schedule-conflict` | 计划任务在读取后已发生变化。 |
+| `SCHEDULE_STORE` | `error-schedule-store` | 计划任务存储无法读取或写入。 |
+| `SCHEDULE_TARGET_UNAVAILABLE` | `error-schedule-target-unavailable` | 计划任务目标不可用。 |
+| `SCHEDULE_TOO_FREQUENT` | `error-schedule-too-frequent` | 计划运行频率高于最小间隔。 |
+| `SCHEDULE_UNAVAILABLE` | `error-schedule-unavailable` | 未连接计划任务服务。 |
 | `EVENT_LAG` | `error-event-lag` | 部分 core 事件被丢弃。 |
 | `ACP_PROMPT` | `error-acp-prompt` | 提示词在进入回合前已结束。 |
 | `TIMEOUT` | `error-timeout` | 操作超时。 |

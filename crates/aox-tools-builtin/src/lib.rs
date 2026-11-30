@@ -5,9 +5,13 @@ mod goal;
 mod job;
 #[cfg(test)]
 mod job_tests;
+mod schedule;
+#[cfg(test)]
+mod schedule_tests;
 
 pub use goal::{CreateGoalTool, GetGoalTool, UpdateGoalTool};
 pub use job::{JobKillTool, JobListTool, JobOutputTool};
+pub use schedule::{ScheduleCreateTool, ScheduleEditTool, ScheduleListTool};
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -1887,6 +1891,9 @@ pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxPr
     registry.register(Arc::new(JobOutputTool));
     registry.register(Arc::new(JobListTool));
     registry.register(Arc::new(JobKillTool));
+    registry.register(Arc::new(ScheduleCreateTool));
+    registry.register(Arc::new(ScheduleListTool));
+    registry.register(Arc::new(ScheduleEditTool));
     registry.register(Arc::new(ShellTool::new(sandbox)));
 }
 

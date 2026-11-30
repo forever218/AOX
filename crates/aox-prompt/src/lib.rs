@@ -155,6 +155,8 @@ pub struct PromptFacts<'a> {
     pub goal_tools: bool,
     /// Whether the background-job tools are attached to this session.
     pub job_tools: bool,
+    /// Whether the durable-schedule tools are attached to this session.
+    pub schedule_tools: bool,
 }
 
 /// The system prompt and dynamic context providers used for a turn. The
@@ -183,6 +185,7 @@ pub const ORDER_TOOLS: u32 = 200;
 pub const ORDER_TASKS: u32 = 300;
 pub const ORDER_GOAL: u32 = 350;
 pub const ORDER_JOBS: u32 = 360;
+pub const ORDER_SCHEDULE: u32 = 370;
 pub const ORDER_SAFETY: u32 = 400;
 pub const ORDER_MEMORY: u32 = 420;
 pub const ORDER_ENVIRONMENT: u32 = 500;
@@ -201,6 +204,14 @@ fn jobs_section() -> PromptSection {
         "jobs",
         ORDER_JOBS,
         "Shell commands started with run_in_background keep running after the tool call returns. Track every job id you start; you are notified in-session when a job finishes, so do not busy-poll or sleep on one. Keep working on independent steps and do not duplicate a running job's work. Before a final answer, collect every still-relevant job with job_output (set wait only when you are genuinely blocked on it) and job_kill jobs that stopped mattering.",
+    )
+}
+
+fn schedule_section() -> PromptSection {
+    PromptSection::new(
+        "schedule",
+        ORDER_SCHEDULE,
+        "Durable schedules deliver an instruction later or repeatedly, even after a restart. Create one only when the user asks for a reminder or recurring work; never schedule routine follow-ups yourself. A target omitted from schedule_create defaults to the current session; use new_once or new only when the user asks for a separate conversation. Recurring rules need at least 60 seconds between deliveries. List tasks with schedule_list before editing and pass the exact schedule id and revision; pause or delete a task the user no longer wants instead of leaving it active.",
     )
 }
 
@@ -233,6 +244,9 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
         }
         if facts.job_tools {
             builder = builder.with_section(jobs_section());
+        }
+        if facts.schedule_tools {
+            builder = builder.with_section(schedule_section());
         }
         return builder.build();
     }
@@ -279,6 +293,9 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
     if facts.job_tools {
         builder = builder.with_section(jobs_section());
     }
+    if facts.schedule_tools {
+        builder = builder.with_section(schedule_section());
+    }
     if let Some(memory_dir) = facts.memory_dir.filter(|dir| !dir.trim().is_empty()) {
         builder = builder.with_section(PromptSection::new(
             "memory",
@@ -314,6 +331,7 @@ mod tests {
             plan_tool: false,
             goal_tools: false,
             job_tools: false,
+            schedule_tools: false,
         }
     }
 
@@ -392,6 +410,21 @@ mod tests {
             .map(|section| section.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, ["custom", "jobs"]);
+    }
+
+    #[test]
+    fn schedule_tools_add_their_policy_section() {
+        let mut schedules = facts(None);
+        schedules.schedule_tools = true;
+        let prompt = system_prompt(&schedules);
+        let section = prompt
+            .sections
+            .iter()
+            .find(|section| section.name == "schedule")
+            .unwrap();
+        assert!(section.text.contains("schedule_create"));
+        assert!(section.text.contains("60 seconds"));
+        assert!(section.text.contains("schedule_list"));
     }
 
     #[test]

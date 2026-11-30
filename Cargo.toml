@@ -15,6 +15,7 @@ aox-session = { path = "crates/aox-session" }
 aox-session-jsonl = { path = "crates/aox-session-jsonl" }
 aox-goal = { path = "crates/aox-goal" }
 aox-jobs = { path = "crates/aox-jobs" }
+aox-schedule = { path = "crates/aox-schedule" }
 aox-config = { path = "crates/aox-config" }
 aox-i18n = { path = "crates/aox-i18n" }
 aox-llm = { path = "crates/aox-llm" }
@@ -76,6 +77,7 @@ globset = "0.4"
 unicode-width = "0.2"
 unicode-segmentation = "1"
 base64 = "0.22"
+jiff = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

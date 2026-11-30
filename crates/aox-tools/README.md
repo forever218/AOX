@@ -22,7 +22,10 @@ return a durable change that the agent appends, and `ToolContext.goal_authority`
 records whether the open turn carries direct human input or the exact goal
 round. `JobControl` is the host background-job service: a `JobRequest` carries
 the already-confined argv, working directory, and environment, and the trait
-exposes start, get, list, consuming reads, waits, and kills.
+exposes start, get, list, consuming reads, waits, and kills. `ScheduleControl`
+is the host durable-schedule service behind `schedule_create`,
+`schedule_list`, and `schedule_edit`; an omitted target resolves to the acting
+session.
 
 ## Scheduling
 

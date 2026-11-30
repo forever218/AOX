@@ -17,4 +17,6 @@ gets read-only plan guidance instead of an instruction to call a missing tool.
 `goal_tools` adds the goal-management guidance only when the goal service and
 its tools are attached. `job_tools` adds the background-job guidance: track ids,
 do not busy-poll, collect relevant output before finishing, and kill jobs that
-stopped mattering.
+stopped mattering. `schedule_tools` adds the durable-schedule guidance:
+create only on request, default to the current session, keep a 60-second floor,
+and edit by exact id and revision.

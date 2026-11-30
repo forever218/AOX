@@ -35,6 +35,7 @@ use aox_policy::PolicyEngine;
 use aox_policy::{ApprovalPolicy, PermissionRule, PermissionRuleSource, RuleSet};
 use aox_prompt::{ContextInput, ContextItem, ContextSource};
 pub use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
+use aox_schedule::{ScheduleConfig, ScheduleService};
 use aox_session::{
     Access, ContextItemKind, InboxProjection, InboxState, InboxTarget, NewSessionEvent,
     PermissionProjection, PolicyAuditProjection, ProjectionRegistry, RequestProjection,
@@ -56,6 +57,7 @@ use tokio_util::sync::CancellationToken;
 pub use aox_compact::CompactionPolicy;
 pub use aox_goal::{render_goal_round_prompt as goal_round_prompt, GoalCommand};
 pub use aox_jobs::JobService as Jobs;
+pub use aox_schedule::format_instant;
 pub use aox_session::{
     ProjectionSnapshot, PrunePreview, ResumeState, SessionEvent, SessionEventData, SessionOrigin,
     SessionSummary, TurnEndReason,
@@ -65,9 +67,9 @@ pub use aox_types::{
     AbortReason, AoxError as Notice, ApprovalId, ApprovalOutcome, ApprovalRequest, ContentBlock,
     ErrorCode, GoalActivation, GoalBlockReason, GoalError, GoalId, GoalPhase, GoalRef, GoalView,
     JobId, JobStatus, JobView, Message, MessageId, MessageKey, MessageRole, MessageSource,
-    PermissionMode, QuestionIntent, QuestionOutcome, SessionId, StepId, TodoItem, TodoStatus,
-    TokenUsage, ToolCallId, TurnId, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption,
-    UserQuestionRequest,
+    PermissionMode, QuestionIntent, QuestionOutcome, ScheduleId, ScheduleStatus, ScheduleView,
+    SessionId, StepId, TodoItem, TodoStatus, TokenUsage, ToolCallId, TurnId, UserAnswer,
+    UserAnswerBatch, UserQuestion, UserQuestionOption, UserQuestionRequest,
 };
 pub use cards::{
     derive_tool_cards, DiffKind, DiffLine, DiffView, ToolCardError, ToolCardStatus, ToolCardView,
@@ -903,6 +905,9 @@ pub const DEFAULT_ALLOWED_TOOLS: &[&str] = &[
     "job_output",
     "job_list",
     "job_kill",
+    "schedule_create",
+    "schedule_list",
+    "schedule_edit",
     "memory_write",
     "skill",
     "team",
@@ -2104,6 +2109,177 @@ impl JobNotifier for InboxJobNotifier {
     }
 }
 
+/// Delivers scheduled reminders into the current core's durable inbox, or into
+/// another session's log when the target is not the open session.
+struct CoreScheduleDelivery {
+    current: SessionId,
+    session_root: Option<PathBuf>,
+    workspace: String,
+    inbox: Arc<InboxWriter>,
+    commands: mpsc::UnboundedSender<Command>,
+    start_gate: Arc<StartGate>,
+    activity: Arc<ActivityFlags>,
+}
+
+impl aox_schedule::ScheduleDelivery for CoreScheduleDelivery {
+    fn deliver(
+        &self,
+        target: &aox_types::ScheduleTarget,
+        message: Message,
+    ) -> Result<aox_schedule::DeliveryAck, aox_types::ScheduleError> {
+        let target_session_id = match target {
+            aox_types::ScheduleTarget::Session { session_id } if *session_id == self.current => {
+                self.inbox
+                    .insert(InboxTarget::NextTurn, message.clone())
+                    .map_err(|error| {
+                        aox_types::ScheduleError::new(
+                            ErrorCode::ScheduleStore,
+                            format!("cannot queue the reminder: {error}"),
+                        )
+                    })?;
+                self.activity.note_submit();
+                self.start_gate.release();
+                let _ = self.commands.send(Command::Wake);
+                *session_id
+            }
+            aox_types::ScheduleTarget::Session { session_id } => {
+                append_scheduled_message(
+                    self.session_root.as_deref(),
+                    *session_id,
+                    message.clone(),
+                    None,
+                )?;
+                *session_id
+            }
+            aox_types::ScheduleTarget::NewOnce { session_id, cwd } => {
+                append_scheduled_message(
+                    self.session_root.as_deref(),
+                    *session_id,
+                    message.clone(),
+                    Some(cwd.as_deref().unwrap_or(&self.workspace)),
+                )?;
+                *session_id
+            }
+            aox_types::ScheduleTarget::New { cwd } => {
+                let header = SessionHeader::new(cwd.as_deref().unwrap_or(&self.workspace));
+                let session_id = header.id;
+                let root = self.session_root.as_deref().ok_or_else(|| {
+                    aox_types::ScheduleError::new(
+                        ErrorCode::ScheduleTargetUnavailable,
+                        "a new scheduled session requires a file-backed session store",
+                    )
+                })?;
+                JsonlSessionStore::new(root)
+                    .create(header)
+                    .map_err(|error| {
+                        aox_types::ScheduleError::new(
+                            ErrorCode::ScheduleTargetUnavailable,
+                            format!("cannot create a scheduled session: {error}"),
+                        )
+                    })?;
+                append_scheduled_message(
+                    self.session_root.as_deref(),
+                    session_id,
+                    message.clone(),
+                    None,
+                )?;
+                session_id
+            }
+        };
+        Ok(aox_schedule::DeliveryAck {
+            message_id: message.id,
+            target_session_id,
+        })
+    }
+}
+
+fn append_scheduled_message(
+    root: Option<&Path>,
+    session_id: SessionId,
+    message: Message,
+    create_cwd: Option<&str>,
+) -> Result<(), aox_types::ScheduleError> {
+    let root = root.ok_or_else(|| {
+        aox_types::ScheduleError::new(
+            ErrorCode::ScheduleTargetUnavailable,
+            "scheduled delivery requires a file-backed session store",
+        )
+    })?;
+    let store = JsonlSessionStore::new(root);
+    let mut handle = match store.open(session_id, Access::Write) {
+        Ok(handle) => handle,
+        Err(error) => {
+            let Some(cwd) = create_cwd else {
+                return Err(aox_types::ScheduleError::new(
+                    ErrorCode::ScheduleTargetUnavailable,
+                    format!("cannot open scheduled target {session_id}: {error}"),
+                ));
+            };
+            if !store.session_dir(session_id).exists() {
+                let mut header = SessionHeader::new(cwd);
+                header.id = session_id;
+                store.create(header).map_err(|error| {
+                    aox_types::ScheduleError::new(
+                        ErrorCode::ScheduleTargetUnavailable,
+                        format!("cannot create scheduled target {session_id}: {error}"),
+                    )
+                })?;
+            }
+            store.open(session_id, Access::Write).map_err(|error| {
+                aox_types::ScheduleError::new(
+                    ErrorCode::ScheduleTargetUnavailable,
+                    format!("cannot open scheduled target {session_id}: {error}"),
+                )
+            })?
+        }
+    };
+    let events = handle.read_all().map_err(|error| {
+        aox_types::ScheduleError::new(
+            ErrorCode::ScheduleStore,
+            format!("cannot read scheduled target {session_id}: {error}"),
+        )
+    })?;
+    let mut inbox = InboxProjection::default();
+    for event in &events {
+        if inbox.apply_splice(event).is_err() {
+            return Err(aox_types::ScheduleError::new(
+                ErrorCode::ScheduleStore,
+                format!("the inbox of scheduled target {session_id} is corrupt"),
+            ));
+        }
+    }
+    if inbox
+        .state()
+        .next_turn
+        .iter()
+        .any(|pending| pending.id == message.id)
+    {
+        return Ok(());
+    }
+    let start = inbox.state().next_turn.len();
+    handle
+        .append(&[NewSessionEvent::new(SessionEventData::InboxSpliced {
+            target: InboxTarget::NextTurn,
+            start,
+            removed: 0,
+            inserted: vec![message],
+            outcome: None,
+        })])
+        .map_err(|error| {
+            aox_types::ScheduleError::new(
+                ErrorCode::ScheduleStore,
+                format!("cannot queue a reminder for {session_id}: {error}"),
+            )
+        })?;
+    handle.flush().map_err(|error| {
+        aox_types::ScheduleError::new(
+            ErrorCode::ScheduleStore,
+            format!("cannot flush a reminder for {session_id}: {error}"),
+        )
+    })?;
+    Ok(())
+}
+
 struct DurableStepInbox {
     writer: Arc<InboxWriter>,
 }
@@ -2209,6 +2385,7 @@ pub struct CoreHandle {
     goal: Arc<GoalService>,
     goal_round_driver: Arc<AtomicBool>,
     jobs: Arc<JobService>,
+    schedule: Arc<ScheduleService>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -2753,6 +2930,39 @@ impl CoreHandle {
         }
         let trace = TraceSink::from_env(session.session_dir().as_deref());
         let metrics = Metrics::default();
+        let schedule_root = session
+            .session_dir()
+            .and_then(|dir| dir.parent().map(Path::to_path_buf));
+        let schedule_path = schedule_root
+            .as_ref()
+            .map(|root| root.join("schedules.json"));
+        let schedule = match ScheduleService::open(
+            schedule_path,
+            Arc::new(CoreScheduleDelivery {
+                current: session_id,
+                session_root: schedule_root,
+                workspace: initial_cwd.clone(),
+                inbox: inbox.clone(),
+                commands: commands.clone(),
+                start_gate: start_gate.clone(),
+                activity: activity.clone(),
+            }),
+            Arc::new(aox_schedule::SystemClock),
+            ScheduleConfig::default(),
+        ) {
+            Ok(service) => Arc::new(service),
+            Err(error) => {
+                let _ = events.send(CoreEvent::Error(Notice::new(
+                    ErrorCode::ScheduleStore,
+                    error.message.clone(),
+                )));
+                Arc::new(ScheduleService::failed(error))
+            }
+        };
+        if !read_only {
+            agent.set_schedule_control(schedule.clone());
+        }
+        schedule.start_timer();
         trace.record(
             "info",
             "core.start",
@@ -2884,6 +3094,7 @@ impl CoreHandle {
             goal,
             goal_round_driver,
             jobs,
+            schedule,
             subagents: subagent_handle,
             mcp: None,
             compact_requested,
@@ -3028,6 +3239,12 @@ impl CoreHandle {
     #[must_use]
     pub fn jobs(&self) -> Arc<JobService> {
         self.jobs.clone()
+    }
+
+    /// The durable schedule service. Its timer stops on `shutdown`.
+    #[must_use]
+    pub fn schedule(&self) -> Arc<ScheduleService> {
+        self.schedule.clone()
     }
 
     pub fn stop_task(&self, id: SessionId) -> bool {
@@ -3533,6 +3750,7 @@ impl CoreHandle {
             .commands
             .send(Command::Shutdown)
             .map_err(|_| CoreError::Closed);
+        self.schedule.shutdown();
         self.jobs.shutdown();
         let handle = self
             .thread

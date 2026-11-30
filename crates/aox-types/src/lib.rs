@@ -11,6 +11,7 @@ mod media;
 mod message;
 mod model;
 mod redact;
+mod schedule;
 mod todo;
 mod tool;
 mod usage;
@@ -32,7 +33,8 @@ pub use goal::{
     GOAL_BLOCK_MIN_ROUNDS, GOAL_BLOCK_QUESTION_ID,
 };
 pub use id::{
-    ApprovalId, EventSeq, GoalId, IdError, JobId, MessageId, SessionId, StepId, ToolCallId, TurnId,
+    ApprovalId, EventSeq, GoalId, IdError, JobId, MessageId, ScheduleId, SessionId, StepId,
+    ToolCallId, TurnId,
 };
 pub use job::{
     render_job_delta, JobChannel, JobChunk, JobError, JobKillOutcome, JobOutputInfo, JobRead,
@@ -46,6 +48,12 @@ pub use model::{
     DEFAULT_MAX_OUTPUT_TOKENS, MODEL_CATALOG,
 };
 pub use redact::{redact_secrets, redact_value};
+pub use schedule::{
+    schedule_reminder_text, ScheduleCreateRequest, ScheduleDeliveryReceipt, ScheduleDeliveryRecord,
+    ScheduleError, SchedulePatch, ScheduleStatus, ScheduleTarget, ScheduleTargetRequest,
+    ScheduleTiming, ScheduleView, MAX_SCHEDULE_TITLE_CHARS, MIN_SCHEDULE_INTERVAL_SECONDS,
+    SCHEDULE_HISTORY_DAYS, SCHEDULE_HISTORY_RECORDS,
+};
 pub use todo::{TodoCounts, TodoItem, TodoStatus};
 pub use tool::ToolSchema;
 pub use usage::TokenUsage;
