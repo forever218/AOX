@@ -4,6 +4,7 @@
 mod cards;
 mod metrics;
 mod projections;
+mod runtime;
 mod subagents;
 mod trace;
 pub mod trust;
@@ -24,9 +25,12 @@ use aox_llm::{LlmAdapter, MockAdapter, StreamChunk};
 use aox_llm_anthropic::{AnthropicAdapter, AnthropicConfig};
 use aox_llm_openai::{OpenAiAdapter, OpenAiConfig};
 pub use aox_mcp::{McpManager, ServerConfig as McpServerConfig};
-use aox_policy::{
-    ApprovalPolicy, ApprovalService, PermissionRule, PermissionRuleSource, PolicyEngine, RuleSet,
-};
+#[cfg(test)]
+use aox_memory::LocalMemory;
+use aox_memory::MemoryProvider;
+#[cfg(test)]
+use aox_policy::PolicyEngine;
+use aox_policy::{ApprovalPolicy, PermissionRule, PermissionRuleSource, RuleSet};
 use aox_prompt::{ContextInput, ContextItem, ContextSource};
 pub use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_session::{
@@ -40,8 +44,6 @@ use aox_subagent::{
     InProcessSubagentProvider, SubagentProvider, TaskTool, DEFAULT_MAX_ACTIVE, DEFAULT_MAX_DEPTH,
 };
 pub use aox_subagent::{SubagentTaskStatus, SubagentTaskView};
-use aox_tools::ToolRegistry;
-use aox_tools_builtin::{register_builtins, MemoryWriteTool};
 use aox_types::PermissionBehavior;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -63,6 +65,7 @@ pub use cards::{
     derive_tool_cards, DiffKind, DiffLine, DiffView, ToolCardError, ToolCardStatus, ToolCardView,
 };
 pub use metrics::MetricsView;
+pub use runtime::{Runtime, RuntimeBuilder, RuntimeProviders, SessionWorkspace, WorkspaceProvider};
 
 use crate::metrics::Metrics;
 pub use projections::{ApprovalProjection, StatusProjection};
@@ -1064,122 +1067,10 @@ fn agent_config(settings: &CoreSettings) -> AgentConfig {
 }
 
 pub fn local_agent(llm: Arc<dyn LlmAdapter>, settings: &CoreSettings) -> Result<Agent, CoreError> {
-    local_agent_inner(llm, settings, false).map(|(agent, _)| agent)
-}
-
-fn local_agent_with_mcp(
-    llm: Arc<dyn LlmAdapter>,
-    settings: &CoreSettings,
-) -> Result<(Agent, Option<McpManager>), CoreError> {
-    local_agent_inner(llm, settings, true)
-}
-
-fn local_agent_inner(
-    llm: Arc<dyn LlmAdapter>,
-    settings: &CoreSettings,
-    start_mcp: bool,
-) -> Result<(Agent, Option<McpManager>), CoreError> {
-    let mut registry = ToolRegistry::new();
-    register_builtins(&mut registry, aox_sandbox::default_provider());
-    if settings.trust_project {
-        registry.register(Arc::new(MemoryWriteTool));
-    }
-    let mcp = if start_mcp && !settings.mcp_servers.is_empty() {
-        let manager = McpManager::start_with_session(
-            &settings.mcp_servers,
-            &settings.workspace,
-            settings.session_id,
-        )
-        .map_err(|error| CoreError::Config(format!("MCP startup failed: {error}")))?;
-        let tools = manager.tools();
-        // A large MCP catalog stays out of the request schema until the model
-        // searches it, matching the deferred-tool budget.
-        let defer = tools.len() > 20;
-        for tool in tools {
-            if defer {
-                registry.register_deferred(tool);
-            } else {
-                registry.register(tool);
-            }
-        }
-        Some(manager)
-    } else {
-        None
-    };
-    let rules = local_rules(settings)?;
-    let policy = PolicyEngine::new(settings.permission_mode, rules, settings.workspace.clone());
-    let approval = ApprovalService::new(ApprovalPolicy::Ask, None);
-    if let Some(team) = &settings.team {
-        registry.register(Arc::new(aox_team::TeamTool::new(team.clone(), "parent")));
-    }
-    if !settings.lsp_servers.is_empty() {
-        let manager =
-            aox_lsp::LspManager::new(settings.lsp_servers.clone(), settings.workspace.clone())
-                .map_err(|error| CoreError::Config(format!("LSP configuration: {error}")))?;
-        registry.register(Arc::new(aox_lsp::LspTool::new(Arc::new(manager))));
-    }
-    let config = agent_config(settings);
-    let catalog = aox_skills::SkillCatalog::discover(&settings.workspace, settings.trust_project);
-    if !catalog.is_empty() {
-        registry.register(Arc::new(aox_skills::SkillTool::new(
-            settings.workspace.clone(),
-            settings.trust_project,
-        )));
-    }
-    let specs = registry.all_specs();
-    let admission = specs.iter().any(|spec| spec.deferred).then(|| {
-        let admission = std::sync::Arc::new(aox_tools::ToolAdmission::new());
-        registry.register(std::sync::Arc::new(aox_tools::ToolSearchTool::new(
-            specs,
-            admission.clone(),
-        )));
-        admission
-    });
-    let skills = catalog
-        .skills()
-        .iter()
-        .map(|skill| {
-            ContextItem::new(
-                format!("skill:{}", skill.name),
-                210,
-                ContextItemKind::Skill,
-                format!("- {}: {}", skill.name, skill.description),
-            )
-        })
-        .collect::<Vec<_>>();
-    let mcp_instructions = mcp
-        .as_ref()
-        .map(|manager| {
-            manager
-                .instructions()
-                .into_iter()
-                .map(|(server, text)| {
-                    ContextItem::new(
-                        format!("mcp:{server}"),
-                        220,
-                        ContextItemKind::McpServer,
-                        mcp_instruction_text(&server, &text),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let project_source = settings.trust_project.then(|| ProjectContextSource {
-        workspace: settings.workspace.clone(),
-    });
-    let context_source = SessionContextSource {
-        project: project_source,
-        skills,
-        mcp: mcp_instructions,
-    };
-    let mut agent = Agent::new(llm, registry, Arc::new(policy), config)
-        .with_approval(Arc::new(approval))
-        .with_context_source(Arc::new(context_source))
-        .with_context_providers(aox_prompt::ContextRegistry::default_environment());
-    if let Some(admission) = admission {
-        agent = agent.with_tool_admission(admission);
-    }
-    Ok((agent, mcp))
+    RuntimeBuilder::new()
+        .with_adapter(llm)
+        .build(settings, false)
+        .map(|runtime| runtime.agent)
 }
 
 fn context_present(messages: &[Message], message: &Message) -> bool {
@@ -2205,7 +2096,29 @@ impl CoreHandle {
             Some(id) => SessionSpec::Open(id),
             None => SessionSpec::New,
         };
-        Self::open_local_spec(session_root, spec, cwd, settings, false)
+        Self::open_local_spec(
+            session_root,
+            spec,
+            cwd,
+            settings,
+            false,
+            &RuntimeBuilder::new(),
+        )
+    }
+
+    /// Opens or creates a session with host-supplied runtime providers.
+    pub fn open_local_with_builder(
+        session_root: impl Into<PathBuf>,
+        session: Option<SessionId>,
+        cwd: impl Into<String>,
+        settings: &CoreSettings,
+        builder: RuntimeBuilder,
+    ) -> Result<Self, CoreError> {
+        let spec = match session {
+            Some(id) => SessionSpec::Open(id),
+            None => SessionSpec::New,
+        };
+        Self::open_local_spec(session_root, spec, cwd, settings, false, &builder)
     }
 
     /// Opens an existing session without a write lock or recovery append.
@@ -2225,6 +2138,7 @@ impl CoreHandle {
             cwd,
             settings,
             true,
+            &RuntimeBuilder::new(),
         )
     }
 
@@ -2241,6 +2155,7 @@ impl CoreHandle {
             cwd,
             settings,
             false,
+            &RuntimeBuilder::new(),
         )
     }
 
@@ -2250,17 +2165,25 @@ impl CoreHandle {
         cwd: impl Into<String>,
         settings: &CoreSettings,
         read_only: bool,
+        builder: &RuntimeBuilder,
     ) -> Result<Self, CoreError> {
         if read_only && !matches!(session, SessionSpec::Open(_)) {
             return Err(CoreError::Config(
                 "read-only mode requires an existing session".to_string(),
             ));
         }
-        let adapter = provider_adapter(settings)?;
+        let adapter = builder.resolve_adapter(settings)?;
         local_rules(settings)?;
         let session_root = session_root.into();
         let store = JsonlSessionStore::new(session_root.clone());
         let cwd = cwd.into();
+        let cwd = match &session {
+            SessionSpec::Open(_) => cwd,
+            SessionSpec::New | SessionSpec::Create(_) => builder
+                .workspace_root(Path::new(&cwd))
+                .to_string_lossy()
+                .to_string(),
+        };
         let access = if read_only {
             Access::Read
         } else {
@@ -2311,9 +2234,22 @@ impl CoreHandle {
         if settings.subagent_enabled && settings.team.is_none() {
             settings.team = Some(aox_team::TeamHandle::new());
         }
-        let (mut agent, mcp) = local_agent_with_mcp(adapter.clone(), &settings)?;
+        let Runtime {
+            mut agent,
+            mcp,
+            adapter,
+            workspace: runtime_workspace,
+            providers,
+        } = builder.build_with_adapter(
+            &settings,
+            Path::new(&workspace),
+            !read_only,
+            adapter.clone(),
+        )?;
         let bootstrap = if settings.trust_project {
-            subagents::bootstrap_messages(Path::new(&workspace))
+            providers
+                .memory
+                .index_messages(Path::new(&runtime_workspace))
         } else {
             Vec::new()
         };
@@ -2337,12 +2273,13 @@ impl CoreHandle {
         }
         let rules = local_rules(&settings)?;
         let agent_presets = Arc::new(aox_subagent::AgentCatalog::discover(
-            Path::new(&workspace),
+            Path::new(&runtime_workspace),
             settings.trust_project,
         ));
         let child_context: Option<Arc<dyn ContextSource>> = settings.trust_project.then(|| {
             Arc::new(ProjectContextSource {
-                workspace: settings.workspace.clone(),
+                workspace: runtime_workspace.clone(),
+                memory: providers.memory.clone(),
             }) as Arc<dyn ContextSource>
         });
         let factory = Arc::new(subagents::LocalChildFactory {
@@ -2357,6 +2294,12 @@ impl CoreHandle {
             subagent_prompt: settings.subagent_prompt.clone(),
             agents: agent_presets.clone(),
             team: settings.team.clone(),
+            providers: subagents::ChildProviders {
+                sandbox: providers.sandbox.clone(),
+                compaction: providers.compaction.clone(),
+                memory: providers.memory.clone(),
+                prompt: providers.prompt.clone(),
+            },
         });
         let provider = Arc::new(InProcessSubagentProvider::new(
             factory,
@@ -2381,11 +2324,12 @@ impl CoreHandle {
                 .with_tool(Arc::new(aox_subagent::SendMessageTool::new(task)));
         }
         let memory_workspace =
-            (!read_only && settings.trust_project).then(|| PathBuf::from(&workspace));
+            (!read_only && settings.trust_project).then(|| runtime_workspace.clone());
         let mut core = Self::from_jsonl_handle_with_memory(
             handle,
             agent,
             memory_workspace,
+            providers.memory.clone(),
             Some(subagents),
             replay_rules,
             read_only,
@@ -2405,7 +2349,7 @@ impl CoreHandle {
             sandbox_mode: format!("{:?}", core.runtime_context().sandbox_mode),
             sandbox_read: settings.sandbox_read.as_str().to_string(),
             sandbox_network: settings.sandbox_network.as_str().to_string(),
-            sandbox_unenforced: if aox_sandbox::default_provider().available()
+            sandbox_unenforced: if providers.sandbox.available()
                 && settings.sandbox_mode != SandboxMode::DangerFullAccess
             {
                 "read,network,ipc".to_string()
@@ -2426,7 +2370,7 @@ impl CoreHandle {
             policy_rules: settings.managed_policy.permissions.deny.len()
                 + settings.managed_policy.permissions.ask.len(),
             credential_present: credential_present(&settings),
-            sandbox_available: aox_sandbox::default_provider().available(),
+            sandbox_available: providers.sandbox.available(),
             disk_free_bytes: fs2::available_space(&settings.workspace).ok(),
             locale: settings.locale.clone(),
             trace_path: core.trace_path().map(|path| path.display().to_string()),
@@ -2435,13 +2379,15 @@ impl CoreHandle {
     }
 
     pub fn from_jsonl_handle(handle: JsonlSessionHandle, agent: Agent) -> Result<Self, CoreError> {
-        Self::from_jsonl_handle_with_memory(handle, agent, None, None, true, false)
+        let memory = agent.memory_provider();
+        Self::from_jsonl_handle_with_memory(handle, agent, None, memory, None, true, false)
     }
 
     fn from_jsonl_handle_with_memory(
         handle: JsonlSessionHandle,
         agent: Agent,
         memory_workspace: Option<PathBuf>,
+        memory: Arc<dyn MemoryProvider>,
         subagents: Option<Arc<InProcessSubagentProvider>>,
         replay_rules: bool,
         read_only: bool,
@@ -2456,6 +2402,7 @@ impl CoreHandle {
             Box::new(session),
             agent,
             memory_workspace,
+            memory,
             subagents,
             replay_rules,
         )?;
@@ -2464,13 +2411,15 @@ impl CoreHandle {
     }
 
     pub fn new(session: Box<dyn AgentSession>, agent: Agent) -> Result<Self, CoreError> {
-        Self::start(session, agent, None, None, true)
+        let memory = agent.memory_provider();
+        Self::start(session, agent, None, memory, None, true)
     }
 
     fn start(
         mut session: Box<dyn AgentSession>,
         mut agent: Agent,
         memory_workspace: Option<PathBuf>,
+        memory: Arc<dyn MemoryProvider>,
         subagents: Option<Arc<InProcessSubagentProvider>>,
         replay_rules: bool,
     ) -> Result<Self, CoreError> {
@@ -2559,6 +2508,7 @@ impl CoreHandle {
         if let Some(workspace) = &memory_workspace {
             agent = agent.with_post_compact_context(Arc::new(MemoryPostCompact {
                 workspace: workspace.clone(),
+                memory: memory.clone(),
             }));
         }
         if replay_rules {
@@ -2608,6 +2558,7 @@ impl CoreHandle {
         )));
         let status = Arc::new(Mutex::new(AgentStatus::Idle));
         let activity = Arc::new(ActivityFlags::default());
+        let thread_memory = memory.clone();
         if session.session_dir().is_some() {
             activity.begin();
         }
@@ -2689,6 +2640,7 @@ impl CoreHandle {
                             session_id,
                             runtime: CoreRuntime {
                                 memory_workspace,
+                                memory: thread_memory,
                                 subagents,
                             },
                             state: thread_state,
@@ -3499,6 +3451,7 @@ fn update_session_memory(
     session: &mut dyn AgentSession,
     dir: &Path,
     view: &SharedView,
+    memory: &dyn MemoryProvider,
 ) -> Result<Option<SessionEvent>, Notice> {
     let (write, covered_through) = {
         let slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3506,7 +3459,7 @@ fn update_session_memory(
             return Ok(None);
         };
         let covered_through = view.events().last().map(|event| event.seq);
-        let write = match aox_memory::write_session_memory_if_changed(dir, view.events()) {
+        let write = match memory.write_session_memory_if_changed(dir, view.events()) {
             Ok(Some(write)) => write,
             Ok(None) => return Ok(None),
             Err(error) => {
@@ -3542,11 +3495,13 @@ fn update_session_memory(
 
 struct ProjectContextSource {
     workspace: PathBuf,
+    memory: Arc<dyn MemoryProvider>,
 }
 
 impl ContextSource for ProjectContextSource {
     fn items(&self, _input: &ContextInput) -> Vec<ContextItem> {
-        aox_memory::project_instructions_body(&self.workspace)
+        self.memory
+            .project_instructions(&self.workspace)
             .map(|text| ContextItem::new("instructions", 0, ContextItemKind::Instruction, text))
             .into_iter()
             .collect()
@@ -3576,11 +3531,12 @@ impl ContextSource for SessionContextSource {
 /// compaction when the workspace is trusted.
 struct MemoryPostCompact {
     workspace: PathBuf,
+    memory: Arc<dyn MemoryProvider>,
 }
 
 impl aox_agent::PostCompactContext for MemoryPostCompact {
     fn messages(&self, events: &[SessionEvent], surface: &[SurfaceRow]) -> Vec<Message> {
-        aox_memory::post_compact_messages(&self.workspace, events, surface)
+        self.memory.post_compact(&self.workspace, events, surface)
     }
 }
 
@@ -3588,6 +3544,7 @@ fn ensure_context(
     session: &mut dyn AgentSession,
     workspace: Option<&Path>,
     view: &SharedView,
+    memory: &dyn MemoryProvider,
 ) -> Result<Vec<SessionEvent>, Notice> {
     let Some(workspace) = workspace else {
         return Ok(Vec::new());
@@ -3599,7 +3556,7 @@ fn ensure_context(
         let mut slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         match &mut *slot {
             Ok(view) => {
-                let touched = aox_memory::touched_paths(view.events(), workspace);
+                let touched = memory.touched_paths(view.events(), workspace);
                 let messages = view.messages();
                 let present = messages
                     .iter()
@@ -3613,8 +3570,8 @@ fn ensure_context(
             Err(_) => return Ok(Vec::new()),
         }
     };
-    let mut messages = aox_memory::memory_index_messages(workspace);
-    messages.extend(aox_memory::conditional_rule_messages(workspace, &touched));
+    let mut messages = memory.index_messages(workspace);
+    messages.extend(memory.conditional_rules(workspace, &touched));
     if messages.is_empty() {
         return Ok(Vec::new());
     }
@@ -3662,6 +3619,7 @@ impl StartGate {
 
 struct CoreRuntime {
     memory_workspace: Option<PathBuf>,
+    memory: Arc<dyn MemoryProvider>,
     subagents: Option<Arc<InProcessSubagentProvider>>,
 }
 
@@ -3748,6 +3706,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
     );
     let CoreRuntime {
         memory_workspace,
+        memory,
         subagents,
     } = runtime;
     let io = CoreIO {
@@ -3814,7 +3773,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
     if let Some(dir) = &session_dir {
         set_status(&status, AgentStatus::Maintenance, &events);
         set_projection_status(&projections, &events, AgentStatus::Maintenance);
-        match update_session_memory(session.as_mut(), dir, &view) {
+        match update_session_memory(session.as_mut(), dir, &view, memory.as_ref()) {
             Ok(Some(event)) => {
                 apply_view(&view, &event, &events);
                 let _ = events.send(CoreEvent::Session(event));
@@ -3993,7 +3952,12 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         // longer pending, while ensure_context may still take a while.
         set_status(&status, AgentStatus::Running, &events);
 
-        match ensure_context(session.as_mut(), memory_workspace.as_deref(), &view) {
+        match ensure_context(
+            session.as_mut(),
+            memory_workspace.as_deref(),
+            &view,
+            memory.as_ref(),
+        ) {
             Ok(context_events) => {
                 for event in context_events {
                     apply_view(&view, &event, &events);
@@ -4006,7 +3970,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         }
         if input.source == MessageSource::User && session.session_dir().is_some() {
             if let Some(workspace) = memory_workspace.as_deref() {
-                if let Some(context) = aox_memory::recall_message(workspace, &input.text()) {
+                if let Some(context) = memory.recall(workspace, &input.text()) {
                     let present = {
                         let mut slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         match &mut *slot {
@@ -4161,7 +4125,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         if let Some(dir) = &session_dir {
             set_status(&status, AgentStatus::Maintenance, &events);
             set_projection_status(&projections, &events, AgentStatus::Maintenance);
-            match update_session_memory(session.as_mut(), dir, &view) {
+            match update_session_memory(session.as_mut(), dir, &view, memory.as_ref()) {
                 Ok(Some(event)) => {
                     apply_view(&view, &event, &events);
                     let _ = events.send(CoreEvent::Session(event));
@@ -5319,6 +5283,7 @@ Remember the note.
             handle,
             agent,
             Some(workspace.clone()),
+            Arc::new(LocalMemory),
             None,
             true,
             false,

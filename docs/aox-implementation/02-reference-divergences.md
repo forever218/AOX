@@ -2422,3 +2422,35 @@ preserves the cache prefix without a second mutable message store.
 
 Reason: V2-18 requires a single per-call carrier, a missing backend that fails
 closed, and read/network requests that are either enforced or refused.
+
+## D-84 One runtime builder with typed capability providers
+
+- AOX adopts DSH's service seams without adopting Cordis: one
+  `RuntimeBuilder` in `aox-api` assembles the agent-side runtime (tool
+  registry, policy, approval, MCP, LSP, skills, context sources) from a typed
+  `RuntimeProviders` set. The TUI, ACP, SDK, and tests enter through it;
+  `open_local_with_builder` lets a host supply providers, and the standard
+  open/create/read-only paths use production defaults.
+- Sandbox, compaction, memory, workspace, and prompt are definitions with
+  default providers: `SandboxProvider` (aox-sandbox), `CompactionProvider`
+  (aox-compact), `MemoryProvider` (aox-memory), `WorkspaceProvider` (aox-api),
+  and `PromptProvider` (aox-prompt). The builder passes the same set to
+  subagent children, so a child cannot silently fall back to a global.
+- Unlike DSH's per-context service container, there is one slot per capability
+  and no plugin runtime or second assembly language. Defaults preserve AOX V1
+  behavior: threshold/planner arithmetic, AGENTS.md/memory/session-summary
+  reads, and the standard system prompt and environment probes. A workspace
+  provider resolves a new session's project root before the header is written;
+  existing sessions are never re-rooted, so the log, policy, tools,
+  MCP/LSP/skills, and memory all name the same workspace.
+- `RuntimeBuilder::build` is the only assembly point. `local_agent` and
+  `CoreHandle` no longer duplicate tool or provider wiring, and the core loop
+  reads memory context, recall, session-memory writes, and post-compaction
+  restoration through the memory provider. A host-built `Agent` keeps its
+  memory provider when wrapped by `CoreHandle::new`/`open_jsonl`, and subagent
+  children inherit the parent's compaction, memory, prompt (including its
+  context registry), and sandbox providers.
+
+Reason: V2-19 requires one composition root shared by the TUI, ACP, SDK, and
+tests, with mocks replacing sandbox, compaction, memory, workspace, prompt, and
+adapter without global defaults.

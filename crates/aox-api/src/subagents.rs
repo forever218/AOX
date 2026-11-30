@@ -3,9 +3,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aox_agent::{Agent, AgentConfig};
+use aox_compact::{CompactionProvider, StandardCompaction};
 use aox_llm::LlmAdapter;
+use aox_memory::{LocalMemory, MemoryProvider};
 use aox_policy::{PermissionBehavior, PermissionRule, PermissionRuleSource, PolicyEngine, RuleSet};
-use aox_sandbox::SandboxMode;
+use aox_prompt::{PromptProvider, StandardPrompt};
+use aox_sandbox::{SandboxMode, SandboxProvider};
 use aox_session::{
     NewSessionEvent, Projection, SessionEvent, SessionEventData, SessionHandle, SessionHeader,
     SessionOrigin, SessionStore, SessionSummary, TurnEndReason, UsageProjection,
@@ -33,6 +36,27 @@ pub(crate) struct LocalChildFactory {
     pub subagent_prompt: Option<String>,
     pub agents: Arc<AgentCatalog>,
     pub team: Option<aox_team::TeamHandle>,
+    pub providers: ChildProviders,
+}
+
+/// Capability providers a child runtime inherits from the parent assembly.
+#[derive(Clone)]
+pub(crate) struct ChildProviders {
+    pub sandbox: Arc<dyn SandboxProvider>,
+    pub compaction: Arc<dyn CompactionProvider>,
+    pub memory: Arc<dyn MemoryProvider>,
+    pub prompt: Arc<dyn PromptProvider>,
+}
+
+impl Default for ChildProviders {
+    fn default() -> Self {
+        Self {
+            sandbox: aox_sandbox::default_provider(),
+            compaction: Arc::new(StandardCompaction),
+            memory: Arc::new(LocalMemory),
+            prompt: Arc::new(StandardPrompt),
+        }
+    }
 }
 
 const READ_ONLY_SUBAGENT_PROMPT: &str = "You are an in-process read-only subagent. Work only on the delegated task, use the available read/search tools, and finish with a concise answer. You cannot edit files, run shell commands, or delegate further.";
@@ -102,7 +126,7 @@ impl LocalChildFactory {
             registry.register(Arc::new(EditFileTool));
         }
         if wants_shell {
-            registry.register(Arc::new(ShellTool::new(aox_sandbox::default_provider())));
+            registry.register(Arc::new(ShellTool::new(self.providers.sandbox.clone())));
         }
         if let Some(team) = &self.team {
             registry.register(Arc::new(aox_team::TeamTool::new(
@@ -219,7 +243,11 @@ impl LocalChildFactory {
         }
         parts.push(base.to_string());
         config.system_prompt_append = Some(parts.join("\n\n"));
-        let mut agent = Agent::new(self.llm.clone(), registry, Arc::new(policy), config);
+        let mut agent = Agent::new(self.llm.clone(), registry, Arc::new(policy), config)
+            .with_compaction_provider(self.providers.compaction.clone())
+            .with_memory_provider(self.providers.memory.clone())
+            .with_prompt_provider(self.providers.prompt.clone())
+            .with_context_providers(self.providers.prompt.context_registry());
         if let Some(source) = &self.context_source {
             agent = agent.with_context_source(source.clone());
         }
@@ -470,10 +498,6 @@ fn truncate(text: &str, limit: usize) -> String {
     format!("{}\n[truncated]", &text[..cut])
 }
 
-pub(crate) fn bootstrap_messages(workspace: &Path) -> Vec<Message> {
-    aox_memory::memory_index_messages(workspace)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,6 +524,7 @@ mod tests {
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),
             team: None,
+            providers: ChildProviders::default(),
         };
         let child = factory.create(&parent, 1, None).unwrap();
         let header = child.session.header();
@@ -537,6 +562,7 @@ mod tests {
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),
             team: None,
+            providers: ChildProviders::default(),
         };
         let preset = AgentPreset {
             name: "audit".to_string(),
@@ -588,6 +614,7 @@ mod tests {
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),
             team: Some(team.clone()),
+            providers: ChildProviders::default(),
         };
         let parent = SessionHeader::new(workspace.to_string_lossy());
         let child = factory.create(&parent, 1, None).unwrap();
@@ -614,6 +641,7 @@ mod tests {
             subagent_prompt: Some("Follow the repository conventions.".to_string()),
             agents: Arc::new(AgentCatalog::builtins()),
             team: None,
+            providers: ChildProviders::default(),
         };
         let preset = AgentPreset {
             name: "fixer".to_string(),
@@ -662,6 +690,96 @@ mod tests {
 }
 
 #[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use aox_llm::{MockAdapter, MockResponse};
+    use aox_prompt::{
+        ContextInput, ContextProvider, ContextRegistry, Prompt, PromptFacts, PromptProvider,
+    };
+    use aox_types::AbortReason;
+    use tokio_util::sync::CancellationToken;
+
+    struct MarkerContext;
+
+    impl ContextProvider for MarkerContext {
+        fn name(&self) -> &str {
+            "child-marker"
+        }
+
+        fn order(&self) -> u32 {
+            1
+        }
+
+        fn collect(&self, _input: &ContextInput) -> Result<Option<String>, String> {
+            Ok(Some("MOCK CHILD CONTEXT".to_string()))
+        }
+    }
+
+    struct MarkerPrompt;
+
+    impl PromptProvider for MarkerPrompt {
+        fn system_prompt(&self, _facts: &PromptFacts<'_>) -> Prompt {
+            Prompt {
+                sections: Vec::new(),
+                text: "CHILD SYSTEM PROMPT".to_string(),
+                cache_boundary: None,
+            }
+        }
+
+        fn context_registry(&self) -> ContextRegistry {
+            ContextRegistry::new(vec![Arc::new(MarkerContext)])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_uses_the_injected_prompt_context_registry() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = JsonlSessionStore::new(temp.path().join("sessions"));
+        let parent = SessionHeader::new(workspace.to_string_lossy());
+        let factory = LocalChildFactory {
+            store,
+            llm: Arc::new(MockAdapter::new(vec![MockResponse::text("child")])),
+            config: AgentConfig::default(),
+            mode: PermissionMode::Default,
+            rules: RuleSet::default(),
+            bootstrap: Vec::new(),
+            context_source: None,
+            subagent_model: None,
+            subagent_prompt: None,
+            agents: Arc::new(AgentCatalog::builtins()),
+            team: None,
+            providers: ChildProviders {
+                prompt: Arc::new(MarkerPrompt),
+                ..ChildProviders::default()
+            },
+        };
+        let mut child = factory.create(&parent, 1, None).unwrap();
+        child
+            .agent
+            .run_turn_with_abort_reason(
+                &mut *child.session,
+                Message::user("work"),
+                CancellationToken::new(),
+                Arc::new(std::sync::Mutex::new(AbortReason::UserCancel)),
+                None,
+            )
+            .await
+            .unwrap();
+        let events = child.session.events().unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.data,
+                SessionEventData::ContextSnapshot { message, .. }
+                    if message.text().contains("MOCK CHILD CONTEXT")
+            )),
+            "the child used the prompt provider's context registry"
+        );
+    }
+}
+
+#[cfg(test)]
 mod scope_tests {
     use super::*;
     use aox_agent::AgentConfig;
@@ -695,6 +813,7 @@ mod scope_tests {
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),
             team: None,
+            providers: ChildProviders::default(),
         };
         let preset = AgentPreset {
             name: "fixer".to_string(),
@@ -752,6 +871,7 @@ mod resume_tests {
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),
             team: None,
+            providers: ChildProviders::default(),
         }
     }
 

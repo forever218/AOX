@@ -377,6 +377,16 @@ step 上限。声明 `write` 或 shell 前缀的预设可以增加工作区写�
 
 ## 8. API 与 TUI
 
+### 运行时装配
+
+`aox-api` 是组合根。`RuntimeBuilder` 从带类型的 `RuntimeProviders`
+（sandbox、compaction、memory、workspace、prompt 以及可选 adapter）装配工具
+注册表、策略、审批服务、MCP/LSP/skill 管理器、上下文源和 agent。TUI、ACP 和
+SDK 通过同一个 builder 打开会话，`open_local_with_builder` 允许宿主替换任一
+provider；子代理继承父级的 provider 集合。默认槽位就是生产实现，装配行为不变；
+workspace provider 在新会话写入 header 之前解析项目根，已有会话保持日志记录的根，
+因此策略、工具、MCP/LSP/skill 与记忆始终指向同一个工作区。
+
 TUI 输入中的 `@path` 会变成图片块（读取、限制 5 MiB、base64 编码）或文件
 引用；ACP `session/prompt` 与 SDK `contentBlocks` 接受文本、图片和文件/
 资源链接，并共用同一套上限。两家 provider 都原生发送图片（Anthropic 的

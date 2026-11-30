@@ -1557,6 +1557,60 @@ async fn fallback_model_is_used_after_a_fallback_signal() {
     )));
 }
 
+struct FallbackBlockingCompaction {
+    calls: AtomicUsize,
+}
+
+impl aox_compact::CompactionProvider for FallbackBlockingCompaction {
+    fn is_enabled(&self, _policy: &aox_compact::CompactionPolicy) -> bool {
+        false
+    }
+
+    fn is_blocking(
+        &self,
+        _policy: &aox_compact::CompactionPolicy,
+        _tokens: u64,
+        _context_window: u64,
+        _max_output_tokens: u64,
+    ) -> bool {
+        // The first call is the step guard; the second is the fallback check.
+        self.calls.fetch_add(1, Ordering::SeqCst) >= 1
+    }
+}
+
+#[tokio::test]
+async fn the_compaction_provider_controls_fallback_pressure() {
+    let error = LlmError::new(ApiErrorClass::Fallback, "model unavailable")
+        .with_code(ErrorCode::ModelNotFound);
+    let config = AgentConfig {
+        max_retries: 0,
+        fallback_model: Some("fallback-model".to_string()),
+        ..AgentConfig::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![MockResponse::failure(error)])),
+        tools,
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    )
+    .with_compaction_provider(Arc::new(FallbackBlockingCompaction {
+        calls: AtomicUsize::new(0),
+    }));
+    let mut session = MemorySession::new(".");
+    let error = agent
+        .run_turn(&mut session, "hi", CancellationToken::new(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("fallback model context is too small"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn idle_stream_ends_the_turn_with_a_timeout() {
     let config = AgentConfig {

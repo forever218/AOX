@@ -4,7 +4,10 @@
 mod context;
 mod instructions;
 mod memory;
+mod provider;
 mod session;
+
+pub use provider::{LocalMemory, MemoryProvider};
 
 pub use context::{
     conditional_rule_messages, memory_index_messages, post_compact_messages,

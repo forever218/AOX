@@ -143,6 +143,25 @@ pub struct PromptFacts<'a> {
     pub memory_dir: Option<&'a str>,
 }
 
+/// The system prompt and dynamic context providers used for a turn. The
+/// default composes the sections in this crate and the standard environment
+/// probes; a host may replace either without changing request assembly.
+pub trait PromptProvider: Send + Sync {
+    fn system_prompt(&self, facts: &PromptFacts<'_>) -> Prompt {
+        system_prompt(facts)
+    }
+
+    fn context_registry(&self) -> ContextRegistry {
+        ContextRegistry::default_environment()
+    }
+}
+
+/// The built-in prompt provider.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StandardPrompt;
+
+impl PromptProvider for StandardPrompt {}
+
 pub const ORDER_IDENTITY: u32 = 0;
 pub const ORDER_OPERATING: u32 = 100;
 pub const ORDER_TOOLS: u32 = 200;

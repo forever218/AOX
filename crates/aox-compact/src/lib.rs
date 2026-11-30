@@ -5,6 +5,9 @@ mod estimate;
 mod plan;
 mod policy;
 mod prompt;
+mod provider;
+
+pub use provider::{CompactionProvider, StandardCompaction};
 
 pub use estimate::{
     estimate_block, estimate_message, estimate_messages, estimate_text, estimate_tools,

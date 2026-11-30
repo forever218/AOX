@@ -1,0 +1,279 @@
+//! Runtime composition.
+//!
+//! One builder assembles the agent-side runtime for every frontend. Capability
+//! providers are typed slots with production defaults: a host replaces a slot
+//! instead of rebuilding the assembly or using a global.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use aox_agent::Agent;
+use aox_compact::{CompactionProvider, StandardCompaction};
+use aox_llm::LlmAdapter;
+use aox_mcp::McpManager;
+use aox_memory::{LocalMemory, MemoryProvider};
+use aox_policy::{ApprovalPolicy, ApprovalService, PolicyEngine};
+use aox_prompt::{ContextItem, ContextSource, PromptProvider, StandardPrompt};
+use aox_sandbox::SandboxProvider;
+use aox_session::ContextItemKind;
+use aox_tools::ToolRegistry;
+use aox_tools_builtin::{register_builtins, MemoryWriteTool};
+
+use crate::{
+    agent_config, local_rules, mcp_instruction_text, provider_adapter, CoreError, CoreSettings,
+    ProjectContextSource, SessionContextSource,
+};
+
+/// Resolves the project root for a new session. The resolved root is written
+/// into the session header, and every later assembly uses that recorded root;
+/// an existing session is never re-rooted. This keeps the log, policy, tools,
+/// MCP/LSP/skills, and memory on one workspace.
+pub trait WorkspaceProvider: Send + Sync {
+    fn project_root(&self, requested: &Path) -> PathBuf;
+}
+
+/// The default: the requested workspace is the project root.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionWorkspace;
+
+impl WorkspaceProvider for SessionWorkspace {
+    fn project_root(&self, requested: &Path) -> PathBuf {
+        requested.to_path_buf()
+    }
+}
+
+/// The capability providers a runtime is assembled from.
+#[derive(Clone)]
+pub struct RuntimeProviders {
+    pub sandbox: Arc<dyn SandboxProvider>,
+    pub compaction: Arc<dyn CompactionProvider>,
+    pub memory: Arc<dyn MemoryProvider>,
+    pub prompt: Arc<dyn PromptProvider>,
+    pub workspace: Arc<dyn WorkspaceProvider>,
+    /// A host-supplied adapter. When absent, the settings build one.
+    pub adapter: Option<Arc<dyn LlmAdapter>>,
+}
+
+impl Default for RuntimeProviders {
+    fn default() -> Self {
+        Self {
+            sandbox: aox_sandbox::default_provider(),
+            compaction: Arc::new(StandardCompaction),
+            memory: Arc::new(LocalMemory),
+            prompt: Arc::new(StandardPrompt),
+            workspace: Arc::new(SessionWorkspace),
+            adapter: None,
+        }
+    }
+}
+
+/// Assembles an [`Agent`] and its managers from settings and providers.
+#[derive(Clone, Default)]
+pub struct RuntimeBuilder {
+    providers: RuntimeProviders,
+}
+
+impl RuntimeBuilder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn SandboxProvider>) -> Self {
+        self.providers.sandbox = sandbox;
+        self
+    }
+
+    #[must_use]
+    pub fn with_compaction(mut self, compaction: Arc<dyn CompactionProvider>) -> Self {
+        self.providers.compaction = compaction;
+        self
+    }
+
+    #[must_use]
+    pub fn with_memory(mut self, memory: Arc<dyn MemoryProvider>) -> Self {
+        self.providers.memory = memory;
+        self
+    }
+
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: Arc<dyn PromptProvider>) -> Self {
+        self.providers.prompt = prompt;
+        self
+    }
+
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: Arc<dyn WorkspaceProvider>) -> Self {
+        self.providers.workspace = workspace;
+        self
+    }
+
+    #[must_use]
+    pub fn with_adapter(mut self, adapter: Arc<dyn LlmAdapter>) -> Self {
+        self.providers.adapter = Some(adapter);
+        self
+    }
+
+    pub(crate) fn workspace_root(&self, requested: &Path) -> PathBuf {
+        self.providers.workspace.project_root(requested)
+    }
+
+    pub(crate) fn resolve_adapter(
+        &self,
+        settings: &CoreSettings,
+    ) -> Result<Arc<dyn LlmAdapter>, CoreError> {
+        match &self.providers.adapter {
+            Some(adapter) => Ok(adapter.clone()),
+            None => provider_adapter(settings),
+        }
+    }
+
+    pub fn build(&self, settings: &CoreSettings, start_mcp: bool) -> Result<Runtime, CoreError> {
+        let workspace = self.providers.workspace.project_root(&settings.workspace);
+        let adapter = self.resolve_adapter(settings)?;
+        self.build_with_adapter(settings, &workspace, start_mcp, adapter)
+    }
+
+    /// Assembles against an already-resolved root. The session open path
+    /// resolves a new session's cwd through the workspace provider before the
+    /// header is written, so the log and the assembly name the same root.
+    pub(crate) fn build_with_adapter(
+        &self,
+        settings: &CoreSettings,
+        root: &Path,
+        start_mcp: bool,
+        adapter: Arc<dyn LlmAdapter>,
+    ) -> Result<Runtime, CoreError> {
+        let workspace = root.to_path_buf();
+        let mut registry = ToolRegistry::new();
+        register_builtins(&mut registry, self.providers.sandbox.clone());
+        if settings.trust_project {
+            registry.register(Arc::new(MemoryWriteTool));
+        }
+        let mcp = if start_mcp && !settings.mcp_servers.is_empty() {
+            let manager = McpManager::start_with_sandbox_and_session(
+                &settings.mcp_servers,
+                &workspace,
+                self.providers.sandbox.clone(),
+                settings.session_id,
+            )
+            .map_err(|error| CoreError::Config(format!("MCP startup failed: {error}")))?;
+            let tools = manager.tools();
+            // A large MCP catalog stays out of the request schema until the
+            // model searches it, matching the deferred-tool budget.
+            let defer = tools.len() > 20;
+            for tool in tools {
+                if defer {
+                    registry.register_deferred(tool);
+                } else {
+                    registry.register(tool);
+                }
+            }
+            Some(manager)
+        } else {
+            None
+        };
+        let rules = local_rules(settings)?;
+        let policy = PolicyEngine::new(settings.permission_mode, rules, workspace.clone());
+        let approval = ApprovalService::new(ApprovalPolicy::Ask, None);
+        if let Some(team) = &settings.team {
+            registry.register(Arc::new(aox_team::TeamTool::new(team.clone(), "parent")));
+        }
+        if !settings.lsp_servers.is_empty() {
+            let manager = aox_lsp::LspManager::new(settings.lsp_servers.clone(), workspace.clone())
+                .map_err(|error| CoreError::Config(format!("LSP configuration: {error}")))?;
+            registry.register(Arc::new(aox_lsp::LspTool::new(Arc::new(manager))));
+        }
+        let mut effective = settings.clone();
+        effective.workspace = workspace.clone();
+        let config = agent_config(&effective);
+        let catalog = aox_skills::SkillCatalog::discover(&workspace, settings.trust_project);
+        if !catalog.is_empty() {
+            registry.register(Arc::new(aox_skills::SkillTool::new(
+                workspace.clone(),
+                settings.trust_project,
+            )));
+        }
+        let specs = registry.all_specs();
+        let admission = specs.iter().any(|spec| spec.deferred).then(|| {
+            let admission = Arc::new(aox_tools::ToolAdmission::new());
+            registry.register(Arc::new(aox_tools::ToolSearchTool::new(
+                specs,
+                admission.clone(),
+            )));
+            admission
+        });
+        let skills = catalog
+            .skills()
+            .iter()
+            .map(|skill| {
+                ContextItem::new(
+                    format!("skill:{}", skill.name),
+                    210,
+                    ContextItemKind::Skill,
+                    format!("- {}: {}", skill.name, skill.description),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mcp_instructions = mcp
+            .as_ref()
+            .map(|manager| {
+                manager
+                    .instructions()
+                    .into_iter()
+                    .map(|(server, text)| {
+                        ContextItem::new(
+                            format!("mcp:{server}"),
+                            220,
+                            ContextItemKind::McpServer,
+                            mcp_instruction_text(&server, &text),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let project_source = settings.trust_project.then(|| ProjectContextSource {
+            workspace: workspace.clone(),
+            memory: self.providers.memory.clone(),
+        });
+        let context_source = SessionContextSource {
+            project: project_source,
+            skills,
+            mcp: mcp_instructions,
+        };
+        let mut agent = Agent::new(adapter.clone(), registry, Arc::new(policy), config)
+            .with_approval(Arc::new(approval))
+            .with_context_source(Arc::new(context_source) as Arc<dyn ContextSource>)
+            .with_context_providers(self.providers.prompt.context_registry())
+            .with_compaction_provider(self.providers.compaction.clone())
+            .with_memory_provider(self.providers.memory.clone())
+            .with_prompt_provider(self.providers.prompt.clone());
+        if let Some(admission) = admission {
+            agent = agent.with_tool_admission(admission);
+        }
+        Ok(Runtime {
+            agent,
+            mcp,
+            adapter,
+            workspace,
+            providers: self.providers.clone(),
+        })
+    }
+}
+
+/// One assembled runtime.
+pub struct Runtime {
+    pub agent: Agent,
+    pub mcp: Option<McpManager>,
+    pub adapter: Arc<dyn LlmAdapter>,
+    pub workspace: PathBuf,
+    pub providers: RuntimeProviders,
+}
+
+impl Runtime {
+    #[must_use]
+    pub fn sandbox_available(&self) -> bool {
+        self.providers.sandbox.available()
+    }
+}

@@ -14,20 +14,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aox_compact::{
-    checkpoint_blocks, context_tokens, estimate_message, last_usage_anchor, plan_compaction,
-    prune_candidates, static_tokens, summary_from_blocks, summary_request, CompactionPolicy,
-    ContextEstimator, MAX_CONSECUTIVE_FAILURES,
+    checkpoint_blocks, context_tokens, estimate_message, last_usage_anchor, static_tokens,
+    summary_from_blocks, summary_request, CompactionPolicy, CompactionProvider, ContextEstimator,
+    StandardCompaction, MAX_CONSECUTIVE_FAILURES,
 };
 use aox_llm::{
     collect_stream_with, finalize_collected, Assembler, CollectionFailure, FinishReason,
     LlmAdapter, LlmError, ModelRequest, StreamChunk,
 };
+use aox_memory::{LocalMemory, MemoryProvider};
 use aox_policy::{
     session_rule, suggest_rule, ApprovalService, Policy, PolicyRequest, PolicyToolCapabilities,
 };
 use aox_prompt::{
-    render_context_snapshot, system_prompt, ContextInput, ContextItem, ContextRegistry,
-    ContextSnapshotMode, ContextSource, PromptFacts, DEFAULT_CONTEXT_BUDGET,
+    render_context_snapshot, ContextInput, ContextItem, ContextRegistry, ContextSnapshotMode,
+    ContextSource, PromptFacts, PromptProvider, StandardPrompt, DEFAULT_CONTEXT_BUDGET,
 };
 use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_session::{
@@ -651,6 +652,9 @@ pub struct Agent {
     post_compact: Option<Arc<dyn PostCompactContext>>,
     hooks: aox_hooks::HookRegistry,
     admission: std::sync::Arc<aox_tools::ToolAdmission>,
+    compaction_provider: Arc<dyn CompactionProvider>,
+    memory_provider: Arc<dyn MemoryProvider>,
+    prompt_provider: Arc<dyn PromptProvider>,
 }
 
 impl Agent {
@@ -708,6 +712,9 @@ impl Agent {
             post_compact: None,
             hooks,
             admission: std::sync::Arc::new(aox_tools::ToolAdmission::new()),
+            compaction_provider: Arc::new(StandardCompaction),
+            memory_provider: Arc::new(LocalMemory),
+            prompt_provider: Arc::new(StandardPrompt),
         }
     }
 
@@ -934,6 +941,32 @@ impl Agent {
     pub fn with_context_providers(mut self, registry: ContextRegistry) -> Self {
         self.context = Some(registry);
         self
+    }
+
+    #[must_use]
+    pub fn with_compaction_provider(mut self, provider: Arc<dyn CompactionProvider>) -> Self {
+        self.compaction_provider = provider;
+        self
+    }
+
+    #[must_use]
+    pub fn with_memory_provider(mut self, provider: Arc<dyn MemoryProvider>) -> Self {
+        self.memory_provider = provider;
+        self
+    }
+
+    #[must_use]
+    pub fn with_prompt_provider(mut self, provider: Arc<dyn PromptProvider>) -> Self {
+        self.prompt_provider = provider;
+        self
+    }
+
+    /// The memory provider this agent reads session memory through. The core
+    /// handle reuses it for memory maintenance so a host agent and its handle
+    /// never disagree about where memory comes from.
+    #[must_use]
+    pub fn memory_provider(&self) -> Arc<dyn MemoryProvider> {
+        self.memory_provider.clone()
     }
 
     pub async fn run_turn(
@@ -1177,7 +1210,7 @@ impl Agent {
         )?;
 
         let tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
-        let prompt = system_prompt(&PromptFacts {
+        let prompt = self.prompt_provider.system_prompt(&PromptFacts {
             workspace: &cwd,
             platform: std::env::consts::OS,
             arch: std::env::consts::ARCH,
@@ -1294,7 +1327,8 @@ impl Agent {
                     system_prompt.as_deref(),
                     &tool_specs,
                 );
-                if self.config.compaction.should_compact(
+                if self.compaction_provider.should_compact(
+                    &self.config.compaction,
                     estimate.tokens,
                     context_window,
                     u64::from(max_output_tokens),
@@ -1355,7 +1389,8 @@ impl Agent {
                 system_prompt.as_deref(),
                 &tool_specs,
             );
-            if self.config.compaction.is_blocking(
+            if self.compaction_provider.is_blocking(
+                &self.config.compaction,
                 estimate.tokens,
                 context_window,
                 u64::from(max_output_tokens),
@@ -1464,7 +1499,7 @@ impl Agent {
                         &error,
                         AgentError::Llm(error) if error.code == ErrorCode::ContextWindowExceeded
                     );
-                    if self.config.compaction.enabled
+                    if self.compaction_provider.is_enabled(&self.config.compaction)
                         && overflow
                         && !compaction_succeeded
                         && self.compaction_failures.load(Ordering::Relaxed)
@@ -2009,7 +2044,7 @@ impl Agent {
         // Reuse the admitted set so the summary request keeps the last
         // request's schemas and cached prefix.
         let tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
-        let prompt = system_prompt(&PromptFacts {
+        let prompt = self.prompt_provider.system_prompt(&PromptFacts {
             workspace: &cwd,
             platform: std::env::consts::OS,
             arch: std::env::consts::ARCH,
@@ -2063,7 +2098,9 @@ impl Agent {
             .map_err(|error| AgentError::Derive(error.to_string()))?;
         let (context_window, max_output_tokens) = self.model_limits(&base.model);
         let mut outcome = CompactionOutcome::default();
-        let candidates = prune_candidates(events, surface.rows());
+        let candidates = self
+            .compaction_provider
+            .prune_candidates(events, surface.rows());
         if !candidates.is_empty() {
             append(
                 session,
@@ -2105,10 +2142,11 @@ impl Agent {
             )
             .tokens;
             if tokens
-                < self
-                    .config
-                    .compaction
-                    .trigger_tokens(context_window, u64::from(max_output_tokens))
+                < self.compaction_provider.trigger_tokens(
+                    &self.config.compaction,
+                    context_window,
+                    u64::from(max_output_tokens),
+                )
             {
                 append(
                     session,
@@ -2126,11 +2164,12 @@ impl Agent {
                 return Ok(outcome);
             }
         }
-        let retain = self
-            .config
-            .compaction
-            .retain_tokens(context_window, u64::from(max_output_tokens));
-        let Some(plan) = plan_compaction(surface.rows(), retain) else {
+        let retain = self.compaction_provider.retain_tokens(
+            &self.config.compaction,
+            context_window,
+            u64::from(max_output_tokens),
+        );
+        let Some(plan) = self.compaction_provider.plan(surface.rows(), retain) else {
             if outcome.pruned {
                 append(
                     session,
@@ -2178,7 +2217,7 @@ impl Agent {
         let mut summary_usage = None;
         let mut summary_provider = base.provider.clone();
         let preferred_memory = if prefer_session_memory {
-            aox_memory::current_session_memory(events)
+            self.memory_provider.current_session_memory(events)
         } else {
             None
         };
@@ -2309,7 +2348,7 @@ impl Agent {
                 }
             };
             if summary.is_none() && !cancel.is_cancelled() {
-                let memory = aox_memory::session_memory(events);
+                let memory = self.memory_provider.session_memory(events);
                 if !memory.trim().is_empty() {
                     used_memory = true;
                     Some(memory)
@@ -2491,11 +2530,12 @@ impl Agent {
 
     fn fallback_pressure_ok(&self, request: &ModelRequest, model: &str) -> bool {
         let (context_window, max_output_tokens) = self.model_limits(model);
-        request_tokens(request)
-            < self
-                .config
-                .compaction
-                .blocking_tokens(context_window, u64::from(max_output_tokens))
+        !self.compaction_provider.is_blocking(
+            &self.config.compaction,
+            request_tokens(request),
+            context_window,
+            u64::from(max_output_tokens),
+        )
     }
 
     fn check_modalities(&self, model: &str, messages: &[Message]) -> Result<(), AgentError> {

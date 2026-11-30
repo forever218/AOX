@@ -500,6 +500,19 @@ providers are named in a registry and `task.provider` selects one (default
 
 ## API and TUI
 
+### Runtime assembly
+
+`aox-api` is the composition root. `RuntimeBuilder` assembles the tool
+registry, policy, approval service, MCP/LSP/skill managers, context sources,
+and the agent from a typed `RuntimeProviders` set: sandbox, compaction,
+memory, workspace, prompt, and an optional adapter. The TUI, ACP, and SDK open
+sessions through the same builder, and `open_local_with_builder` lets a host
+replace any slot; subagent children inherit the parent's providers. Defaults
+are the production implementations, so assembly behavior is unchanged. The
+workspace provider resolves a new session's project root before the header is
+written; existing sessions keep the recorded root, so policy, tools,
+MCP/LSP/skills, and memory always name the same workspace.
+
 The TUI composer turns `@path` tokens into image blocks (base64, 5 MiB cap) or
 file references; ACP `session/prompt` and SDK `contentBlocks` accept text,
 image, and file/resource-link content under the same caps. Providers send
