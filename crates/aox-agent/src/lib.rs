@@ -29,7 +29,7 @@ use aox_prompt::{
     render_context_snapshot, system_prompt, ContextInput, ContextItem, ContextRegistry,
     ContextSnapshotMode, ContextSource, PromptFacts, DEFAULT_CONTEXT_BUDGET,
 };
-use aox_sandbox::SandboxMode;
+use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_session::{
     normalize_for_request, text_digest, ContextItemKind, ContextItemRecord, NewSessionEvent,
     RequestContext, RequestHeader, RequestHeaderReason, SessionEvent, SessionEventData,
@@ -208,6 +208,11 @@ pub struct AgentConfig {
     pub fallback_provider: Option<String>,
     pub compaction: CompactionPolicy,
     pub sandbox_mode: SandboxMode,
+    /// Read confinement requested for tool calls. Windows cannot enforce it,
+    /// so a strict value fails closed; the default is explicitly unconfined.
+    pub sandbox_read: ReadPolicy,
+    /// Network confinement requested for tool calls; see `sandbox_read`.
+    pub sandbox_network: NetworkPolicy,
     pub hooks: Vec<aox_hooks::HookConfig>,
     /// Absolute memory directory when memory capture is enabled.
     pub memory: Option<String>,
@@ -233,6 +238,8 @@ impl Default for AgentConfig {
             fallback_provider: None,
             compaction: CompactionPolicy::default(),
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            sandbox_read: ReadPolicy::Unrestricted,
+            sandbox_network: NetworkPolicy::Unconfined,
             hooks: Vec::new(),
             memory: None,
         }
@@ -852,6 +859,18 @@ impl Agent {
     #[must_use]
     pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
         self.config.sandbox_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox_read(mut self, read: ReadPolicy) -> Self {
+        self.config.sandbox_read = read;
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox_network(mut self, network: NetworkPolicy) -> Self {
+        self.config.sandbox_network = network;
         self
     }
 
@@ -2874,6 +2893,9 @@ impl Agent {
             .with_workspace(cwd)
             .with_additional_roots(self.policy.additional_directories())
             .with_sandbox_mode(self.config.sandbox_mode)
+            .with_session_id(sink.session.header().id)
+            .with_sandbox_read(self.config.sandbox_read)
+            .with_sandbox_network(self.config.sandbox_network)
             .with_cancel(cancel.clone())
             .with_file_state(self.file_state.clone());
         if let Some(observer) = &self.tool_progress {

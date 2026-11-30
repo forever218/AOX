@@ -1289,7 +1289,10 @@ impl Tool for ShellTool {
                     .clamp(1, 600_000),
             );
             let policy = SandboxPolicy::new(context.sandbox_mode, &context.workspace)
-                .with_roots(context.additional_roots.clone());
+                .with_roots(context.additional_roots.clone())
+                .with_session(context.session_id)
+                .with_read(context.sandbox_read)
+                .with_network(context.sandbox_network);
             let argv = if cfg!(windows) {
                 let wrapped = format!(
                     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
@@ -1357,6 +1360,12 @@ impl Tool for ShellTool {
                 "exit_code": output.status.code(),
                 "sandbox": self.sandbox.name(),
                 "enforcement": format!("{:?}", confined.enforcement),
+                "unenforced": confined
+                    .unenforced
+                    .iter()
+                    .map(|dimension| dimension.as_str())
+                    .collect::<Vec<_>>(),
+                "session": context.session_id.map(|session| session.to_string()),
                 "outcome": format!("{outcome:?}"),
             }));
             Ok(result)
@@ -1567,7 +1576,37 @@ pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxPr
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_env;
+    use super::*;
+
+    #[test]
+    fn a_denied_command_is_marked_and_is_an_error() {
+        let context = ToolContext::new(aox_types::ToolCallId::new("call").unwrap(), ".");
+        let result = shell_result(
+            &context,
+            "cat denied",
+            Some(1),
+            "Access is denied".to_string(),
+            SandboxOutcome::Denied,
+        );
+        assert!(result.is_error);
+        assert!(result.text_content().starts_with("[sandbox denied]"));
+    }
+
+    #[test]
+    fn a_runner_failure_is_marked_and_is_an_error() {
+        let context = ToolContext::new(aox_types::ToolCallId::new("call").unwrap(), ".");
+        let result = shell_result(
+            &context,
+            "cat denied",
+            Some(127),
+            "runner failed".to_string(),
+            SandboxOutcome::RunnerFailure,
+        );
+        assert!(result.is_error);
+        assert!(result
+            .text_content()
+            .starts_with("[sandbox runner failure]"));
+    }
 
     #[test]
     fn environment_allowlist_excludes_common_secrets() {

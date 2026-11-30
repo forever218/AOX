@@ -294,11 +294,17 @@ Windows 的 `aox-sandbox-win.exe` 是唯一允许 `unsafe` 的 crate：
 - shell 子进程只继承允许列表中的环境变量，不转发 API key、token、
   数据库 URL、Docker 认证和 SSH agent 等变量。
 - 用 kill-on-close Job Object 管理整棵进程树。
-- 沙箱结果先检查拒绝/runner 失败标记，再判断退出码；本地化错误消息
-  仍可能无法识别。
-- 强制级别报告为 `Partial`：读文件、网络和部分 ambient 删除路径不受
-  限制；标准用户无法设置 Low 完整性标签；工作区 ACL 是常驻修改。
-  helper 必须与 `aox.exe` 同目录，否则 shell fail-closed。
+- 每次受限执行携带 `SandboxExecutionPolicy`：模式、规范化工作区、附加根、
+  session id，以及请求的读/网络维度；shell 从实时目录解析，MCP stdio 在
+  启动时携带。
+- 结果先按结构化 runner-failure 规则判断（匹配的非零退出码加单行致命签名），
+  再匹配后端的拒绝方言；成功命令上的拒绝文本不会被重新归类。
+- 强制级别报告为 `Partial`，并把 read/network/ipc 列为未强制；请求网络拒绝
+  或工作区只读的策略在该后端上 fail-closed，而不是无沙箱运行。标准用户无法
+  设置 Low 完整性标签；工作区 ACL 是常驻修改。私有临时目录以 session id
+  命名。helper 必须与 `aox.exe` 同目录，否则 shell fail-closed。
+- hooks、LSP、git 状态探针、MCP HTTP/WebSocket 以及 MCP 服务器内部的工具体
+  是显式未沙箱面；MCP/插件 stdio 服务器按配置模式在启动时受限。
 
 `aox-lsp` 提供可选的只读 `lsp` 工具（定义、引用、实现、悬停）。`[lsp]`
 默认关闭；启用后的服务器是受信任配置（`command`、`args`、`env`、

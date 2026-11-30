@@ -6,6 +6,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use aox_types::SessionId;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SandboxMode {
     ReadOnly,
@@ -13,29 +15,94 @@ pub enum SandboxMode {
     DangerFullAccess,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum NetworkPolicy {
+    /// The sandbox makes no network promise. Windows confinement cannot
+    /// restrict network access and reports it as unenforced.
+    #[default]
+    Unconfined,
+    /// The command must not reach the network. A backend that cannot enforce
+    /// this refuses to run the command.
     Deny,
-    Allow,
 }
 
+impl NetworkPolicy {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconfined => "unconfined",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReadPolicy {
+    /// Reads are not confined.
+    #[default]
+    Unrestricted,
+    /// Reads must stay under the workspace and additional roots. A backend
+    /// that cannot enforce this refuses to run the command.
+    WorkspaceOnly,
+}
+
+impl ReadPolicy {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unrestricted => "unrestricted",
+            Self::WorkspaceOnly => "workspace",
+        }
+    }
+}
+
+/// A confinement dimension the backend may not govern. `Write` is the mode's
+/// promised file effect; the others are reported when a backend leaves them
+/// open under a confined mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum SandboxDimension {
+    Read,
+    Network,
+    Ipc,
+}
+
+impl SandboxDimension {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Network => "network",
+            Self::Ipc => "ipc",
+        }
+    }
+}
+
+/// The complete confinement policy resolved for one execution. It is carried
+/// per call: consumers may confine different calls under different policies,
+/// and the provider treats the policy as fully specified.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SandboxPolicy {
+pub struct SandboxExecutionPolicy {
     pub mode: SandboxMode,
+    /// Absolute root directory that `workspace-write` may write under.
     pub workspace: PathBuf,
     /// Additional roots granted the same write access as the workspace.
     pub additional_roots: Vec<PathBuf>,
+    /// The owning session, for audit and per-session backend state.
+    pub session: Option<SessionId>,
+    pub read: ReadPolicy,
     pub network: NetworkPolicy,
 }
 
-impl SandboxPolicy {
+impl SandboxExecutionPolicy {
     #[must_use]
     pub fn new(mode: SandboxMode, workspace: impl Into<PathBuf>) -> Self {
         Self {
             mode,
             workspace: workspace.into(),
             additional_roots: Vec::new(),
-            network: NetworkPolicy::Deny,
+            session: None,
+            read: ReadPolicy::Unrestricted,
+            network: NetworkPolicy::Unconfined,
         }
     }
 
@@ -44,6 +111,40 @@ impl SandboxPolicy {
         self.additional_roots = roots;
         self
     }
+
+    #[must_use]
+    pub fn with_session(mut self, session: Option<SessionId>) -> Self {
+        self.session = session;
+        self
+    }
+
+    #[must_use]
+    pub fn with_read(mut self, read: ReadPolicy) -> Self {
+        self.read = read;
+        self
+    }
+
+    #[must_use]
+    pub fn with_network(mut self, network: NetworkPolicy) -> Self {
+        self.network = network;
+        self
+    }
+}
+
+/// Backward-compatible name for the per-call policy.
+pub type SandboxPolicy = SandboxExecutionPolicy;
+
+/// Rejects read or network restrictions that no backend in this crate can
+/// enforce. A backend calls this before wrapping so a strict request fails
+/// closed instead of running unconfined.
+pub fn reject_unenforceable(policy: &SandboxExecutionPolicy) -> Result<(), SandboxError> {
+    if policy.read == ReadPolicy::WorkspaceOnly {
+        return Err(SandboxError::UnsupportedDimension("read"));
+    }
+    if policy.network == NetworkPolicy::Deny {
+        return Err(SandboxError::UnsupportedDimension("network"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,12 +161,27 @@ pub enum SandboxOutcome {
     Unknown,
 }
 
+/// Evidence that a sandbox runner failed before executing the wrapped command.
+/// Exit status alone never proves runner failure: a configured exit code must
+/// match, and a fatal signature must appear on one non-informational stderr
+/// line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunnerFailureRule {
+    /// Nonzero exit codes on which this rule may match; empty permits any.
+    pub exit_codes: Vec<i32>,
+    pub fatal_signatures: Vec<String>,
+    /// Benign stderr lines excluded by exact, case-insensitive equality.
+    pub informational_lines: Vec<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfinedArgv {
     pub argv: Vec<String>,
     pub enforcement: Enforcement,
+    /// Dimensions this backend leaves unconfined under the requested mode.
+    pub unenforced: Vec<SandboxDimension>,
     pub denial_signatures: Vec<String>,
-    pub runner_failure_rules: Vec<String>,
+    pub runner_failure_rules: Vec<RunnerFailureRule>,
 }
 
 impl ConfinedArgv {
@@ -74,20 +190,33 @@ impl ConfinedArgv {
         if exit_code == Some(0) {
             return SandboxOutcome::Allowed;
         }
-        let lower = stderr.to_ascii_lowercase();
-        if exit_code == Some(127)
-            && self
-                .runner_failure_rules
-                .iter()
-                .any(|rule| lower.contains(&rule.to_ascii_lowercase()))
-        {
-            return SandboxOutcome::RunnerFailure;
+        if let Some(code) = exit_code {
+            for rule in &self.runner_failure_rules {
+                if !rule.exit_codes.is_empty() && !rule.exit_codes.contains(&code) {
+                    continue;
+                }
+                for line in stderr.lines() {
+                    let line = line.trim();
+                    if rule
+                        .informational_lines
+                        .iter()
+                        .any(|info| info.eq_ignore_ascii_case(line))
+                    {
+                        continue;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if rule.fatal_signatures.iter().any(|signature| {
+                        !signature.is_empty() && lower.contains(&signature.to_ascii_lowercase())
+                    }) {
+                        return SandboxOutcome::RunnerFailure;
+                    }
+                }
+            }
         }
-        if self
-            .denial_signatures
-            .iter()
-            .any(|signature| lower.contains(&signature.to_ascii_lowercase()))
-        {
+        let lower = stderr.to_ascii_lowercase();
+        if self.denial_signatures.iter().any(|signature| {
+            !signature.is_empty() && lower.contains(&signature.to_ascii_lowercase())
+        }) {
             return SandboxOutcome::Denied;
         }
         SandboxOutcome::Unknown
@@ -144,12 +273,14 @@ impl SandboxProvider for LocalSandbox {
         if argv.is_empty() {
             return Err(SandboxError::InvalidArgv("empty command".to_string()));
         }
+        reject_unenforceable(policy)?;
         if policy.mode != SandboxMode::DangerFullAccess {
             return Err(SandboxError::Unavailable);
         }
         Ok(ConfinedArgv {
             argv: argv.to_vec(),
             enforcement: Enforcement::Full,
+            unenforced: Vec::new(),
             denial_signatures: Vec::new(),
             runner_failure_rules: Vec::new(),
         })
@@ -163,12 +294,14 @@ impl SandboxProvider for LocalSandbox {
         if argv.is_empty() {
             return Err(SandboxError::InvalidArgv("empty command".to_string()));
         }
+        reject_unenforceable(policy)?;
         if policy.mode != SandboxMode::DangerFullAccess {
             return Err(SandboxError::Unavailable);
         }
         Ok(ConfinedArgv {
             argv: argv.to_vec(),
             enforcement: Enforcement::Full,
+            unenforced: Vec::new(),
             denial_signatures: Vec::new(),
             runner_failure_rules: Vec::new(),
         })
@@ -250,10 +383,12 @@ impl SandboxProvider for WindowsSandbox {
         if argv.is_empty() {
             return Err(SandboxError::InvalidArgv("empty command".to_string()));
         }
+        reject_unenforceable(policy)?;
         if policy.mode == SandboxMode::DangerFullAccess {
             return Ok(ConfinedArgv {
                 argv: argv.to_vec(),
                 enforcement: Enforcement::Full,
+                unenforced: Vec::new(),
                 denial_signatures: Vec::new(),
                 runner_failure_rules: Vec::new(),
             });
@@ -284,6 +419,7 @@ impl SandboxProvider for WindowsSandbox {
             wrapped.push("--root".to_string());
             wrapped.push(root.to_string_lossy().to_string());
         }
+        push_policy_flags(&mut wrapped, policy);
         wrapped.push("--mode".to_string());
         wrapped.push(mode.to_string());
         wrapped.push("--".to_string());
@@ -291,12 +427,13 @@ impl SandboxProvider for WindowsSandbox {
         Ok(ConfinedArgv {
             argv: wrapped,
             enforcement: Enforcement::Partial,
-            denial_signatures: vec![
-                "access is denied".to_string(),
-                "unauthorizedaccessexception".to_string(),
-                "permissiondenied".to_string(),
+            unenforced: vec![
+                SandboxDimension::Read,
+                SandboxDimension::Network,
+                SandboxDimension::Ipc,
             ],
-            runner_failure_rules: vec!["aox-sandbox-win:".to_string()],
+            denial_signatures: denial_signatures(),
+            runner_failure_rules: runner_failure_rules(),
         })
     }
 
@@ -308,6 +445,7 @@ impl SandboxProvider for WindowsSandbox {
         if argv.is_empty() {
             return Err(SandboxError::InvalidArgv("empty command".to_string()));
         }
+        reject_unenforceable(policy)?;
         if policy.mode == SandboxMode::DangerFullAccess {
             return Err(SandboxError::Unavailable);
         }
@@ -350,6 +488,7 @@ impl SandboxProvider for WindowsSandbox {
             wrapped.push("--root".to_string());
             wrapped.push(root.to_string_lossy().to_string());
         }
+        push_policy_flags(&mut wrapped, policy);
         wrapped.push("--mode".to_string());
         wrapped.push(mode.to_string());
         wrapped.push("--".to_string());
@@ -357,10 +496,58 @@ impl SandboxProvider for WindowsSandbox {
         Ok(ConfinedArgv {
             argv: wrapped,
             enforcement: Enforcement::Partial,
-            denial_signatures: Vec::new(),
-            runner_failure_rules: vec!["aox-sandbox-win:".to_string()],
+            unenforced: vec![
+                SandboxDimension::Read,
+                SandboxDimension::Network,
+                SandboxDimension::Ipc,
+            ],
+            denial_signatures: denial_signatures(),
+            runner_failure_rules: runner_failure_rules(),
         })
     }
+}
+
+#[cfg(windows)]
+fn push_policy_flags(wrapped: &mut Vec<String>, policy: &SandboxExecutionPolicy) {
+    if let Some(session) = policy.session {
+        wrapped.push("--session".to_string());
+        wrapped.push(session.to_string());
+    }
+    wrapped.push("--network".to_string());
+    wrapped.push(
+        match policy.network {
+            NetworkPolicy::Unconfined => "unconfined",
+            NetworkPolicy::Deny => "deny",
+        }
+        .to_string(),
+    );
+    wrapped.push("--read".to_string());
+    wrapped.push(
+        match policy.read {
+            ReadPolicy::Unrestricted => "unrestricted",
+            ReadPolicy::WorkspaceOnly => "workspace",
+        }
+        .to_string(),
+    );
+}
+
+#[cfg(windows)]
+fn denial_signatures() -> Vec<String> {
+    vec![
+        "access is denied".to_string(),
+        "unauthorizedaccessexception".to_string(),
+        "permissiondenied".to_string(),
+        "0x80070005".to_string(),
+    ]
+}
+
+#[cfg(windows)]
+fn runner_failure_rules() -> Vec<RunnerFailureRule> {
+    vec![RunnerFailureRule {
+        exit_codes: vec![127],
+        fatal_signatures: vec!["aox-sandbox-win:".to_string()],
+        informational_lines: Vec::new(),
+    }]
 }
 
 #[cfg(windows)]
@@ -470,9 +657,78 @@ mod tests {
         );
         assert_eq!(
             wrapped.argv[root_index + 2],
-            "--mode",
-            "roots precede the mode flag"
+            "--network",
+            "roots precede the policy flags"
         );
+    }
+
+    #[test]
+    fn windows_provider_carries_session_and_reports_unenforced_dimensions() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("aox-sandbox-win.exe");
+        std::fs::write(&helper, b"stub").unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let session = SessionId::new();
+        let sandbox = WindowsSandbox::new(&helper);
+        let policy = SandboxExecutionPolicy::new(SandboxMode::WorkspaceWrite, &workspace)
+            .with_session(Some(session));
+        let wrapped = sandbox
+            .confine(&["powershell.exe".to_string()], &policy)
+            .unwrap();
+        let session_index = wrapped
+            .argv
+            .iter()
+            .position(|arg| arg == "--session")
+            .expect("--session flag");
+        assert_eq!(wrapped.argv[session_index + 1], session.to_string());
+        assert!(wrapped
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["--network", "unconfined"]));
+        assert!(wrapped
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["--read", "unrestricted"]));
+        assert_eq!(
+            wrapped.unenforced,
+            vec![
+                SandboxDimension::Read,
+                SandboxDimension::Network,
+                SandboxDimension::Ipc
+            ]
+        );
+        assert_eq!(wrapped.enforcement, Enforcement::Partial);
+        assert!(wrapped
+            .denial_signatures
+            .iter()
+            .any(|signature| signature == "0x80070005"));
+        assert_eq!(
+            wrapped.classify(Some(127), "aox-sandbox-win: failed"),
+            SandboxOutcome::RunnerFailure
+        );
+    }
+
+    #[test]
+    fn windows_provider_refuses_read_and_network_restrictions() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("aox-sandbox-win.exe");
+        std::fs::write(&helper, b"stub").unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let sandbox = WindowsSandbox::new(&helper);
+        for (read, network, expected) in [
+            (ReadPolicy::WorkspaceOnly, NetworkPolicy::Unconfined, "read"),
+            (ReadPolicy::Unrestricted, NetworkPolicy::Deny, "network"),
+        ] {
+            let policy = SandboxExecutionPolicy::new(SandboxMode::WorkspaceWrite, &workspace)
+                .with_read(read)
+                .with_network(network);
+            assert_eq!(
+                sandbox.confine(&["powershell.exe".to_string()], &policy),
+                Err(SandboxError::UnsupportedDimension(expected))
+            );
+        }
     }
 
     #[test]
@@ -497,6 +753,11 @@ mod tests {
         assert!(wrapped.argv.contains(&"workspace-write".to_string()));
         assert_eq!(wrapped.argv.last().unwrap(), &program.to_string_lossy());
         assert_eq!(wrapped.enforcement, Enforcement::Partial);
+        assert!(!wrapped.denial_signatures.is_empty());
+        assert_eq!(
+            wrapped.classify(Some(1), "Access is denied"),
+            SandboxOutcome::Denied
+        );
     }
 
     #[test]
@@ -552,8 +813,13 @@ mod tests {
         let confined = ConfinedArgv {
             argv: vec!["powershell.exe".to_string()],
             enforcement: Enforcement::Partial,
+            unenforced: Vec::new(),
             denial_signatures: vec!["access is denied".to_string()],
-            runner_failure_rules: vec!["aox-sandbox-win:".to_string()],
+            runner_failure_rules: vec![RunnerFailureRule {
+                exit_codes: vec![127],
+                fatal_signatures: vec!["aox-sandbox-win:".to_string()],
+                informational_lines: Vec::new(),
+            }],
         };
         assert_eq!(
             confined.classify(Some(1), "Access is denied"),
@@ -590,6 +856,8 @@ pub enum SandboxError {
     Unavailable,
     #[error("invalid argv: {0}")]
     InvalidArgv(String),
+    #[error("sandbox backend cannot enforce {0} confinement")]
+    UnsupportedDimension(&'static str),
     #[error("AOX install directory is inside the workspace; move AOX outside the workspace before using workspace-write")]
     InstallInsideWorkspace,
 }

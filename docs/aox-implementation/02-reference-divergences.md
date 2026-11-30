@@ -2391,3 +2391,34 @@ mutable message store or a stored copy of derivable links.
 
 Reason: V2-16 requires one durable, deduplicated, budgeted context channel that
 preserves the cache prefix without a second mutable message store.
+
+## D-83 Confinement is a per-call policy with explicit fail-closed dimensions
+
+- AOX adopts DSH's file-effect sandbox seam: a per-call
+  `SandboxExecutionPolicy { mode, canonical workspace, additional roots,
+  session id }`, a provider `confine(argv, policy)` that must return enforcing
+  argv or fail closed, and structured runner-failure rules with a
+  backend-specific denial dialect. Unlike DSH, the Windows runner accepts
+  additional roots as write grants (V2-05b), and the policy also carries
+  requested read and network dimensions.
+- Read and network confinement are requests, not silent no-ops. CC enforces
+  both through seatbelt and bubblewrap on macOS/Linux and has no native Windows
+  backend. This Windows backend cannot, so a request for `NetworkPolicy::Deny`
+  or `ReadPolicy::WorkspaceOnly` fails closed with `UnsupportedDimension`
+  instead of running unconfined. The default is an explicit
+  `Unconfined`/`Unrestricted` policy, and every confined result reports those
+  dimensions as unenforced.
+- Enforcement remains `Partial` on Windows: hard links alias granted files,
+  reads and IPC stay open, and the workspace ACL grant stands. The session id
+  names the private temp directory and attributes the grant; it is not a secret.
+- Unconfined callers are an explicit allowlist: hooks, LSP, the git-status
+  probe, MCP HTTP/WebSocket transports, and proxied MCP tool bodies.
+  MCP/plugin stdio servers are confined at spawn when their configured mode is
+  not off, use the session-aware policy, and stay pinned to their startup
+  workspace when the session moves.
+- Denial detection is a heuristic over backend stderr after structured
+  runner-failure rules; it is not a typed kernel signal. A successful command is
+  never reclassified as denied.
+
+Reason: V2-18 requires a single per-call carrier, a missing backend that fails
+closed, and read/network requests that are either enforced or refused.

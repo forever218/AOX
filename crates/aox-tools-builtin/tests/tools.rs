@@ -1,14 +1,19 @@
 use std::fs;
 use std::sync::Arc;
 
-use aox_sandbox::{LocalSandbox, SandboxMode};
+use aox_sandbox::{
+    ConfinedArgv, Enforcement, LocalSandbox, NetworkPolicy, ReadPolicy, SandboxDimension,
+    SandboxError, SandboxExecutionPolicy, SandboxMode, SandboxProvider,
+};
 use aox_tools::{Tool, ToolContext, ToolPipeline, ToolRegistry};
 use aox_tools_builtin::{
     register_builtins, EditFileTool, GlobTool, GrepTool, ListDirTool, MemoryWriteTool,
     ReadFileTool, ShellTool, TodoWriteTool, WriteFileTool,
 };
+use aox_types::SessionId;
 use aox_types::{ErrorCode, ToolCallId};
 use serde_json::json;
+use std::sync::Mutex;
 use tempfile::TempDir;
 
 fn context(dir: &TempDir) -> ToolContext {
@@ -330,6 +335,99 @@ fn todo_write_returns_counts_and_validated_meta() {
     assert!(!result.is_error);
     assert!(result.text.contains("1 in progress"));
     assert_eq!(result.meta.unwrap()["todos"].as_array().unwrap().len(), 2);
+}
+
+#[derive(Default)]
+struct RecordingSandbox {
+    policy: Mutex<Option<SandboxExecutionPolicy>>,
+}
+
+impl SandboxProvider for RecordingSandbox {
+    fn name(&self) -> &str {
+        "recording"
+    }
+
+    fn confine(
+        &self,
+        _argv: &[String],
+        policy: &SandboxExecutionPolicy,
+    ) -> Result<ConfinedArgv, SandboxError> {
+        *self.policy.lock().unwrap() = Some(policy.clone());
+        let argv = if cfg!(windows) {
+            vec![
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "exit 0",
+            ]
+        } else {
+            vec!["sh", "-c", "exit 0"]
+        };
+        Ok(ConfinedArgv {
+            argv: argv.into_iter().map(str::to_string).collect(),
+            enforcement: Enforcement::Partial,
+            unenforced: vec![
+                SandboxDimension::Read,
+                SandboxDimension::Network,
+                SandboxDimension::Ipc,
+            ],
+            denial_signatures: Vec::new(),
+            runner_failure_rules: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn shell_passes_the_per_call_policy_and_reports_unenforced_dimensions() {
+    let dir = TempDir::new().unwrap();
+    let extra = dir.path().join("extra");
+    std::fs::create_dir(&extra).unwrap();
+    let sandbox = Arc::new(RecordingSandbox::default());
+    let tool = ShellTool::new(sandbox.clone());
+    let session = SessionId::new();
+    let context = context(&dir)
+        .with_session_id(session)
+        .with_sandbox_read(ReadPolicy::Unrestricted)
+        .with_sandbox_network(NetworkPolicy::Unconfined)
+        .with_additional_roots(vec![extra.clone()]);
+    let result = run(&tool, json!({"command": "echo hi"}), context).unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    let policy = sandbox
+        .policy
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("policy was passed");
+    assert_eq!(policy.mode, SandboxMode::WorkspaceWrite);
+    assert_eq!(policy.session, Some(session));
+    assert_eq!(policy.additional_roots, vec![extra]);
+    assert_eq!(policy.read, ReadPolicy::Unrestricted);
+    assert_eq!(policy.network, NetworkPolicy::Unconfined);
+    let meta = result.meta.expect("meta");
+    assert_eq!(meta["session"], session.to_string());
+    assert_eq!(meta["unenforced"], json!(["read", "network", "ipc"]));
+    assert_eq!(meta["enforcement"], "Partial");
+}
+
+#[test]
+fn shell_fails_closed_for_an_unenforceable_dimension() {
+    let dir = TempDir::new().unwrap();
+    let tool = ShellTool::new(Arc::new(LocalSandbox));
+    let result = run(
+        &tool,
+        json!({"command": "echo hi"}),
+        context(&dir)
+            .with_sandbox_mode(SandboxMode::DangerFullAccess)
+            .with_sandbox_network(NetworkPolicy::Deny),
+    )
+    .unwrap();
+    assert!(result.is_error);
+    assert!(
+        result.text.contains("cannot enforce network confinement"),
+        "{}",
+        result.text
+    );
 }
 
 #[test]

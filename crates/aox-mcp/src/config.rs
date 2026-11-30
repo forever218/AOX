@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use aox_sandbox::SandboxMode;
+use aox_types::SessionId;
 use thiserror::Error;
 
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,6 +34,8 @@ pub struct ServerConfig {
     pub fail_on_startup: bool,
     pub max_instruction_bytes: usize,
     pub sandbox: Option<SandboxMode>,
+    /// The owning session, stamped by the manager for sandbox audit.
+    pub session: Option<SessionId>,
     pub enable_tools: bool,
     pub enable_resources: bool,
     pub enable_prompts: bool,
@@ -59,6 +62,7 @@ impl ServerConfig {
             fail_on_startup: false,
             max_instruction_bytes: DEFAULT_MAX_INSTRUCTION_BYTES,
             sandbox: None,
+            session: None,
             enable_tools: true,
             enable_resources: true,
             enable_prompts: true,
@@ -131,6 +135,12 @@ impl ServerConfig {
     #[must_use]
     pub fn with_max_instruction_bytes(mut self, bytes: usize) -> Self {
         self.max_instruction_bytes = bytes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_session(mut self, session: Option<SessionId>) -> Self {
+        self.session = session;
         self
     }
 
@@ -361,6 +371,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("startup_timeout", &self.startup_timeout)
             .field("fail_on_startup", &self.fail_on_startup)
             .field("sandbox", &self.sandbox)
+            .field("session", &self.session)
             .finish_non_exhaustive()
     }
 }

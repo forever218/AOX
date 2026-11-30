@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aox_sandbox::SandboxMode;
-use aox_types::{ErrorCode, PermissionDecision, ToolCallId, ToolResult, ToolSchema};
+use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
+use aox_types::{ErrorCode, PermissionDecision, SessionId, ToolCallId, ToolResult, ToolSchema};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -158,6 +158,10 @@ pub struct ToolContext {
     /// Extra directories granted the same access as the workspace.
     pub additional_roots: Vec<PathBuf>,
     pub sandbox_mode: SandboxMode,
+    /// The owning session, for sandbox audit and per-session backend state.
+    pub session_id: Option<SessionId>,
+    pub sandbox_read: ReadPolicy,
+    pub sandbox_network: NetworkPolicy,
     pub cancel: CancellationToken,
     pub file_state: SharedFileState,
     progress: ProgressSink,
@@ -175,6 +179,9 @@ impl ToolContext {
             cwd,
             additional_roots: Vec::new(),
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            session_id: None,
+            sandbox_read: ReadPolicy::Unrestricted,
+            sandbox_network: NetworkPolicy::Unconfined,
             cancel: CancellationToken::new(),
             file_state: Arc::new(std::sync::Mutex::new(FileState::new())),
             progress: ProgressSink::default(),
@@ -222,6 +229,24 @@ impl ToolContext {
     #[must_use]
     pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
         self.sandbox_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_id(mut self, session: SessionId) -> Self {
+        self.session_id = Some(session);
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox_read(mut self, read: ReadPolicy) -> Self {
+        self.sandbox_read = read;
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox_network(mut self, network: NetworkPolicy) -> Self {
+        self.sandbox_network = network;
         self
     }
 

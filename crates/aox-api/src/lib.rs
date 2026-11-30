@@ -28,7 +28,7 @@ use aox_policy::{
     ApprovalPolicy, ApprovalService, PermissionRule, PermissionRuleSource, PolicyEngine, RuleSet,
 };
 use aox_prompt::{ContextInput, ContextItem, ContextSource};
-pub use aox_sandbox::SandboxMode;
+pub use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_session::{
     Access, ContextItemKind, InboxProjection, InboxState, InboxTarget, NewSessionEvent,
     PermissionProjection, PolicyAuditProjection, ProjectionRegistry, RequestProjection,
@@ -90,6 +90,12 @@ pub struct DiagnosticsView {
     pub session_root: String,
     pub permission_mode: String,
     pub sandbox_mode: String,
+    #[serde(default)]
+    pub sandbox_read: String,
+    #[serde(default)]
+    pub sandbox_network: String,
+    #[serde(default)]
+    pub sandbox_unenforced: String,
     #[serde(default)]
     pub workspace_trusted: bool,
     #[serde(default)]
@@ -345,6 +351,13 @@ pub struct CoreSettings {
     pub fallback_api_key_env: Option<String>,
     pub compaction: CompactionPolicy,
     pub sandbox_mode: SandboxMode,
+    /// Read confinement requested for tool calls; strict values fail closed on
+    /// backends that cannot enforce them.
+    pub sandbox_read: ReadPolicy,
+    /// Network confinement requested for tool calls.
+    pub sandbox_network: NetworkPolicy,
+    /// Set by the open path; `None` for directly constructed agents.
+    pub session_id: Option<SessionId>,
     pub trust_project: bool,
     pub trust_store: Option<TrustStore>,
     pub launch_cwd: Option<PathBuf>,
@@ -395,6 +408,9 @@ impl Default for CoreSettings {
             fallback_api_key_env: None,
             compaction: agent.compaction,
             sandbox_mode: agent.sandbox_mode,
+            sandbox_read: agent.sandbox_read,
+            sandbox_network: agent.sandbox_network,
+            session_id: None,
             trust_project: false,
             trust_store: None,
             launch_cwd: None,
@@ -481,6 +497,9 @@ impl CoreSettings {
                 max_summary_tokens: config.compaction.max_summary_tokens,
             },
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            sandbox_read: ReadPolicy::Unrestricted,
+            sandbox_network: NetworkPolicy::Unconfined,
+            session_id: None,
             mcp_servers: mcp_servers_from_config(config),
             mcp_approval_store: None,
             lsp_servers: lsp_servers_from_config(config),
@@ -1034,6 +1053,8 @@ fn agent_config(settings: &CoreSettings) -> AgentConfig {
         fallback_provider: settings.fallback_provider.clone(),
         compaction: settings.compaction.clone(),
         sandbox_mode: settings.sandbox_mode,
+        sandbox_read: settings.sandbox_read,
+        sandbox_network: settings.sandbox_network,
         hooks: settings.hooks.clone(),
         memory: settings
             .trust_project
@@ -1064,8 +1085,12 @@ fn local_agent_inner(
         registry.register(Arc::new(MemoryWriteTool));
     }
     let mcp = if start_mcp && !settings.mcp_servers.is_empty() {
-        let manager = McpManager::start(&settings.mcp_servers, &settings.workspace)
-            .map_err(|error| CoreError::Config(format!("MCP startup failed: {error}")))?;
+        let manager = McpManager::start_with_session(
+            &settings.mcp_servers,
+            &settings.workspace,
+            settings.session_id,
+        )
+        .map_err(|error| CoreError::Config(format!("MCP startup failed: {error}")))?;
         let tools = manager.tools();
         // A large MCP catalog stays out of the request schema until the model
         // searches it, matching the deferred-tool budget.
@@ -2261,6 +2286,7 @@ impl CoreHandle {
         let workspace = handle.header().cwd.clone();
         let mut settings = settings.clone();
         settings.workspace = PathBuf::from(&workspace);
+        settings.session_id = Some(handle.header().id);
         let session_cwd = Path::new(&workspace);
         let trusted_by_store = settings
             .trust_store
@@ -2377,6 +2403,15 @@ impl CoreHandle {
             session_root: session_root.to_string_lossy().to_string(),
             permission_mode: format!("{:?}", core.permission_mode()),
             sandbox_mode: format!("{:?}", core.runtime_context().sandbox_mode),
+            sandbox_read: settings.sandbox_read.as_str().to_string(),
+            sandbox_network: settings.sandbox_network.as_str().to_string(),
+            sandbox_unenforced: if aox_sandbox::default_provider().available()
+                && settings.sandbox_mode != SandboxMode::DangerFullAccess
+            {
+                "read,network,ipc".to_string()
+            } else {
+                String::new()
+            },
             workspace_trusted: settings.trust_project,
             read_only,
             api_key_env: settings.api_key_env.clone(),

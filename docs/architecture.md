@@ -435,13 +435,21 @@ UTF-16, and never edits files. Timeouts and server exits surface as tool
 errors.
 
 Git commands require approval because repository config can invoke external
-programs. Sandbox classification gates on the exit code: exit 0 is allowed,
-exit 127 with a runner-failure signature is a runner failure, and a denial
-marker counts only when the command actually failed. Enforcement
-is reported as `Partial`: reads and network are not confined, the Low integrity
-label is unavailable to a standard user, and the workspace ACL grant is
-standing. Other platforms fail closed. The internal review is in
-[`security-review-2026-11-26.md`](security-review-2026-11-26.md).
+programs. Every confined execution carries a `SandboxExecutionPolicy`: mode,
+canonical workspace root, additional roots, session id, and the requested read
+and network dimensions. Shell calls resolve it from the live directory; MCP
+stdio servers carry it at spawn. Classification applies structured
+runner-failure rules first (a matching nonzero exit code plus a fatal signature
+on one non-informational stderr line), then the backend's denial dialect; a
+denial marker on a successful command is ignored. Windows reports `Partial`
+enforcement and lists read, network, and IPC as unenforced: reads and network
+are not confined, the Low integrity label is unavailable to a standard user,
+and the workspace ACL grant is standing. A policy that requests network denial
+or workspace-only reads fails closed on this backend instead of running
+unconfined; other platforms fail closed for every confined mode. Hooks, LSP
+servers, the git-status probe, MCP HTTP/WebSocket transports, and proxied MCP
+tool bodies are explicitly outside this seam (see `SECURITY.md`). The internal
+review is in [`security-review-2026-11-26.md`](security-review-2026-11-26.md).
 
 ## Context and memory
 

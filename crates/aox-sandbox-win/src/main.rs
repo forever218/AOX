@@ -52,10 +52,28 @@ enum Mode {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NetworkArg {
+    Unconfined,
+    Deny,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadArg {
+    Unrestricted,
+    Workspace,
+}
+
+#[cfg(windows)]
 struct Args {
     workspace: PathBuf,
     roots: Vec<PathBuf>,
     mode: Mode,
+    /// Non-secret session attribution; only safe characters are accepted.
+    session: Option<String>,
+    network: NetworkArg,
+    read: ReadArg,
     stdio: bool,
     argv: Vec<String>,
 }
@@ -63,6 +81,9 @@ struct Args {
 #[cfg(windows)]
 fn run() -> Result<i32> {
     let args = parse_args()?;
+    // Defense in depth: the provider refuses these before wrapping, and the
+    // runner refuses again rather than silently dropping a requested boundary.
+    check_enforceable(&args)?;
     let workspace = args
         .workspace
         .canonicalize()
@@ -93,7 +114,7 @@ fn run() -> Result<i32> {
     let result = (|| -> Result<i32> {
         let mut _temp_guard = None;
         let (write_sids, default_sid) = if args.stdio || args.mode == Mode::WorkspaceWrite {
-            let temp = create_temp(&workspace)?;
+            let temp = create_temp(&workspace, args.session.as_deref())?;
             let temp_sid = sid::from_string(&sid::temp_sid(&temp))?;
             let mut sids = vec![temp_sid];
             if args.mode == Mode::WorkspaceWrite {
@@ -169,13 +190,34 @@ fn run() -> Result<i32> {
 }
 
 #[cfg(windows)]
+fn check_enforceable(args: &Args) -> Result<()> {
+    if args.network == NetworkArg::Deny {
+        return Err(anyhow!(
+            "network confinement is not supported by this backend"
+        ));
+    }
+    if args.read == ReadArg::Workspace {
+        return Err(anyhow!("read confinement is not supported by this backend"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn parse_args() -> Result<Args> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+#[cfg(windows)]
+fn parse_args_from(iter: impl Iterator<Item = String>) -> Result<Args> {
     let mut workspace = None;
     let mut roots = Vec::new();
     let mut mode = None;
+    let mut session = None;
+    let mut network = NetworkArg::Unconfined;
+    let mut read = ReadArg::Unrestricted;
     let mut stdio = false;
     let mut argv = Vec::new();
-    let mut iter = std::env::args().skip(1);
+    let mut iter = iter;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--stdio" => {
@@ -190,6 +232,34 @@ fn parse_args() -> Result<Args> {
                 workspace = Some(PathBuf::from(
                     iter.next().context("--workspace requires a path")?,
                 ));
+            }
+            "--session" => {
+                let value = iter.next().context("--session requires an id")?;
+                if value.is_empty()
+                    || value.len() > 64
+                    || !value
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '-')
+                {
+                    return Err(anyhow!("invalid session id"));
+                }
+                session = Some(value);
+            }
+            "--network" => {
+                let value = iter.next().context("--network requires a value")?;
+                network = match value.as_str() {
+                    "unconfined" => NetworkArg::Unconfined,
+                    "deny" => NetworkArg::Deny,
+                    other => return Err(anyhow!("unknown network policy: {other}")),
+                };
+            }
+            "--read" => {
+                let value = iter.next().context("--read requires a value")?;
+                read = match value.as_str() {
+                    "unrestricted" => ReadArg::Unrestricted,
+                    "workspace" => ReadArg::Workspace,
+                    other => return Err(anyhow!("unknown read policy: {other}")),
+                };
             }
             "--mode" => {
                 let value = iter.next().context("--mode requires a value")?;
@@ -213,6 +283,9 @@ fn parse_args() -> Result<Args> {
         workspace: workspace.context("--workspace is required")?,
         roots,
         mode: mode.context("--mode is required")?,
+        session,
+        network,
+        read,
         stdio,
         argv,
     })
@@ -266,11 +339,17 @@ fn is_reparse(metadata: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn create_temp(workspace: &Path) -> Result<PathBuf> {
+fn create_temp(workspace: &Path, session: Option<&str>) -> Result<PathBuf> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    let path = std::env::temp_dir().join(format!("aox-sandbox-{}-{nonce:x}", std::process::id()));
+    let session = session
+        .map(|session| format!("-{session}"))
+        .unwrap_or_default();
+    let path = std::env::temp_dir().join(format!(
+        "aox-sandbox-{session}-{}-{nonce:x}",
+        std::process::id()
+    ));
     std::fs::create_dir(&path)
         .with_context(|| format!("failed to create sandbox temp directory {}", path.display()))?;
     let canonical = path.canonicalize().with_context(|| {
@@ -320,6 +399,88 @@ mod tests {
             text.ends_with(r"\windowspowershell\v1.0\powershell.exe"),
             "{text}"
         );
+    }
+
+    fn parse(arguments: &[&str]) -> Result<Args> {
+        parse_args_from(arguments.iter().map(|argument| argument.to_string()))
+    }
+
+    #[test]
+    fn the_runner_accepts_session_and_unconfined_dimensions() {
+        let args = parse(&[
+            "--workspace",
+            "E:/work",
+            "--session",
+            "0190a5c2-0000-7000-8000-000000000001",
+            "--network",
+            "unconfined",
+            "--read",
+            "unrestricted",
+            "--mode",
+            "workspace-write",
+            "--",
+            "cmd.exe",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.session.as_deref(),
+            Some("0190a5c2-0000-7000-8000-000000000001")
+        );
+        assert_eq!(args.network, NetworkArg::Unconfined);
+        assert_eq!(args.read, ReadArg::Unrestricted);
+        check_enforceable(&args).unwrap();
+    }
+
+    #[test]
+    fn the_runner_rejects_unsafe_sessions_and_unenforceable_policies() {
+        for session in ["", "../x", "a b", &"x".repeat(65)] {
+            let args = [
+                "--workspace",
+                "E:/work",
+                "--session",
+                session,
+                "--mode",
+                "workspace-write",
+                "--",
+                "cmd.exe",
+            ];
+            assert!(parse(&args).is_err(), "accepted session {session:?}");
+        }
+        assert!(parse(&[
+            "--workspace",
+            "E:/work",
+            "--network",
+            "proxy",
+            "--mode",
+            "workspace-write",
+            "--",
+            "cmd.exe",
+        ])
+        .is_err());
+        let denied = parse(&[
+            "--workspace",
+            "E:/work",
+            "--network",
+            "deny",
+            "--mode",
+            "workspace-write",
+            "--",
+            "cmd.exe",
+        ])
+        .unwrap();
+        assert!(check_enforceable(&denied).is_err());
+        let read = parse(&[
+            "--workspace",
+            "E:/work",
+            "--read",
+            "workspace",
+            "--mode",
+            "workspace-write",
+            "--",
+            "cmd.exe",
+        ])
+        .unwrap();
+        assert!(check_enforceable(&read).is_err());
     }
 
     #[test]

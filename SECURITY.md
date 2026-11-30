@@ -40,18 +40,28 @@ include live API keys or private session logs in the report.
   Tool progress is ephemeral, redacted, length-capped, and never session
   content; a failed or truncated stream closes early calls with a non-surface
   unknown-outcome result.
-- The Windows shell sandbox is partial: the workspace, each additional root the
-  session was explicitly granted, and a private temp directory are
-  write-restricted, and the process tree is owned by a Job Object, but reads and
-  network access are not confined, and workspace/root ACL grants are standing.
-  Additional roots outside the project origin require durable trust and are
-  never granted implicitly.
+- The Windows shell sandbox is partial and per call. A `SandboxExecutionPolicy`
+  carries the mode, the canonical workspace, the additional roots the session
+  was explicitly granted, the session id, and the requested read and network
+  dimensions. The workspace, roots, and a private temp directory named for the
+  session are write-restricted, and the process tree is owned by a Job Object,
+  but reads, network, and same-user IPC are unconfined; enforcement is reported
+  as `Partial` with those dimensions listed as unenforced. A policy that
+  requests network denial or workspace-only reads fails closed with no
+  unsandboxed fallback. Workspace and root ACL grants are standing. Additional
+  roots outside the project origin require durable trust and are never granted
+  implicitly.
   A standard user cannot set the Low mandatory-integrity label. The helper
   launches the absolute System32 PowerShell path and does not search the
   workspace for the executable. Shell children receive an allowlisted
   environment, not the full user environment. A workspace-write sandbox refuses
   to start when `aox.exe` or the helper lives inside the workspace, because the
   child could otherwise replace the binary that later runs with user authority.
+  A denial is inferred from the backend's stderr dialect (`Access is denied`,
+  `UnauthorizedAccessException`, `0x80070005`) only after structured
+  runner-failure rules; a successful command is never reclassified, and a
+  runner failure requires a matching exit code plus the helper prefix on one
+  stderr line.
 - The approval modal accepts single-keystroke decisions and intentionally omits
   the reference typing-idle gate (D-14); a keystroke already in flight can
   approve an action.
@@ -65,11 +75,20 @@ include live API keys or private session logs in the report.
   opt-out and `workspace-write` also grants the workspace. A workspace-write
   session pre-creates `.aox` and adds deny-write ACEs to `.aox` and an existing
   `.git` directory or worktree file. The helper forwards stdio directly under a
-  restricted token and a memory/process-limited kill-on-close Job Object. It is
-  write confinement only: reads, network, same-user IPC, and malicious same-user
-  code are not contained. Missing helpers, batch launchers, non-.exe commands,
-  and cwd escapes fail closed with no unsandboxed fallback. The helper is
-  trusted at the same level as `aox.exe`.
+  restricted token and a memory/process-limited kill-on-close Job Object. The
+  spawn policy carries the session id and shares the shell's read/network
+  fail-closed rules. It is write confinement only: reads, network, same-user
+  IPC, and malicious same-user code are not contained. Missing helpers, batch
+  launchers, non-.exe commands, and cwd escapes fail closed with no unsandboxed
+  fallback. A running server is pinned to its startup workspace: later working
+  directory or additional-root changes do not re-confine it, and proxied tool
+  calls inherit only the server process boundary plus name policy and approval.
+  The helper is trusted at the same level as `aox.exe`.
+- Explicitly unconfined surfaces: command hooks (trusted user configuration,
+  full environment, AOX launch directory), LSP servers (trusted executables,
+  inherited environment), the git-status prompt probe, MCP HTTP/WebSocket
+  transports, and tool bodies executed inside an MCP server. They are outside
+  the sandbox seam and must not be described as write-confined.
 - Plugins are user-level, data-only manifests backed by an MCP process. The
   registry is strict and fail-closed; installation is disabled by default,
   enablement requires a grant no broader than the manifest, and every load

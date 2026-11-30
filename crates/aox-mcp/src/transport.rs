@@ -432,7 +432,7 @@ fn sandboxed_command(
     }
     let mut argv = vec![resolved.program.to_string_lossy().to_string()];
     argv.extend(config.args.iter().cloned());
-    let policy = SandboxPolicy::new(mode, &workspace);
+    let policy = SandboxPolicy::new(mode, &workspace).with_session(config.session);
     let confined = sandbox
         .confine_stdio(&argv, &policy)
         .map_err(|error| TransportError::SandboxUnavailable(error.to_string()))?;
@@ -556,4 +556,85 @@ fn quote_cmd(value: &str) -> String {
     }
     output.push('"');
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aox_sandbox::{
+        ConfinedArgv, Enforcement, NetworkPolicy, ReadPolicy, SandboxDimension, SandboxError,
+        SandboxExecutionPolicy,
+    };
+    use aox_types::SessionId;
+
+    #[derive(Default)]
+    struct RecordingSandbox {
+        policy: Mutex<Option<SandboxExecutionPolicy>>,
+    }
+
+    impl SandboxProvider for RecordingSandbox {
+        fn name(&self) -> &str {
+            "recording"
+        }
+
+        fn confine(
+            &self,
+            _argv: &[String],
+            _policy: &SandboxExecutionPolicy,
+        ) -> Result<ConfinedArgv, SandboxError> {
+            Err(SandboxError::Unavailable)
+        }
+
+        fn confine_stdio(
+            &self,
+            argv: &[String],
+            policy: &SandboxExecutionPolicy,
+        ) -> Result<ConfinedArgv, SandboxError> {
+            *self.policy.lock().unwrap() = Some(policy.clone());
+            Ok(ConfinedArgv {
+                argv: argv.to_vec(),
+                enforcement: Enforcement::Partial,
+                unenforced: vec![
+                    SandboxDimension::Read,
+                    SandboxDimension::Network,
+                    SandboxDimension::Ipc,
+                ],
+                denial_signatures: Vec::new(),
+                runner_failure_rules: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn the_stdio_policy_carries_the_session_and_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let program = workspace.join("server.exe");
+        std::fs::write(&program, b"stub").unwrap();
+        let session = SessionId::new();
+        let config = ServerConfig::new("s", program.to_string_lossy().to_string())
+            .with_sandbox(SandboxMode::WorkspaceWrite)
+            .with_session(Some(session));
+        let sandbox = Arc::new(RecordingSandbox::default());
+        let resolved = ResolvedProgram {
+            program: program.clone(),
+            batch: false,
+        };
+        let _ = sandboxed_command(
+            &config,
+            &workspace,
+            &workspace,
+            &resolved,
+            SandboxMode::WorkspaceWrite,
+            &(sandbox.clone() as Arc<dyn SandboxProvider>),
+        )
+        .unwrap();
+        let policy = sandbox.policy.lock().unwrap().clone().expect("policy");
+        assert_eq!(policy.session, Some(session));
+        assert_eq!(policy.mode, SandboxMode::WorkspaceWrite);
+        assert_eq!(policy.workspace, workspace);
+        assert_eq!(policy.read, ReadPolicy::Unrestricted);
+        assert_eq!(policy.network, NetworkPolicy::Unconfined);
+        assert!(policy.additional_roots.is_empty());
+    }
 }

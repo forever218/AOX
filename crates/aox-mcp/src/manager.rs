@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use aox_sandbox::{default_provider, SandboxMode, SandboxProvider};
 use aox_tools::Tool;
+use aox_types::SessionId;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc as async_mpsc;
 use tokio::task::JoinSet;
@@ -59,6 +60,30 @@ struct Ready {
 impl McpManager {
     pub fn start(servers: &[ServerConfig], workspace: &Path) -> Result<Self, McpError> {
         Self::start_with_sandbox(servers, workspace, default_provider())
+    }
+
+    pub fn start_with_session(
+        servers: &[ServerConfig],
+        workspace: &Path,
+        session: Option<SessionId>,
+    ) -> Result<Self, McpError> {
+        Self::start_with_sandbox_and_session(servers, workspace, default_provider(), session)
+    }
+
+    pub fn start_with_sandbox_and_session(
+        servers: &[ServerConfig],
+        workspace: &Path,
+        sandbox: Arc<dyn SandboxProvider>,
+        session: Option<SessionId>,
+    ) -> Result<Self, McpError> {
+        if session.is_some() {
+            let mut stamped = servers.to_vec();
+            for server in &mut stamped {
+                server.session = session;
+            }
+            return Self::start_with_sandbox(&stamped, workspace, sandbox);
+        }
+        Self::start_with_sandbox(servers, workspace, sandbox)
     }
 
     pub fn start_with_sandbox(
