@@ -4,6 +4,7 @@
 mod content;
 mod decision;
 mod error;
+mod goal;
 mod id;
 mod media;
 mod message;
@@ -22,7 +23,16 @@ pub use decision::{
     PLAN_REVIEW_QUESTION_ID,
 };
 pub use error::{AoxError, ErrorCode, MessageKey};
-pub use id::{ApprovalId, EventSeq, IdError, MessageId, SessionId, StepId, ToolCallId, TurnId};
+pub use goal::{
+    goal_block_question, normalize_goal_block_reason, normalize_goal_objective,
+    validate_goal_max_rounds, GoalActivation, GoalAuthority, GoalBlockReason, GoalChange,
+    GoalError, GoalMutation, GoalOperation, GoalPhase, GoalRef, GoalSnapshot, GoalView,
+    DEFAULT_MAX_GOAL_ROUNDS, GOAL_BLOCK_APPROVE_LABEL, GOAL_BLOCK_DECLINE_LABEL,
+    GOAL_BLOCK_MIN_ROUNDS, GOAL_BLOCK_QUESTION_ID,
+};
+pub use id::{
+    ApprovalId, EventSeq, GoalId, IdError, MessageId, SessionId, StepId, ToolCallId, TurnId,
+};
 pub use media::{supported_image_mime, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQUEST};
 pub use message::{Message, MessageRole, MessageSource};
 pub use model::{

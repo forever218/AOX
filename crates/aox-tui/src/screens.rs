@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aox_api::{
-    ContentBlock, DiffKind, MessageRole, MessageSource, PluginSurfaceView, QuestionIntent,
-    SubagentTaskStatus, ToolCallId, ToolCardStatus, ToolCardView,
+    ContentBlock, DiffKind, GoalActivation, GoalPhase, MessageRole, MessageSource,
+    PluginSurfaceView, QuestionIntent, SubagentTaskStatus, ToolCallId, ToolCardStatus,
+    ToolCardView,
 };
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -117,6 +118,16 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mode = app.diagnostics.permission_mode.to_ascii_lowercase();
     if !mode.is_empty() && mode != "default" {
         parts.push(mode);
+    }
+    if let Some(goal) = &app.goal {
+        parts.push(app.i18n.text_args(
+            "goal-header",
+            &[
+                ("phase", goal.phase.as_str()),
+                ("rounds", &goal.rounds_started.to_string()),
+                ("max", &goal.max_goal_rounds.to_string()),
+            ],
+        ));
     }
     if app.diagnostics.read_only {
         parts.push(app.i18n.text("read-only"));
@@ -251,7 +262,10 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
             _ => false,
         };
         let runtime_notice = matches!(message.source, MessageSource::WorkingDirectory);
-        let role = if plugin_source {
+        let goal_round = matches!(message.source, MessageSource::Goal { .. });
+        let role = if goal_round {
+            app.i18n.text("role-goal")
+        } else if plugin_source {
             app.i18n.text("role-subagent")
         } else if runtime_notice {
             app.i18n.text("role-system")
@@ -265,6 +279,8 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
         };
         let style = if message.is_error {
             Style::default().fg(Color::Red)
+        } else if goal_round {
+            Style::default().fg(Color::Cyan)
         } else if plugin_source {
             Style::default().fg(Color::Magenta)
         } else {
@@ -740,6 +756,26 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
             "queued-label",
             &[("count", &app.queued_inputs.to_string())],
         )));
+    }
+    if let Some(goal) = &app.goal {
+        if goal.phase == GoalPhase::Active && goal.activation == GoalActivation::Disarmed {
+            lines.push(
+                Line::from(app.i18n.text("goal-restart-hint"))
+                    .style(Style::default().fg(Color::DarkGray)),
+            );
+        }
+        if let Some(reason) = &goal.blocked_reason {
+            lines.push(
+                Line::from(app.i18n.text_args(
+                    "goal-blocker",
+                    &[("code", &reason.code), ("message", &reason.message)],
+                ))
+                .style(Style::default().fg(Color::Yellow)),
+            );
+        }
+    }
+    if let Some(notice) = &app.goal_notice {
+        lines.push(Line::from(notice.clone()).style(Style::default().fg(Color::Cyan)));
     }
     if let Some(text) = app.turn_end_text() {
         lines.push(Line::from(text).style(Style::default().fg(Color::Yellow)));

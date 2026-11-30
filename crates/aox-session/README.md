@@ -21,4 +21,7 @@ typed `ToolSetChange` with the added and removed tool names. Both fields are
 additive within format v3: earlier events parse with neither, and readers that
 predate them ignore the fields. `PermissionModeChanged` likewise carries an
 optional `previous`, the mode to restore after plan mode; it is additive and
-`PermissionProjection` exposes the restore mode.
+`PermissionProjection` exposes the restore mode. `GoalChange` carries the
+complete goal snapshot or a revisioned clear tombstone, and goal-sourced user
+messages attribute admitted automatic rounds; both are additive durable records
+in format v3.

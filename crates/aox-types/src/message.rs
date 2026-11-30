@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::content::{ContentBlock, ToolResult};
-use crate::id::{MessageId, ToolCallId};
+use crate::id::{GoalId, MessageId, ToolCallId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +32,12 @@ pub enum MessageSource {
     /// A model-visible notice about a committed runtime change, such as a
     /// working-directory move.
     WorkingDirectory,
+    /// One admitted automatic goal round.
+    Goal {
+        goal_id: GoalId,
+        revision: u32,
+        round: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

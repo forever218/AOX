@@ -45,6 +45,13 @@
 | `QUEUE_NOT_PENDING` | `error-queue-not-pending` | 消息已不在队列中。 |
 | `APPROVAL_UNAVAILABLE` | `error-approval-unavailable` | 审批响应不可用。 |
 | `QUESTION_UNAVAILABLE` | `error-question-unavailable` | 没有可用的用户提问应答方。 |
+| `GOAL_NOT_FOUND` | `error-goal-not-found` | 当前没有目标。 |
+| `GOAL_ALREADY_EXISTS` | `error-goal-already-exists` | 已存在当前目标。 |
+| `GOAL_STALE_REVISION` | `error-goal-stale-revision` | 目标在读取后已发生变化。 |
+| `GOAL_INVALID` | `error-goal-invalid` | 目标请求无效。 |
+| `GOAL_STATE_CORRUPT` | `error-goal-state-corrupt` | 持久目标状态无效。 |
+| `GOAL_BUSY` | `error-goal-busy` | 回合进行中无法更改目标。 |
+| `GOAL_UNAVAILABLE` | `error-goal-unavailable` | 未连接目标服务。 |
 | `EVENT_LAG` | `error-event-lag` | 部分 core 事件被丢弃。 |
 | `ACP_PROMPT` | `error-acp-prompt` | 提示词在进入回合前已结束。 |
 | `TIMEOUT` | `error-timeout` | 操作超时。 |

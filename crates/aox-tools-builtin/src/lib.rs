@@ -1,6 +1,10 @@
 //! Built-in filesystem, search, shell, and todo tools.
 #![forbid(unsafe_code)]
 
+mod goal;
+
+pub use goal::{CreateGoalTool, GetGoalTool, UpdateGoalTool};
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -31,7 +35,7 @@ const MAX_GLOB_RESULTS: usize = 100;
 const MAX_GREP_MATCHES: usize = 100;
 const MAX_GREP_BYTES: u64 = 2 * 1024 * 1024;
 
-fn spec(
+pub(crate) fn spec(
     name: &str,
     description: &str,
     parameters: Value,
@@ -104,11 +108,19 @@ fn resolve_file(context: &ToolContext, path: &str) -> Result<PathBuf, ToolError>
     resolve_final_symlink(&resolve(context, path))
 }
 
-fn text_result(context: &ToolContext, text: impl Into<String>, is_error: bool) -> ToolResult {
+pub(crate) fn text_result(
+    context: &ToolContext,
+    text: impl Into<String>,
+    is_error: bool,
+) -> ToolResult {
     ToolResult::text(context.call_id.clone(), text, is_error)
 }
 
-fn tool_error(context: &ToolContext, code: ErrorCode, message: impl Into<String>) -> ToolResult {
+pub(crate) fn tool_error(
+    context: &ToolContext,
+    code: ErrorCode,
+    message: impl Into<String>,
+) -> ToolResult {
     ToolResult::error(context.call_id.clone(), code, message)
 }
 
@@ -1815,6 +1827,9 @@ pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxPr
     registry.register(Arc::new(TodoWriteTool));
     registry.register(Arc::new(AskUserTool));
     registry.register(Arc::new(ExitPlanModeTool));
+    registry.register(Arc::new(GetGoalTool));
+    registry.register(Arc::new(CreateGoalTool));
+    registry.register(Arc::new(UpdateGoalTool));
     registry.register(Arc::new(ShellTool::new(sandbox)));
 }
 

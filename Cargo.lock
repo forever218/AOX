@@ -84,6 +84,7 @@ dependencies = [
  "aox-agent",
  "aox-compact",
  "aox-config",
+ "aox-goal",
  "aox-hooks",
  "aox-llm",
  "aox-llm-anthropic",
@@ -153,6 +154,16 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml",
+]
+
+[[package]]
+name = "aox-goal"
+version = "0.1.1"
+dependencies = [
+ "aox-session",
+ "aox-tools",
+ "aox-types",
+ "serde_json",
 ]
 
 [[package]]
@@ -471,6 +482,7 @@ dependencies = [
 name = "aox-tools-builtin"
 version = "0.1.1"
 dependencies = [
+ "aox-goal",
  "aox-sandbox",
  "aox-tools",
  "aox-types",

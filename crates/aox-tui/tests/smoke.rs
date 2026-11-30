@@ -3,10 +3,11 @@ use std::process::Command;
 
 use aox_api::{
     AgentStatus, ApprovalId, ApprovalView, ContentBlock, ConversationView, CoreEvent, CoreHandle,
-    DiagnosticsView, DiffKind, DiffLine, DiffView, ErrorCode, Message, MessageSource, Notice,
-    PermissionMode, QuestionIntent, QuestionView, RecoveryReport, SessionId, StepId, StreamDelta,
-    SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCallId, ToolCardError, ToolCardStatus,
-    ToolCardView, TurnId, UserQuestion, UserQuestionOption,
+    DiagnosticsView, DiffKind, DiffLine, DiffView, ErrorCode, GoalActivation, GoalId, GoalPhase,
+    GoalView, Message, MessageSource, Notice, PermissionMode, QuestionIntent, QuestionView,
+    RecoveryReport, SessionId, StepId, StreamDelta, SubagentTaskStatus, SubagentTaskView,
+    TokenUsage, ToolCallId, ToolCardError, ToolCardStatus, ToolCardView, TurnId, UserQuestion,
+    UserQuestionOption,
 };
 use aox_config::AoxConfig;
 use aox_i18n::{I18n, Locale};
@@ -39,6 +40,7 @@ fn conversation(messages: Vec<Message>) -> ConversationView {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }
 }
 
@@ -400,6 +402,7 @@ fn conversation_events_update_the_transcript() {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
     assert_eq!(app.messages.len(), 1);
     assert_eq!(app.status, AgentStatus::Running);
@@ -438,6 +441,7 @@ fn live_stream_text_renders_and_clears_on_commit() {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
     assert!(app.stream_text.is_empty());
     assert!(app.tool_activity.is_none());
@@ -459,6 +463,7 @@ fn turn_end_reason_is_visible_after_a_turn() {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
     assert_eq!(app.turn_end_text().as_deref(), Some("Turn cancelled"));
 }
@@ -480,6 +485,7 @@ fn turn_end_error_uses_the_localized_condition_key() {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
     assert_eq!(
         app.turn_end_text().as_deref(),
@@ -510,6 +516,7 @@ fn screens_render_header_and_transcript() {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -562,6 +569,7 @@ line two
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -591,6 +599,7 @@ fn transcript_follows_new_output_at_the_tail() {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -789,6 +798,7 @@ fn tool_cards_render_status_and_diffs() {
         }]),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
     let backend = TestBackend::new(80, 30);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -882,6 +892,34 @@ fn question_keys_select_navigate_skip_and_cancel() {
         map_key_with_question(page_down, false, false, false, true),
         Action::QuestionScroll(8)
     );
+}
+
+#[test]
+fn an_active_disarmed_goal_renders_and_hints_at_resume() {
+    let mut app = app();
+    let mut view = conversation(Vec::new());
+    view.goal = Some(GoalView {
+        id: GoalId::new(),
+        revision: 1,
+        objective: "ship the migration".to_string(),
+        phase: GoalPhase::Active,
+        blocked_reason: None,
+        max_goal_rounds: 2,
+        rounds_started: 0,
+        created_at: 0,
+        updated_at: 0,
+        activation: GoalActivation::Disarmed,
+    });
+    app.apply_event(CoreEvent::Conversation(view));
+    assert!(app.goal.is_some());
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("goal active 0/2"));
+    assert!(text.contains("paused after restart"));
 }
 
 #[test]
@@ -1090,6 +1128,7 @@ fn approval_modal_renders_and_defaults_to_deny() {
             rule_preview: "shell(git status:*)".to_string(),
         }),
         pending_question: None,
+        goal: None,
     }));
     assert_eq!(app.approval_choice, 0);
     let backend = TestBackend::new(90, 28);
@@ -1136,6 +1175,7 @@ fn approval_modal_keeps_choices_visible_for_large_input() {
             rule_preview: "write_file".to_string(),
         }),
         pending_question: None,
+        goal: None,
     }));
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -1818,6 +1858,7 @@ fn assistant_markdown_is_rendered_and_markers_disappear() {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();

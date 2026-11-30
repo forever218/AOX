@@ -2408,6 +2408,7 @@ async fn projections_match_a_replay_and_drive_the_view() {
     replay.register(Box::new(ApprovalProjection::default()));
     replay.register(Box::new(QuestionProjection::default()));
     replay.register(Box::new(PermissionProjection::new(PermissionMode::Auto)));
+    replay.register(Box::new(aox_goal::GoalProjection::default()));
     replay.register(Box::new(aox_session::PolicyAuditProjection::default()));
     replay.register(Box::new(WorkingDirectoryProjection::new("E:/work")));
     replay.register(Box::new(StatusProjection::default()));

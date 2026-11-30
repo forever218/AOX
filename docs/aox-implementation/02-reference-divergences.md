@@ -2575,3 +2575,31 @@ fabricates an answer and stays reconstructible from the session log.
 
 Reason: V2-22 requires a resumable, reviewable plan gate that cannot approve
 itself and keeps Plan's mutation denial.
+
+## D-88 Goals are one durable log record with a question-confirmed blocker
+
+- DSH owns goal state in a projection-backed service with `goal/change`
+  events, compare-and-set revisions, four phases, a 256-round default, model
+  tools, a `/goal` command, and a separate round driver. AOX keeps the same
+  durable semantics in `aox-goal` and adds a typed `GoalChange` session event.
+  The service is the live view; the strict projection and a resync at turn
+  boundaries keep the log authoritative.
+- Tool authority follows DSH: create/edit/pause/resume need a direct human
+  turn; complete/blocked also accept the exact current goal round; a durable
+  paused goal cannot be resumed by the model. AOX diverges by asking the user to
+  confirm a model-reported blocker through the V2-21 question seam before the
+  goal stops instead of recording the block immediately; the three-round
+  minimum applies to goal rounds.
+- The idle driver is a core-loop policy with a `goal_round_driver` switch. It
+  reserves one attached round, removes stale reservations on goal mutations,
+  blocks at the cap with `round-limit`, and disarms on an abnormal round
+  outcome instead of DSH's per-outcome pause/block table. A restart or fork
+  seeds the goal disarmed; the TUI hints `/goal resume`, and a direct human
+  "continue" lets the model rearm it.
+- Goal tools are in the default allowed set and active only when the service is
+  attached; their interactive marker keeps at most one update tool per step.
+  The objective is stored verbatim because it is model-visible through tool
+  results and round prompts.
+
+Reason: V2-23 requires one resumable goal per session with compare-and-set
+revisions, bounded automatic continuation, and a user-owned blocker decision.

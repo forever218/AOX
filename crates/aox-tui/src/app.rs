@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 
 use aox_api::{
     AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
-    DiagnosticsView, Message, MessageRole, Notice, PluginView, ProjectionSnapshot, PrunePreview,
-    QuestionOutcome, QuestionView, QueueEntry, QueueView, RecoveryReport, SessionId,
-    SessionSummary, StreamDelta, SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCardView,
-    TurnEndReason, UserAnswer, UserAnswerBatch,
+    DiagnosticsView, GoalCommand, GoalView, Message, MessageRole, Notice, PluginView,
+    ProjectionSnapshot, PrunePreview, QuestionOutcome, QuestionView, QueueEntry, QueueView,
+    RecoveryReport, SessionId, SessionSummary, StreamDelta, SubagentTaskStatus, SubagentTaskView,
+    TokenUsage, ToolCardView, TurnEndReason, UserAnswer, UserAnswerBatch,
 };
 use aox_i18n::I18n;
 use ratatui::text::Line;
@@ -123,6 +123,8 @@ pub struct App {
     pub question_answers: Vec<Option<UserAnswer>>,
     pub question_scroll: u16,
     pub question_scroll_max: u16,
+    pub goal: Option<GoalView>,
+    pub goal_notice: Option<String>,
     pub follow_tail: bool,
     pub scroll_top: usize,
     pub transcript_max_scroll: usize,
@@ -209,6 +211,8 @@ impl App {
             question_answers: Vec::new(),
             question_scroll: 0,
             question_scroll_max: 0,
+            goal: None,
+            goal_notice: None,
             follow_tail: true,
             scroll_top: 0,
             transcript_max_scroll: 0,
@@ -343,6 +347,7 @@ impl App {
         self.recovery = core.initial_recovery();
         self.recovery_banner = self.recovery.recovered();
         self.diagnostics = core.diagnostics();
+        self.goal = core.goal();
         self.working_directory = core.working_directory();
         self.commands = CommandRegistry::discover(
             std::path::Path::new(&self.diagnostics.workspace),
@@ -537,6 +542,7 @@ impl App {
         }
         self.error = None;
         self.error_from_event = false;
+        self.goal_notice = None;
         let mut message_text = input.clone();
         match self.commands.parse(&input) {
             ParsedCommand::Builtin(builtin) => {
@@ -555,6 +561,12 @@ impl App {
                 self.remember_input(&input);
                 self.clear_composer();
                 self.add_directory(&args);
+                return;
+            }
+            ParsedCommand::Goal(args) => {
+                self.remember_input(&input);
+                self.clear_composer();
+                self.run_goal_command(&args);
                 return;
             }
             ParsedCommand::Plan(args) => {
@@ -800,6 +812,7 @@ impl App {
                 self.usage = view.usage;
                 self.tool_cards = view.tool_cards;
                 self.pending_approval = view.pending_approval;
+                self.goal = view.goal.clone();
                 if !had_approval && self.pending_approval.is_some() {
                     self.approval_choice = 0;
                     self.error_details = false;
@@ -910,6 +923,7 @@ impl App {
             ParsedCommand::Cd(path) => self.change_directory(&path),
             ParsedCommand::AddDir(args) => self.add_directory(&args),
             ParsedCommand::Plan(args) => self.plan_command(&args),
+            ParsedCommand::Goal(args) => self.run_goal_command(&args),
             ParsedCommand::Prompt(text) => {
                 self.set_input(text);
                 self.submit();
@@ -938,6 +952,7 @@ impl App {
                 self.settings_open = true;
             }
             Builtin::Plan => self.plan_command(""),
+            Builtin::Goal => self.run_goal_command(""),
             Builtin::Diagnostics => {
                 self.help_open = false;
                 self.diagnostics_open = true;
@@ -964,6 +979,57 @@ impl App {
         }
         core.set_permission_mode(aox_api::PermissionMode::Plan);
         self.diagnostics.permission_mode = aox_api::PermissionMode::Plan.as_str().to_string();
+    }
+
+    fn run_goal_command(&mut self, args: &str) {
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        let command = match parse_goal_args(args) {
+            Ok(command) => command,
+            Err(message) => {
+                self.error = Some(Notice::new(aox_api::ErrorCode::InvalidInput, message));
+                return;
+            }
+        };
+        match core.goal_command(command) {
+            Ok(view) => {
+                self.goal = view;
+                self.goal_notice = Some(self.goal_notice_text());
+            }
+            Err(error) => self.error = Some(Notice::new(error.code, error.message)),
+        }
+    }
+
+    fn goal_notice_text(&self) -> String {
+        match &self.goal {
+            None => format!(
+                "{}
+{}",
+                self.i18n.text("goal-none"),
+                self.i18n.text("goal-usage")
+            ),
+            Some(goal) => {
+                let mut text = self.i18n.text_args(
+                    "goal-status",
+                    &[
+                        ("phase", goal.phase.as_str()),
+                        ("rounds", &goal.rounds_started.to_string()),
+                        ("max", &goal.max_goal_rounds.to_string()),
+                        ("activation", goal.activation.as_str()),
+                    ],
+                );
+                if let Some(reason) = &goal.blocked_reason {
+                    text.push('\n');
+                    text.push_str(&self.i18n.text_args(
+                        "goal-blocker",
+                        &[("code", &reason.code), ("message", &reason.message)],
+                    ));
+                }
+                text
+            }
+        }
     }
 
     fn change_directory(&mut self, args: &str) {
@@ -2151,6 +2217,38 @@ impl App {
         };
         Some(text)
     }
+}
+
+fn parse_goal_args(args: &str) -> Result<aox_api::GoalCommand, String> {
+    let input = args.trim();
+    if input.is_empty() {
+        return Ok(GoalCommand::Show);
+    }
+    match input.to_ascii_lowercase().as_str() {
+        "clear" => return Ok(GoalCommand::Clear),
+        "pause" => return Ok(GoalCommand::Pause),
+        "resume" => return Ok(GoalCommand::Resume),
+        "edit" => return Err("goal editing requires a replacement objective".to_string()),
+        _ => {}
+    }
+    if input
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("edit"))
+        && input.as_bytes().get(4).is_some_and(u8::is_ascii_whitespace)
+    {
+        let objective = input[4..].trim();
+        if objective.is_empty() {
+            return Err("goal editing requires a replacement objective".to_string());
+        }
+        return Ok(GoalCommand::Edit {
+            objective: Some(objective.to_string()),
+            max_goal_rounds: None,
+        });
+    }
+    Ok(GoalCommand::Create {
+        objective: input.to_string(),
+        max_goal_rounds: None,
+    })
 }
 
 fn parse_directory_args(args: &str) -> (bool, &str) {

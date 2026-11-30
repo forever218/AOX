@@ -45,6 +45,7 @@ fn empty_view(messages: Vec<Message>) -> ConversationView {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }
 }
 

@@ -9,4 +9,8 @@ active only in plan mode, requires a Markdown plan starting with `# `, and
 returns the user's Approve or Keep-planning decision through the same question
 gate. `register_read_only_builtins` (used by subagents) also includes
 `exit_plan_mode` so a plan-mode preset does not carry a plan prompt without the
-tool; without an answerer the call fails closed.
+tool; without an answerer the call fails closed. `get_goal`, `create_goal`, and
+`update_goal` expose the same-session goal service; they are active only when a
+goal service is attached, mutations return their durable change in tool
+metadata, and a model-reported blocker asks the user to confirm through the
+question gate.

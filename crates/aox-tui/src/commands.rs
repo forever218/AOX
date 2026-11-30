@@ -18,6 +18,7 @@ pub enum Builtin {
     Model,
     Permissions,
     Plan,
+    Goal,
     Diagnostics,
     Plugin,
     Compact,
@@ -38,6 +39,7 @@ impl Builtin {
             Self::Model => "model",
             Self::Permissions => "permissions",
             Self::Plan => "plan",
+            Self::Goal => "goal",
             Self::Diagnostics => "diagnostics",
             Self::Plugin => "plugin",
             Self::Compact => "compact",
@@ -58,6 +60,7 @@ impl Builtin {
             Self::Model => "Show the provider and model settings",
             Self::Permissions => "Show the permission mode",
             Self::Plan => "Enter plan mode; /plan off leaves it",
+            Self::Goal => "Set or view the goal for a long-running task",
             Self::Diagnostics => "Open diagnostics",
             Self::Plugin => "Show plugin and MCP diagnostics",
             Self::Compact => "Compact the current session",
@@ -92,6 +95,7 @@ pub enum ParsedCommand {
     Cd(String),
     AddDir(String),
     Plan(String),
+    Goal(String),
     Prompt(String),
     Unknown(String),
     None,
@@ -109,6 +113,7 @@ impl CommandRegistry {
             Builtin::Model,
             Builtin::Permissions,
             Builtin::Plan,
+            Builtin::Goal,
             Builtin::Diagnostics,
             Builtin::Plugin,
             Builtin::Compact,
@@ -189,6 +194,9 @@ impl CommandRegistry {
         }
         if name.eq_ignore_ascii_case("plan") {
             return ParsedCommand::Plan(args.to_string());
+        }
+        if name.eq_ignore_ascii_case("goal") {
+            return ParsedCommand::Goal(args.to_string());
         }
         let Some(command) = self
             .commands
@@ -334,6 +342,11 @@ mod tests {
             registry.parse("/plan design the migration"),
             ParsedCommand::Plan("design the migration".to_string())
         );
+        assert_eq!(registry.parse("/goal"), ParsedCommand::Goal(String::new()));
+        assert_eq!(
+            registry.parse("/goal edit ship it"),
+            ParsedCommand::Goal("edit ship it".to_string())
+        );
         assert_eq!(registry.parse("hello"), ParsedCommand::None);
     }
 
@@ -386,7 +399,7 @@ mod tests {
                 body: "shadow".to_string(),
             },
         });
-        assert_eq!(registry.commands().len(), 14);
+        assert_eq!(registry.commands().len(), 15);
         registry.push(CommandSpec {
             name: "deploy".to_string(),
             description: "Deploy the service".to_string(),
@@ -431,6 +444,10 @@ mod tests {
             .commands()
             .iter()
             .any(|command| command.name == "plan"));
+        assert!(registry
+            .commands()
+            .iter()
+            .any(|command| command.name == "goal"));
         assert!(registry
             .commands()
             .iter()

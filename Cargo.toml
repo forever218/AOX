@@ -13,6 +13,7 @@ authors = ["AOX contributors"]
 aox-types = { path = "crates/aox-types" }
 aox-session = { path = "crates/aox-session" }
 aox-session-jsonl = { path = "crates/aox-session-jsonl" }
+aox-goal = { path = "crates/aox-goal" }
 aox-config = { path = "crates/aox-config" }
 aox-i18n = { path = "crates/aox-i18n" }
 aox-llm = { path = "crates/aox-llm" }

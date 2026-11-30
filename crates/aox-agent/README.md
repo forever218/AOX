@@ -15,7 +15,10 @@ review restores the pre-plan mode, appends the durable mode change and a
 developer notice, and rebuilds that step's prompt and tool set. A live mode
 change during a turn rebuilds the mode-dependent scope, tool set, and prompt at
 the next step. At most one interactive tool runs per step, matching the
-single-question host seam.
+single-question host seam. Goal tools receive the live `GoalControl` and the
+turn's `GoalAuthority`; their result metadata carries a durable goal change that
+the agent appends before the tool result, and the goal prompt section appears
+only while the service is attached.
 
 Context arrives as one durable meta user message (`ContextSnapshot`) built from
 runtime providers, a host context source, and the admitted tool set. It is full

@@ -8,6 +8,7 @@ description = "Core handle, events, and frontend view models"
 
 [dependencies]
 aox-agent.workspace = true
+aox-goal.workspace = true
 aox-prompt.workspace = true
 aox-config.workspace = true
 aox-memory.workspace = true

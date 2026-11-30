@@ -112,6 +112,13 @@ error_taxonomy! {
     QueueNotPending => "QUEUE_NOT_PENDING" : ErrorQueueNotPending => "error-queue-not-pending", "The message is no longer queued.";
     ApprovalUnavailable => "APPROVAL_UNAVAILABLE" : ErrorApprovalUnavailable => "error-approval-unavailable", "The approval response was unavailable.";
     QuestionUnavailable => "QUESTION_UNAVAILABLE" : ErrorQuestionUnavailable => "error-question-unavailable", "No answerer is available for the user question.";
+    GoalNotFound => "GOAL_NOT_FOUND" : ErrorGoalNotFound => "error-goal-not-found", "No goal is currently set.";
+    GoalAlreadyExists => "GOAL_ALREADY_EXISTS" : ErrorGoalAlreadyExists => "error-goal-already-exists", "A goal is already current.";
+    GoalStaleRevision => "GOAL_STALE_REVISION" : ErrorGoalStaleRevision => "error-goal-stale-revision", "The goal changed since it was read.";
+    GoalInvalid => "GOAL_INVALID" : ErrorGoalInvalid => "error-goal-invalid", "The goal request is invalid.";
+    GoalStateCorrupt => "GOAL_STATE_CORRUPT" : ErrorGoalStateCorrupt => "error-goal-state-corrupt", "The durable goal state is invalid.";
+    GoalBusy => "GOAL_BUSY" : ErrorGoalBusy => "error-goal-busy", "The goal cannot change during a turn.";
+    GoalUnavailable => "GOAL_UNAVAILABLE" : ErrorGoalUnavailable => "error-goal-unavailable", "No goal service is attached.";
     EventLag => "EVENT_LAG" : ErrorEventLag => "error-event-lag", "Some core events were dropped.";
     AcpPrompt => "ACP_PROMPT" : ErrorAcpPrompt => "error-acp-prompt", "The prompt ended before it was admitted.";
     Timeout => "TIMEOUT" : ErrorTimeout => "error-timeout", "The operation timed out.";
@@ -454,6 +461,13 @@ mod tests {
             "QUEUE_NOT_PENDING",
             "APPROVAL_UNAVAILABLE",
             "QUESTION_UNAVAILABLE",
+            "GOAL_NOT_FOUND",
+            "GOAL_ALREADY_EXISTS",
+            "GOAL_STALE_REVISION",
+            "GOAL_INVALID",
+            "GOAL_STATE_CORRUPT",
+            "GOAL_BUSY",
+            "GOAL_UNAVAILABLE",
             "EVENT_LAG",
             "ACP_PROMPT",
             "TIMEOUT",
@@ -580,6 +594,13 @@ mod tests {
             "error-queue-not-pending",
             "error-approval-unavailable",
             "error-question-unavailable",
+            "error-goal-not-found",
+            "error-goal-already-exists",
+            "error-goal-stale-revision",
+            "error-goal-invalid",
+            "error-goal-state-corrupt",
+            "error-goal-busy",
+            "error-goal-unavailable",
             "error-event-lag",
             "error-acp-prompt",
             "error-timeout",

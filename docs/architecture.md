@@ -48,7 +48,8 @@ intent, and an ignorable flag. `derive_messages()` replays the surface to the
 model-visible history; replacements rebuild it deterministically.
 
 Format v2 adds runtime-state events (`WorkingDirectoryChanged`,
-`AdditionalDirectoriesChanged`, `PermissionModeChanged`, `PolicyDecided`) that
+`AdditionalDirectoriesChanged`, `PermissionModeChanged`, `PolicyDecided`,
+`GoalChange`) that
 carry no model content and never enter the surface, plus `ToolResultReplaced`,
 which carries a model-visible replacement and a surface replacement of the
 original result event. Format v3 adds `ContextSnapshot`, the durable meta user
@@ -276,8 +277,41 @@ streaming cannot leave a plan review running under a stale mode. The plan
 section names `exit_plan_mode` only when the tool is active and a question
 answerer is attached, so a subagent without an answerer gets read-only plan
 guidance. At most one interactive tool runs per step, because the host surfaces
-one pending question; a later interactive call gets an `INVALID_INPUT` result
-and can be retried in the next step.
+question; a later interactive call gets an `INVALID_INPUT` result and can be
+retried in the next step.
+
+### Same-session goals
+
+One durable goal can span turns. `GoalChange` events carry a complete snapshot
+or a revisioned clear tombstone; the strict fold validates ids, revision
+continuity, phase transitions, monotonic timestamps, the round cap, and
+sequential goal-round attribution on `UserMessage` sources. `aox-goal` owns the
+live service: phases active, paused, blocked, and complete; compare-and-set
+revisions; a default 256-round cap; objective edits; and a lower-kebab blocker
+reason. A completed goal can be replaced; every other current goal must be
+edited, paused, resumed, blocked, or cleared first. Process-local activation is
+separate: create and resume arm it; pause, complete, block, clear, a restart,
+and a failed round disarm it.
+
+The model tools `get_goal`, `create_goal`, and `update_goal` are active only
+when the goal service is attached. Create, edit, pause, and resume require a
+direct human turn; complete and blocked also accept the exact current goal
+round. A tool result carries the durable change in its metadata, and the agent
+appends it, so the log remains the only store. `update_goal blocked` asks the
+user to confirm through the question seam before the goal stops; a goal-round
+blocker is refused before three admitted rounds. A round-limit stop is recorded
+by the driver as a blocked goal with code `round-limit`.
+
+The optional idle driver (`goal_round_driver`, enabled by default) starts one
+automatic round at a time when the agent is idle, the inbox has no other input,
+and the goal is active and armed. A round is a normal turn whose user message
+source is `Goal { goal_id, revision, round }`; only that admitted message
+advances `rounds_started`. The driver reserves at most one round, removes a
+reservation made stale by a goal mutation, and blocks at the cap. A goal round
+that ends abnormally disarms continuation instead of retrying. A restart or fork
+loads the durable goal but starts disarmed; the TUI shows `/goal resume`, and a
+human request to continue lets the model rearm it. The `/goal` command supports
+show, create, edit, pause, resume, and clear (D-88).
 
 ## Agent loop
 

@@ -48,6 +48,7 @@ fn latency_budgets_hold_for_a_large_transcript() {
         tool_cards: std::sync::Arc::new(Vec::new()),
         pending_approval: None,
         pending_question: None,
+        goal: None,
     }));
 
     let start = Instant::now();

@@ -17,6 +17,10 @@ batch, cancellation, or unavailability; the trait never synthesizes an answer.
 such as `exit_plan_mode` exist only in one mode and recheck it at execution.
 `Tool::is_interactive` marks tools that block on a host question; the agent runs
 at most one per step so the host never has to surface two pending questions.
+`GoalControl` is the host goal service behind the model goal tools; mutations
+return a durable change that the agent appends, and `ToolContext.goal_authority`
+records whether the open turn carries direct human input or the exact goal
+round.
 
 ## Scheduling
 

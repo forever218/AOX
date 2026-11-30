@@ -151,6 +151,8 @@ pub struct PromptFacts<'a> {
     pub permission_mode: PermissionMode,
     /// Whether the plan review tool is active and answerable in this session.
     pub plan_tool: bool,
+    /// Whether the goal tools are attached to this session.
+    pub goal_tools: bool,
 }
 
 /// The system prompt and dynamic context providers used for a turn. The
@@ -177,10 +179,19 @@ pub const ORDER_OPERATING: u32 = 100;
 pub const ORDER_PLAN: u32 = 150;
 pub const ORDER_TOOLS: u32 = 200;
 pub const ORDER_TASKS: u32 = 300;
+pub const ORDER_GOAL: u32 = 350;
 pub const ORDER_SAFETY: u32 = 400;
 pub const ORDER_MEMORY: u32 = 420;
 pub const ORDER_ENVIRONMENT: u32 = 500;
 pub const ORDER_CONSTRAINTS: u32 = 450;
+
+fn goal_section() -> PromptSection {
+    PromptSection::new(
+        "goal",
+        ORDER_GOAL,
+        "A persisted goal keeps one long-running objective across automatic continuation rounds. create_goal may infer goal intent from a direct human request in any language, but do not convert routine single-turn work into a goal. Read the current goal with get_goal before updating and copy its exact id and revision. After a session resume or fork an active goal is disarmed: when a human asks to continue in any wording, use update_goal action resume. Mark complete only when the objective is actually achieved. Mark blocked only after the same blocking condition persists for at least 3 consecutive goal rounds, and report that concrete condition; difficulty, uncertainty, or useful remaining work is not blocked.",
+    )
+}
 
 fn plan_section(review_available: bool) -> PromptSection {
     let ending = if review_available {
@@ -205,6 +216,9 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
             PromptBuilder::new().with_section(PromptSection::new("custom", ORDER_IDENTITY, text));
         if facts.permission_mode == PermissionMode::Plan {
             builder = builder.with_section(plan_section(facts.plan_tool));
+        }
+        if facts.goal_tools {
+            builder = builder.with_section(goal_section());
         }
         return builder.build();
     }
@@ -245,6 +259,9 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
     if facts.permission_mode == PermissionMode::Plan {
         builder = builder.with_section(plan_section(facts.plan_tool));
     }
+    if facts.goal_tools {
+        builder = builder.with_section(goal_section());
+    }
     if let Some(memory_dir) = facts.memory_dir.filter(|dir| !dir.trim().is_empty()) {
         builder = builder.with_section(PromptSection::new(
             "memory",
@@ -278,6 +295,7 @@ mod tests {
             memory_dir: None,
             permission_mode: PermissionMode::Auto,
             plan_tool: false,
+            goal_tools: false,
         }
     }
 
@@ -306,6 +324,31 @@ mod tests {
             .map(|section| section.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, ["custom", "plan"]);
+    }
+
+    #[test]
+    fn goal_tools_add_their_policy_section() {
+        let mut goal = facts(None);
+        goal.goal_tools = true;
+        let prompt = system_prompt(&goal);
+        let section = prompt
+            .sections
+            .iter()
+            .find(|section| section.name == "goal")
+            .unwrap();
+        assert!(section.text.contains("create_goal"));
+        assert!(section.text.contains("update_goal"));
+        assert!(section.text.contains("3 consecutive goal rounds"));
+
+        let mut custom = facts(Some("Custom instructions."));
+        custom.goal_tools = true;
+        let prompt = system_prompt(&custom);
+        let names = prompt
+            .sections
+            .iter()
+            .map(|section| section.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["custom", "goal"]);
     }
 
     #[test]

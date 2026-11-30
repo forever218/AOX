@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_types::{
-    ErrorCode, PermissionDecision, PermissionMode, QuestionOutcome, SessionId, ToolCallId,
-    ToolResult, ToolSchema, UserQuestionRequest,
+    ErrorCode, GoalAuthority, GoalBlockReason, GoalError, GoalMutation, GoalRef, GoalView,
+    PermissionDecision, PermissionMode, QuestionOutcome, SessionId, ToolCallId, ToolResult,
+    ToolSchema, UserQuestionRequest,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -182,6 +183,10 @@ pub struct ToolContext {
     pub file_state: SharedFileState,
     /// The host answerer for `ask_user`. Absent means no answerer is attached.
     pub question_gate: Option<Arc<dyn QuestionGate>>,
+    /// The host goal service. Absent means goal tools fail closed.
+    pub goal_control: Option<Arc<dyn GoalControl>>,
+    /// Authority observed in the open turn for goal mutations.
+    pub goal_authority: GoalAuthority,
     progress: ProgressSink,
 }
 
@@ -204,6 +209,8 @@ impl ToolContext {
             cancel: CancellationToken::new(),
             file_state: Arc::new(std::sync::Mutex::new(FileState::new())),
             question_gate: None,
+            goal_control: None,
+            goal_authority: GoalAuthority::None,
             progress: ProgressSink::default(),
         }
     }
@@ -293,6 +300,18 @@ impl ToolContext {
         self.question_gate = Some(gate);
         self
     }
+
+    #[must_use]
+    pub fn with_goal_control(mut self, control: Arc<dyn GoalControl>) -> Self {
+        self.goal_control = Some(control);
+        self
+    }
+
+    #[must_use]
+    pub fn with_goal_authority(mut self, authority: GoalAuthority) -> Self {
+        self.goal_authority = authority;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +320,8 @@ pub struct ToolScopeContext {
     pub workspace: PathBuf,
     pub sandbox_mode: SandboxMode,
     pub permission_mode: PermissionMode,
+    /// Whether the owning agent has a goal service attached.
+    pub goal_available: bool,
 }
 
 impl ToolScopeContext {
@@ -312,6 +333,7 @@ impl ToolScopeContext {
             cwd,
             sandbox_mode: SandboxMode::WorkspaceWrite,
             permission_mode: PermissionMode::Auto,
+            goal_available: false,
         }
     }
 
@@ -326,6 +348,36 @@ impl ToolScopeContext {
         self.permission_mode = mode;
         self
     }
+
+    #[must_use]
+    pub fn with_goal_available(mut self, available: bool) -> Self {
+        self.goal_available = available;
+        self
+    }
+}
+
+/// Host goal service behind the model-facing goal tools. A tool receives the
+/// exact live service; mutations update its view and return the durable change
+/// the agent appends.
+pub trait GoalControl: Send + Sync + std::fmt::Debug {
+    fn view(&self) -> Option<GoalView>;
+    fn create(
+        &self,
+        objective: &str,
+        max_goal_rounds: Option<u32>,
+    ) -> Result<GoalMutation, GoalError>;
+    fn edit(
+        &self,
+        reference: GoalRef,
+        objective: Option<&str>,
+        max_goal_rounds: Option<u32>,
+    ) -> Result<GoalMutation, GoalError>;
+    fn pause(&self, reference: GoalRef) -> Result<GoalMutation, GoalError>;
+    fn resume(&self, reference: GoalRef) -> Result<GoalMutation, GoalError>;
+    fn complete(&self, reference: GoalRef) -> Result<GoalMutation, GoalError>;
+    fn block(&self, reference: GoalRef, reason: GoalBlockReason)
+        -> Result<GoalMutation, GoalError>;
+    fn clear(&self, reference: GoalRef) -> Result<GoalMutation, GoalError>;
 }
 
 pub trait Tool: Send + Sync {

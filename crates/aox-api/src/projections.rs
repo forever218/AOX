@@ -149,6 +149,19 @@ fn parse_plan(arguments: &str) -> Option<String> {
     aox_types::parse_plan_argument(&value).ok()
 }
 
+fn blocked_goal_reason(arguments: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(arguments).ok()?;
+    if value.get("action")?.as_str()? != "blocked" {
+        return None;
+    }
+    value
+        .get("blocked_reason")?
+        .as_str()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string)
+}
+
 impl Projection for QuestionProjection {
     fn key(&self) -> &str {
         "questions"
@@ -196,6 +209,24 @@ impl Projection for QuestionProjection {
                             intent: QuestionIntent::PlanReview,
                             detail: Some(plan),
                             questions: vec![aox_types::plan_review_question()],
+                        },
+                    );
+                }
+            }
+            SessionEventData::ToolCall {
+                call_id,
+                name,
+                arguments,
+                ..
+            } if name == "update_goal" => {
+                self.reset(call_id);
+                if let Some(reason) = blocked_goal_reason(arguments) {
+                    self.push(
+                        call_id,
+                        PendingQuestion {
+                            intent: QuestionIntent::Approval,
+                            detail: Some(reason.clone()),
+                            questions: vec![aox_types::goal_block_question(&reason)],
                         },
                     );
                 }

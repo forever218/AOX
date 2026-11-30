@@ -585,6 +585,9 @@ fn builtins_register_read_search_todo_and_ask_user() {
     assert!(registry.get("todo_write").is_some());
     assert!(registry.get("ask_user").is_some());
     assert!(registry.get("exit_plan_mode").is_some());
+    assert!(registry.get("get_goal").is_some());
+    assert!(registry.get("create_goal").is_some());
+    assert!(registry.get("update_goal").is_some());
 
     let mut read_only = ToolRegistry::new();
     register_read_only_builtins(&mut read_only);
@@ -592,6 +595,7 @@ fn builtins_register_read_search_todo_and_ask_user() {
     assert!(read_only.get("exit_plan_mode").is_some());
     assert!(read_only.get("write_file").is_none());
     assert!(read_only.get("shell").is_none());
+    assert!(read_only.get("get_goal").is_none());
 }
 
 #[test]

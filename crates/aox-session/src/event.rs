@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use aox_types::{
     redact_secrets, redact_value, AbortReason, ApprovalId, ApprovalOutcome, ApprovalRequest,
-    ContentBlock, EventSeq, Message, PermissionMode, StepId, TodoItem, TokenUsage, ToolCallId,
-    ToolResult, TurnId,
+    ContentBlock, EventSeq, GoalChange, Message, PermissionMode, StepId, TodoItem, TokenUsage,
+    ToolCallId, ToolResult, TurnId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -169,6 +169,12 @@ pub enum SessionEventData {
     AdditionalDirectoriesChanged {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         roots: Vec<String>,
+    },
+    /// One complete goal snapshot or a revisioned clear tombstone. Goal state
+    /// is model-visible through goal tools and continuation prompts, so the
+    /// payload is stored verbatim.
+    GoalChange {
+        change: GoalChange,
     },
     /// The durable permission mode. On resume this overrides the configured
     /// mode, so a runtime switch survives a restart.
@@ -496,6 +502,7 @@ fn redact_event_data(data: &mut SessionEventData) {
         | Data::CompactionSummary { .. }
         | Data::WorkingDirectoryChanged { .. }
         | Data::AdditionalDirectoriesChanged { .. }
+        | Data::GoalChange { .. }
         | Data::PermissionModeChanged { .. } => {}
     }
 }

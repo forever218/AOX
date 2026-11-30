@@ -21,6 +21,7 @@ use aox_agent::{
     MemorySession, SessionAppender, StepInbox,
 };
 use aox_config::AoxConfig;
+use aox_goal::{GoalProjection, GoalService};
 use aox_llm::{LlmAdapter, MockAdapter, StreamChunk};
 use aox_llm_anthropic::{AnthropicAdapter, AnthropicConfig};
 use aox_llm_openai::{OpenAiAdapter, OpenAiConfig};
@@ -52,6 +53,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub use aox_compact::CompactionPolicy;
+pub use aox_goal::{render_goal_round_prompt as goal_round_prompt, GoalCommand};
 pub use aox_session::{
     ProjectionSnapshot, PrunePreview, ResumeState, SessionEvent, SessionEventData, SessionOrigin,
     SessionSummary, TurnEndReason,
@@ -59,10 +61,10 @@ pub use aox_session::{
 pub use aox_session_jsonl::RecoveryReport;
 pub use aox_types::{
     AbortReason, AoxError as Notice, ApprovalId, ApprovalOutcome, ApprovalRequest, ContentBlock,
-    ErrorCode, Message, MessageId, MessageKey, MessageRole, MessageSource, PermissionMode,
-    QuestionIntent, QuestionOutcome, SessionId, StepId, TodoItem, TodoStatus, TokenUsage,
-    ToolCallId, TurnId, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption,
-    UserQuestionRequest,
+    ErrorCode, GoalActivation, GoalBlockReason, GoalError, GoalId, GoalPhase, GoalRef, GoalView,
+    Message, MessageId, MessageKey, MessageRole, MessageSource, PermissionMode, QuestionIntent,
+    QuestionOutcome, SessionId, StepId, TodoItem, TodoStatus, TokenUsage, ToolCallId, TurnId,
+    UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption, UserQuestionRequest,
 };
 pub use cards::{
     derive_tool_cards, DiffKind, DiffLine, DiffView, ToolCardError, ToolCardStatus, ToolCardView,
@@ -228,6 +230,9 @@ pub struct ConversationView {
     pub pending_approval: Option<ApprovalView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_question: Option<QuestionView>,
+    /// Current durable goal plus process-local activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -397,6 +402,8 @@ pub struct CoreSettings {
     pub managed_policy: aox_config::ManagedPolicy,
     pub managed_policy_source: Option<String>,
     pub managed_policy_error: Option<String>,
+    /// Whether an active armed goal automatically starts the next round.
+    pub goal_round_driver: bool,
 }
 
 impl Default for CoreSettings {
@@ -450,6 +457,7 @@ impl Default for CoreSettings {
             managed_policy: aox_config::ManagedPolicy::default(),
             managed_policy_source: None,
             managed_policy_error: None,
+            goal_round_driver: true,
         }
     }
 }
@@ -886,6 +894,9 @@ pub const DEFAULT_ALLOWED_TOOLS: &[&str] = &[
     "todo_write",
     "ask_user",
     "exit_plan_mode",
+    "get_goal",
+    "create_goal",
+    "update_goal",
     "memory_write",
     "skill",
     "team",
@@ -2097,6 +2108,10 @@ enum Command {
     Wake,
     ReloadPolicy(Vec<PermissionRule>),
     SetPermissionMode(PermissionMode),
+    Goal {
+        command: GoalCommand,
+        reply: std::sync::mpsc::SyncSender<Result<Option<GoalView>, GoalError>>,
+    },
     SetWorkingDirectory {
         path: PathBuf,
         allow_outside: bool,
@@ -2159,6 +2174,8 @@ pub struct CoreHandle {
     trust_store: Option<TrustStore>,
     approval_gate: Arc<CoreApprovalGate>,
     question_gate: Arc<CoreQuestionGate>,
+    goal: Arc<GoalService>,
+    goal_round_driver: Arc<AtomicBool>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -2442,6 +2459,8 @@ impl CoreHandle {
         // A recorded mode from the log wins over the configured one on resume.
         core.trust_store = settings.trust_store.clone();
         core.read_only = read_only;
+        core.goal_round_driver
+            .store(settings.goal_round_driver, Ordering::Relaxed);
         core.mcp = mcp;
         core.diagnostics = DiagnosticsView {
             session_id: core.session_id,
@@ -2510,6 +2529,7 @@ impl CoreHandle {
             memory,
             subagents,
             replay_rules,
+            read_only,
         )?;
         core.initial_recovery = recovery;
         Ok(core)
@@ -2517,7 +2537,7 @@ impl CoreHandle {
 
     pub fn new(session: Box<dyn AgentSession>, agent: Agent) -> Result<Self, CoreError> {
         let memory = agent.memory_provider();
-        Self::start(session, agent, None, memory, None, true)
+        Self::start(session, agent, None, memory, None, true, false)
     }
 
     fn start(
@@ -2527,6 +2547,7 @@ impl CoreHandle {
         memory: Arc<dyn MemoryProvider>,
         subagents: Option<Arc<InProcessSubagentProvider>>,
         replay_rules: bool,
+        read_only: bool,
     ) -> Result<Self, CoreError> {
         let session_id = session.header().id;
         let initial_cwd = session.working_directory();
@@ -2535,6 +2556,13 @@ impl CoreHandle {
             AgentError::Derive(message) => CoreError::Derive(message),
             other => CoreError::Session(format!("cannot read session log: {other}")),
         })?;
+        let goal = Arc::new(GoalService::from_events(
+            &initial_events,
+            aox_types::DEFAULT_MAX_GOAL_ROUNDS,
+        ));
+        if !read_only {
+            agent.set_goal_control(goal.clone());
+        }
         let resume_state = aox_session::resume_state(&initial_events);
         let mut initial_inbox = InboxProjection::default();
         for event in &initial_events {
@@ -2568,6 +2596,7 @@ impl CoreHandle {
             initial_cwd.clone(),
         )));
         projections.register(Box::new(StatusProjection::default()));
+        projections.register(Box::new(GoalProjection::default()));
         projections.replay(&initial_events);
         let recorded_mode = projections
             .projection::<PermissionProjection>("permission")
@@ -2700,6 +2729,9 @@ impl CoreHandle {
         let after_projections = projections.clone();
         let after_inbox = inbox.clone();
         let thread_state = runtime_state.clone();
+        let thread_goal = goal.clone();
+        let goal_round_driver = Arc::new(AtomicBool::new(true));
+        let thread_driver = goal_round_driver.clone();
         let thread = std::thread::Builder::new()
             .name("aox-core".to_string())
             .spawn(move || {
@@ -2763,6 +2795,8 @@ impl CoreHandle {
                             metrics: thread_metrics,
                             trace: thread_trace,
                             question_gate: thread_question_gate,
+                            goal: thread_goal,
+                            goal_round_driver: thread_driver,
                         },
                     ));
                 }));
@@ -2801,6 +2835,8 @@ impl CoreHandle {
             trust_store: None,
             approval_gate,
             question_gate,
+            goal,
+            goal_round_driver,
             subagents: subagent_handle,
             mcp: None,
             compact_requested,
@@ -3317,6 +3353,34 @@ impl CoreHandle {
             .unwrap_or(PermissionMode::Auto);
         self.set_permission_mode(target);
         target
+    }
+
+    /// Enables or disables automatic goal-round continuation at runtime.
+    pub fn set_goal_round_driver(&self, enabled: bool) {
+        self.goal_round_driver.store(enabled, Ordering::Relaxed);
+    }
+
+    /// The current durable goal and its live activation.
+    #[must_use]
+    pub fn goal(&self) -> Option<GoalView> {
+        self.goal.view()
+    }
+
+    /// Applies one human goal command at a core boundary.
+    pub fn goal_command(&self, command: GoalCommand) -> Result<Option<GoalView>, GoalError> {
+        if self.read_only {
+            return Err(GoalError::new(
+                ErrorCode::SessionReadOnly,
+                "the session is read-only",
+            ));
+        }
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.commands
+            .send(Command::Goal { command, reply })
+            .map_err(|_| GoalError::new(ErrorCode::CoreClosed, "the core is closed"))?;
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| GoalError::new(ErrorCode::Timeout, "the goal command timed out"))?
     }
 
     /// Replaces the text of a pending message, preserving its identity and position.
@@ -3856,6 +3920,8 @@ struct CoreLoop {
     metrics: Metrics,
     trace: TraceSink,
     question_gate: Arc<CoreQuestionGate>,
+    goal: Arc<GoalService>,
+    goal_round_driver: Arc<AtomicBool>,
 }
 
 async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreLoop) {
@@ -3876,6 +3942,8 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         metrics,
         trace,
         question_gate,
+        goal,
+        goal_round_driver,
     } = core;
     let _core_span = trace.span(
         "core.loop",
@@ -3891,7 +3959,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         state: &state,
         view: &view,
         projections: &projections,
+        status: &status,
+        inbox: &inbox,
         subagents: subagents.as_ref(),
+        goal: &goal,
     };
     loop {
         tokio::select! {
@@ -3911,6 +3982,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     Some(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
                     Some(Command::SetPermissionMode(mode)) => {
                         apply_permission_mode(&mut *session, &agent, &io, mode);
+                    }
+                    Some(Command::Goal { command, reply }) => {
+                        let result = apply_goal_command(&mut *session, &goal, &io, command);
+                        let _ = reply.send(result);
                     }
                     Some(Command::SetWorkingDirectory {
                         path,
@@ -3967,6 +4042,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
     let mut activity_turns: u32 = 0;
     let mut submits_seen = activity.submits();
     let mut last_error: Option<Notice> = None;
+    let mut goal_round: Option<GoalRoundReservation> = None;
     loop {
         if let Some(error) = inbox.failure() {
             let _ = events.send(CoreEvent::Error(Notice::new(ErrorCode::CoreInbox, error)));
@@ -3995,6 +4071,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                 None,
                 inbox.len(),
                 &events,
+                &goal,
             );
             continue;
         }
@@ -4014,6 +4091,13 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                 ErrorCode::TurnLimit,
                 format!("limit {max_turns}"),
             )));
+        }
+        if !limited && goal_round_driver.load(Ordering::Relaxed) {
+            let view = goal.view();
+            settle_goal_round(&inbox, &mut goal_round, view.as_ref());
+            if !inbox.has_next_turn() {
+                drive_goal(&inbox, &goal, &mut goal_round, &io, session.as_mut());
+            }
         }
         let input = if !limited && inbox.has_next_turn() {
             activity.begin();
@@ -4035,6 +4119,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         last_error.clone(),
                         inbox.len(),
                         &events,
+                        &goal,
                     );
                     continue;
                 }
@@ -4073,6 +4158,11 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         }
                         Some(Command::SetPermissionMode(mode)) => {
                             apply_permission_mode(&mut *session, &agent, &io, mode);
+                            continue;
+                        }
+                        Some(Command::Goal { command, reply }) => {
+                            let result = apply_goal_command(&mut *session, &goal, &io, command);
+                            let _ = reply.send(result);
                             continue;
                         }
                         Some(Command::SetWorkingDirectory {
@@ -4185,6 +4275,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             last_error.clone(),
             inbox.len(),
             &events,
+            &goal,
         );
         // The core and the agent share one log read for this turn. The view
         // already holds every event the observer and direct appends wrote.
@@ -4207,6 +4298,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             trace.clone(),
             question_gate.clone(),
             state.clone(),
+            goal.clone(),
         );
         let turn_span = trace.span(
             "turn",
@@ -4214,6 +4306,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         );
         let cancel = CancellationToken::new();
         let abort_reason = Arc::new(Mutex::new(AbortReason::UserCancel));
+        let goal_round_input = matches!(&input.source, MessageSource::Goal { .. });
         let mut pending_policy_rules: Option<Vec<PermissionRule>> = None;
         let mut pending_mode: Option<PermissionMode> = None;
         let mut shutdown = false;
@@ -4233,6 +4326,9 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     command = commands.recv() => {
                         match command {
                             Some(Command::Cancel { reason, keep_inbox }) => {
+                                if goal_round_input {
+                                    goal.disarm();
+                                }
                                 if !keep_inbox {
                                     clear_inbox(&inbox, &events);
                                 }
@@ -4261,6 +4357,12 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                                     .permission_mode = mode;
                                 pending_mode = Some(mode);
+                            }
+                            Some(Command::Goal { reply, .. }) => {
+                                let _ = reply.send(Err(GoalError::new(
+                                    ErrorCode::GoalBusy,
+                                    "the goal cannot change during a turn",
+                                )));
                             }
                             Some(Command::SetWorkingDirectory { reply, .. }) => {
                                 let _ = reply.send(Err(WorkingDirectoryError::Busy));
@@ -4329,6 +4431,25 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                 }
             }
         }
+        let goal_round_completed = goal_round_input
+            && matches!(
+                &result,
+                Ok(outcome) if outcome.reason == aox_session::TurnEndReason::Completed
+            );
+        let goal_events = {
+            let slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*slot {
+                Ok(session_view) => Some(session_view.events().to_vec()),
+                Err(_) => None,
+            }
+        };
+        if let Some(events) = goal_events {
+            goal.resync(&events);
+        }
+        if goal_round_input && !goal_round_completed {
+            goal.disarm();
+        }
+        goal_round = None;
         let failed = result.is_err();
         turn_span.end(
             if failed { "warn" } else { "info" },
@@ -4358,6 +4479,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             last_error.clone(),
             inbox.len(),
             &events,
+            &goal,
         );
     }
     if let Some(provider) = &subagents {
@@ -4430,6 +4552,7 @@ fn make_observer(
     trace: TraceSink,
     question_gate: Arc<CoreQuestionGate>,
     runtime_state: Arc<Mutex<RuntimeContext>>,
+    goal: Arc<GoalService>,
 ) -> EventObserver {
     Arc::new(move |event| {
         metrics.apply(event);
@@ -4437,6 +4560,16 @@ fn make_observer(
         if let SessionEventData::ToolCall { call_id, name, .. } = &event.data {
             if name == "ask_user" || name == aox_types::EXIT_PLAN_MODE_TOOL {
                 question_gate.reset(call_id);
+            }
+        }
+        if let SessionEventData::UserMessage { message } = &event.data {
+            if let MessageSource::Goal {
+                goal_id,
+                revision,
+                round,
+            } = &message.source
+            {
+                let _ = goal.record_round(*goal_id, *revision, *round);
             }
         }
         if let SessionEventData::PermissionModeChanged { mode, previous } = &event.data {
@@ -4521,6 +4654,7 @@ fn make_observer(
             tool_cards,
             pending_approval: pending,
             pending_question,
+            goal: goal.view(),
         }));
     })
 }
@@ -4539,6 +4673,7 @@ fn view_changed(event: &SessionEvent) -> bool {
                 | SessionEventData::TurnEnd { .. }
                 | SessionEventData::ApprovalAsked { .. }
                 | SessionEventData::ApprovalDecided { .. }
+                | SessionEventData::GoalChange { .. }
         )
 }
 
@@ -4611,7 +4746,10 @@ struct CoreIO<'a> {
     state: &'a Arc<Mutex<RuntimeContext>>,
     view: &'a SharedView,
     projections: &'a Arc<Mutex<ProjectionRegistry>>,
+    status: &'a Arc<Mutex<AgentStatus>>,
+    inbox: &'a Arc<InboxWriter>,
     subagents: Option<&'a Arc<InProcessSubagentProvider>>,
+    goal: &'a Arc<GoalService>,
 }
 
 fn drain_idle_commands(
@@ -4632,6 +4770,10 @@ fn drain_idle_commands(
             Ok(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
             Ok(Command::SetPermissionMode(mode)) => {
                 apply_permission_mode(session, agent, io, mode);
+            }
+            Ok(Command::Goal { command, reply }) => {
+                let result = apply_goal_command(session, io.goal, io, command);
+                let _ = reply.send(result);
             }
             Ok(Command::SetWorkingDirectory {
                 path,
@@ -4674,6 +4816,177 @@ fn approval_policy_for(mode: PermissionMode) -> ApprovalPolicy {
     match mode {
         PermissionMode::DontAsk => ApprovalPolicy::Never,
         _ => ApprovalPolicy::Ask,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GoalRoundReservation {
+    goal_id: GoalId,
+    revision: u32,
+    round: u32,
+    message_id: MessageId,
+}
+
+fn settle_goal_round(
+    inbox: &InboxWriter,
+    reservation: &mut Option<GoalRoundReservation>,
+    view: Option<&GoalView>,
+) {
+    let Some(current) = reservation.as_ref() else {
+        return;
+    };
+    let valid = view.is_some_and(|view| {
+        view.id == current.goal_id
+            && view.revision == current.revision
+            && view.phase == GoalPhase::Active
+            && view.activation == GoalActivation::Armed
+            && current.round == view.rounds_started.saturating_add(1)
+    });
+    if !valid {
+        let _ = inbox.remove(current.message_id);
+        *reservation = None;
+    }
+}
+
+fn drive_goal(
+    inbox: &InboxWriter,
+    goal: &GoalService,
+    reservation: &mut Option<GoalRoundReservation>,
+    io: &CoreIO<'_>,
+    session: &mut dyn AgentSession,
+) {
+    if reservation.is_some() || inbox.has_next_turn() {
+        return;
+    }
+    let Some(view) = goal.view() else {
+        return;
+    };
+    if view.phase != GoalPhase::Active || view.activation != GoalActivation::Armed {
+        return;
+    }
+    if view.rounds_started >= view.max_goal_rounds {
+        let reason = GoalBlockReason {
+            code: "round-limit".to_string(),
+            message: format!(
+                "Goal reached its configured limit of {} rounds.",
+                view.max_goal_rounds
+            ),
+        };
+        if let Ok(mutation) = goal.block(view.reference(), reason) {
+            let _ = append_goal_change(session, goal, io, &mutation.change);
+        }
+        return;
+    }
+    let round = view.rounds_started + 1;
+    let message = Message::new(
+        MessageRole::User,
+        MessageSource::Goal {
+            goal_id: view.id,
+            revision: view.revision,
+            round,
+        },
+        vec![ContentBlock::text(goal_round_prompt(&view, round))],
+    );
+    let message_id = message.id;
+    if inbox.insert(InboxTarget::NextTurn, message).is_err() {
+        goal.disarm();
+        return;
+    }
+    *reservation = Some(GoalRoundReservation {
+        goal_id: view.id,
+        revision: view.revision,
+        round,
+        message_id,
+    });
+}
+
+fn apply_goal_command(
+    session: &mut dyn AgentSession,
+    goal: &GoalService,
+    io: &CoreIO<'_>,
+    command: GoalCommand,
+) -> Result<Option<GoalView>, GoalError> {
+    match command {
+        GoalCommand::Show => Ok(goal.view()),
+        GoalCommand::Create {
+            objective,
+            max_goal_rounds,
+        } => {
+            let mutation = goal.create(&objective, max_goal_rounds)?;
+            append_goal_change(session, goal, io, &mutation.change)?;
+            Ok(mutation.view)
+        }
+        GoalCommand::Edit {
+            objective,
+            max_goal_rounds,
+        } => {
+            let view = goal.view().ok_or_else(missing_goal)?;
+            let mutation = goal.edit(view.reference(), objective.as_deref(), max_goal_rounds)?;
+            append_goal_change(session, goal, io, &mutation.change)?;
+            Ok(mutation.view)
+        }
+        GoalCommand::Pause => {
+            let view = goal.view().ok_or_else(missing_goal)?;
+            let mutation = goal.pause(view.reference())?;
+            append_goal_change(session, goal, io, &mutation.change)?;
+            Ok(mutation.view)
+        }
+        GoalCommand::Resume => {
+            let view = goal.view().ok_or_else(missing_goal)?;
+            let mutation = goal.resume(view.reference())?;
+            append_goal_change(session, goal, io, &mutation.change)?;
+            Ok(mutation.view)
+        }
+        GoalCommand::Clear => {
+            let view = goal.view().ok_or_else(missing_goal)?;
+            let mutation = goal.clear(view.reference())?;
+            append_goal_change(session, goal, io, &mutation.change)?;
+            Ok(None)
+        }
+    }
+}
+
+fn missing_goal() -> GoalError {
+    GoalError::new(ErrorCode::GoalNotFound, "no goal is currently set")
+}
+
+fn append_goal_change(
+    session: &mut dyn AgentSession,
+    goal: &GoalService,
+    io: &CoreIO<'_>,
+    change: &aox_types::GoalChange,
+) -> Result<(), GoalError> {
+    let appended = session.append(&[NewSessionEvent::new(SessionEventData::GoalChange {
+        change: change.clone(),
+    })]);
+    match appended {
+        Ok(appended) => {
+            if let Err(error) = session.flush() {
+                let _ = io.events.send(CoreEvent::Error(write_notice(&error)));
+            }
+            publish_appended(io, &appended);
+            let status = *io
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            send_conversation(
+                io.view,
+                io.projections,
+                session.header().id,
+                status,
+                None,
+                io.inbox.len(),
+                io.events,
+                io.goal,
+            );
+            Ok(())
+        }
+        Err(error) => {
+            if let Ok(events) = session.events() {
+                goal.resync(&events);
+            }
+            Err(GoalError::new(ErrorCode::SessionWrite, error.to_string()))
+        }
     }
 }
 
@@ -4833,6 +5146,7 @@ fn apply_view(view: &SharedView, event: &SessionEvent, events: &broadcast::Sende
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_conversation(
     view: &SharedView,
     projections: &Arc<Mutex<ProjectionRegistry>>,
@@ -4841,6 +5155,7 @@ fn send_conversation(
     last_error: Option<Notice>,
     queued_inputs: usize,
     events: &broadcast::Sender<CoreEvent>,
+    goal: &Arc<GoalService>,
 ) {
     let mut slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let session_view = match &mut *slot {
@@ -4911,6 +5226,7 @@ fn send_conversation(
         tool_cards,
         pending_approval: pending,
         pending_question,
+        goal: goal.view(),
     }));
 }
 

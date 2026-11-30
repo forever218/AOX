@@ -38,6 +38,7 @@ fn render_soak_keeps_drawing_without_panicking() {
             tool_cards: std::sync::Arc::new(Vec::new()),
             pending_approval: None,
             pending_question: None,
+            goal: None,
         }));
         app.apply_event(CoreEvent::Stream(StreamDelta::Text(format!(
             "delta {round} "

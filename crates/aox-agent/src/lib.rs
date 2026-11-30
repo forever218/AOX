@@ -39,14 +39,15 @@ use aox_session::{
     ToolSetChange, TurnEndReason,
 };
 use aox_tools::{
-    FileState, PreToolDecision, QuestionGate, SharedFileState, ToolCallView, ToolContext,
-    ToolError, ToolInvocation, ToolPipeline, ToolRegistry, ToolResultSpiller, ToolScheduler,
-    ToolScopeContext,
+    FileState, GoalControl, PreToolDecision, QuestionGate, SharedFileState, ToolCallView,
+    ToolContext, ToolError, ToolInvocation, ToolPipeline, ToolRegistry, ToolResultSpiller,
+    ToolScheduler, ToolScopeContext,
 };
 use aox_types::{
     redact_secrets, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest, ContentBlock,
-    ErrorCode, Message, MessageKey, MessageRole, MessageSource, PermissionDecision, PermissionMode,
-    StepId, TodoItem, ToolCallId, ToolResult, ToolSchema, TurnId, EXIT_PLAN_MODE_TOOL,
+    ErrorCode, GoalAuthority, GoalChange, Message, MessageKey, MessageRole, MessageSource,
+    PermissionDecision, PermissionMode, StepId, TodoItem, ToolCallId, ToolResult, ToolSchema,
+    TurnId, EXIT_PLAN_MODE_TOOL,
 };
 use futures_util::{pin_mut, StreamExt};
 use serde_json::{json, Value};
@@ -668,6 +669,7 @@ pub struct Agent {
     approval: Option<Arc<ApprovalService>>,
     approval_gate: Option<Arc<dyn ApprovalGate>>,
     question_gate: Option<Arc<dyn QuestionGate>>,
+    goal_control: Option<Arc<dyn GoalControl>>,
     pipeline: ToolPipeline,
     spiller: Option<Arc<ToolResultSpiller>>,
     inbox: Arc<Mutex<Inbox>>,
@@ -740,6 +742,7 @@ impl Agent {
         cwd: &'a str,
         mode: PermissionMode,
         plan_tool: bool,
+        goal_tools: bool,
     ) -> PromptFacts<'a> {
         PromptFacts {
             workspace: cwd,
@@ -753,6 +756,7 @@ impl Agent {
             memory_dir: self.config.memory.as_deref(),
             permission_mode: mode,
             plan_tool,
+            goal_tools,
         }
     }
 
@@ -764,10 +768,19 @@ impl Agent {
                 .is_some()
     }
 
+    fn goal_tools_available(&self, scope: &ToolScopeContext) -> bool {
+        self.goal_control.is_some()
+            && self
+                .tools
+                .get_admitted_for("get_goal", scope, &self.admission)
+                .is_some()
+    }
+
     fn tool_scope(&self, cwd: &str) -> ToolScopeContext {
         ToolScopeContext::new(cwd.to_string())
             .with_workspace(cwd.to_string())
             .with_permission_mode(self.policy.mode().unwrap_or(PermissionMode::Auto))
+            .with_goal_available(self.goal_control.is_some())
     }
 
     /// Rebuilds the mode-dependent request state after a live mode change.
@@ -786,9 +799,10 @@ impl Agent {
         *tool_specs = self.tools.specs_for_admitted(scope, &self.admission);
         let cwd = scope.cwd.to_string_lossy().to_string();
         let plan_tool = self.plan_review_available(scope);
+        let goal_tools = self.goal_tools_available(scope);
         let prompt = self
             .prompt_provider
-            .system_prompt(&self.prompt_facts(&cwd, mode, plan_tool));
+            .system_prompt(&self.prompt_facts(&cwd, mode, plan_tool, goal_tools));
         let boundary = prompt.cache_boundary;
         *system_prompt = (!prompt.text.is_empty()).then_some(prompt.text);
         *cache_boundary = boundary;
@@ -823,6 +837,7 @@ impl Agent {
             approval: None,
             approval_gate: None,
             question_gate: None,
+            goal_control: None,
             pipeline: ToolPipeline::new(),
             spiller: None,
             inbox: Arc::new(Mutex::new(Inbox::new())),
@@ -891,6 +906,16 @@ impl Agent {
 
     pub fn set_question_gate(&mut self, gate: Arc<dyn QuestionGate>) {
         self.question_gate = Some(gate);
+    }
+
+    #[must_use]
+    pub fn with_goal_control(mut self, control: Arc<dyn GoalControl>) -> Self {
+        self.goal_control = Some(control);
+        self
+    }
+
+    pub fn set_goal_control(&mut self, control: Arc<dyn GoalControl>) {
+        self.goal_control = Some(control);
     }
 
     pub fn add_session_rule(&self, rule: &str) {
@@ -1347,10 +1372,12 @@ impl Agent {
 
         let mut tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
         let plan_tool = self.plan_review_available(&scope);
+        let goal_tools = self.goal_tools_available(&scope);
         let prompt = self.prompt_provider.system_prompt(&self.prompt_facts(
             &cwd,
             self.policy.mode().unwrap_or(PermissionMode::Auto),
             plan_tool,
+            goal_tools,
         ));
         let mut cache_boundary = prompt.cache_boundary;
         let mut system_prompt = (!prompt.text.is_empty()).then(|| prompt.text.clone());
@@ -2108,6 +2135,24 @@ impl Agent {
                 })
                 .collect::<Vec<_>>();
             for result in &results {
+                if let Some(change) = result
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("goal_change"))
+                {
+                    let change: GoalChange =
+                        serde_json::from_value(change.clone()).map_err(|error| {
+                            AgentError::Derive(format!("invalid goal change: {error}"))
+                        })?;
+                    append(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        vec![NewSessionEvent::new(SessionEventData::GoalChange {
+                            change,
+                        })],
+                    )?;
+                }
                 if let Some(todos) = result.meta.as_ref().and_then(|meta| meta.get("todos")) {
                     if let Ok(todos) = serde_json::from_value::<Vec<TodoItem>>(todos.clone()) {
                         append(
@@ -2248,10 +2293,12 @@ impl Agent {
         // request's schemas and cached prefix.
         let tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
         let plan_tool = self.plan_review_available(&scope);
+        let goal_tools = self.goal_tools_available(&scope);
         let prompt = self.prompt_provider.system_prompt(&self.prompt_facts(
             &cwd,
             self.policy.mode().unwrap_or(PermissionMode::Auto),
             plan_tool,
+            goal_tools,
         ));
         let (_, max_output_tokens) = self.model_limits(&self.config.model);
         let base = ModelRequest {
@@ -3139,9 +3186,13 @@ impl Agent {
             .with_sandbox_read(self.config.sandbox_read)
             .with_sandbox_network(self.config.sandbox_network)
             .with_cancel(cancel.clone())
-            .with_file_state(self.file_state.clone());
+            .with_file_state(self.file_state.clone())
+            .with_goal_authority(goal_authority(sink.events.as_slice()));
         if let Some(gate) = &self.question_gate {
             context = context.with_question_gate(gate.clone());
+        }
+        if let Some(control) = &self.goal_control {
+            context = context.with_goal_control(control.clone());
         }
         if let Some(observer) = &self.tool_progress {
             context = context.with_progress(observer.clone());
@@ -3804,6 +3855,34 @@ fn append(
         }
     }
     Ok(appended)
+}
+
+fn goal_authority(events: &[SessionEvent]) -> GoalAuthority {
+    let start = events
+        .iter()
+        .rposition(|event| matches!(event.data, SessionEventData::TurnStart { .. }))
+        .map_or(0, |index| index.saturating_add(1));
+    let mut round = None;
+    for event in &events[start..] {
+        if let SessionEventData::UserMessage { message } = &event.data {
+            match &message.source {
+                MessageSource::User => return GoalAuthority::DirectHuman,
+                MessageSource::Goal {
+                    goal_id,
+                    revision,
+                    round: number,
+                } => round = Some((*goal_id, *revision, *number)),
+                _ => {}
+            }
+        }
+    }
+    round.map_or(GoalAuthority::None, |(goal_id, revision, round)| {
+        GoalAuthority::GoalRound {
+            goal_id,
+            revision,
+            round,
+        }
+    })
 }
 
 /// Appends one request header, keeps the in-memory tool history in step with

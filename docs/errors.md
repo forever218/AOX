@@ -48,6 +48,13 @@ rename is a breaking data change.
 | `QUEUE_NOT_PENDING` | `error-queue-not-pending` | The message is no longer queued. |
 | `APPROVAL_UNAVAILABLE` | `error-approval-unavailable` | The approval response was unavailable. |
 | `QUESTION_UNAVAILABLE` | `error-question-unavailable` | No answerer is available for the user question. |
+| `GOAL_NOT_FOUND` | `error-goal-not-found` | No goal is currently set. |
+| `GOAL_ALREADY_EXISTS` | `error-goal-already-exists` | A goal is already current. |
+| `GOAL_STALE_REVISION` | `error-goal-stale-revision` | The goal changed since it was read. |
+| `GOAL_INVALID` | `error-goal-invalid` | The goal request is invalid. |
+| `GOAL_STATE_CORRUPT` | `error-goal-state-corrupt` | The durable goal state is invalid. |
+| `GOAL_BUSY` | `error-goal-busy` | The goal cannot change during a turn. |
+| `GOAL_UNAVAILABLE` | `error-goal-unavailable` | No goal service is attached. |
 | `EVENT_LAG` | `error-event-lag` | Some core events were dropped. |
 | `ACP_PROMPT` | `error-acp-prompt` | The prompt ended before it was admitted. |
 | `TIMEOUT` | `error-timeout` | The operation timed out. |

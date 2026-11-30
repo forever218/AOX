@@ -212,6 +212,30 @@ planning；TUI、SDK 与 ACP 复用同一问题通道。批准会离开计划模
 只会得到只读计划指引。每一步最多运行一个交互工具，因为宿主只呈现一个待答
 问题；同一步中后续的交互调用会得到 `INVALID_INPUT` 结果，可在下一步重试。
 
+### 同会话目标
+
+一个持久目标可以跨多个回合。`GoalChange` 事件携带完整快照或带修订号的清除
+墓碑；严格折叠校验 id、修订连续性、阶段转换、单调时间戳、回合上限，以及
+`UserMessage` 来源上的连续目标轮次归属。`aox-goal` 拥有实时服务：active、
+paused、blocked、complete 四个阶段；CAS 修订；默认 256 轮上限；目标编辑；
+lower-kebab 阻塞原因。完成的目标可以被替换；其他当前目标必须先编辑、暂停、
+恢复、阻塞或清除。进程内 activation 独立存在：创建与恢复会 arm；暂停、完成、
+阻塞、清除、重启与失败轮次会 disarm。
+
+`get_goal`、`create_goal` 与 `update_goal` 仅在连接目标服务时可用。创建、编辑、
+暂停、恢复需要直接的人类回合；完成与阻塞也接受当前目标轮次。工具结果在 meta
+中携带持久变更，由 agent 追加，因此日志仍是唯一存储。`update_goal blocked`
+会通过问题通道让用户确认后才停止目标；目标轮次的阻塞在三个已承认轮次之前会被
+拒绝。达到轮次上限时，driver 以 `round-limit` 记录 blocked。
+
+可选的空闲 driver（`goal_round_driver`，默认开启）在 agent 空闲、收件箱没有
+其他输入、且目标 active 并 armed 时，一次启动一个自动轮次。轮次是普通回合，
+其 user 消息来源为 `Goal { goal_id, revision, round }`；只有该消息被承认才推进
+`rounds_started`。driver 最多保留一个轮次预约，目标变更会使旧预约失效并被
+移除，达到上限时阻塞。异常结束的目标轮次只会 disarm，不会自动重试。重启或
+fork 会加载持久目标但保持 disarmed；TUI 提示 `/goal resume`，人类要求继续时
+模型可重新 arm。`/goal` 支持查看、创建、编辑、暂停、恢复与清除（D-88）。
+
 ## 4. Agent 循环
 
 每个 turn 开始前，agent 组装分节系统提示：身份、工作规则、工具指引、
