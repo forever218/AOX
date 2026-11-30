@@ -66,11 +66,12 @@ pub use aox_session::{
 pub use aox_session_jsonl::RecoveryReport;
 pub use aox_types::{
     AbortReason, AoxError as Notice, ApprovalId, ApprovalOutcome, ApprovalRequest, ContentBlock,
-    ErrorCode, GoalActivation, GoalBlockReason, GoalError, GoalId, GoalPhase, GoalRef, GoalView,
-    JobId, JobStatus, JobView, Message, MessageId, MessageKey, MessageRole, MessageSource,
-    PermissionMode, QuestionIntent, QuestionOutcome, ScheduleId, ScheduleStatus, ScheduleView,
-    SessionId, StepId, TodoItem, TodoStatus, TokenUsage, ToolCallId, TurnId, UserAnswer,
-    UserAnswerBatch, UserQuestion, UserQuestionOption, UserQuestionRequest,
+    DeliverableView, ErrorCode, GoalActivation, GoalBlockReason, GoalError, GoalId, GoalPhase,
+    GoalRef, GoalView, JobId, JobStatus, JobView, Message, MessageId, MessageKey, MessageRole,
+    MessageSource, PermissionMode, PresentedFile, QuestionIntent, QuestionOutcome, ScheduleId,
+    ScheduleStatus, ScheduleView, SessionId, StepId, TodoItem, TodoStatus, TokenUsage, ToolCallId,
+    TurnId, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption, UserQuestionRequest,
+    WorkspaceChangedFile, WorkspaceChangesSummary,
 };
 pub use cards::{
     derive_tool_cards, DiffKind, DiffLine, DiffView, ToolCardError, ToolCardStatus, ToolCardView,
@@ -79,7 +80,10 @@ pub use metrics::MetricsView;
 pub use runtime::{Runtime, RuntimeBuilder, RuntimeProviders, SessionWorkspace, WorkspaceProvider};
 
 use crate::metrics::Metrics;
-pub use projections::{ApprovalProjection, QuestionProjection, StatusProjection};
+pub use projections::{
+    ApprovalProjection, DeliverablesProjection, QuestionProjection, StatusProjection,
+    WorkspaceChangesProjection,
+};
 pub use trace::{TraceSink, TraceSpan, TRACE_FILE_ENV};
 pub use trust::{default_trust_store, TrustStore};
 use view::SessionView;
@@ -2835,6 +2839,8 @@ impl CoreHandle {
         )));
         projections.register(Box::new(StatusProjection::default()));
         projections.register(Box::new(GoalProjection::default()));
+        projections.register(Box::new(DeliverablesProjection::default()));
+        projections.register(Box::new(WorkspaceChangesProjection::default()));
         projections.replay(&initial_events);
         let recorded_mode = projections
             .projection::<PermissionProjection>("permission")

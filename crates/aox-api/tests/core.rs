@@ -5,7 +5,8 @@ use std::time::Duration;
 use aox_agent::{Agent, AgentConfig, AgentSession, MemorySession};
 use aox_api::{
     local_agent, AgentStatus, ApprovalOutcome, ApprovalProjection, ApprovalRequest, CoreEvent,
-    CoreHandle, CoreSettings, Message, QuestionProjection, StatusProjection,
+    CoreHandle, CoreSettings, DeliverablesProjection, Message, QuestionProjection,
+    StatusProjection, WorkspaceChangesProjection,
 };
 use aox_llm::{MockAdapter, MockResponse};
 use aox_policy::{
@@ -2412,6 +2413,8 @@ async fn projections_match_a_replay_and_drive_the_view() {
     replay.register(Box::new(aox_session::PolicyAuditProjection::default()));
     replay.register(Box::new(WorkingDirectoryProjection::new("E:/work")));
     replay.register(Box::new(StatusProjection::default()));
+    replay.register(Box::new(DeliverablesProjection::default()));
+    replay.register(Box::new(WorkspaceChangesProjection::default()));
     replay.replay(&session_events);
     assert_eq!(live, replay.snapshot());
     assert_eq!(live.as_of_seq, session_events.last().unwrap().seq);
@@ -2808,7 +2811,9 @@ async fn a_blocked_turn_recovers_after_manual_compaction() {
         ],
     );
     let settings = CoreSettings {
-        context_window: 6_000,
+        // The static prompt (system plus tool schemas) must fit the blocking
+        // threshold so the compacted session can recover.
+        context_window: 10_000,
         max_output_tokens: 100,
         // Auto-compaction would replace the history before the blocking check
         // and consume the summary response the manual compaction needs.

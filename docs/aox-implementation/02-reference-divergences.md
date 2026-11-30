@@ -2703,3 +2703,39 @@ TUI roster.
 
 Reason: V2-26 requires a content-addressed attachment store, verified reads,
 deduplication, route-sized request images, and reference-only session logs.
+
+## D-92 Deliverables and turn changes are durable client-only events
+
+- DSH announces a successful `present` with `deliverables/presented
+  {turn, callId, files}` and announces a turn's changed files with
+  `workspace/changes {turn}` while keeping the summary and comparisons in
+  memory on the host. AOX keeps the same event boundaries but stores the
+  changed-file summary itself in the event, so a resumed session, ACP client,
+  or SDK client renders both cards without a host-side summary service. Neither
+  event carries a surface intent, and the session log remains the only store.
+- The recorder opens on `TurnStart` for top-level sessions and is skipped for
+  subagent children, matching DSH's eligibility rule. `write_file` and
+  `edit_file` targets are captured once per turn after policy and approval,
+  before the tool body; the final content is compared at turn end. Each side is
+  read up to 2 MiB, a NUL in the first 8,000 bytes marks the file binary, and a
+  line comparison with a 100 ms budget produces the added/deleted counts.
+  Files outside the working directory under the host temporary root are
+  excluded; up to 500 files are listed and the complete count and line totals
+  remain in the summary.
+- The two new event kinds bump the session format to v4 with an identity
+  migration from v3, so an older binary refuses the generation instead of
+  failing on an unknown event.
+- AOX takes no git tree snapshots and serves no on-demand whole-file diff
+  comparison. The task makes snapshots optional; the durable summary carries
+  counts, binary/oversized markers, and paths, while full diffs remain in the
+  file tools' own tool cards.
+- `present` validates one to eight non-empty paths that resolve to existing
+  regular files, requires an open turn, and stores absolute paths with optional
+  descriptions. The event is appended only after a successful tool result.
+  Descriptions are host-facing text and are secret-redacted; paths stay
+  unredacted, with the Windows verbatim prefix removed, so clients can open
+  them. The TUI shows the latest delivery and latest changed-file card after
+  the turn ends.
+
+Reason: V2-27 requires durable, client-only delivery and changed-file events,
+whole-file captures, and rendered TUI cards without a second mutable store.

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aox_api::{
-    ContentBlock, DiffKind, GoalActivation, GoalPhase, MessageRole, MessageSource,
+    AgentStatus, ContentBlock, DiffKind, GoalActivation, GoalPhase, MessageRole, MessageSource,
     PluginSurfaceView, QuestionIntent, SubagentTaskStatus, ToolCallId, ToolCardStatus,
     ToolCardView,
 };
@@ -360,7 +360,97 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
             push_tool_card(&mut lines, app, card);
         }
     }
+    push_presentation_cards(&mut lines, app);
     lines
+}
+
+/// Delivered files and the latest turn's changed-file summary. Both events
+/// are client-only; the cards appear once the turn that produced them ends.
+fn push_presentation_cards(lines: &mut Vec<Line<'static>>, app: &App) {
+    if matches!(app.status, AgentStatus::Running | AgentStatus::Maintenance) {
+        return;
+    }
+    if let Some(delivery) = app.deliverables.last() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  ⏺ {}",
+                app.i18n.text_args(
+                    "deliverables-title",
+                    &[("turn", &delivery.turn.get().to_string())]
+                )
+            ),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for file in &delivery.files {
+            let text = match &file.description {
+                Some(description) => format!("    {} — {description}", file.path),
+                None => format!("    {}", file.path),
+            };
+            lines.push(Line::from(Span::styled(
+                text,
+                Style::default().fg(Color::White),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
+    let Some(summary) = app.workspace_changes.last() else {
+        return;
+    };
+    lines.push(Line::from(Span::styled(
+        format!(
+            "  ⏺ {}",
+            app.i18n.text_args(
+                "changed-files-title",
+                &[("turn", &summary.turn.get().to_string())]
+            )
+        ),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "    {}",
+            app.i18n.text_args(
+                "changed-files-counts",
+                &[
+                    ("added", &summary.added.to_string()),
+                    ("deleted", &summary.deleted.to_string()),
+                    ("total", &summary.total.to_string()),
+                ],
+            )
+        ),
+        Style::default().fg(Color::Gray),
+    )));
+    const SHOWN_FILES: usize = 20;
+    for file in summary.files.iter().take(SHOWN_FILES) {
+        let counts = if file.oversized {
+            app.i18n.text("changed-files-oversized")
+        } else if file.binary {
+            app.i18n.text("changed-files-binary")
+        } else {
+            format!("+{} -{}", file.added, file.deleted)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("    {}  {counts}", file.display),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    if summary.total > SHOWN_FILES {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "    {}",
+                app.i18n.text_args(
+                    "changed-files-more",
+                    &[("count", &(summary.total - SHOWN_FILES).to_string())]
+                )
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(""));
 }
 
 fn build_live_lines(app: &App) -> Vec<Line<'static>> {
@@ -2228,5 +2318,58 @@ mod tests {
         assert_eq!(layout.cursor_row, 19);
         assert_eq!(layout.scroll_for(COMPOSER_MAX_ROWS), 12);
         assert_eq!(layout.rows[12], "  l12");
+    }
+
+    #[test]
+    fn presentation_cards_render_only_after_the_turn_ends() {
+        let mut app = App::new(aox_i18n::I18n::new(aox_i18n::Locale::EnUs).unwrap());
+        app.deliverables.push(aox_api::DeliverableView {
+            turn: aox_api::TurnId::new(2),
+            call_id: ToolCallId::new("call-present").unwrap(),
+            files: vec![aox_api::PresentedFile {
+                path: "E:/work/report.md".to_string(),
+                description: Some("final".to_string()),
+            }],
+        });
+        app.workspace_changes
+            .push(aox_api::WorkspaceChangesSummary {
+                turn: aox_api::TurnId::new(2),
+                cwd: "E:/work".to_string(),
+                files: vec![aox_api::WorkspaceChangedFile {
+                    path: "src/main.rs".to_string(),
+                    display: "src/main.rs".to_string(),
+                    added: 2,
+                    deleted: 1,
+                    binary: false,
+                    oversized: false,
+                }],
+                total: 1,
+                added: 2,
+                deleted: 1,
+            });
+
+        app.status = AgentStatus::Running;
+        let running = text_of(build_committed_lines(&app));
+        assert!(!running.contains("Delivered files"));
+
+        app.status = AgentStatus::Idle;
+        let idle = text_of(build_committed_lines(&app));
+        assert!(idle.contains("Delivered files (turn 2)"));
+        assert!(idle.contains("E:/work/report.md — final"));
+        assert!(idle.contains("Changed files (turn 2)"));
+        assert!(idle.contains("src/main.rs  +2 -1"));
+    }
+
+    fn text_of(lines: Vec<Line<'static>>) -> String {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }

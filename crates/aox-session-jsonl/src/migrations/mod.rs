@@ -11,6 +11,7 @@ use serde_json::Value;
 mod v0_to_v1;
 mod v1_to_v2;
 mod v2_to_v3;
+mod v3_to_v4;
 
 /// One migration edge. A step must preserve the event count, order, and
 /// sequence numbers because surface ranges reference them.
@@ -41,7 +42,7 @@ pub(crate) struct Migrations {
 impl Migrations {
     pub(crate) fn production() -> Self {
         // v0_to_v1 stays test-only: v0 was never released.
-        Self::new(vec![v1_to_v2::step(), v2_to_v3::step()])
+        Self::new(vec![v1_to_v2::step(), v2_to_v3::step(), v3_to_v4::step()])
     }
 
     fn new(steps: Vec<MigrationStep>) -> Self {
@@ -71,7 +72,12 @@ impl Migrations {
 
     #[cfg(test)]
     pub(crate) fn test_only() -> Self {
-        Self::new(vec![v0_to_v1::step(), v1_to_v2::step(), v2_to_v3::step()])
+        Self::new(vec![
+            v0_to_v1::step(),
+            v1_to_v2::step(),
+            v2_to_v3::step(),
+            v3_to_v4::step(),
+        ])
     }
 
     /// Refuses a future format and an older format without a complete adjacent
@@ -530,20 +536,20 @@ mod tests {
             production.ensure_supported(0, path),
             Err(StoreError::NoMigrationPath {
                 version: 0,
-                current: 3,
+                current: CURRENT_FORMAT_VERSION,
                 ..
             })
         ));
         assert!(matches!(
-            production.ensure_supported(4, path),
+            production.ensure_supported(CURRENT_FORMAT_VERSION + 1, path),
             Err(StoreError::FutureFormat {
-                version: 4,
-                current: 3,
+                version,
+                current: CURRENT_FORMAT_VERSION,
                 ..
-            })
+            }) if version == CURRENT_FORMAT_VERSION + 1
         ));
-        assert!(production.ensure_supported(1, path).is_ok());
-        assert!(production.ensure_supported(2, path).is_ok());
-        assert!(production.ensure_supported(3, path).is_ok());
+        for version in 1..=CURRENT_FORMAT_VERSION {
+            assert!(production.ensure_supported(version, path).is_ok());
+        }
     }
 }

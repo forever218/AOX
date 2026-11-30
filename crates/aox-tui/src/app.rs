@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 
 use aox_api::{
     AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
-    DiagnosticsView, GoalCommand, GoalView, Message, MessageRole, Notice, PluginView,
-    ProjectionSnapshot, PrunePreview, QuestionOutcome, QuestionView, QueueEntry, QueueView,
-    RecoveryReport, SessionId, SessionSummary, StreamDelta, SubagentTaskStatus, SubagentTaskView,
-    TokenUsage, ToolCardView, TurnEndReason, UserAnswer, UserAnswerBatch,
+    DeliverableView, DiagnosticsView, GoalCommand, GoalView, Message, MessageRole, Notice,
+    PluginView, ProjectionSnapshot, PrunePreview, QuestionOutcome, QuestionView, QueueEntry,
+    QueueView, RecoveryReport, SessionId, SessionSummary, StreamDelta, SubagentTaskStatus,
+    SubagentTaskView, TokenUsage, ToolCardView, TurnEndReason, UserAnswer, UserAnswerBatch,
+    WorkspaceChangesSummary,
 };
 use aox_i18n::I18n;
 use ratatui::text::Line;
@@ -112,6 +113,8 @@ pub struct App {
     pub tool_cards: std::sync::Arc<Vec<ToolCardView>>,
     pub projections: Option<ProjectionSnapshot>,
     pub todos: Vec<aox_api::TodoItem>,
+    pub deliverables: Vec<DeliverableView>,
+    pub workspace_changes: Vec<WorkspaceChangesSummary>,
     pub commands: CommandRegistry,
     pub recovery: RecoveryReport,
     pub recovery_banner: bool,
@@ -208,6 +211,8 @@ impl App {
             tool_cards: std::sync::Arc::new(Vec::new()),
             projections: None,
             todos: Vec::new(),
+            deliverables: Vec::new(),
+            workspace_changes: Vec::new(),
             commands: CommandRegistry::builtins(),
             recovery: RecoveryReport::default(),
             recovery_banner: false,
@@ -371,7 +376,9 @@ impl App {
         );
         self.tasks = core.tasks();
         self.metrics = core.metrics();
-        self.projections = Some(core.projections());
+        let snapshot = core.projections();
+        self.sync_projections(&snapshot);
+        self.projections = Some(snapshot);
         self.queued_inputs = core.queue().map_or(0, |queue| queue.len());
         self.transcript_dirty = true;
         self.events = Some(core.subscribe());
@@ -912,19 +919,7 @@ impl App {
                 self.transcript_dirty = true;
             }
             CoreEvent::Projections(snapshot) => {
-                self.todos = snapshot
-                    .values
-                    .get("todos")
-                    .and_then(|value| serde_json::from_value(value.clone()).ok())
-                    .unwrap_or_default();
-                if let Some(mode) = snapshot
-                    .values
-                    .get("permission")
-                    .and_then(|value| value.get("mode"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    self.diagnostics.permission_mode = mode.to_string();
-                }
+                self.sync_projections(&snapshot);
                 self.projections = Some(snapshot);
             }
             CoreEvent::Session(_) => {}
@@ -953,6 +948,34 @@ impl App {
                     self.tool_activity = Some(format!("{tool}: {message}"));
                 }
             },
+        }
+    }
+
+    fn sync_projections(&mut self, snapshot: &ProjectionSnapshot) {
+        self.todos = snapshot
+            .values
+            .get("todos")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        self.deliverables = snapshot
+            .values
+            .get("deliverables")
+            .and_then(|value| value.get("deliveries"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        self.workspace_changes = snapshot
+            .values
+            .get("workspace_changes")
+            .and_then(|value| value.get("turns"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        if let Some(mode) = snapshot
+            .values
+            .get("permission")
+            .and_then(|value| value.get("mode"))
+            .and_then(serde_json::Value::as_str)
+        {
+            self.diagnostics.permission_mode = mode.to_string();
         }
     }
 

@@ -20,6 +20,7 @@ base64.workspace = true
 aox-types.workspace = true
 aox-hooks.workspace = true
 serde_json.workspace = true
+similar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

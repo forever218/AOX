@@ -16,6 +16,12 @@ message plus the cumulative item records (name, kind, text digest) used as the
 next delta's ledger. The surface derives the message; a checkpoint that
 shadowed it makes the next snapshot full.
 
+Format v4 adds the client-only `DeliverablePresented` and `WorkspaceChanges`
+events: files a successful `present` call declared and the changed-file
+summary a top-level turn recorded. Neither carries a surface intent, so the
+model-visible history never includes them; clients render them from the log or
+from the API projections.
+
 `DeveloperMessage` cites a request header (`header_seq`) whenever it carries a
 typed `ToolSetChange` with the added and removed tool names. Both fields are
 additive within format v3: earlier events parse with neither, and readers that

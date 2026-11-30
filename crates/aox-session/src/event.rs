@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use aox_types::{
     redact_secrets, redact_value, AbortReason, ApprovalId, ApprovalOutcome, ApprovalRequest,
-    ContentBlock, EventSeq, GoalChange, Message, PermissionMode, StepId, TodoItem, TokenUsage,
-    ToolCallId, ToolResult, TurnId,
+    ContentBlock, EventSeq, GoalChange, Message, PermissionMode, PresentedFile, StepId, TodoItem,
+    TokenUsage, ToolCallId, ToolResult, TurnId, WorkspaceChangesSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -194,6 +194,18 @@ pub enum SessionEventData {
         rule: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         signals: Vec<String>,
+    },
+    /// Files declared by a successful `present` call. Client-only; never
+    /// enters the model surface.
+    DeliverablePresented {
+        turn: TurnId,
+        call_id: ToolCallId,
+        files: Vec<PresentedFile>,
+    },
+    /// Files changed during the turn by the agent's `write_file` and
+    /// `edit_file` calls. Client-only; never enters the model surface.
+    WorkspaceChanges {
+        summary: WorkspaceChangesSummary,
     },
     Custom {
         type_name: String,
@@ -479,6 +491,15 @@ fn redact_event_data(data: &mut SessionEventData) {
                 }
             }
         }
+        // Descriptions are host-facing text, not conversation content. Paths
+        // stay verbatim because clients open them.
+        Data::DeliverablePresented { files, .. } => {
+            for file in files {
+                if let Some(description) = &mut file.description {
+                    *description = redact_secrets(description);
+                }
+            }
+        }
         Data::Custom { payload, .. } => redact_value(payload),
         Data::TurnStart { .. }
         | Data::ContextSnapshot { .. }
@@ -503,6 +524,7 @@ fn redact_event_data(data: &mut SessionEventData) {
         | Data::WorkingDirectoryChanged { .. }
         | Data::AdditionalDirectoriesChanged { .. }
         | Data::GoalChange { .. }
+        | Data::WorkspaceChanges { .. }
         | Data::PermissionModeChanged { .. } => {}
     }
 }
@@ -575,5 +597,57 @@ mod tests {
         let first = aox_types::ToolSchema::new("search", "one", serde_json::json!({}));
         let second = aox_types::ToolSchema::new("search", "two", serde_json::json!({}));
         assert_eq!(ToolSetChange::between(&[first], &[second]), None);
+    }
+
+    #[test]
+    fn presentation_events_are_client_only_and_redact_descriptions() {
+        let event = SessionEvent::materialize_at(
+            NewSessionEvent::new(SessionEventData::DeliverablePresented {
+                turn: TurnId::new(1),
+                call_id: aox_types::ToolCallId::new("call-present").unwrap(),
+                files: vec![aox_types::PresentedFile {
+                    path: "E:/work/report.md".to_string(),
+                    description: Some("token sk-abc123".to_string()),
+                }],
+            }),
+            EventSeq::new(1),
+            1,
+        );
+        assert!(event.surface.is_none());
+        let SessionEventData::DeliverablePresented { files, .. } = &event.data else {
+            panic!("not a delivery");
+        };
+        assert_eq!(files[0].path, "E:/work/report.md");
+        assert!(!files[0].description.as_deref().unwrap().contains("abc123"));
+
+        let summary = aox_types::WorkspaceChangesSummary {
+            turn: TurnId::new(1),
+            cwd: "E:/work".to_string(),
+            files: vec![aox_types::WorkspaceChangedFile {
+                path: "report.md".to_string(),
+                display: "report.md".to_string(),
+                added: 2,
+                deleted: 1,
+                binary: false,
+                oversized: false,
+            }],
+            total: 1,
+            added: 2,
+            deleted: 1,
+        };
+        let event = SessionEvent::materialize_at(
+            NewSessionEvent::new(SessionEventData::WorkspaceChanges {
+                summary: summary.clone(),
+            }),
+            EventSeq::new(2),
+            2,
+        );
+        assert!(event.surface.is_none());
+        let value = serde_json::to_value(&event).unwrap();
+        let back: SessionEvent = serde_json::from_value(value).unwrap();
+        let SessionEventData::WorkspaceChanges { summary: back } = back.data else {
+            panic!("not a change summary");
+        };
+        assert_eq!(back, summary);
     }
 }

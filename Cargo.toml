@@ -81,6 +81,7 @@ base64 = "0.22"
 jiff = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 sha2 = "0.10"
+similar = "2.7"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

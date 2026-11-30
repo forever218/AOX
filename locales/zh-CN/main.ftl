@@ -171,6 +171,12 @@ task-status-error = 错误
 task-status-blocked = 已阻止
 task-status-max-tokens = 输出上限
 task-status-max-turns = 步数上限
+deliverables-title = 已交付文件（第 { $turn } 轮）
+changed-files-title = 已更改文件（第 { $turn } 轮）
+changed-files-counts = +{ $added } -{ $deleted } · 共 { $total } 个文件
+changed-files-binary = 二进制
+changed-files-oversized = 文件过大，无法比较
+changed-files-more = … 还有 { $count } 个文件
 
 diagnostics-plugins = 插件
 diagnostics-policy = 策略来源

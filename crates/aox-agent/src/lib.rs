@@ -5,6 +5,9 @@ mod attachments;
 mod inbox;
 mod memory;
 mod step_inbox;
+mod workspace;
+
+use workspace::WorkspaceRecorder;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -37,8 +40,8 @@ use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_session::{
     normalize_for_request, text_digest, ContextItemKind, ContextItemRecord, NewSessionEvent,
     RequestContext, RequestHeader, RequestHeaderReason, SessionEvent, SessionEventData,
-    SessionHeader, StoreError, StreamRecord, StreamRecordKind, SurfaceCache, SurfaceRow,
-    ToolSetChange, TurnEndReason,
+    SessionHeader, SessionOrigin, StoreError, StreamRecord, StreamRecordKind, SurfaceCache,
+    SurfaceRow, ToolSetChange, TurnEndReason,
 };
 use aox_tools::{
     FileState, GoalControl, JobControl, PreToolDecision, QuestionGate, ScheduleControl,
@@ -48,8 +51,8 @@ use aox_tools::{
 use aox_types::{
     redact_secrets, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest, ContentBlock,
     ErrorCode, GoalAuthority, GoalChange, Message, MessageKey, MessageRole, MessageSource,
-    PermissionDecision, PermissionMode, StepId, TodoItem, ToolCallId, ToolResult, ToolSchema,
-    TurnId, EXIT_PLAN_MODE_TOOL,
+    PermissionDecision, PermissionMode, PresentedFile, StepId, TodoItem, ToolCallId, ToolResult,
+    ToolSchema, TurnId, EXIT_PLAN_MODE_TOOL,
 };
 use futures_util::{pin_mut, StreamExt};
 use serde_json::{json, Value};
@@ -603,7 +606,7 @@ impl StreamingTools {
             arguments: call.arguments.clone(),
         })])?;
         let pending = match agent
-            .prepare_tool_pending(call, cwd, scope, cancel, sink)
+            .prepare_tool_pending(call, cwd, scope, cancel, sink, turn)
             .await
         {
             Ok(pending) => pending,
@@ -686,6 +689,7 @@ pub struct Agent {
     context: Option<ContextRegistry>,
     context_source: Option<Arc<dyn ContextSource>>,
     post_compact: Option<Arc<dyn PostCompactContext>>,
+    workspace: WorkspaceRecorder,
     hooks: aox_hooks::HookRegistry,
     admission: std::sync::Arc<aox_tools::ToolAdmission>,
     compaction_provider: Arc<dyn CompactionProvider>,
@@ -886,6 +890,7 @@ impl Agent {
             context: None,
             context_source: None,
             post_compact: None,
+            workspace: WorkspaceRecorder::default(),
             hooks,
             admission: std::sync::Arc::new(aox_tools::ToolAdmission::new()),
             compaction_provider: Arc::new(StandardCompaction),
@@ -1406,6 +1411,10 @@ impl Agent {
             &mut events,
             vec![NewSessionEvent::new(SessionEventData::TurnStart { turn })],
         )?;
+        let records_changes = session.header().origin != SessionOrigin::Subagent
+            && session.header().delegation_depth == 0;
+        self.workspace
+            .start(records_changes.then_some(turn), cwd.as_str());
         // Pending steers are admitted before the new prompt, matching DSH's
         // claim order. This runs after TurnStart and the input validation, so
         // an invalid input never consumes them.
@@ -1795,6 +1804,7 @@ impl Agent {
                         );
                     }
                     step_end(session, observer.as_ref(), &mut events, turn, step)?;
+                    self.record_workspace_changes(session, observer.as_ref(), &mut events, turn)?;
                     let code = error.error_code().as_str().to_string();
                     let message = redact_secrets(&error.detail_text());
                     append(
@@ -2099,7 +2109,7 @@ impl Agent {
                                 observer: observer.as_ref(),
                                 events: &mut events,
                             };
-                            self.prepare_tool(call, &cwd, &scope, &cancel, &mut sink)
+                            self.prepare_tool(call, &cwd, &scope, &cancel, &mut sink, turn)
                                 .await
                         };
                         match result {
@@ -2251,6 +2261,24 @@ impl Agent {
                 } else {
                     None
                 };
+                // Only the built-in declaration tool may create a client-only
+                // delivery; another tool's meta cannot forge one.
+                let presented_call = result.call_id.clone();
+                let presented_files = if result.is_error || name.as_deref() != Some("present") {
+                    None
+                } else {
+                    result
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("presented_files"))
+                        .cloned()
+                        .map(|value| {
+                            serde_json::from_value::<Vec<PresentedFile>>(value).map_err(|error| {
+                                AgentError::Derive(format!("invalid presented files: {error}"))
+                            })
+                        })
+                        .transpose()?
+                };
                 let post_hook = name.map(|name| {
                     (
                         name,
@@ -2272,6 +2300,20 @@ impl Agent {
                         result,
                     })],
                 )?;
+                if let Some(files) = presented_files {
+                    append(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        vec![NewSessionEvent::new(
+                            SessionEventData::DeliverablePresented {
+                                turn,
+                                call_id: presented_call,
+                                files,
+                            },
+                        )],
+                    )?;
+                }
                 if let Some((name, text, is_error)) = post_hook {
                     let report = self
                         .run_hooks(
@@ -3200,9 +3242,10 @@ impl Agent {
         scope: &ToolScopeContext,
         cancel: &CancellationToken,
         sink: &mut EventSink<'_>,
+        turn: TurnId,
     ) -> Result<PreparedTool, PrepareFailure> {
         let pending = self
-            .prepare_tool_pending(call, cwd, scope, cancel, sink)
+            .prepare_tool_pending(call, cwd, scope, cancel, sink, turn)
             .await?;
         self.authorize_tool(pending, sink).await
     }
@@ -3217,6 +3260,7 @@ impl Agent {
         scope: &ToolScopeContext,
         cancel: &CancellationToken,
         sink: &mut EventSink<'_>,
+        turn: TurnId,
     ) -> Result<PendingTool, PrepareFailure> {
         let call_id = call.id.clone();
         if cancel.is_cancelled() {
@@ -3257,6 +3301,7 @@ impl Agent {
             .with_sandbox_mode(self.config.sandbox_mode)
             .with_permission_mode(self.policy.mode().unwrap_or(scope.permission_mode))
             .with_session_id(sink.session.header().id)
+            .with_turn(turn)
             .with_sandbox_read(self.config.sandbox_read)
             .with_sandbox_network(self.config.sandbox_network)
             .with_cancel(cancel.clone())
@@ -3509,6 +3554,12 @@ impl Agent {
             return Err(PrepareFailure::new(&call_id, error.code, error.message));
         }
 
+        if matches!(view.name.as_str(), "write_file" | "edit_file") {
+            if let Some(path) = input.get("file_path").and_then(Value::as_str) {
+                self.workspace.capture(&context.cwd, path);
+            }
+        }
+
         Ok(PreparedTool {
             call_id,
             view,
@@ -3574,6 +3625,7 @@ impl Agent {
         turn: TurnId,
         reason: TurnEndReason,
     ) -> Result<TurnOutcome, AgentError> {
+        self.record_workspace_changes(session, observer, events, turn)?;
         append(
             session,
             observer,
@@ -3585,6 +3637,32 @@ impl Agent {
         )?;
         session.flush()?;
         Ok(TurnOutcome { turn, reason })
+    }
+
+    /// Appends the turn's changed-file summary before the turn closes. The
+    /// event is client-only and never enters the request surface.
+    fn record_workspace_changes(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        turn: TurnId,
+    ) -> Result<(), AgentError> {
+        let Some(summary) = self.workspace.finish() else {
+            return Ok(());
+        };
+        if summary.turn != turn {
+            return Ok(());
+        }
+        append(
+            session,
+            observer,
+            events,
+            vec![NewSessionEvent::new(SessionEventData::WorkspaceChanges {
+                summary,
+            })],
+        )?;
+        Ok(())
     }
 }
 

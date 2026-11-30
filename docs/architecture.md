@@ -41,8 +41,8 @@ aox-types
 The append-only JSONL event log is the only message store. A session directory
 contains `header.json`, the current event generation (`events.jsonl` for the
 released v1 generation; a generation at vN where N > 1 uses `events.vN.jsonl`,
-so a v1 -> v2 migration targets `events.v2.jsonl`, and v3 targets
-`events.v3.jsonl`), `artifacts/tool-results/`,
+so a v1 -> v2 migration targets `events.v2.jsonl`, and the current v4 targets
+`events.v4.jsonl`), `artifacts/tool-results/`,
 and `memory/summary.md`. Events carry a contiguous `seq`, a timestamp, surface
 intent, and an ignorable flag. `derive_messages()` replays the surface to the
 model-visible history; replacements rebuild it deterministically.
@@ -53,8 +53,10 @@ Format v2 adds runtime-state events (`WorkingDirectoryChanged`,
 carry no model content and never enter the surface, plus `ToolResultReplaced`,
 which carries a model-visible replacement and a surface replacement of the
 original result event. Format v3 adds `ContextSnapshot`, the durable meta user
-message and its item ledger. Older logs migrate through identity steps that
-preserve every event and sequence, so the folded directory falls back to the
+message and its item ledger. Format v4 adds the client-only
+`DeliverablePresented` and `WorkspaceChanges` events. Older logs migrate
+through identity steps that preserve every event and sequence, so the folded
+directory falls back to the
 header origin and the permission mode to the configured value. An older binary
 refuses a newer generation as a future format instead of failing on an unknown
 event.
@@ -371,6 +373,25 @@ variant, and turns file references into bounded text or a size placeholder.
 References past the 20-image request cap become a text placeholder, and a
 damaged object becomes a visible error placeholder instead of failing the
 turn. Legacy inline blocks from older logs still parse and render (D-91).
+
+### Deliverables and turn changes
+
+`present` declares one to eight existing regular files as the turn's
+deliverables. It requires an open turn, resolves relative paths against the
+working directory, and appends a client-only `DeliverablePresented` event only
+after the tool succeeds. File contents are not copied; the event carries the
+absolute paths and optional descriptions.
+
+Each top-level turn opens a workspace recorder. The agent captures a
+`write_file` or `edit_file` target once, after policy and approval, before the
+tool body mutates it. At turn end the captured side is compared with the final
+content: text files get line counts from a bounded diff, binary files (a NUL in
+the first 8,000 bytes) and files larger than 2 MiB are listed without counts,
+and scratch files outside the working directory are excluded. The
+`WorkspaceChanges` event carries the durable summary: path, display path, added
+and deleted lines, and binary/oversized markers for up to 500 files, with the
+complete count and totals. Neither event enters the model surface. The TUI
+renders the latest delivery and changed-file cards after the turn ends (D-92).
 
 ## Agent loop
 

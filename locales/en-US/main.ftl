@@ -171,6 +171,12 @@ task-status-error = error
 task-status-blocked = blocked
 task-status-max-tokens = output limit
 task-status-max-turns = step limit
+deliverables-title = Delivered files (turn { $turn })
+changed-files-title = Changed files (turn { $turn })
+changed-files-counts = +{ $added } -{ $deleted } · { $total } files
+changed-files-binary = binary
+changed-files-oversized = too large to compare
+changed-files-more = … { $count } more files
 
 diagnostics-plugins = Plugins
 diagnostics-policy = Policy source

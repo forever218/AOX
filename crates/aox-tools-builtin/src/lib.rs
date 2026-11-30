@@ -5,12 +5,16 @@ mod goal;
 mod job;
 #[cfg(test)]
 mod job_tests;
+mod present;
+#[cfg(test)]
+mod present_tests;
 mod schedule;
 #[cfg(test)]
 mod schedule_tests;
 
 pub use goal::{CreateGoalTool, GetGoalTool, UpdateGoalTool};
 pub use job::{JobKillTool, JobListTool, JobOutputTool};
+pub use present::PresentTool;
 pub use schedule::{ScheduleCreateTool, ScheduleEditTool, ScheduleListTool};
 
 use std::ffi::OsString;
@@ -62,6 +66,16 @@ fn read_only() -> ToolCapabilities {
     ToolCapabilities {
         read_only: true,
         concurrency_safe: true,
+        destructive: false,
+        open_world: false,
+    }
+}
+
+/// A read-only tool that must observe earlier calls in the same step.
+fn read_only_serial() -> ToolCapabilities {
+    ToolCapabilities {
+        read_only: true,
+        concurrency_safe: false,
         destructive: false,
         open_world: false,
     }
@@ -1633,6 +1647,7 @@ pub fn register_read_only_builtins(registry: &mut ToolRegistry) {
     registry.register(Arc::new(GlobTool));
     registry.register(Arc::new(GrepTool));
     registry.register(Arc::new(TodoWriteTool));
+    registry.register(Arc::new(PresentTool));
     // A child can enter Plan through a preset; without a question answerer
     // the call fails closed instead of leaving the plan prompt without a tool.
     registry.register(Arc::new(ExitPlanModeTool));
@@ -1883,6 +1898,7 @@ pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxPr
     registry.register(Arc::new(GlobTool));
     registry.register(Arc::new(GrepTool));
     registry.register(Arc::new(TodoWriteTool));
+    registry.register(Arc::new(PresentTool));
     registry.register(Arc::new(AskUserTool));
     registry.register(Arc::new(ExitPlanModeTool));
     registry.register(Arc::new(GetGoalTool));

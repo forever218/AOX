@@ -20,7 +20,7 @@ use aox_types::{
     GoalMutation, GoalRef, GoalView, ImageAttachmentRef, JobError, JobId, JobKillOutcome, JobRead,
     JobView, PermissionDecision, PermissionMode, QuestionOutcome, ScheduleCreateRequest,
     ScheduleError, ScheduleId, SchedulePatch, ScheduleView, SessionId, ToolCallId, ToolResult,
-    ToolSchema, UserQuestionRequest,
+    ToolSchema, TurnId, UserQuestionRequest,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -171,6 +171,8 @@ impl std::fmt::Debug for ProgressSink {
 pub struct ToolContext {
     pub call_id: ToolCallId,
     pub tool_name: String,
+    /// The open turn that dispatched this call, when one is known.
+    pub turn: Option<TurnId>,
     pub cwd: PathBuf,
     pub workspace: PathBuf,
     /// Extra directories granted the same access as the workspace.
@@ -211,6 +213,7 @@ impl ToolContext {
         Self {
             call_id,
             tool_name: String::new(),
+            turn: None,
             workspace: cwd.clone(),
             cwd,
             additional_roots: Vec::new(),
@@ -284,6 +287,12 @@ impl ToolContext {
     #[must_use]
     pub fn with_session_id(mut self, session: SessionId) -> Self {
         self.session_id = Some(session);
+        self
+    }
+
+    #[must_use]
+    pub fn with_turn(mut self, turn: TurnId) -> Self {
+        self.turn = Some(turn);
         self
     }
 

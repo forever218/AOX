@@ -5,8 +5,92 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aox_policy::suggest_rule;
 use aox_session::{Projection, SessionEvent, SessionEventData};
-use aox_types::{ApprovalId, ApprovalRequest, QuestionIntent, ToolCallId, UserQuestion};
+use aox_types::{
+    ApprovalId, ApprovalRequest, DeliverableView, QuestionIntent, ToolCallId, UserQuestion,
+    WorkspaceChangesSummary,
+};
 use serde_json::{json, Value};
+
+/// Successful `present` calls in log order, newest last. The TUI shows them
+/// after the turn that declared them ends.
+#[derive(Default)]
+pub struct DeliverablesProjection {
+    deliveries: Vec<DeliverableView>,
+}
+
+impl Projection for DeliverablesProjection {
+    fn key(&self) -> &str {
+        "deliverables"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn apply(&mut self, event: &SessionEvent) {
+        if let SessionEventData::DeliverablePresented {
+            turn,
+            call_id,
+            files,
+        } = &event.data
+        {
+            self.deliveries.push(DeliverableView {
+                turn: *turn,
+                call_id: call_id.clone(),
+                files: files.clone(),
+            });
+            if self.deliveries.len() > 100 {
+                self.deliveries.remove(0);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({"deliveries": self.deliveries})
+    }
+}
+
+/// Per-turn changed-file summaries. A later summary for the same turn
+/// replaces the earlier one.
+#[derive(Default)]
+pub struct WorkspaceChangesProjection {
+    turns: Vec<WorkspaceChangesSummary>,
+}
+
+impl Projection for WorkspaceChangesProjection {
+    fn key(&self) -> &str {
+        "workspace_changes"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn apply(&mut self, event: &SessionEvent) {
+        let SessionEventData::WorkspaceChanges { summary } = &event.data else {
+            return;
+        };
+        match self.turns.iter_mut().find(|turn| turn.turn == summary.turn) {
+            Some(existing) => *existing = summary.clone(),
+            None => self.turns.push(summary.clone()),
+        }
+        if self.turns.len() > 50 {
+            self.turns.remove(0);
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({"turns": self.turns})
+    }
+}
 
 use crate::{AgentStatus, ApprovalView, Notice, QuestionView};
 
@@ -472,5 +556,67 @@ mod tests {
         assert_eq!(snapshot["last_error"]["code"], "CORE_PANIC");
         assert_eq!(snapshot["last_error"]["message_key"], "error-core-panic");
         assert_eq!(snapshot["last_error"]["detail"], "bad");
+    }
+
+    #[test]
+    fn presentation_projections_keep_client_only_records() {
+        let call = ToolCallId::new("call-present").unwrap();
+        let mut deliveries = DeliverablesProjection::default();
+        deliveries.apply(&event(
+            0,
+            SessionEventData::DeliverablePresented {
+                turn: TurnId::new(1),
+                call_id: call,
+                files: vec![aox_types::PresentedFile {
+                    path: "E:/work/report.md".to_string(),
+                    description: Some("final".to_string()),
+                }],
+            },
+        ));
+        let snapshot = deliveries.snapshot();
+        assert_eq!(snapshot["deliveries"][0]["turn"], 1);
+        assert_eq!(
+            snapshot["deliveries"][0]["files"][0]["path"],
+            "E:/work/report.md"
+        );
+
+        let mut changes = WorkspaceChangesProjection::default();
+        let summary = |turn: u32, added: u64| aox_types::WorkspaceChangesSummary {
+            turn: TurnId::new(turn),
+            cwd: "E:/work".to_string(),
+            files: vec![aox_types::WorkspaceChangedFile {
+                path: "report.md".to_string(),
+                display: "report.md".to_string(),
+                added,
+                deleted: 0,
+                binary: false,
+                oversized: false,
+            }],
+            total: 1,
+            added,
+            deleted: 0,
+        };
+        changes.apply(&event(
+            1,
+            SessionEventData::WorkspaceChanges {
+                summary: summary(1, 2),
+            },
+        ));
+        changes.apply(&event(
+            2,
+            SessionEventData::WorkspaceChanges {
+                summary: summary(1, 3),
+            },
+        ));
+        changes.apply(&event(
+            3,
+            SessionEventData::WorkspaceChanges {
+                summary: summary(2, 4),
+            },
+        ));
+        let snapshot = changes.snapshot();
+        assert_eq!(snapshot["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(snapshot["turns"][0]["added"], 3);
+        assert_eq!(snapshot["turns"][1]["turn"], 2);
     }
 }

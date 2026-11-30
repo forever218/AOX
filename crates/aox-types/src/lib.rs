@@ -4,6 +4,7 @@
 mod attachment;
 mod content;
 mod decision;
+mod deliverable;
 mod error;
 mod goal;
 mod id;
@@ -11,6 +12,7 @@ mod job;
 mod media;
 mod message;
 mod model;
+mod path;
 mod redact;
 mod schedule;
 mod todo;
@@ -28,6 +30,11 @@ pub use decision::{
     QuestionIntent, QuestionOutcome, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption,
     UserQuestionRequest, EXIT_PLAN_MODE_TOOL, PLAN_APPROVE_LABEL, PLAN_KEEP_PLANNING_LABEL,
     PLAN_REVIEW_QUESTION_ID,
+};
+pub use deliverable::{
+    DeliverableView, PresentedFile, WorkspaceChangedFile, WorkspaceChangesSummary,
+    MAX_PRESENTED_FILES, MAX_WORKSPACE_CAPTURE_BYTES, MAX_WORKSPACE_CHANGED_FILES,
+    WORKSPACE_BINARY_PROBE_BYTES,
 };
 pub use error::{AoxError, ErrorCode, MessageKey};
 pub use goal::{
@@ -52,6 +59,7 @@ pub use model::{
     model_context_window, model_info, model_max_output_tokens, ModelInfo, DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_OUTPUT_TOKENS, MODEL_CATALOG,
 };
+pub use path::display_path;
 pub use redact::{redact_secrets, redact_value};
 pub use schedule::{
     schedule_reminder_text, ScheduleCreateRequest, ScheduleDeliveryReceipt, ScheduleDeliveryRecord,
