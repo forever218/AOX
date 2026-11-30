@@ -200,6 +200,7 @@ fn message_for_event(event: &SessionEvent) -> Option<Message> {
             message.created_at = event.time;
             Some(message)
         }
+        SessionEventData::ContextSnapshot { message, .. } => Some(message.clone()),
         SessionEventData::CompactionSummary { summary, .. } => {
             let mut message = compaction_message(summary);
             message.id = MessageId::from_seed(format!("compaction-summary:{}", event.seq));

@@ -15,11 +15,11 @@ pub use chain::{ChainLink, SessionChain};
 pub use derive::{
     derive_messages, try_derive_messages, try_derive_surface, DeriveError, SurfaceCache, SurfaceRow,
 };
-pub use digest::{system_digest, tools_digest};
+pub use digest::{system_digest, text_digest, tools_digest};
 pub use event::{
-    InboxOutcome, InboxTarget, NewSessionEvent, PolicyOutcome, RequestContext, RequestHeader,
-    RequestHeaderReason, SessionEvent, SessionEventData, StreamRecord, StreamRecordKind,
-    TurnEndReason,
+    ContextItemKind, ContextItemRecord, InboxOutcome, InboxTarget, NewSessionEvent, PolicyOutcome,
+    RequestContext, RequestHeader, RequestHeaderReason, SessionEvent, SessionEventData,
+    StreamRecord, StreamRecordKind, TurnEndReason,
 };
 pub use normalize::normalize_for_request;
 pub use projection::{

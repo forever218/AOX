@@ -10,6 +10,7 @@ use serde_json::Value;
 #[cfg(test)]
 mod v0_to_v1;
 mod v1_to_v2;
+mod v2_to_v3;
 
 /// One migration edge. A step must preserve the event count, order, and
 /// sequence numbers because surface ranges reference them.
@@ -40,7 +41,7 @@ pub(crate) struct Migrations {
 impl Migrations {
     pub(crate) fn production() -> Self {
         // v0_to_v1 stays test-only: v0 was never released.
-        Self::new(vec![v1_to_v2::step()])
+        Self::new(vec![v1_to_v2::step(), v2_to_v3::step()])
     }
 
     fn new(steps: Vec<MigrationStep>) -> Self {
@@ -70,7 +71,7 @@ impl Migrations {
 
     #[cfg(test)]
     pub(crate) fn test_only() -> Self {
-        Self::new(vec![v0_to_v1::step(), v1_to_v2::step()])
+        Self::new(vec![v0_to_v1::step(), v1_to_v2::step(), v2_to_v3::step()])
     }
 
     /// Refuses a future format and an older format without a complete adjacent
@@ -529,19 +530,20 @@ mod tests {
             production.ensure_supported(0, path),
             Err(StoreError::NoMigrationPath {
                 version: 0,
-                current: 2,
+                current: 3,
                 ..
             })
         ));
         assert!(matches!(
-            production.ensure_supported(3, path),
+            production.ensure_supported(4, path),
             Err(StoreError::FutureFormat {
-                version: 3,
-                current: 2,
+                version: 4,
+                current: 3,
                 ..
             })
         ));
         assert!(production.ensure_supported(1, path).is_ok());
         assert!(production.ensure_supported(2, path).is_ok());
+        assert!(production.ensure_supported(3, path).is_ok());
     }
 }

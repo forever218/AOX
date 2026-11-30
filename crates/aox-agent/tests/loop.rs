@@ -235,16 +235,25 @@ impl PostCompactContext for ProjectRules {
     }
 }
 
-fn runtime_messages(messages: &[Message]) -> usize {
+fn is_context_snapshot(message: &Message) -> bool {
+    matches!(
+        &message.source,
+        MessageSource::Plugin { name } if name == aox_agent::CONTEXT_SNAPSHOT_SOURCE
+    )
+}
+
+fn conversation(messages: Vec<Message>) -> Vec<Message> {
+    messages
+        .into_iter()
+        .filter(|message| !is_context_snapshot(message))
+        .collect()
+}
+
+fn snapshot_messages(messages: &[Message]) -> Vec<&Message> {
     messages
         .iter()
-        .filter(|message| {
-            message.source
-                == MessageSource::Plugin {
-                    name: "aox.context.runtime".to_string(),
-                }
-        })
-        .count()
+        .filter(|message| is_context_snapshot(message))
+        .collect()
 }
 
 #[tokio::test]
@@ -754,9 +763,13 @@ async fn normal_turn_records_messages_and_turn_end() {
             if header.context_window == Some(200_000)
                 && header.params["max_output_tokens"] == 8_192
     )));
-    let messages = try_derive_messages(session.events_snapshot()).unwrap();
+    let messages = conversation(try_derive_messages(session.events_snapshot()).unwrap());
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1].text(), "hello");
+    assert_eq!(
+        snapshot_messages(&try_derive_messages(session.events_snapshot()).unwrap()).len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -778,7 +791,7 @@ async fn tool_loop_executes_echo() {
         SessionEventData::ToolResult { result, .. }
             if result.call_id == call_id && !result.is_error
     )));
-    let messages = try_derive_messages(events).unwrap();
+    let messages = conversation(try_derive_messages(events).unwrap());
     assert_eq!(messages.len(), 4);
     assert_eq!(messages.last().unwrap().text(), "done");
 }
@@ -1247,7 +1260,7 @@ async fn post_compaction_rebuilds_runtime_and_project_context() {
     let config = AgentConfig {
         max_retries: 0,
         compaction: CompactionPolicy {
-            trigger_tokens: Some(500),
+            trigger_tokens: Some(900),
             retain_percent: 0,
             ..CompactionPolicy::default()
         },
@@ -1301,15 +1314,11 @@ async fn post_compaction_rebuilds_runtime_and_project_context() {
         .iter()
         .position(|message| message.source == MessageSource::CompactCheckpoint)
         .expect("checkpoint");
-    let runtime = messages
+    let rebuilt = messages[checkpoint + 1..]
         .iter()
-        .position(|message| {
-            message.source
-                == MessageSource::Plugin {
-                    name: "aox.context.runtime".to_string(),
-                }
-        })
-        .expect("rebuilt runtime context");
+        .position(is_context_snapshot)
+        .map(|offset| checkpoint + 1 + offset)
+        .expect("rebuilt context snapshot");
     let rules = messages
         .iter()
         .position(|message| {
@@ -1319,8 +1328,15 @@ async fn post_compaction_rebuilds_runtime_and_project_context() {
                 }
         })
         .expect("rebuilt project rules");
-    assert!(checkpoint < runtime && runtime < rules);
-    assert_eq!(runtime_messages(&messages), 1);
+    assert!(checkpoint < rebuilt && rebuilt < rules);
+    assert_eq!(
+        messages[checkpoint + 1..]
+            .iter()
+            .filter(|message| is_context_snapshot(message))
+            .count(),
+        1
+    );
+    assert!(messages[rebuilt].text().contains("fixed runtime fact"));
     assert_eq!(
         messages
             .iter()
@@ -1784,7 +1800,7 @@ async fn a_second_turn_resumes_from_the_log() {
         .unwrap();
     assert_eq!(first.turn, TurnId::new(1));
     assert_eq!(second.turn, TurnId::new(2));
-    let messages = try_derive_messages(session.events_snapshot()).unwrap();
+    let messages = conversation(try_derive_messages(session.events_snapshot()).unwrap());
     assert_eq!(messages.len(), 4);
     assert_eq!(messages.last().unwrap().text(), "two");
 }
@@ -1814,7 +1830,7 @@ async fn interrupted_tool_only_output_leaves_no_orphan_rows() {
         &event.data,
         SessionEventData::AssistantMessage { .. } | SessionEventData::ToolResult { .. }
     )));
-    let messages = try_derive_messages(session.events_snapshot()).unwrap();
+    let messages = conversation(try_derive_messages(session.events_snapshot()).unwrap());
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].role, aox_types::MessageRole::User);
     let second = agent
@@ -1822,7 +1838,7 @@ async fn interrupted_tool_only_output_leaves_no_orphan_rows() {
         .await
         .unwrap();
     assert_eq!(second.reason, TurnEndReason::Completed);
-    let messages = try_derive_messages(session.events_snapshot()).unwrap();
+    let messages = conversation(try_derive_messages(session.events_snapshot()).unwrap());
     assert_eq!(messages.last().unwrap().text(), "after interruption");
     assert!(!messages
         .iter()
@@ -1850,7 +1866,7 @@ async fn interrupted_text_and_tool_output_keeps_only_visible_text() {
         .await
         .unwrap();
     assert!(matches!(outcome.reason, TurnEndReason::Aborted { .. }));
-    let messages = try_derive_messages(session.events_snapshot()).unwrap();
+    let messages = conversation(try_derive_messages(session.events_snapshot()).unwrap());
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1].text(), "partial");
     assert!(!messages
@@ -2232,37 +2248,21 @@ async fn runtime_context_is_appended_once_when_unchanged() {
         .run_turn(&mut session, "two", CancellationToken::new(), None)
         .await
         .unwrap();
-    let contexts = session
-        .events_snapshot()
-        .iter()
-        .filter(|event| {
-            matches!(
-                &event.data,
-                SessionEventData::UserMessage { message }
-                    if matches!(
-                        &message.source,
-                        MessageSource::Plugin { name } if name == "aox.context.runtime"
-                    )
-            )
-        })
-        .count();
-    assert_eq!(contexts, 1, "an unchanged context snapshot must not repeat");
-    let texts = session
+    let snapshots = session
         .events_snapshot()
         .iter()
         .filter_map(|event| match &event.data {
-            SessionEventData::UserMessage { message }
-                if matches!(
-                    &message.source,
-                    MessageSource::Plugin { name } if name == "aox.context.runtime"
-                ) =>
-            {
-                Some(message.text())
-            }
+            SessionEventData::ContextSnapshot { message, .. } => Some(message.text()),
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert!(texts[0].contains("Runtime fact: 42."));
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "an unchanged context snapshot must not repeat"
+    );
+    assert!(snapshots[0].contains("Runtime fact: 42."));
+    assert!(snapshots[0].contains("## Available tools"));
 }
 
 #[tokio::test]
@@ -2293,7 +2293,7 @@ async fn a_context_provider_failure_fails_open() {
     assert_eq!(outcome.reason, TurnEndReason::Completed);
     assert!(session.events_snapshot().iter().any(|event| matches!(
         &event.data,
-        SessionEventData::UserMessage { message }
+        SessionEventData::ContextSnapshot { message, .. }
             if message.text().contains("Unavailable context: failing (boom).")
     )));
 }

@@ -28,6 +28,7 @@ pub(crate) struct LocalChildFactory {
     pub mode: PermissionMode,
     pub rules: RuleSet,
     pub bootstrap: Vec<Message>,
+    pub context_source: Option<Arc<dyn aox_prompt::ContextSource>>,
     pub subagent_model: Option<String>,
     pub subagent_prompt: Option<String>,
     pub agents: Arc<AgentCatalog>,
@@ -185,7 +186,6 @@ impl LocalChildFactory {
         // A child runs one turn; the queued-turn budget belongs to the parent core.
         config.max_turns = 0;
         config.memory = None;
-        config.skill_catalog = None;
         let model = preset
             .and_then(|preset| preset.model.as_deref())
             .or(self.subagent_model.as_deref());
@@ -220,6 +220,9 @@ impl LocalChildFactory {
         parts.push(base.to_string());
         config.system_prompt_append = Some(parts.join("\n\n"));
         let mut agent = Agent::new(self.llm.clone(), registry, Arc::new(policy), config);
+        if let Some(source) = &self.context_source {
+            agent = agent.with_context_source(source.clone());
+        }
         if let Some(dir) = &session_dir {
             agent = agent.with_spill_root(dir.join("artifacts").join("tool-results"));
         }
@@ -468,7 +471,7 @@ fn truncate(text: &str, limit: usize) -> String {
 }
 
 pub(crate) fn bootstrap_messages(workspace: &Path) -> Vec<Message> {
-    aox_memory::instructions_messages(workspace)
+    aox_memory::memory_index_messages(workspace)
 }
 
 #[cfg(test)]
@@ -492,6 +495,7 @@ mod tests {
             mode: PermissionMode::Default,
             rules: RuleSet::default(),
             bootstrap: Vec::new(),
+            context_source: None,
             subagent_model: None,
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),
@@ -528,6 +532,7 @@ mod tests {
             mode: PermissionMode::Default,
             rules: RuleSet::default(),
             bootstrap: Vec::new(),
+            context_source: None,
             subagent_model: None,
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),
@@ -578,6 +583,7 @@ mod tests {
             mode: PermissionMode::Default,
             rules: RuleSet::default(),
             bootstrap: Vec::new(),
+            context_source: None,
             subagent_model: None,
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),
@@ -603,6 +609,7 @@ mod tests {
             mode: PermissionMode::Default,
             rules: RuleSet::default(),
             bootstrap: Vec::new(),
+            context_source: None,
             subagent_model: None,
             subagent_prompt: Some("Follow the repository conventions.".to_string()),
             agents: Arc::new(AgentCatalog::builtins()),
@@ -683,6 +690,7 @@ mod scope_tests {
             mode: PermissionMode::Default,
             rules: RuleSet::default(),
             bootstrap: Vec::new(),
+            context_source: None,
             subagent_model: None,
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),
@@ -739,6 +747,7 @@ mod resume_tests {
             mode: PermissionMode::Default,
             rules: RuleSet::default(),
             bootstrap: Vec::new(),
+            context_source: None,
             subagent_model: None,
             subagent_prompt: None,
             agents: Arc::new(AgentCatalog::builtins()),

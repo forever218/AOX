@@ -3,7 +3,8 @@
 use aox_types::ToolSchema;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 hex of the exact system-prompt text.
+/// SHA-256 hex of the cached system-prompt prefix. The agent passes the text
+/// up to the cache boundary, or the whole text when no dynamic section follows.
 #[must_use]
 pub fn system_digest(text: &str) -> String {
     digest_bytes(text.as_bytes())
@@ -15,6 +16,13 @@ pub fn system_digest(text: &str) -> String {
 #[must_use]
 pub fn tools_digest(tools: &[ToolSchema]) -> String {
     serde_json::to_vec(tools).map_or_else(|_| String::new(), |bytes| digest_bytes(&bytes))
+}
+
+/// SHA-256 hex of arbitrary text. Context snapshots use it as the item digest
+/// so a delta compares content without storing the text twice.
+#[must_use]
+pub fn text_digest(text: &str) -> String {
+    digest_bytes(text.as_bytes())
 }
 
 fn digest_bytes(bytes: &[u8]) -> String {

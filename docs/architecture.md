@@ -41,20 +41,22 @@ aox-types
 The append-only JSONL event log is the only message store. A session directory
 contains `header.json`, the current event generation (`events.jsonl` for the
 released v1 generation; a generation at vN where N > 1 uses `events.vN.jsonl`,
-so a v1 -> v2 migration targets `events.v2.jsonl`), `artifacts/tool-results/`,
+so a v1 -> v2 migration targets `events.v2.jsonl`, and v3 targets
+`events.v3.jsonl`), `artifacts/tool-results/`,
 and `memory/summary.md`. Events carry a contiguous `seq`, a timestamp, surface
 intent, and an ignorable flag. `derive_messages()` replays the surface to the
 model-visible history; replacements rebuild it deterministically.
 
 Format v2 adds runtime-state events (`WorkingDirectoryChanged`,
 `AdditionalDirectoriesChanged`, `PermissionModeChanged`, `PolicyDecided`) that
-carry no model content and never
-enter the surface, plus `ToolResultReplaced`, which carries a model-visible
-replacement and a surface replacement of the original result event. A released
-v1 log migrates through an identity step that preserves every event and
-sequence, so the folded directory falls back to the header origin and the
-permission mode to the configured value. A v1 binary refuses a v2 generation as
-a future format instead of failing on an unknown event.
+carry no model content and never enter the surface, plus `ToolResultReplaced`,
+which carries a model-visible replacement and a surface replacement of the
+original result event. Format v3 adds `ContextSnapshot`, the durable meta user
+message and its item ledger. Older logs migrate through identity steps that
+preserve every event and sequence, so the folded directory falls back to the
+header origin and the permission mode to the configured value. An older binary
+refuses a newer generation as a future format instead of failing on an unknown
+event.
 
 The store returns only a contiguous valid prefix, truncates a torn tail before
 the next append, and appends synthetic closers for an open turn, step, tool
@@ -160,6 +162,25 @@ summarized row. If a checkpoint preserves a tail, the head row is relinked to
 the checkpoint; a missing head relinks nothing (fail-open). Links are provenance;
 the surface stays authoritative for content and order.
 
+### Durable context snapshots
+
+One meta user message, sourced `aox.context.snapshot`, carries project
+instructions, the date, working directory and other runtime facts, the
+available tools and skills, and MCP server instructions. The first snapshot and
+every snapshot after a checkpoint or a working-directory move are full; later
+turns emit only new, changed, or removed items as a delta. The message is a
+typed `ContextSnapshot` event whose `items` records name, kind, and a digest of
+the full text before budget truncation. Dedup reads the latest snapshot still
+present on the surface, so a checkpoint that shadowed it forces a full
+reannouncement and no separate announcement cache exists. A changed `cwd` fact
+also invalidates the snapshot. Per-item and per-snapshot byte budgets truncate
+deterministically with omission lines. Project instructions arrive through a
+host `ContextSource`; conditional rules remain path-scoped messages. Tool names,
+skills, and MCP instructions are no longer in the stable system prompt, so
+announcements cannot change the cached prefix; the environment tail stays after
+the cache boundary (D-82). Read-only sessions cannot persist a snapshot and stay
+without project context.
+
 ## Working directory
 
 `header.cwd` is the immutable project origin: it anchors trust, project rules,
@@ -199,7 +220,7 @@ A root outside the origin needs durable trust, a missing or non-directory root
 is a typed `WORKING_DIRECTORY_*` error, the filesystem root is refused, and a
 change during a running turn returns Busy. A recorded root that disappeared is
 dropped at open, and a write open records the retained list. The model sees the
-list in the runtime-context snapshot, and subagents do not inherit it (D-79).
+list in the context snapshot, and subagents do not inherit it (D-79).
 
 The permission mode is durable too: `PermissionModeChanged` is appended when
 the mode changes, and on resume the last recorded mode overrides the configured
@@ -209,18 +230,22 @@ ends.
 ## Agent loop
 
 Before each turn the agent builds a sectioned system prompt: identity,
-operating rules, the visible tool names, task/todo guidance, safety, optional
+operating rules, tool guidance, task/todo guidance, safety, optional
 embedded-agent constraints, and the workspace/platform/shell/model environment.
-`[agent].system_prompt` replaces the whole prompt; project instructions and
-memory remain context messages. A bounded skill catalog from `~/.config/aox/skills` and, when trusted,
-`<workspace>/.aox/skills` becomes a stable prompt section; the full `SKILL.md`
-body is loaded on demand through the `skill` tool. The environment section is
-dynamic, so the preceding sections form a byte-stable prefix that the Anthropic adapter sends
-with `cache_control`; OpenAI-compatible providers cache automatically and their
-cached-token usage is parsed. A `ContextRegistry` refreshes date, working
-directory, model, git status, and carried todos with per-provider timeouts and
-fail-open notes, appending one `aox.context.runtime` user snapshot only when it
-changed. A turn contains steps; each
+`[agent].system_prompt` replaces the whole prompt; memory and project context
+remain messages. The environment section is dynamic, so the preceding sections
+form a byte-stable prefix that the Anthropic adapter sends with `cache_control`;
+OpenAI-compatible providers cache automatically and their cached-token usage is
+parsed. A `ContextRegistry` refreshes date, working directory, model, git
+status, and carried todos with per-provider timeouts and fail-open notes. One
+meta user message (`aox.context.snapshot`) carries those facts, project
+instructions through a host `ContextSource`, the admitted tool names, a bounded
+skill catalog from `~/.config/aox/skills` and, when trusted,
+`<workspace>/.aox/skills`, and MCP server instructions; the full `SKILL.md` body
+is loaded on demand through the `skill` tool. The snapshot is full on the first
+turn, after a checkpoint, and after a directory move, and a delta otherwise, so
+tool and skill changes never alter the cached system prefix (D-82). A turn
+contains steps; each
 step is one model request plus its tool batch. Retries happen at the step's
 request boundary and never repeat user admission or `pre_step` work. Recoverable
 provider errors are withheld until recovery is exhausted; fallback is a
@@ -337,12 +362,13 @@ effort are applied, and the request must fit its blocking threshold or the turn
 enters overflow compaction. A router dispatches each request by provider.
 
 A changed request identity writes `RequestHeader` plus `RequestContext`:
-provider/model/params, a SHA-256 digest of the system prompt, the full tool
-schemas, and a digest of them. Reasons are `Initial`, `SystemChanged`,
-`ToolsChanged`, `ParamsChanged`, `Retry`, and `Compaction`. Resume compares
-against the last persisted header, so an unchanged configuration logs nothing;
-a fork starts with `Initial`. The persisted schemas and digests let a request be
-reconstructed and a replay detect drift.
+provider/model/params, a SHA-256 digest of the cached system-prompt prefix, the
+full tool schemas, and a digest of them. A change confined to the dynamic
+environment tail does not change the prefix digest. Reasons are `Initial`,
+`SystemChanged`, `ToolsChanged`, `ParamsChanged`, `Retry`, and `Compaction`.
+Resume compares against the last persisted header, so an unchanged
+configuration logs nothing; a fork starts with `Initial`. The persisted schemas
+and digests let a request be reconstructed and a replay detect drift.
 
 ## Tools, policy, and sandbox
 

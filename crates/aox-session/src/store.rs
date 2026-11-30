@@ -7,7 +7,7 @@ use crate::event::{NewSessionEvent, SessionEvent};
 
 /// v2 adds runtime-state events (`WorkingDirectoryChanged`,
 /// `PermissionModeChanged`, `PolicyDecided`) that a v1 reader cannot decode.
-pub const CURRENT_FORMAT_VERSION: u32 = 2;
+pub const CURRENT_FORMAT_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

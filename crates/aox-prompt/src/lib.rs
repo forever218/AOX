@@ -4,9 +4,10 @@
 mod context;
 
 pub use context::{
-    unix_now, ClockProvider, ContextFailure, ContextInput, ContextItem, ContextOutcome,
-    ContextProvider, ContextRegistry, GitStatusProvider, ModelProvider, TodoProvider,
-    WorkspaceProvider,
+    render_context_snapshot, unix_now, ClockProvider, ContextBudget, ContextFailure, ContextInput,
+    ContextItem, ContextOutcome, ContextProvider, ContextRegistry, ContextSnapshotMode,
+    ContextSource, GitStatusProvider, ModelProvider, RenderedContextSnapshot, TodoProvider,
+    WorkspaceProvider, DEFAULT_CONTEXT_BUDGET,
 };
 
 use std::collections::BTreeMap;
@@ -60,6 +61,15 @@ pub struct Prompt {
     pub text: String,
     /// Byte offset where the stable prefix ends, when a dynamic section follows.
     pub cache_boundary: Option<usize>,
+}
+
+impl Prompt {
+    /// The cached prefix, or the whole text when no dynamic section follows.
+    #[must_use]
+    pub fn stable_prefix(&self) -> &str {
+        self.cache_boundary
+            .map_or(self.text.as_str(), |boundary| &self.text[..boundary])
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,20 +137,16 @@ pub struct PromptFacts<'a> {
     pub shell: &'a str,
     pub provider: &'a str,
     pub model: &'a str,
-    pub tool_names: &'a [String],
     pub override_prompt: Option<&'a str>,
     pub append_prompt: Option<&'a str>,
     /// Absolute memory directory when capture is enabled.
     pub memory_dir: Option<&'a str>,
-    /// Pre-rendered skill catalog from `aox-skills`.
-    pub skill_catalog: Option<&'a str>,
 }
 
 pub const ORDER_IDENTITY: u32 = 0;
 pub const ORDER_OPERATING: u32 = 100;
 pub const ORDER_TOOLS: u32 = 200;
 pub const ORDER_TASKS: u32 = 300;
-pub const ORDER_SKILLS: u32 = 350;
 pub const ORDER_SAFETY: u32 = 400;
 pub const ORDER_MEMORY: u32 = 420;
 pub const ORDER_ENVIRONMENT: u32 = 500;
@@ -154,19 +160,6 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
             .with_section(PromptSection::new("custom", ORDER_IDENTITY, text))
             .build();
     }
-    let tools = facts
-        .tool_names
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(", ");
-    let tools = if tools.is_empty() {
-        "No tools are available in this turn.".to_string()
-    } else {
-        format!("Available tools: {tools}.")
-    };
     let mut builder = PromptBuilder::new()
         .with_section(PromptSection::new(
             "identity",
@@ -181,9 +174,7 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
         .with_section(PromptSection::new(
             "tools",
             ORDER_TOOLS,
-            format!(
-                "Use the provided tools for filesystem, search, shell, and task work. Tool schemas are authoritative: do not invent tools or arguments. A tool result marked as an error is a failure; do not present it as success. File edits require a prior read of the file, and an approval may be required before a tool runs. Follow the permission decision; never try to bypass a denial. {tools}"
-            ),
+            "Use the provided tools for filesystem, search, shell, and task work. Tool schemas are authoritative: do not invent tools or arguments. A tool result marked as an error is a failure; do not present it as success. File edits require a prior read of the file, and an approval may be required before a tool runs. Follow the permission decision; never try to bypass a denial.",
         ))
         .with_section(PromptSection::new(
             "tasks",
@@ -203,9 +194,6 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
                 facts.workspace, facts.platform, facts.arch, facts.shell, facts.provider, facts.model
             ),
         ));
-    if let Some(catalog) = facts.skill_catalog.filter(|text| !text.trim().is_empty()) {
-        builder = builder.with_section(PromptSection::new("skills", ORDER_SKILLS, catalog.trim()));
-    }
     if let Some(memory_dir) = facts.memory_dir.filter(|dir| !dir.trim().is_empty()) {
         builder = builder.with_section(PromptSection::new(
             "memory",
@@ -226,7 +214,7 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
 mod tests {
     use super::*;
 
-    fn facts<'a>(tools: &'a [String], prompt: Option<&'a str>) -> PromptFacts<'a> {
+    fn facts(prompt: Option<&str>) -> PromptFacts<'_> {
         PromptFacts {
             workspace: "E:/work",
             platform: "windows",
@@ -234,22 +222,15 @@ mod tests {
             shell: "PowerShell",
             provider: "anthropic",
             model: "claude-sonnet-5-5",
-            tool_names: tools,
             override_prompt: prompt,
             append_prompt: None,
             memory_dir: None,
-            skill_catalog: None,
         }
     }
 
     #[test]
     fn default_prompt_is_sectioned_and_deterministic() {
-        let tools = [
-            "shell".to_string(),
-            "read_file".to_string(),
-            "shell".to_string(),
-        ];
-        let prompt = system_prompt(&facts(&tools, None));
+        let prompt = system_prompt(&facts(None));
         assert_eq!(
             prompt
                 .sections
@@ -266,13 +247,13 @@ mod tests {
             ]
         );
         assert!(prompt.text.contains("You are AOX"));
-        assert!(prompt.text.contains("Available tools: read_file, shell."));
+        assert!(!prompt.text.contains("Available tools"));
         assert!(prompt.text.contains("Workspace: E:/work"));
         assert!(prompt.text.contains("Model: anthropic/claude-sonnet-5-5"));
         let expected = [
             "You are AOX, a coding agent that works directly in the user's workspace. You plan, edit files, run commands, and verify results; you do not just describe what to do.",
             "Work in small, verifiable steps. Read a file before editing it, follow the repository's existing patterns, and run the relevant tests or commands after a change. Keep user-facing text concise and factual: lead with the result, include the evidence you actually observed, and never claim a command or test succeeded unless it did. Ask a question only when a decision cannot be derived from the repository or the request.",
-            "Use the provided tools for filesystem, search, shell, and task work. Tool schemas are authoritative: do not invent tools or arguments. A tool result marked as an error is a failure; do not present it as success. File edits require a prior read of the file, and an approval may be required before a tool runs. Follow the permission decision; never try to bypass a denial. Available tools: read_file, shell.",
+            "Use the provided tools for filesystem, search, shell, and task work. Tool schemas are authoritative: do not invent tools or arguments. A tool result marked as an error is a failure; do not present it as success. File edits require a prior read of the file, and an approval may be required before a tool runs. Follow the permission decision; never try to bypass a denial.",
             "For multi-step work, keep the todo list current with todo_write: one item in_progress, mark items completed as soon as they finish, and keep it until the work is done.",
             "The session log is the source of truth and stores model-visible conversation content in clear text. Keep credentials out of diagnostics, tool inputs, and messages. The Windows sandbox restricts writes, not reads or network access; treat unconfined access as untrusted. Destructive or open-world operations require the policy's approval.",
             "Workspace: E:/work
@@ -287,30 +268,22 @@ Model: anthropic/claude-sonnet-5-5",
     }
 
     #[test]
-    fn a_skill_catalog_becomes_a_stable_section() {
-        let mut enabled = facts(&[], None);
-        enabled.skill_catalog = Some(
-            "Available skills.
-- review: Review a diff
-",
-        );
-        let prompt = system_prompt(&enabled);
-        let skills = prompt
-            .sections
-            .iter()
-            .find(|section| section.name == "skills")
-            .expect("skills section");
-        assert!(skills.text.contains("review: Review a diff"));
-        assert_eq!(skills.cache_scope, CacheScope::Stable);
-        assert!(!system_prompt(&facts(&[], None))
-            .sections
-            .iter()
-            .any(|section| section.name == "skills"));
+    fn the_stable_prefix_is_independent_of_runtime_facts() {
+        let base = system_prompt(&facts(None));
+        let mut moved = facts(None);
+        moved.workspace = "E:/other";
+        moved.model = "mock-1";
+        let other = system_prompt(&moved);
+        assert_eq!(base.stable_prefix(), other.stable_prefix());
+        assert_ne!(base.text, other.text);
+        assert_eq!(base.cache_boundary, other.cache_boundary);
+        assert!(!base.text.contains("Available tools"));
+        assert!(!base.text.contains("skills"));
     }
 
     #[test]
     fn memory_capture_is_advertised_when_enabled() {
-        let mut enabled = facts(&[], None);
+        let mut enabled = facts(None);
         enabled.memory_dir = Some("E:/work/.aox/memory");
         let prompt = system_prompt(&enabled);
         let names = prompt
@@ -327,7 +300,7 @@ Model: anthropic/claude-sonnet-5-5",
         assert!(memory.text.contains("memory_write"));
         assert!(memory.text.contains("E:/work/.aox/memory"));
         assert_eq!(memory.cache_scope, CacheScope::Stable);
-        assert!(!system_prompt(&facts(&[], None))
+        assert!(!system_prompt(&facts(None))
             .sections
             .iter()
             .any(|section| section.name == "memory"));
@@ -335,7 +308,7 @@ Model: anthropic/claude-sonnet-5-5",
 
     #[test]
     fn an_append_prompt_lands_before_environment() {
-        let mut facts = facts(&[], None);
+        let mut facts = facts(None);
         facts.append_prompt = Some("You are a read-only subagent.");
         let prompt = system_prompt(&facts);
         assert_eq!(
@@ -359,20 +332,18 @@ Model: anthropic/claude-sonnet-5-5",
 
     #[test]
     fn the_environment_is_after_the_stable_cache_boundary() {
-        let prompt = system_prompt(&facts(&[], None));
+        let prompt = system_prompt(&facts(None));
         let boundary = prompt.cache_boundary.expect("environment is dynamic");
         assert!(boundary > 0 && boundary < prompt.text.len());
         assert!(prompt.text[boundary..].starts_with("Workspace: E:/work"));
-        assert_eq!(prompt, system_prompt(&facts(&[], None)));
-        assert_eq!(
-            system_prompt(&facts(&[], Some("custom"))).cache_boundary,
-            None
-        );
+        assert!(!prompt.stable_prefix().contains("Workspace: E:/work"));
+        assert_eq!(prompt, system_prompt(&facts(None)));
+        assert_eq!(system_prompt(&facts(Some("custom"))).cache_boundary, None);
     }
 
     #[test]
     fn an_override_replaces_every_section() {
-        let prompt = system_prompt(&facts(&[], Some("Custom deployment prompt.")));
+        let prompt = system_prompt(&facts(Some("Custom deployment prompt.")));
         assert_eq!(prompt.sections.len(), 1);
         assert_eq!(prompt.sections[0].name, "custom");
         assert_eq!(prompt.text, "Custom deployment prompt.");

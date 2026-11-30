@@ -149,6 +149,7 @@ impl Projection for MessageCountProjection {
                 | SessionEventData::DeveloperMessage { .. }
                 | SessionEventData::SystemMessage { .. }
                 | SessionEventData::AssistantMessage { .. }
+                | SessionEventData::ContextSnapshot { .. }
                 | SessionEventData::ToolResult { .. }
                 | SessionEventData::CompactionSummary { .. }
         ) {

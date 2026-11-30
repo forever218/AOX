@@ -99,6 +99,13 @@ pub enum SessionEventData {
     RequestContext {
         context: RequestContext,
     },
+    /// A durable model-visible context snapshot. The message is the single meta
+    /// user message; `items` is the cumulative ledger used to compute the next
+    /// delta without a second store.
+    ContextSnapshot {
+        message: Message,
+        items: Vec<ContextItemRecord>,
+    },
     CompactionStart {
         turn: TurnId,
     },
@@ -270,6 +277,27 @@ pub struct RequestContext {
     pub max_output_tokens: Option<u64>,
 }
 
+/// The kind of a durable context item. Kinds group items in the rendered
+/// snapshot and make removals attributable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextItemKind {
+    Instruction,
+    Fact,
+    Tool,
+    Skill,
+    McpServer,
+}
+
+/// One announced context item: its stable name, kind, and a digest of the full
+/// item text before any budget truncation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContextItemRecord {
+    pub name: String,
+    pub kind: ContextItemKind,
+    pub digest: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionEvent {
     pub seq: EventSeq,
@@ -391,6 +419,7 @@ fn redact_event_data(data: &mut SessionEventData) {
         }
         Data::Custom { payload, .. } => redact_value(payload),
         Data::TurnStart { .. }
+        | Data::ContextSnapshot { .. }
         | Data::StepStart { .. }
         | Data::StepEnd { .. }
         | Data::RequestContext { .. }

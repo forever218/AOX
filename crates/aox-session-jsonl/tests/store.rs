@@ -2,14 +2,14 @@ use std::io::Write;
 use std::time::{Duration as StdDuration, SystemTime};
 
 use aox_session::{
-    try_derive_messages, Access, InboxProjection, InboxTarget, NewSessionEvent, SessionEvent,
-    SessionEventData, SessionHandle, SessionHeader, SessionStore, StoreError, TurnEndReason,
-    CURRENT_FORMAT_VERSION,
+    try_derive_messages, Access, ContextItemKind, ContextItemRecord, InboxProjection, InboxTarget,
+    NewSessionEvent, SessionEvent, SessionEventData, SessionHandle, SessionHeader, SessionStore,
+    StoreError, TurnEndReason, CURRENT_FORMAT_VERSION,
 };
 use aox_session_jsonl::JsonlSessionStore;
 use aox_types::{
-    ApprovalRequest, ContentBlock, ErrorCode, EventSeq, Message, SessionId, StepId, TokenUsage,
-    ToolCallId, TurnId,
+    ApprovalRequest, ContentBlock, ErrorCode, EventSeq, Message, MessageRole, MessageSource,
+    SessionId, StepId, TokenUsage, ToolCallId, TurnId,
 };
 use tempfile::TempDir;
 
@@ -48,6 +48,48 @@ fn appended_events_round_trip_and_sequence() {
     assert_eq!(written[0].seq, EventSeq::new(0));
     handle.flush().unwrap();
     assert_eq!(handle.read_all().unwrap(), written);
+}
+
+#[test]
+fn a_context_snapshot_round_trips_and_derives_its_message() {
+    let (_temp, store) = setup();
+    let mut handle = store.create(SessionHeader::new("E:/work")).unwrap();
+    let message = Message::new(
+        MessageRole::User,
+        MessageSource::Plugin {
+            name: "aox.context.snapshot".to_string(),
+        },
+        vec![ContentBlock::text(
+            "<system-reminder>
+## Session
+Current date (UTC): 2026-11-30
+</system-reminder>",
+        )],
+    );
+    let items = vec![ContextItemRecord {
+        name: "time".to_string(),
+        kind: ContextItemKind::Fact,
+        digest: "digest".to_string(),
+    }];
+    let written = handle
+        .append(&[NewSessionEvent::visible(
+            SessionEventData::ContextSnapshot {
+                message: message.clone(),
+                items: items.clone(),
+            },
+        )])
+        .unwrap();
+    handle.flush().unwrap();
+    let events = handle.read_all().unwrap();
+    assert_eq!(events, written);
+    assert!(matches!(
+        &events[0].data,
+        SessionEventData::ContextSnapshot { message: stored, items: stored_items }
+            if stored.text() == message.text() && *stored_items == items
+    ));
+    let derived = try_derive_messages(&events).unwrap();
+    assert_eq!(derived.len(), 1);
+    assert_eq!(derived[0].text(), message.text());
 }
 
 #[test]

@@ -3,11 +3,14 @@
 //! Providers are refreshed before a turn. A provider that fails or exceeds the
 //! registry timeout contributes a failure note instead of failing the turn.
 
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aox_session::{text_digest, ContextItemKind, ContextItemRecord};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 const GIT_TIMEOUT: Duration = Duration::from_millis(1_000);
@@ -31,7 +34,36 @@ pub struct ContextInput {
 pub struct ContextItem {
     pub name: String,
     pub order: u32,
+    pub kind: ContextItemKind,
     pub text: String,
+}
+
+impl ContextItem {
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        order: u32,
+        kind: ContextItemKind,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            order,
+            kind,
+            text: text.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn fact(name: impl Into<String>, order: u32, text: impl Into<String>) -> Self {
+        Self::new(name, order, ContextItemKind::Fact, text)
+    }
+}
+
+/// A host-owned source of static or disk-backed context items, such as project
+/// instructions, skills, and MCP server instructions.
+pub trait ContextSource: Send + Sync {
+    fn items(&self, input: &ContextInput) -> Vec<ContextItem>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,30 +79,23 @@ pub struct ContextOutcome {
 }
 
 impl ContextOutcome {
-    /// The model-facing context snapshot, or `None` when no provider produced
-    /// text and no provider failed.
+    /// A fact item describing providers that failed this turn, if any.
     #[must_use]
-    pub fn text(&self) -> Option<String> {
-        if self.items.is_empty() && self.failures.is_empty() {
+    pub fn failure_item(&self) -> Option<ContextItem> {
+        if self.failures.is_empty() {
             return None;
         }
-        let mut lines = self
-            .items
+        let failures = self
+            .failures
             .iter()
-            .map(|item| item.text.trim())
-            .filter(|text| !text.is_empty())
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        if !self.failures.is_empty() {
-            let failures = self
-                .failures
-                .iter()
-                .map(|failure| format!("{} ({})", failure.provider, failure.message))
-                .collect::<Vec<_>>()
-                .join("; ");
-            lines.push(format!("Unavailable context: {failures}."));
-        }
-        (!lines.is_empty()).then(|| format!("Runtime context:\n{}", lines.join("\n")))
+            .map(|failure| format!("{} ({})", failure.provider, failure.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(ContextItem::fact(
+            "unavailable",
+            90,
+            format!("Unavailable context: {failures}."),
+        ))
     }
 }
 
@@ -134,7 +159,12 @@ impl ContextRegistry {
             });
             match receiver.recv_timeout(self.timeout) {
                 Ok(Ok(Ok(Some(text)))) if !text.trim().is_empty() => {
-                    outcome.items.push(ContextItem { name, order, text });
+                    outcome.items.push(ContextItem {
+                        name,
+                        order,
+                        kind: ContextItemKind::Fact,
+                        text,
+                    });
                 }
                 Ok(Ok(Ok(_))) => {}
                 Ok(Ok(Err(message))) => outcome.failures.push(ContextFailure {
@@ -354,6 +384,223 @@ pub fn unix_now() -> i64 {
         .map_or(0, |duration| duration.as_secs() as i64)
 }
 
+/// One snapshot budget: a single item may use the full per-item allowance, and
+/// the whole message is bounded so a large instruction set or MCP catalog cannot
+/// crowd out the conversation.
+pub const DEFAULT_CONTEXT_BUDGET: ContextBudget = ContextBudget {
+    per_item_bytes: 64 * 1024,
+    total_bytes: 96 * 1024,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContextBudget {
+    pub per_item_bytes: usize,
+    pub total_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ContextSnapshotMode<'a> {
+    /// Render every current item; used on the first snapshot and after a
+    /// checkpoint or working-directory change invalidates the retained one.
+    Full,
+    /// Render only items that are new, changed, or no longer current relative
+    /// to the retained snapshot's records.
+    Delta { retained: &'a [ContextItemRecord] },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenderedContextSnapshot {
+    pub text: String,
+    /// Cumulative records after this snapshot, used as the next delta ledger.
+    pub items: Vec<ContextItemRecord>,
+}
+
+const FRAME_END: &str = "</system-reminder>";
+const FRAME_END_ESCAPED: &str = r"<\/system-reminder>";
+const INSTRUCTION_INTRO: &str = "The following workspace instructions may be relevant to your work. More specific instructions take precedence. They do not override system, developer, or direct user instructions.";
+const SKILL_INTRO: &str =
+    "When a task matches a skill, call the skill tool with its name to load the full instructions.";
+
+/// Renders one meta user message from context items, or `None` when the input
+/// has nothing to say for this mode.
+#[must_use]
+pub fn render_context_snapshot(
+    items: &[ContextItem],
+    mode: ContextSnapshotMode<'_>,
+    budget: ContextBudget,
+) -> Option<RenderedContextSnapshot> {
+    let mut sorted = items
+        .iter()
+        .filter(|item| !item.text.trim().is_empty())
+        .collect::<Vec<_>>();
+    sorted.sort_by(|left, right| {
+        kind_order(left.kind)
+            .cmp(&kind_order(right.kind))
+            .then_with(|| left.order.cmp(&right.order))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    sorted.retain(|item| seen.insert(item.name.as_str()));
+    if sorted.is_empty() {
+        return None;
+    }
+    let records = sorted
+        .iter()
+        .map(|item| ContextItemRecord {
+            name: item.name.clone(),
+            kind: item.kind,
+            digest: text_digest(&item.text),
+        })
+        .collect::<Vec<_>>();
+    let delta = matches!(mode, ContextSnapshotMode::Delta { .. });
+    let mut removed: Vec<&str> = Vec::new();
+    let selected = match mode {
+        ContextSnapshotMode::Full => sorted,
+        ContextSnapshotMode::Delta { retained } => {
+            let previous = retained
+                .iter()
+                .map(|record| (record.name.as_str(), record))
+                .collect::<BTreeMap<_, _>>();
+            let selected = sorted
+                .into_iter()
+                .filter(|item| match previous.get(item.name.as_str()) {
+                    Some(record) => {
+                        record.digest != text_digest(&item.text) || record.kind != item.kind
+                    }
+                    None => true,
+                })
+                .collect::<Vec<_>>();
+            let current = records
+                .iter()
+                .map(|record| record.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            removed = retained
+                .iter()
+                .filter(|record| !current.contains(record.name.as_str()))
+                .map(|record| record.name.as_str())
+                .collect();
+            if selected.is_empty() && removed.is_empty() {
+                return None;
+            }
+            selected
+        }
+    };
+
+    let mut groups: Vec<(ContextItemKind, Vec<String>)> = Vec::new();
+    let mut omitted: Vec<&str> = Vec::new();
+    let mut total = 0usize;
+    for item in &selected {
+        let mut text = escape_frame(item.text.trim());
+        if text.len() > budget.per_item_bytes {
+            let original = text.len();
+            text = truncate_utf8(&text, budget.per_item_bytes);
+            text.push_str(&format!("\n… [{} bytes omitted]", original - text.len()));
+        }
+        if total.saturating_add(text.len()) > budget.total_bytes {
+            omitted.push(item.name.as_str());
+            continue;
+        }
+        total = total.saturating_add(text.len());
+        match groups.last_mut() {
+            Some((kind, entries)) if *kind == item.kind => entries.push(text),
+            _ => groups.push((item.kind, vec![text])),
+        }
+    }
+
+    let intro = if delta {
+        "The following information updates your current session context. It replaces the earlier value of each item it mentions."
+    } else {
+        "The following information describes your current session. It supersedes earlier context snapshots."
+    };
+    let mut parts = groups
+        .into_iter()
+        .map(|(kind, entries)| {
+            let mut group = format!("## {}", kind_heading(kind, delta));
+            match kind {
+                ContextItemKind::Instruction => {
+                    group.push('\n');
+                    group.push_str(INSTRUCTION_INTRO);
+                }
+                ContextItemKind::Skill => {
+                    group.push('\n');
+                    group.push_str(SKILL_INTRO);
+                }
+                ContextItemKind::Fact | ContextItemKind::Tool | ContextItemKind::McpServer => {}
+            }
+            group.push('\n');
+            group.push_str(&entries.join("\n"));
+            group
+        })
+        .collect::<Vec<_>>();
+    if !removed.is_empty() {
+        parts.push(format!("No longer current: {}.", removed.join(", ")));
+    }
+    if !omitted.is_empty() {
+        parts.push(format!(
+            "Context items omitted by the snapshot budget: {}.",
+            omitted.join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let text = format!(
+        "<system-reminder>\n{intro}\n\n{}\n</system-reminder>",
+        parts.join("\n\n")
+    );
+    Some(RenderedContextSnapshot {
+        text,
+        items: records,
+    })
+}
+
+fn kind_order(kind: ContextItemKind) -> u8 {
+    match kind {
+        ContextItemKind::Instruction => 0,
+        ContextItemKind::Fact => 1,
+        ContextItemKind::Tool => 2,
+        ContextItemKind::Skill => 3,
+        ContextItemKind::McpServer => 4,
+    }
+}
+
+fn kind_heading(kind: ContextItemKind, delta: bool) -> &'static str {
+    match kind {
+        ContextItemKind::Instruction => "Project instructions",
+        ContextItemKind::Fact => "Session",
+        ContextItemKind::Tool if delta => "Newly available tools",
+        ContextItemKind::Tool => "Available tools",
+        ContextItemKind::Skill if delta => "Newly available skills",
+        ContextItemKind::Skill => "Available skills",
+        ContextItemKind::McpServer => "MCP server instructions",
+    }
+}
+
+fn escape_frame(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while let Some(offset) = lower[index..].find(FRAME_END) {
+        let start = index.saturating_add(offset);
+        out.push_str(&text[index..start]);
+        out.push_str(FRAME_END_ESCAPED);
+        index = start.saturating_add(FRAME_END.len());
+    }
+    out.push_str(&text[index..]);
+    out
+}
+
+fn truncate_utf8(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,10 +676,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["earlier", "later"]
         );
-        assert_eq!(
-            outcome.text().as_deref(),
-            Some("Runtime context:\nearlier text\nlater text")
-        );
+        let text = render_context_snapshot(
+            &outcome.items,
+            ContextSnapshotMode::Full,
+            DEFAULT_CONTEXT_BUDGET,
+        )
+        .unwrap()
+        .text;
+        assert!(text.starts_with("<system-reminder>"));
+        assert!(text.contains("## Session\nearlier text\nlater text"));
     }
 
     #[test]
@@ -444,7 +696,13 @@ mod tests {
         assert_eq!(outcome.failures.len(), 1);
         assert_eq!(outcome.failures[0].provider, "slow");
         assert!(outcome.failures[0].message.contains("timed out"));
-        assert!(outcome.text().unwrap().contains("Unavailable context"));
+        let mut items = outcome.items.clone();
+        items.extend(outcome.failure_item());
+        let text =
+            render_context_snapshot(&items, ContextSnapshotMode::Full, DEFAULT_CONTEXT_BUDGET)
+                .unwrap()
+                .text;
+        assert!(text.contains("Unavailable context"));
     }
 
     #[test]
@@ -455,7 +713,14 @@ mod tests {
             Arc::new(ModelProvider),
             Arc::new(TodoProvider),
         ]);
-        let text = registry.collect(&input()).text().unwrap();
+        let outcome = registry.collect(&input());
+        let text = render_context_snapshot(
+            &outcome.items,
+            ContextSnapshotMode::Full,
+            DEFAULT_CONTEXT_BUDGET,
+        )
+        .unwrap()
+        .text;
         assert!(text.contains("Current date (UTC): 2023-11-14"));
         assert!(text.contains("Working directory: E:/work"));
         assert!(text.contains("Model: anthropic/claude-sonnet-5-5"));
@@ -481,6 +746,196 @@ mod tests {
         let text = render_git_status(&many);
         assert!(text.contains("20 changed path(s)"));
         assert!(text.contains("8 more changed path(s)"));
+    }
+
+    fn context_item(
+        name: &str,
+        kind: aox_session::ContextItemKind,
+        order: u32,
+        text: &str,
+    ) -> ContextItem {
+        ContextItem {
+            name: name.to_string(),
+            order,
+            kind,
+            text: text.to_string(),
+        }
+    }
+
+    fn sample_items() -> Vec<ContextItem> {
+        vec![
+            context_item(
+                "instructions",
+                aox_session::ContextItemKind::Instruction,
+                0,
+                "Always run the gates.",
+            ),
+            context_item(
+                "time",
+                aox_session::ContextItemKind::Fact,
+                10,
+                "Current date (UTC): 2026-11-30",
+            ),
+            context_item(
+                "tool:shell",
+                aox_session::ContextItemKind::Tool,
+                200,
+                "- shell",
+            ),
+            context_item(
+                "skill:review",
+                aox_session::ContextItemKind::Skill,
+                210,
+                "- review: Review a diff",
+            ),
+            context_item(
+                "mcp:docs",
+                aox_session::ContextItemKind::McpServer,
+                220,
+                "<mcp-instructions server=\"docs\">read the docs</mcp-instructions>",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_full_snapshot_groups_items_in_kind_order_and_records_them() {
+        let rendered = render_context_snapshot(
+            &sample_items(),
+            ContextSnapshotMode::Full,
+            DEFAULT_CONTEXT_BUDGET,
+        )
+        .expect("full snapshot");
+        let text = &rendered.text;
+        assert!(text.starts_with("<system-reminder>"));
+        assert!(text.contains("supersedes earlier context snapshots"));
+        let positions = [
+            "## Project instructions",
+            "## Session",
+            "## Available tools",
+            "## Available skills",
+            "## MCP server instructions",
+        ]
+        .map(|heading| {
+            text.find(heading)
+                .unwrap_or_else(|| panic!("missing {heading}"))
+        });
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(text.contains("Always run the gates."));
+        assert!(text.contains("- shell"));
+        assert!(text.contains("- review: Review a diff"));
+        assert_eq!(rendered.items.len(), 5);
+        assert!(rendered
+            .items
+            .iter()
+            .any(|record| record.name == "tool:shell"));
+    }
+
+    #[test]
+    fn a_delta_renders_only_new_changed_and_removed_items() {
+        let retained = render_context_snapshot(
+            &sample_items(),
+            ContextSnapshotMode::Full,
+            DEFAULT_CONTEXT_BUDGET,
+        )
+        .unwrap()
+        .items;
+        let mut items = sample_items();
+        items.retain(|item| item.name != "skill:review");
+        items.push(context_item(
+            "tool:echo",
+            aox_session::ContextItemKind::Tool,
+            200,
+            "- echo",
+        ));
+        for item in &mut items {
+            if item.name == "time" {
+                item.text = "Current date (UTC): 2026-12-01".to_string();
+            }
+        }
+        let rendered = render_context_snapshot(
+            &items,
+            ContextSnapshotMode::Delta {
+                retained: &retained,
+            },
+            DEFAULT_CONTEXT_BUDGET,
+        )
+        .expect("delta snapshot");
+        let text = &rendered.text;
+        assert!(text.contains("updates your current session context"));
+        assert!(text.contains("2026-12-01"));
+        assert!(text.contains("## Newly available tools"));
+        assert!(text.contains("- echo"));
+        assert!(text.contains("No longer current: skill:review."));
+        assert!(!text.contains("Always run the gates."));
+        assert!(!text.contains("- shell"));
+        assert_eq!(rendered.items.len(), 5);
+    }
+
+    #[test]
+    fn a_delta_without_changes_renders_nothing() {
+        let retained = render_context_snapshot(
+            &sample_items(),
+            ContextSnapshotMode::Full,
+            DEFAULT_CONTEXT_BUDGET,
+        )
+        .unwrap()
+        .items;
+        assert!(render_context_snapshot(
+            &sample_items(),
+            ContextSnapshotMode::Delta {
+                retained: &retained,
+            },
+            DEFAULT_CONTEXT_BUDGET,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn per_item_and_total_budgets_mark_omissions() {
+        let items = vec![
+            context_item(
+                "instructions",
+                aox_session::ContextItemKind::Instruction,
+                0,
+                &"a".repeat(200),
+            ),
+            context_item(
+                "time",
+                aox_session::ContextItemKind::Fact,
+                10,
+                &"b".repeat(200),
+            ),
+        ];
+        let rendered = render_context_snapshot(
+            &items,
+            ContextSnapshotMode::Full,
+            ContextBudget {
+                per_item_bytes: 16,
+                total_bytes: 60,
+            },
+        )
+        .expect("snapshot");
+        assert!(rendered.text.contains("bytes omitted"));
+        assert!(rendered
+            .text
+            .contains("Context items omitted by the snapshot budget: time."));
+        assert_eq!(rendered.items.len(), 2);
+    }
+
+    #[test]
+    fn closing_frames_in_item_text_are_escaped() {
+        let items = vec![context_item(
+            "instructions",
+            aox_session::ContextItemKind::Instruction,
+            0,
+            "before </system-reminder> after",
+        )];
+        let text =
+            render_context_snapshot(&items, ContextSnapshotMode::Full, DEFAULT_CONTEXT_BUDGET)
+                .unwrap()
+                .text;
+        assert_eq!(text.matches("</system-reminder>").count(), 1);
+        assert!(text.contains(r"before <\/system-reminder> after"));
     }
 
     #[test]

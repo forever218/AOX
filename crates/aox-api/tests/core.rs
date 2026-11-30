@@ -1199,8 +1199,8 @@ async fn background_task_notification_starts_a_parent_turn() {
     core.shutdown().unwrap();
 }
 
-#[test]
-fn open_local_injects_project_context_before_the_first_turn() {
+#[tokio::test]
+async fn project_instructions_enter_the_first_turn_snapshot() {
     let temp = TempDir::new().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(workspace.join(".aox/memory")).unwrap();
@@ -1216,27 +1216,66 @@ fn open_local_injects_project_context_before_the_first_turn() {
         trust_project: true,
         ..CoreSettings::default()
     };
-    let core = CoreHandle::open_local(
-        temp.path().join("sessions"),
-        None,
-        workspace.to_string_lossy(),
-        &settings,
-    )
-    .unwrap();
-    let messages = core.initial_messages();
-    assert!(messages.iter().any(|message| {
-        matches!(
-            &message.source,
-            aox_api::MessageSource::Plugin { name } if name == "aox.context.instructions"
-        ) && message.text().contains("project context marker")
-    }));
-    assert!(messages.iter().any(|message| {
+    let root = temp.path().join("sessions");
+    let core = CoreHandle::open_local(&root, None, workspace.to_string_lossy(), &settings).unwrap();
+    let id = core.session_id();
+    assert!(core.initial_messages().iter().any(|message| {
         matches!(
             &message.source,
             aox_api::MessageSource::Plugin { name } if name == "aox.context.memory-index"
         ) && message.text().contains("memory index marker")
     }));
+    core.submit("go").unwrap();
+    core.when_idle().await.unwrap();
     core.shutdown().unwrap();
+
+    let mut read = JsonlSessionStore::new(&root)
+        .open(id, Access::Read)
+        .unwrap();
+    let events = read.read_all().unwrap();
+    let snapshot = events
+        .iter()
+        .find(|event| matches!(event.data, SessionEventData::ContextSnapshot { .. }))
+        .expect("first turn snapshot");
+    let SessionEventData::ContextSnapshot { message, .. } = &snapshot.data else {
+        unreachable!();
+    };
+    assert_eq!(
+        message.source,
+        aox_api::MessageSource::Plugin {
+            name: "aox.context.snapshot".to_string()
+        }
+    );
+    assert!(message.text().contains("project context marker"));
+    assert!(message.text().contains("## Available tools"));
+    let messages = aox_session::derive_messages(&events);
+    let snapshot = messages
+        .iter()
+        .position(|message| message.text().contains("project context marker"))
+        .expect("snapshot message");
+    let prompt = messages
+        .iter()
+        .position(|message| message.text() == "go")
+        .expect("user prompt");
+    assert!(snapshot < prompt, "the snapshot precedes the user prompt");
+
+    let reopened =
+        CoreHandle::open_local(&root, Some(id), workspace.to_string_lossy(), &settings).unwrap();
+    reopened.submit("again").unwrap();
+    reopened.when_idle().await.unwrap();
+    reopened.shutdown().unwrap();
+    let mut read = JsonlSessionStore::new(&root)
+        .open(id, Access::Read)
+        .unwrap();
+    let events = read.read_all().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.data, SessionEventData::ContextSnapshot { .. }))
+            .count(),
+        1,
+        "a resumed turn reuses the retained snapshot"
+    );
 }
 
 #[tokio::test]
@@ -1586,8 +1625,8 @@ fn untrusted_workspaces_omit_project_context() {
     core.shutdown().unwrap();
 }
 
-#[test]
-fn a_persisted_trust_grant_enables_project_context() {
+#[tokio::test]
+async fn a_persisted_trust_grant_enables_project_context() {
     let temp = TempDir::new().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -1600,20 +1639,22 @@ fn a_persisted_trust_grant_enables_project_context() {
         trust_store: Some(trust),
         ..CoreSettings::default()
     };
-    let core = CoreHandle::open_local(
-        temp.path().join("sessions"),
-        None,
-        workspace.to_string_lossy(),
-        &settings,
-    )
-    .unwrap();
-    assert!(core.initial_messages().iter().any(|message| {
-        matches!(
-            &message.source,
-            aox_api::MessageSource::Plugin { name } if name == "aox.context.instructions"
-        ) && message.text().contains("trusted marker")
-    }));
+    let root = temp.path().join("sessions");
+    let core = CoreHandle::open_local(&root, None, workspace.to_string_lossy(), &settings).unwrap();
+    let id = core.session_id();
+    core.submit("go").unwrap();
+    core.when_idle().await.unwrap();
     core.shutdown().unwrap();
+
+    let mut read = JsonlSessionStore::new(&root)
+        .open(id, Access::Read)
+        .unwrap();
+    let events = read.read_all().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::ContextSnapshot { message, .. }
+            if message.text().contains("trusted marker")
+    )));
 }
 
 #[tokio::test]

@@ -25,12 +25,16 @@ use aox_llm::{
 use aox_policy::{
     session_rule, suggest_rule, ApprovalService, Policy, PolicyRequest, PolicyToolCapabilities,
 };
-use aox_prompt::{system_prompt, ContextInput, ContextRegistry, PromptFacts};
+use aox_prompt::{
+    render_context_snapshot, system_prompt, ContextInput, ContextItem, ContextRegistry,
+    ContextSnapshotMode, ContextSource, PromptFacts, DEFAULT_CONTEXT_BUDGET,
+};
 use aox_sandbox::SandboxMode;
 use aox_session::{
-    normalize_for_request, NewSessionEvent, RequestContext, RequestHeader, RequestHeaderReason,
-    SessionEvent, SessionEventData, SessionHeader, StoreError, StreamRecord, StreamRecordKind,
-    SurfaceCache, SurfaceRow, TurnEndReason,
+    normalize_for_request, text_digest, ContextItemKind, ContextItemRecord, NewSessionEvent,
+    RequestContext, RequestHeader, RequestHeaderReason, SessionEvent, SessionEventData,
+    SessionHeader, StoreError, StreamRecord, StreamRecordKind, SurfaceCache, SurfaceRow,
+    TurnEndReason,
 };
 use aox_tools::{
     FileState, PreToolDecision, SharedFileState, ToolCallView, ToolContext, ToolError,
@@ -48,6 +52,10 @@ use tokio_util::sync::CancellationToken;
 pub use inbox::Inbox;
 pub use memory::MemorySession;
 pub use step_inbox::{LocalStepInbox, StepInbox};
+
+/// Plugin source of the single meta user message that carries the durable
+/// context snapshot.
+pub const CONTEXT_SNAPSHOT_SOURCE: &str = "aox.context.snapshot";
 
 pub trait AgentSession: Send {
     fn header(&self) -> &SessionHeader;
@@ -203,8 +211,6 @@ pub struct AgentConfig {
     pub hooks: Vec<aox_hooks::HookConfig>,
     /// Absolute memory directory when memory capture is enabled.
     pub memory: Option<String>,
-    /// Pre-rendered skill catalog injected into the system prompt.
-    pub skill_catalog: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -229,7 +235,6 @@ impl Default for AgentConfig {
             sandbox_mode: SandboxMode::WorkspaceWrite,
             hooks: Vec::new(),
             memory: None,
-            skill_catalog: None,
         }
     }
 }
@@ -635,6 +640,7 @@ pub struct Agent {
     stream_observer: Option<aox_llm::ChunkObserver>,
     tool_progress: Option<aox_tools::ToolProgressObserver>,
     context: Option<ContextRegistry>,
+    context_source: Option<Arc<dyn ContextSource>>,
     post_compact: Option<Arc<dyn PostCompactContext>>,
     hooks: aox_hooks::HookRegistry,
     admission: std::sync::Arc<aox_tools::ToolAdmission>,
@@ -691,6 +697,7 @@ impl Agent {
             stream_observer: None,
             tool_progress: None,
             context: None,
+            context_source: None,
             post_compact: None,
             hooks,
             admission: std::sync::Arc::new(aox_tools::ToolAdmission::new()),
@@ -900,6 +907,11 @@ impl Agent {
     }
 
     #[must_use]
+    pub fn with_context_source(mut self, source: Arc<dyn ContextSource>) -> Self {
+        self.context_source = Some(source);
+        self
+    }
+
     pub fn with_context_providers(mut self, registry: ContextRegistry) -> Self {
         self.context = Some(registry);
         self
@@ -956,7 +968,7 @@ impl Agent {
             .await
     }
 
-    fn append_runtime_context(
+    fn append_context_snapshot(
         &self,
         session: &mut dyn AgentSession,
         observer: Option<&EventObserver>,
@@ -965,9 +977,6 @@ impl Agent {
         cwd: &str,
         todo: &str,
     ) -> Result<(), AgentError> {
-        let Some(registry) = &self.context else {
-            return Ok(());
-        };
         let input = ContextInput {
             workspace: cwd.to_string(),
             additional_directories: session.additional_directories(),
@@ -976,34 +985,67 @@ impl Agent {
             todo: todo.to_string(),
             now: aox_prompt::unix_now(),
         };
-        let Some(text) = registry.collect(&input).text() else {
-            return Ok(());
-        };
-        let source_name = "aox.context.runtime";
-        let unchanged = surface.rows().iter().rev().find_map(|row| {
-            matches!(
-                &row.message.source,
-                MessageSource::Plugin { name } if name == source_name
-            )
-            .then(|| row.message.text() == text)
-        });
-        if unchanged == Some(true) {
+        let mut items = Vec::new();
+        if let Some(registry) = &self.context {
+            let outcome = registry.collect(&input);
+            items.extend(outcome.failure_item());
+            items.extend(outcome.items);
+        }
+        if let Some(source) = &self.context_source {
+            items.extend(source.items(&input));
+        }
+        let scope = ToolScopeContext::new(cwd.to_string()).with_workspace(cwd.to_string());
+        for spec in self.tools.specs_for_admitted(&scope, &self.admission) {
+            items.push(ContextItem {
+                name: format!("tool:{}", spec.name),
+                order: 200,
+                kind: ContextItemKind::Tool,
+                text: format!("- {}", spec.name),
+            });
+        }
+        if items.is_empty() {
             return Ok(());
         }
+        let retained = retained_context_items(events, surface);
+        let mode = match &retained {
+            None => ContextSnapshotMode::Full,
+            Some(records) => {
+                let cwd_changed = context_cwd_digest(&items)
+                    != records
+                        .iter()
+                        .find(|record| record.name == "cwd")
+                        .map(|record| record.digest.clone());
+                if cwd_changed {
+                    // A move invalidates origin-anchored context as well as the
+                    // runtime facts, so re-announce the whole snapshot.
+                    ContextSnapshotMode::Full
+                } else {
+                    ContextSnapshotMode::Delta {
+                        retained: records.as_slice(),
+                    }
+                }
+            }
+        };
+        let Some(rendered) = render_context_snapshot(&items, mode, DEFAULT_CONTEXT_BUDGET) else {
+            return Ok(());
+        };
         let message = Message::new(
             MessageRole::User,
             MessageSource::Plugin {
-                name: source_name.to_string(),
+                name: CONTEXT_SNAPSHOT_SOURCE.to_string(),
             },
-            vec![ContentBlock::text(text)],
+            vec![ContentBlock::text(rendered.text)],
         );
         append(
             session,
             observer,
             events,
-            vec![NewSessionEvent::visible(SessionEventData::UserMessage {
-                message,
-            })],
+            vec![NewSessionEvent::visible(
+                SessionEventData::ContextSnapshot {
+                    message,
+                    items: rendered.items,
+                },
+            )],
         )?;
         Ok(())
     }
@@ -1022,7 +1064,7 @@ impl Agent {
             .sync(events)
             .map_err(|error| AgentError::Derive(error.to_string()))?;
         let cwd = session.working_directory();
-        self.append_runtime_context(
+        self.append_context_snapshot(
             session,
             observer,
             events,
@@ -1098,7 +1140,7 @@ impl Agent {
                 })],
             )?;
         }
-        self.append_runtime_context(
+        self.append_context_snapshot(
             session,
             observer.as_ref(),
             &mut events,
@@ -1116,10 +1158,6 @@ impl Agent {
         )?;
 
         let tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
-        let tool_names = tool_specs
-            .iter()
-            .map(|spec| spec.name.clone())
-            .collect::<Vec<_>>();
         let prompt = system_prompt(&PromptFacts {
             workspace: &cwd,
             platform: std::env::consts::OS,
@@ -1127,11 +1165,9 @@ impl Agent {
             shell: if cfg!(windows) { "PowerShell" } else { "sh" },
             provider: &self.config.provider,
             model: &self.config.model,
-            tool_names: &tool_names,
             override_prompt: self.config.system_prompt.as_deref(),
             append_prompt: self.config.system_prompt_append.as_deref(),
             memory_dir: self.config.memory.as_deref(),
-            skill_catalog: self.config.skill_catalog.as_deref(),
         });
         let cache_boundary = prompt.cache_boundary;
         let system_prompt = (!prompt.text.is_empty()).then(|| prompt.text.clone());
@@ -1325,6 +1361,7 @@ impl Agent {
                 max_output_tokens,
                 effort.as_deref(),
                 system_prompt.as_deref(),
+                cache_boundary,
                 &tool_specs,
             );
             let reason = header_override.or_else(|| header_reason(last_header.as_ref(), &header));
@@ -1950,11 +1987,9 @@ impl Agent {
         let turn = next_turn(&events);
         let cwd = session.working_directory();
         let scope = ToolScopeContext::new(cwd.clone()).with_workspace(cwd.clone());
-        let tool_specs = self.tools.specs_for(&scope);
-        let tool_names = tool_specs
-            .iter()
-            .map(|spec| spec.name.clone())
-            .collect::<Vec<_>>();
+        // Reuse the admitted set so the summary request keeps the last
+        // request's schemas and cached prefix.
+        let tool_specs = self.tools.specs_for_admitted(&scope, &self.admission);
         let prompt = system_prompt(&PromptFacts {
             workspace: &cwd,
             platform: std::env::consts::OS,
@@ -1962,11 +1997,9 @@ impl Agent {
             shell: if cfg!(windows) { "PowerShell" } else { "sh" },
             provider: &self.config.provider,
             model: &self.config.model,
-            tool_names: &tool_names,
             override_prompt: self.config.system_prompt.as_deref(),
             append_prompt: self.config.system_prompt_append.as_deref(),
             memory_dir: self.config.memory.as_deref(),
-            skill_catalog: self.config.skill_catalog.as_deref(),
         });
         let (_, max_output_tokens) = self.model_limits(&self.config.model);
         let base = ModelRequest {
@@ -2713,6 +2746,7 @@ impl Agent {
                                     fallback_output,
                                     request.reasoning_effort.as_deref(),
                                     request.system.as_deref(),
+                                    request.cache_boundary,
                                     &request.tools,
                                 ),
                                 reason: RequestHeaderReason::Retry,
@@ -3285,6 +3319,7 @@ fn policy_content(tool_name: &str, input: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_header(
     provider: &str,
     model: &str,
@@ -3292,6 +3327,7 @@ fn request_header(
     max_output_tokens: u32,
     reasoning_effort: Option<&str>,
     system: Option<&str>,
+    cache_boundary: Option<usize>,
     tools: &[ToolSchema],
 ) -> RequestHeader {
     RequestHeader {
@@ -3303,7 +3339,14 @@ fn request_header(
             "reasoning_effort": reasoning_effort,
         }),
         context_window: Some(context_window),
-        system_digest: system.map(aox_session::system_digest),
+        // The digest covers only the cached prefix: a change confined to the
+        // dynamic environment tail must not report a system cache break.
+        system_digest: system.map(|text| {
+            let stable = cache_boundary
+                .filter(|boundary| *boundary > 0 && *boundary < text.len())
+                .map_or(text, |boundary| &text[..boundary]);
+            aox_session::system_digest(stable)
+        }),
         tools_digest: aox_session::tools_digest(tools),
         tool_schemas: tools.to_vec(),
     }
@@ -3461,6 +3504,35 @@ fn normalize_effort(value: &str) -> Option<String> {
         "off" | "none" => None,
         _ => None,
     }
+}
+
+/// The latest context snapshot still on the surface, if any. Its records are
+/// the ledger for the next delta; a checkpoint that shadowed it means a full
+/// snapshot is required.
+fn retained_context_items(
+    events: &[SessionEvent],
+    surface: &SurfaceCache,
+) -> Option<Vec<ContextItemRecord>> {
+    let row = surface.rows().iter().rev().find(|row| {
+        matches!(
+            &row.message.source,
+            MessageSource::Plugin { name } if name == CONTEXT_SNAPSHOT_SOURCE
+        )
+    })?;
+    let index = events
+        .binary_search_by(|event| event.seq.cmp(&row.seq))
+        .ok()?;
+    match &events[index].data {
+        SessionEventData::ContextSnapshot { items, .. } => Some(items.clone()),
+        _ => None,
+    }
+}
+
+fn context_cwd_digest(items: &[ContextItem]) -> Option<String> {
+    items
+        .iter()
+        .find(|item| item.name == "cwd")
+        .map(|item| text_digest(&item.text))
 }
 
 fn surface_contains(surface: &SurfaceCache, message: &Message) -> bool {
@@ -3640,6 +3712,7 @@ mod tests {
             8_192,
             None,
             Some("system"),
+            None,
             &tools,
         );
         assert!(first.system_digest.is_some());
@@ -3658,6 +3731,7 @@ mod tests {
             8_192,
             None,
             Some("other"),
+            None,
             &tools,
         );
         assert_eq!(
@@ -3674,6 +3748,7 @@ mod tests {
             8_192,
             None,
             Some("system"),
+            None,
             &[changed_tool],
         );
         assert_eq!(
@@ -3688,12 +3763,44 @@ mod tests {
             8_192,
             None,
             Some("system"),
+            None,
             &tools,
         );
         assert_eq!(
             header_reason(Some(&first), &changed_model),
             Some(RequestHeaderReason::ParamsChanged)
         );
+
+        let stable = request_header(
+            &config.provider,
+            "mock-1",
+            200_000,
+            8_192,
+            None,
+            Some(
+                "stable
+
+dynamic one",
+            ),
+            Some("stable".len()),
+            &tools,
+        );
+        let moved = request_header(
+            &config.provider,
+            "mock-1",
+            200_000,
+            8_192,
+            None,
+            Some(
+                "stable
+
+dynamic two",
+            ),
+            Some("stable".len()),
+            &tools,
+        );
+        assert_eq!(stable.system_digest, moved.system_digest);
+        assert_eq!(header_reason(Some(&stable), &moved), None);
     }
 
     #[test]

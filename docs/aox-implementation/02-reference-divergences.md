@@ -2353,3 +2353,41 @@ its deny/approval guarantees.
 
 Reason: V2-12 needs the repair guarantees and chain provenance without a second
 mutable message store or a stored copy of derivable links.
+
+## D-82 Context snapshots are one durable meta message with a derived ledger
+
+- AOX keeps one meta user message (`aox.context.snapshot`) carrying project
+  instructions, runtime facts (date, cwd, model, git, todos), tool and skill
+  announcements, and MCP server instructions. The first snapshot and every
+  snapshot after compaction or a working-directory move are full; later turns
+  emit only new, changed, or removed items as a delta. This fuses CC's single
+  `messages[0]` user context and its delta attachments with DSH's retained
+  runtime-context snapshot.
+- The announced set is a typed `ContextSnapshot` session event whose `items`
+  are name/kind/digest records. Dedup is derived from the latest snapshot still
+  on the surface; a checkpoint that shadowed it forces a full re-announcement,
+  and so does a changed `cwd` fact. There is no mutable hidden cache, matching
+  the single-log rule.
+- Tool names, skill entries, and MCP instruction blocks left the stable system
+  prompt, so a tool admission or skill change no longer alters the cached
+  system prefix. The request's tool schemas still change, which is inherent to
+  the provider protocol. The environment tail remains after the cache boundary.
+- CC never loads AGENTS.md; AOX loads AGENTS.md and `.aox/rules`. Conditional
+  rules remain their own path-scoped messages rather than part of the snapshot.
+  CC does not re-announce skills after compaction; AOX re-announces the full
+  snapshot, including skills, because the checkpoint shadowed the previous one.
+- The snapshot is appended, not prepended: the log is append-only and the
+  surface fold is positional. Project instructions are supplied by a host
+  `ContextSource`, so read-only sessions cannot persist a snapshot and remain
+  without project context, as before.
+- Budgets are per item (64 KiB) and per snapshot (96 KiB) with deterministic
+  truncation and an omission line. MCP instructions are escaped and framed as
+  untrusted data inside the snapshot instead of per-server startup messages.
+- `RequestHeader.system_digest` now hashes only the cached system prefix, not
+  the dynamic environment tail. A working-directory or other dynamic-tail
+  change therefore no longer reports `SystemChanged`; a provider or model
+  change still reports `ParamsChanged`. This makes the header a cache-break
+  signal rather than a whole-request signal.
+
+Reason: V2-16 requires one durable, deduplicated, budgeted context channel that
+preserves the cache prefix without a second mutable message store.

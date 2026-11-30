@@ -7,7 +7,6 @@ use ignore::gitignore::GitignoreBuilder;
 
 use crate::{load_project_instructions, InstructionFile, MemoryStore, MEMORY_INDEX};
 
-pub const INSTRUCTIONS_SOURCE: &str = "aox.context.instructions";
 pub const MEMORY_INDEX_SOURCE: &str = "aox.context.memory-index";
 pub const MEMORY_RECALL_SOURCE: &str = "aox.context.memory-recall";
 pub const RULE_SOURCE_PREFIX: &str = "aox.context.rule:";
@@ -18,18 +17,20 @@ const MAX_RESTORE_BYTES_PER_FILE: usize = 20_000;
 const MAX_RESTORE_BYTES: usize = 200_000;
 const FRAME_END: &str = "</system-reminder>";
 
+/// The rendered project instructions without the outer reminder frame, or
+/// `None` when the workspace has none. The context snapshot owns the frame.
 #[must_use]
-pub fn instructions_messages(workspace: &Path) -> Vec<Message> {
+pub fn project_instructions_body(workspace: &Path) -> Option<String> {
+    let instructions = load_project_instructions(workspace).ok()?;
+    let body = instructions.body.trim();
+    (!body.is_empty()).then(|| body.to_string())
+}
+
+/// The project memory index as its own reminder message. Project instructions
+/// ride in the context snapshot instead.
+#[must_use]
+pub fn memory_index_messages(workspace: &Path) -> Vec<Message> {
     let mut messages = Vec::new();
-    if let Ok(instructions) = load_project_instructions(workspace) {
-        if !instructions.is_empty() {
-            messages.push(plugin_message(
-                INSTRUCTIONS_SOURCE,
-                instructions.text,
-                false,
-            ));
-        }
-    }
     if let Some(index) = MemoryStore::new(workspace).index() {
         let text = format!(
             "<system-reminder>\nProject memory index ({MEMORY_INDEX}). Relevant memories are retrieved automatically when they match a request.\n\n{}\n</system-reminder>",
@@ -77,7 +78,7 @@ pub fn post_compact_messages(
     surface: &[SurfaceRow],
 ) -> Vec<Message> {
     let touched = touched_paths(events, workspace);
-    let mut messages = instructions_messages(workspace);
+    let mut messages = memory_index_messages(workspace);
     messages.extend(conditional_rule_messages(workspace, &touched));
     messages.extend(recent_file_messages(events, surface, workspace));
     messages

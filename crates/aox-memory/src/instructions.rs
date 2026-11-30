@@ -24,7 +24,11 @@ pub struct InstructionFile {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Instructions {
     pub files: Vec<InstructionFile>,
+    /// Full framed text for standalone messages.
     pub text: String,
+    /// The instruction entries without the outer reminder frame, for the
+    /// context snapshot, which supplies its own framing.
+    pub body: String,
     pub omitted: Vec<PathBuf>,
     pub truncated: Vec<PathBuf>,
     pub conditional: Vec<InstructionFile>,
@@ -332,18 +336,14 @@ fn render(
             *entry = truncate_bytes(entry, budget.saturating_sub(16));
         }
     }
-    let mut text = String::with_capacity(MAX_INSTRUCTION_BYTES + 128);
-    text.push_str(header);
-    text.push_str(
-        &entries
-            .iter()
-            .map(|(_, entry)| entry.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-    );
+    let mut body = entries
+        .iter()
+        .map(|(_, entry)| entry.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     if !omitted.is_empty() {
-        text.push_str("\n\nWorkspace instruction budget omitted: ");
-        text.push_str(
+        body.push_str("\n\nWorkspace instruction budget omitted: ");
+        body.push_str(
             &omitted
                 .iter()
                 .map(|path| path.display().to_string())
@@ -351,10 +351,11 @@ fn render(
                 .join(", "),
         );
     }
-    text.push_str(footer);
+    let text = format!("{header}{body}{footer}");
     Ok(Instructions {
         files,
         text,
+        body,
         omitted,
         truncated,
         conditional: Vec::new(),

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use aox_memory::{
-    post_compact_messages, INSTRUCTIONS_SOURCE, MEMORY_INDEX_SOURCE, RULE_SOURCE_PREFIX,
+    post_compact_messages, project_instructions_body, MEMORY_INDEX_SOURCE, RULE_SOURCE_PREFIX,
 };
 use aox_session::{NewSessionEvent, SessionEvent, SessionEventData, SurfaceCache};
 use aox_types::{
@@ -115,20 +115,16 @@ fn post_compaction_restores_instructions_index_rules_and_files() {
     let messages = post_compact_messages(workspace, &events, surface.rows());
 
     let sources = sources(&messages);
-    assert_eq!(
-        sources[..2],
-        [
-            INSTRUCTIONS_SOURCE.to_string(),
-            MEMORY_INDEX_SOURCE.to_string(),
-        ]
-    );
-    assert!(sources[2].starts_with(RULE_SOURCE_PREFIX));
-    assert!(sources[2].contains(".aox/rules/rust.md"));
-    assert_eq!(sources[3], "aox.context.recent-files");
-    assert!(messages[0].text().contains("Always run the gates."));
-    assert!(messages[1].text().contains("note.md"));
-    assert!(messages[2].text().contains("Use cargo fmt."));
-    let files = messages[3].text();
+    assert_eq!(sources[0], MEMORY_INDEX_SOURCE.to_string());
+    assert!(sources[1].starts_with(RULE_SOURCE_PREFIX));
+    assert!(sources[1].contains(".aox/rules/rust.md"));
+    assert_eq!(sources[2], "aox.context.recent-files");
+    assert!(messages[0].text().contains("note.md"));
+    assert!(messages[1].text().contains("Use cargo fmt."));
+    let files = messages[2].text();
+    assert!(project_instructions_body(workspace)
+        .expect("instructions body")
+        .contains("Always run the gates."));
     assert!(files.contains("--- src/lib.rs ---"));
     assert!(files.contains("pub fn alpha() {}"));
 }

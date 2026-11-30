@@ -10,3 +10,8 @@ orphans and whitespace-only messages are dropped, and tool calls are paired.
 `resume_state` classifies a recovered log and `continuation_message` supplies
 the opt-in resume prompt. `SessionChain` derives parent and logical-parent
 links, including the preserved-head relink after a compaction checkpoint.
+
+Format v3 adds the typed `ContextSnapshot` event: one model-visible meta user
+message plus the cumulative item records (name, kind, text digest) used as the
+next delta's ledger. The surface derives the message; a checkpoint that
+shadowed it makes the next snapshot full.
