@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -282,6 +282,17 @@ pub struct App {
     pub catalog: Option<aox_api::ProviderCatalogView>,
     pub model_selection: aox_api::SelectionView,
     pub model_picker: Option<ModelPicker>,
+    pub providers_open: bool,
+    pub provider_selected: usize,
+    pub provider_edit: Option<String>,
+    pub provider_notice: Option<String>,
+    pub provider_tests: BTreeMap<String, aox_api::ProviderTestView>,
+    provider_test_rx: Option<
+        std::sync::mpsc::Receiver<(
+            String,
+            Result<aox_api::ProviderTestView, aox_api::ProviderError>,
+        )>,
+    >,
     pub hits: Vec<HitRegion>,
     press: Option<(u16, u16)>,
     pending_click: Option<HitAction>,
@@ -414,6 +425,12 @@ impl App {
             catalog: None,
             model_selection: aox_api::SelectionView::default(),
             model_picker: None,
+            providers_open: false,
+            provider_selected: 0,
+            provider_edit: None,
+            provider_notice: None,
+            provider_tests: BTreeMap::new(),
+            provider_test_rx: None,
             hits: Vec::new(),
             press: None,
             pending_click: None,
@@ -552,6 +569,10 @@ impl App {
         }
         if self.pending_approval.is_none() && self.model_picker.is_some() {
             self.handle_model_picker_action(action);
+            return;
+        }
+        if self.pending_approval.is_none() && self.providers_open {
+            self.handle_providers_action(action);
             return;
         }
         if self.pending_approval.is_none() && self.pending_question.is_some() {
@@ -875,6 +896,7 @@ impl App {
     #[must_use]
     pub fn accepts_mouse(&self) -> bool {
         self.model_picker.is_some()
+            || self.providers_open
             || (self.composer_active() && self.search.is_none() && self.mention.is_none())
     }
 
@@ -898,7 +920,7 @@ impl App {
             self.pending_click = Some(action);
             return;
         }
-        if self.model_picker.is_none() {
+        if self.model_picker.is_none() && !self.providers_open {
             self.selection.start(column, row);
         }
     }
@@ -939,6 +961,10 @@ impl App {
                         picker.select_visible(index);
                     }
                 }
+            }
+            HitAction::PickProvider(index) => {
+                self.provider_selected = index;
+                self.provider_edit = None;
             }
         }
     }
@@ -1080,6 +1106,164 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn open_providers(&mut self) {
+        self.help_open = false;
+        if let Some(core) = &self.core {
+            self.catalog = core.provider_catalog();
+        }
+        self.providers_open = true;
+        self.provider_selected = 0;
+        self.provider_edit = None;
+        self.provider_notice = None;
+    }
+
+    fn selected_provider_id(&self) -> Option<String> {
+        let catalog = self.catalog.as_ref()?;
+        catalog
+            .providers
+            .get(self.provider_selected)
+            .map(|provider| provider.id.clone())
+    }
+
+    fn handle_providers_action(&mut self, action: Action) {
+        if self.provider_edit.is_some() {
+            match action {
+                Action::Escape => self.provider_edit = None,
+                Action::Backspace => {
+                    if let Some(input) = &mut self.provider_edit {
+                        input.pop();
+                    }
+                }
+                Action::Submit => self.save_provider_credential(),
+                Action::Char(character) => {
+                    if let Some(input) = &mut self.provider_edit {
+                        input.push(character);
+                    }
+                }
+                Action::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return;
+        }
+        match action {
+            Action::Escape | Action::CloseHelp => self.providers_open = false,
+            Action::Up => {
+                self.provider_selected = self.provider_selected.saturating_sub(1);
+                self.provider_edit = None;
+            }
+            Action::Down => {
+                let count = self
+                    .catalog
+                    .as_ref()
+                    .map_or(0, |catalog| catalog.providers.len());
+                if count > 0 {
+                    self.provider_selected =
+                        (self.provider_selected + 1).min(count.saturating_sub(1));
+                }
+                self.provider_edit = None;
+            }
+            Action::Submit => {
+                if self.selected_provider_id().is_some() {
+                    self.provider_edit = Some(String::new());
+                    self.provider_notice = None;
+                }
+            }
+            Action::Char('t') | Action::Char('T') => self.test_selected_provider(),
+            Action::Char('x') | Action::Char('X') => self.clear_selected_credential(),
+            Action::Char('r') | Action::Char('R') => self.reload_providers(),
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn save_provider_credential(&mut self) {
+        let Some(provider) = self.selected_provider_id() else {
+            return;
+        };
+        let Some(secret) = self.provider_edit.take() else {
+            return;
+        };
+        if secret.trim().is_empty() {
+            self.provider_notice = Some("the credential is empty".to_string());
+            return;
+        }
+        let Some(core) = &self.core else {
+            self.provider_notice = Some("the core is unavailable".to_string());
+            return;
+        };
+        match core.set_provider_credential(&provider, secret.trim()) {
+            Ok(catalog) => {
+                self.catalog = catalog;
+                self.provider_notice = Some(format!("{provider}: credential stored"));
+                self.model_selection = core.selection_view();
+            }
+            Err(error) => {
+                self.provider_notice = Some(format!("{provider}: {}", error.message));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn clear_selected_credential(&mut self) {
+        let Some(provider) = self.selected_provider_id() else {
+            return;
+        };
+        let Some(core) = &self.core else {
+            self.provider_notice = Some("the core is unavailable".to_string());
+            return;
+        };
+        match core.clear_provider_credential(&provider) {
+            Ok(catalog) => {
+                self.catalog = catalog;
+                self.provider_notice = Some(format!("{provider}: credential cleared"));
+                self.model_selection = core.selection_view();
+            }
+            Err(error) => {
+                self.provider_notice = Some(format!("{provider}: {}", error.message));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn reload_providers(&mut self) {
+        let Some(core) = &self.core else {
+            return;
+        };
+        match core.reload_catalog() {
+            Ok(catalog) => {
+                self.catalog = catalog;
+                self.provider_notice = Some("catalog reloaded".to_string());
+            }
+            Err(error) => {
+                self.provider_notice = Some(error.message);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn test_selected_provider(&mut self) {
+        let Some(provider) = self.selected_provider_id() else {
+            return;
+        };
+        let Some(core) = self.core.clone() else {
+            self.provider_notice = Some("the core is unavailable".to_string());
+            return;
+        };
+        if self.provider_test_rx.is_some() {
+            self.provider_notice = Some("a provider test is already running".to_string());
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let target = provider.clone();
+        std::thread::spawn(move || {
+            let result = core.test_provider(&target);
+            let _ = sender.send((target, result));
+        });
+        self.provider_test_rx = Some(receiver);
+        self.provider_notice = Some(format!("{provider}: testing"));
+        self.dirty = true;
+    }
+
     /// Completes a mouse selection against the rendered transcript. The
     /// transcript starts at screen row 1 below the header.
     pub fn finish_selection(&mut self) -> Option<String> {
@@ -1093,6 +1277,7 @@ impl App {
             && self.directory_picker.is_none()
             && self.picker.is_none()
             && self.model_picker.is_none()
+            && !self.providers_open
             && self.palette.is_none()
             && self.info_panel.is_none()
             && !self.help_open
@@ -1758,6 +1943,26 @@ impl App {
                 self.dirty = true;
             }
         }
+        if let Some(receiver) = &self.provider_test_rx {
+            match receiver.try_recv() {
+                Ok((provider, Ok(view))) => {
+                    self.provider_notice = Some(format!("{}: {}", provider, view.message));
+                    self.provider_tests.insert(provider, view);
+                    self.provider_test_rx = None;
+                    self.dirty = true;
+                }
+                Ok((provider, Err(error))) => {
+                    self.provider_notice =
+                        Some(format!("{provider}: {} ({})", error.message, error.code));
+                    self.provider_test_rx = None;
+                    self.dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.provider_test_rx = None;
+                }
+            }
+        }
         had_events
     }
 
@@ -2263,6 +2468,7 @@ impl App {
                 self.diagnostics_open = true;
                 self.diagnostics_notice = None;
             }
+            Builtin::Providers => self.open_providers(),
             Builtin::Plugin => self.open_plugins(),
             Builtin::Mcp => self.open_mcp(),
             Builtin::Discover => self.open_discover(),

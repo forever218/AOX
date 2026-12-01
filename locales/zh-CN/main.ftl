@@ -87,6 +87,16 @@ palette-compact = 压缩会话
 palette-help = 帮助
 palette-cancel = 取消当前回合
 palette-quit = 退出
+providers-title = 提供方
+providers-empty = 尚未配置提供方
+providers-credential = 凭据
+providers-configured = 已配置
+providers-missing = 缺失
+providers-models = 模型
+providers-test = 最近测试
+providers-edit = API 密钥
+providers-hint = 上下选择 · Enter 设置凭据 · t 测试 · x 清除 · r 刷新 · Esc 关闭
+
 model-picker-title = 模型
 model-picker-search = 搜索模型
 model-picker-empty = 没有可用模型

@@ -33,6 +33,7 @@ futures-core.workspace = true
 futures-util.workspace = true
 aox-compact.workspace = true
 aox-types.workspace = true
+reqwest.workspace = true
 fs2.workspace = true
 aox-hooks.workspace = true
 aox-skills.workspace = true

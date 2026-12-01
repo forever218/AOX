@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 pub enum HitAction {
     OpenModelPicker,
     PickModel(usize),
+    PickProvider(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

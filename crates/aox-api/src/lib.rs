@@ -345,6 +345,30 @@ pub struct SelectionView {
     pub degraded: Option<String>,
 }
 
+/// Outcome of an explicit provider connectivity test.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderTestView {
+    pub provider: String,
+    pub reachable: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct ProviderError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ProviderError {
+    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SelectionError {
     #[error("the provider catalog is unavailable: {0}")]
@@ -3105,7 +3129,7 @@ pub struct CoreHandle {
     resume_state: aox_session::ResumeState,
     continuation_queued: Arc<std::sync::atomic::AtomicBool>,
     diagnostics: DiagnosticsView,
-    provider_catalog: Option<ProviderCatalogView>,
+    provider_catalog: Arc<Mutex<Option<ProviderCatalogView>>>,
     selection: Arc<Mutex<SelectionRuntime>>,
     pending_selection: Arc<Mutex<Option<ModelSelectionRecord>>>,
     runtime_state: Arc<Mutex<RuntimeContext>>,
@@ -3455,7 +3479,10 @@ impl CoreHandle {
         }
         // A recorded mode from the log wins over the configured one on resume.
         core.trust_store = settings.trust_store.clone();
-        core.provider_catalog = settings.provider_catalog.clone();
+        *core
+            .provider_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings.provider_catalog.clone();
         core.read_only = read_only;
         core.goal_round_driver
             .store(settings.goal_round_driver, Ordering::Relaxed);
@@ -3961,7 +3988,7 @@ impl CoreHandle {
             resume_state,
             continuation_queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             diagnostics: DiagnosticsView::default(),
-            provider_catalog: None,
+            provider_catalog: Arc::new(Mutex::new(None)),
             selection,
             pending_selection,
             runtime_state,
@@ -4080,7 +4107,283 @@ impl CoreHandle {
     /// Legacy single-route configs return `None`.
     #[must_use]
     pub fn provider_catalog(&self) -> Option<ProviderCatalogView> {
-        self.provider_catalog.clone()
+        self.provider_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Rebuilds the catalog from the current configuration and credential
+    /// store. Credential rotation does not require reopening the session.
+    pub fn reload_catalog(&self) -> Result<Option<ProviderCatalogView>, ProviderError> {
+        let runtime = self
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(plan) = runtime.plan else {
+            return Ok(None);
+        };
+        let Some(credentials) = runtime.credentials else {
+            return Err(ProviderError::new(
+                ErrorCode::CoreConfig,
+                "the credential store is unavailable",
+            ));
+        };
+        let view = crate::catalog::build_catalog(&plan, credentials.as_ref());
+        *self
+            .provider_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(view.clone());
+        Ok(Some(view))
+    }
+
+    /// Stores a provider credential by reference. The value is write-only:
+    /// it is never returned, logged, or placed in configuration.
+    pub fn set_provider_credential(
+        &self,
+        provider_id: &str,
+        secret: &str,
+    ) -> Result<Option<ProviderCatalogView>, ProviderError> {
+        self.mutate_provider_credential(provider_id, Some(secret))
+    }
+
+    pub fn clear_provider_credential(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<ProviderCatalogView>, ProviderError> {
+        self.mutate_provider_credential(provider_id, None)
+    }
+
+    fn mutate_provider_credential(
+        &self,
+        provider_id: &str,
+        secret: Option<&str>,
+    ) -> Result<Option<ProviderCatalogView>, ProviderError> {
+        let runtime = self
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(plan) = runtime.plan.clone() else {
+            return Err(ProviderError::new(
+                ErrorCode::CoreConfig,
+                "named providers are not configured",
+            ));
+        };
+        let Some(credentials) = runtime.credentials.clone() else {
+            return Err(ProviderError::new(
+                ErrorCode::CoreConfig,
+                "the credential store is unavailable",
+            ));
+        };
+        let provider = plan.providers.get(provider_id).ok_or_else(|| {
+            ProviderError::new(
+                ErrorCode::ModelNotFound,
+                format!("unknown provider: {provider_id}"),
+            )
+        })?;
+        if provider.auth == ProviderAuth::None {
+            return Err(ProviderError::new(
+                ErrorCode::InvalidInput,
+                "the provider is configured without a credential",
+            ));
+        }
+        let reference = provider
+            .credential
+            .clone()
+            .or_else(|| crate::catalog::default_credential(&provider.kind))
+            .ok_or_else(|| {
+                ProviderError::new(
+                    ErrorCode::CoreConfig,
+                    "the provider has no credential reference",
+                )
+            })?;
+        let reference = aox_credentials::CredentialRef::new(reference).map_err(|error| {
+            ProviderError::new(
+                ErrorCode::CoreConfig,
+                format!("invalid credential reference: {error}"),
+            )
+        })?;
+        match secret {
+            Some(secret) => credentials.set(&reference, secret),
+            None => credentials.unset(&reference),
+        }
+        .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))?;
+        let view = crate::catalog::build_catalog(&plan, credentials.as_ref());
+        *self
+            .provider_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(view.clone());
+        self.refresh_degraded(&runtime);
+        Ok(Some(view))
+    }
+
+    /// Re-resolves the recorded selection after a credential change. A route
+    /// that is still unusable leaves the session degraded.
+    fn refresh_degraded(&self, runtime: &SelectionRuntime) {
+        let record = {
+            let registry = self
+                .projections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry
+                .projection::<ModelSelectionProjection>("model_selection")
+                .and_then(|projection| {
+                    projection
+                        .selected()
+                        .cloned()
+                        .or_else(|| projection.last_used().cloned())
+                })
+        };
+        let Some(record) = record else {
+            return;
+        };
+        let selection = ModelSelection {
+            provider: record.provider_id.clone(),
+            model: record.model_key.clone(),
+            reasoning_effort: record.reasoning_effort.clone(),
+        };
+        let degraded = match selection_route(runtime, &selection) {
+            Ok(_) => None,
+            Err(error) => Some(error.to_string()),
+        };
+        self.selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .degraded = degraded;
+    }
+
+    /// Performs an explicit, cancellable provider configuration and
+    /// connectivity test. It never sends a model request.
+    pub fn test_provider(&self, provider_id: &str) -> Result<ProviderTestView, ProviderError> {
+        let runtime = self
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(plan) = runtime.plan else {
+            return Err(ProviderError::new(
+                ErrorCode::CoreConfig,
+                "named providers are not configured",
+            ));
+        };
+        let Some(credentials) = runtime.credentials else {
+            return Err(ProviderError::new(
+                ErrorCode::CoreConfig,
+                "the credential store is unavailable",
+            ));
+        };
+        let provider = plan.providers.get(provider_id).ok_or_else(|| {
+            ProviderError::new(
+                ErrorCode::ModelNotFound,
+                format!("unknown provider: {provider_id}"),
+            )
+        })?;
+        let ready = crate::catalog::provider_ready(&plan, provider_id, credentials.as_ref())
+            .map_err(|message| ProviderError::new(ErrorCode::CoreConfig, message))?;
+        if !ready {
+            return Err(ProviderError::new(
+                ErrorCode::Auth,
+                "the provider credential is not configured",
+            ));
+        }
+        if provider.kind == "mock" {
+            return Ok(ProviderTestView {
+                provider: provider_id.to_string(),
+                reachable: true,
+                message: "mock provider is always available".to_string(),
+            });
+        }
+        let base = provider
+            .base_url
+            .clone()
+            .unwrap_or_else(|| match provider.kind.as_str() {
+                "anthropic" => "https://api.anthropic.com".to_string(),
+                _ => "https://api.openai.com/v1".to_string(),
+            });
+        let base = base.trim_end_matches('/').to_string();
+        let url = match provider.kind.as_str() {
+            "anthropic" => {
+                if base.ends_with("/v1") {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1/models")
+                }
+            }
+            _ => format!("{base}/models"),
+        };
+        let key = match provider.auth {
+            ProviderAuth::None => String::new(),
+            ProviderAuth::Credential => api_key_value(
+                credentials.as_ref(),
+                provider.credential.as_deref(),
+                match provider.kind.as_str() {
+                    "anthropic" => "ANTHROPIC_API_KEY",
+                    _ => "OPENAI_API_KEY",
+                },
+            )
+            .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))?,
+        };
+        let headers = expand_provider_headers(&provider.headers, credentials.as_ref())
+            .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ProviderError::new(ErrorCode::CoreRuntime, error.to_string()))?;
+        let outcome = runtime.block_on(async {
+            let client = reqwest::Client::builder()
+                .user_agent(format!("aox/{}", env!("CARGO_PKG_VERSION")))
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|error| ProviderError::new(ErrorCode::HttpClient, error.to_string()))?;
+            let mut request = client.get(&url);
+            for (name, value) in &headers {
+                request = request.header(name, value);
+            }
+            match provider.kind.as_str() {
+                "anthropic" => {
+                    if !key.is_empty() {
+                        request = request
+                            .header("x-api-key", key)
+                            .header("anthropic-version", "2023-06-01");
+                    }
+                }
+                _ => {
+                    if !key.is_empty() {
+                        request = request.bearer_auth(&key);
+                    }
+                }
+            }
+            let response = request.send().await.map_err(|error| {
+                ProviderError::new(ErrorCode::Transport, format!("connection failed: {error}"))
+            })?;
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            let body = aox_types::redact_secrets(&body)
+                .chars()
+                .take(200)
+                .collect::<String>();
+            if status.is_success() {
+                Ok(ProviderTestView {
+                    provider: provider_id.to_string(),
+                    reachable: true,
+                    message: format!("models endpoint returned HTTP {}", status.as_u16()),
+                })
+            } else {
+                Err(ProviderError::new(
+                    if status == reqwest::StatusCode::UNAUTHORIZED
+                        || status == reqwest::StatusCode::FORBIDDEN
+                    {
+                        ErrorCode::Auth
+                    } else {
+                        ErrorCode::HttpError
+                    },
+                    format!("HTTP {}: {body}", status.as_u16()),
+                ))
+            }
+        });
+        outcome
     }
 
     #[must_use]

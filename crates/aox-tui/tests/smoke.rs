@@ -2351,3 +2351,82 @@ max_output_tokens = 8192
     assert!(text.contains("* Beta / Second"), "{text}");
     core.shutdown().unwrap();
 }
+
+#[test]
+fn the_provider_panel_lists_status_and_stores_credentials() {
+    use aox_credentials::MemoryCredentialStore;
+    use aox_tui::keymap::Action;
+    use std::sync::Arc;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let user = temp.path().join("user.toml");
+    std::fs::write(
+        &user,
+        r#"
+[provider.default]
+provider = "work"
+model = "sonnet"
+
+[providers.work]
+kind = "mock"
+display_name = "Work"
+credential = "AOX_TEST_PANEL_KEY"
+
+[providers.work.models.sonnet]
+model = "mock-1"
+display_name = "Sonnet"
+context_window = 200000
+max_output_tokens = 8192
+"#,
+    )
+    .unwrap();
+    let (config, _) = AoxConfig::load(&aox_config::ConfigSources {
+        user: Some(user),
+        ..aox_config::ConfigSources::default()
+    })
+    .unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut settings = aox_api::CoreSettings::from_config(&config, workspace.clone());
+    settings.credentials = Some(Arc::new(MemoryCredentialStore::new()));
+    let core = CoreHandle::open_local(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let mut app = app().with_core(core.clone());
+    app.open_providers();
+    let backend = TestBackend::new(100, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Providers"), "{text}");
+    assert!(text.contains("missing"), "{text}");
+
+    app.handle_action(Action::Submit);
+    for character in "panel-secret".chars() {
+        app.handle_action(Action::Char(character));
+    }
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("API key: ************"), "{text}");
+    assert!(!text.contains("panel-secret"), "{text}");
+
+    app.handle_action(Action::Submit);
+    assert!(app.provider_edit.is_none());
+    let catalog = app.catalog.as_ref().expect("catalog");
+    assert!(catalog.providers[0].credential.configured);
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("configured"), "{text}");
+    assert!(!text.contains("panel-secret"), "{text}");
+    core.shutdown().unwrap();
+}

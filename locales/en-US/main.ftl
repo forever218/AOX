@@ -87,6 +87,16 @@ palette-compact = Compact session
 palette-help = Help
 palette-cancel = Cancel running turn
 palette-quit = Quit
+providers-title = Providers
+providers-empty = No providers configured
+providers-credential = Credential
+providers-configured = configured
+providers-missing = missing
+providers-models = models
+providers-test = Last test
+providers-edit = API key
+providers-hint = Up/Down select · Enter set credential · t test · x clear · r reload · Esc close
+
 model-picker-title = Models
 model-picker-search = Search models
 model-picker-empty = No models available

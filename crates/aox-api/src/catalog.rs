@@ -215,7 +215,7 @@ fn credential_status(
     }
 }
 
-fn default_credential(kind: &str) -> Option<String> {
+pub(crate) fn default_credential(kind: &str) -> Option<String> {
     match kind {
         "anthropic" => Some("ANTHROPIC_API_KEY".to_string()),
         "openai" | "openai-compatible" => Some("OPENAI_API_KEY".to_string()),

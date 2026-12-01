@@ -54,6 +54,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         render_sessions(frame, area, app);
     } else if app.model_picker.is_some() {
         render_model_picker(frame, area, app);
+    } else if app.providers_open {
+        render_providers(frame, area, app);
     } else if app.palette.is_some() {
         render_palette(frame, area, app);
     } else if app.queue_open {
@@ -1648,6 +1650,131 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 1,
             );
             app.push_hit(rect, crate::hits::HitAction::PickModel(visible_index));
+        }
+    }
+}
+
+fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let popup = centered_rect(72, 70, area);
+    frame.render_widget(Clear, popup);
+    let i18n = &app.i18n;
+    let mut lines = Vec::new();
+    let mut row_hits = Vec::new();
+    let providers = app
+        .catalog
+        .as_ref()
+        .map_or(&[][..], |catalog| catalog.providers.as_slice());
+    if providers.is_empty() {
+        lines.push(Line::from(Span::styled(
+            i18n.text("providers-empty"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for (index, provider) in providers.iter().enumerate() {
+        let marker = if index == app.provider_selected {
+            ">"
+        } else {
+            " "
+        };
+        let status = if provider.credential.configured {
+            i18n.text("providers-configured")
+        } else {
+            i18n.text("providers-missing")
+        };
+        let style = if index == app.provider_selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        row_hits.push((lines.len(), index));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{marker} {:<18} {:<18} {status}  {} {}",
+                truncate_display(&provider.display_name, 18),
+                provider.kind,
+                provider.models.len(),
+                i18n.text("providers-models")
+            ),
+            style,
+        )));
+    }
+    if let Some(provider) = providers.get(app.provider_selected) {
+        lines.push(Line::from(""));
+        if let Some(url) = &provider.credential.source {
+            lines.push(Line::from(format!(
+                "{}: {url}",
+                i18n.text("providers-credential")
+            )));
+        } else {
+            lines.push(Line::from(format!(
+                "{}: {}",
+                i18n.text("providers-credential"),
+                if provider.credential.configured {
+                    i18n.text("providers-configured")
+                } else {
+                    i18n.text("providers-missing")
+                }
+            )));
+        }
+        lines.push(Line::from(format!(
+            "{}: {}",
+            i18n.text("providers-models"),
+            provider
+                .models
+                .iter()
+                .map(|model| model.display_name.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+        if let Some(test) = app.provider_tests.get(&provider.id) {
+            lines.push(Line::from(Span::styled(
+                format!("{}: {}", i18n.text("providers-test"), test.message),
+                Style::default().fg(if test.reachable {
+                    Color::Green
+                } else {
+                    Color::Red
+                }),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    if app.provider_edit.is_some() {
+        let masked = app
+            .provider_edit
+            .as_deref()
+            .map_or_else(String::new, |value| "*".repeat(value.chars().count()));
+        lines.push(Line::from(format!(
+            "{}: {masked}",
+            i18n.text("providers-edit")
+        )));
+    }
+    if let Some(notice) = &app.provider_notice {
+        lines.push(Line::from(Span::styled(
+            notice.clone(),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        i18n.text("providers-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(i18n.text("providers-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+    for (line_index, provider_index) in row_hits {
+        let row = popup.y.saturating_add(1 + line_index as u16);
+        if row < popup.y.saturating_add(popup.height.saturating_sub(1)) {
+            let rect = Rect::new(
+                popup.x.saturating_add(1),
+                row,
+                popup.width.saturating_sub(2),
+                1,
+            );
+            app.push_hit(rect, crate::hits::HitAction::PickProvider(provider_index));
         }
     }
 }

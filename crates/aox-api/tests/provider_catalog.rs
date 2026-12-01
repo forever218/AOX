@@ -201,3 +201,96 @@ max_output_tokens = 8192
     assert!(view.degraded.is_none(), "{view:?}");
     core.shutdown().unwrap();
 }
+
+#[test]
+fn provider_credentials_can_be_set_and_cleared_without_a_restart() {
+    use aox_api::ProviderStatus;
+    use aox_credentials::MemoryCredentialStore;
+    use std::sync::Arc;
+
+    let (config, temp) = named_mock_config(
+        br#"
+[provider.default]
+provider = "work"
+model = "sonnet"
+
+[providers.work]
+kind = "anthropic"
+credential = "AOX_TEST_PROVIDER_KEY"
+
+[providers.work.models.sonnet]
+model = "claude-sonnet-5-5"
+context_window = 200000
+"#,
+    );
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut settings = CoreSettings::from_config(&config, workspace.clone());
+    settings.credentials = Some(Arc::new(MemoryCredentialStore::new()));
+    let core = aox_api::CoreHandle::open_local(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let catalog = core.provider_catalog().expect("catalog");
+    assert_eq!(
+        catalog.providers[0].status,
+        ProviderStatus::CredentialMissing
+    );
+    let catalog = core
+        .set_provider_credential("work", "test-key-value")
+        .unwrap()
+        .expect("catalog");
+    assert_eq!(catalog.providers[0].status, ProviderStatus::Ready);
+    assert_eq!(
+        catalog.providers[0].models[0].status,
+        aox_api::ModelStatus::Available
+    );
+    let catalog = core
+        .clear_provider_credential("work")
+        .unwrap()
+        .expect("catalog");
+    assert_eq!(
+        catalog.providers[0].status,
+        ProviderStatus::CredentialMissing
+    );
+    let error = core.clear_provider_credential("missing").unwrap_err();
+    assert_eq!(error.code, aox_api::ErrorCode::ModelNotFound);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn provider_test_reports_mock_routes_without_a_network_call() {
+    let (config, temp) = named_mock_config(
+        br#"
+[provider.default]
+provider = "alpha"
+model = "first"
+
+[providers.alpha]
+kind = "mock"
+auth = "none"
+
+[providers.alpha.models.first]
+model = "mock-1"
+context_window = 200000
+"#,
+    );
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let settings = CoreSettings::from_config(&config, workspace.clone());
+    let core = aox_api::CoreHandle::open_local(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let view = core.test_provider("alpha").unwrap();
+    assert!(view.reachable);
+    let error = core.test_provider("missing").unwrap_err();
+    assert_eq!(error.code, aox_api::ErrorCode::ModelNotFound);
+    core.shutdown().unwrap();
+}

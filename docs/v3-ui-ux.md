@@ -1095,6 +1095,11 @@ Migration and compatibility:
   - legacy single-route configs synthesize a one-provider/one-model catalog, so
     the picker shows the configured route instead of an empty list until V3a-04
     adds the editor.
+  - V3a-04 ships the provider list, write-only credential set/clear, an
+    explicit connection test, and catalog reload without restarting the
+    session. Adding, editing, and removing provider definitions plus
+    default/fallback config writes stay staged until the comment-preserving
+    config mutation API lands; until then those edits remain in the TOML file.
 - Shared provider-management API (do not implement this in the TUI):
   `CoreHandle::provider_catalog()`, `mutate_provider(ProviderMutation)`,
   `test_provider(id)`, `set_credential(provider, secret)`,

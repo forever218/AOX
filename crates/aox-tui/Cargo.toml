@@ -29,6 +29,7 @@ unicode-segmentation.workspace = true
 
 [dev-dependencies]
 aox-agent.workspace = true
+aox-credentials.workspace = true
 aox-llm.workspace = true
 aox-policy.workspace = true
 aox-sandbox.workspace = true
