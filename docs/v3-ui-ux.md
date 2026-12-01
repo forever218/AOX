@@ -1109,6 +1109,11 @@ Migration and compatibility:
     Footer and help text remain curated descriptors rather than being generated
     from keybindings; the full descriptor-to-render pipeline moves with the
     V3b-01 kernel.
+  - V3a-07 currently covers picker/provider-panel snapshots, a 300-row catalog
+    latency budget, locale keys for the new surfaces, and a TUI scenario that
+    switches model, sends through the context bar, and resumes the route.
+    Pre-switch compaction, the full accessibility pass, and the complete
+    surface x size snapshot matrix remain.
 - Shared provider-management API (do not implement this in the TUI):
   `CoreHandle::provider_catalog()`, `mutate_provider(ProviderMutation)`,
   `test_provider(id)`, `set_credential(provider, secret)`,

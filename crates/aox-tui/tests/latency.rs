@@ -91,3 +91,74 @@ fn latency_budgets_hold_for_a_large_transcript() {
         "first frame {first_frame:?}, keystroke p95 {keystroke_p95:?}, streaming p95 {streaming_p95:?}"
     );
 }
+
+#[test]
+fn latency_budgets_hold_for_a_large_catalog_picker() {
+    use aox_api::{
+        CredentialInfo, ModelSource, ModelStatus, ModelView, ProviderAuth, ProviderCatalogView,
+        ProviderStatus, ProviderView,
+    };
+    let model = |index: usize| ModelView {
+        key: format!("model-{index}"),
+        model: format!("upstream-{index}"),
+        display_name: format!("Model {index}"),
+        context_window: 200_000,
+        max_output_tokens: 8_192,
+        image_input: true,
+        reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+        default_reasoning: Some("low".to_string()),
+        price: None,
+        status: ModelStatus::Available,
+        source: ModelSource::Config,
+    };
+    let catalog = ProviderCatalogView {
+        default: None,
+        fallback: None,
+        failures: Vec::new(),
+        providers: (0..10)
+            .map(|provider| ProviderView {
+                id: format!("provider-{provider}"),
+                display_name: format!("Provider {provider}"),
+                kind: "anthropic".to_string(),
+                auth: ProviderAuth::Credential,
+                status: ProviderStatus::Ready,
+                credential: CredentialInfo {
+                    configured: true,
+                    source: None,
+                    writable: true,
+                    masked: None,
+                },
+                models: (0..30).map(model).collect(),
+            })
+            .collect(),
+    };
+    let mut app = App::new(I18n::new(Locale::EnUs).unwrap());
+    app.catalog = Some(catalog);
+    app.model_picker = Some(aox_tui::model_picker::ModelPicker::new(
+        app.catalog.as_ref().unwrap(),
+        &app.model_selection,
+    ));
+    let start = Instant::now();
+    draw(&mut app, 120, 40);
+    let first_frame = start.elapsed();
+    assert!(
+        first_frame <= Duration::from_millis(200),
+        "picker first frame took {first_frame:?}"
+    );
+    let mut keys = Vec::with_capacity(50);
+    for index in 0..50 {
+        let start = Instant::now();
+        app.handle_key(crossterm::event::KeyEvent::new(
+            if index % 2 == 0 {
+                crossterm::event::KeyCode::Down
+            } else {
+                crossterm::event::KeyCode::Char('m')
+            },
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        draw(&mut app, 120, 40);
+        keys.push(start.elapsed());
+    }
+    let p95 = p95(&mut keys);
+    assert!(p95 <= Duration::from_millis(50), "picker p95 took {p95:?}");
+}

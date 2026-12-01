@@ -1,8 +1,8 @@
 use aox_api::{
     AgentStatus, ApprovalId, ApprovalView, ContentBlock, ConversationView, CoreEvent,
     DiagnosticsView, DiffKind, DiffLine, DiffView, ErrorCode, Message, Notice, PrunePreview,
-    RecoveryReport, SessionId, SessionSummary, StreamDelta, TokenUsage, ToolCallId, ToolCardStatus,
-    ToolCardView, TurnId,
+    RecoveryReport, SelectionView, SessionId, SessionSummary, StreamDelta, TokenUsage, ToolCallId,
+    ToolCardStatus, ToolCardView, TurnId,
 };
 use aox_i18n::{I18n, Locale};
 use aox_tui::app::App;
@@ -355,4 +355,97 @@ fn snapshot_wide_transcript() {
         ),
     ])));
     insta::assert_snapshot!("transcript_wide", draw(&mut app, 120, 40));
+}
+
+fn catalog() -> aox_api::ProviderCatalogView {
+    use aox_api::{
+        CredentialInfo, CredentialSource, ModelPriceView, ModelSelection, ModelSource, ModelStatus,
+        ModelView, ProviderAuth, ProviderStatus, ProviderView,
+    };
+    let model = |key: &str, name: &str, window: u64| ModelView {
+        key: key.to_string(),
+        model: format!("{key}-upstream"),
+        display_name: name.to_string(),
+        context_window: window,
+        max_output_tokens: 8_192,
+        image_input: true,
+        reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+        default_reasoning: Some("high".to_string()),
+        price: Some(ModelPriceView {
+            input: 1.0,
+            output: 2.0,
+            cache_write: 0.0,
+            cache_read: 0.0,
+        }),
+        status: ModelStatus::Available,
+        source: ModelSource::Config,
+    };
+    aox_api::ProviderCatalogView {
+        default: Some(ModelSelection {
+            provider: "work".to_string(),
+            model: "sonnet".to_string(),
+            reasoning_effort: Some("high".to_string()),
+        }),
+        fallback: None,
+        failures: Vec::new(),
+        providers: vec![
+            ProviderView {
+                id: "work".to_string(),
+                display_name: "Work".to_string(),
+                kind: "anthropic".to_string(),
+                auth: ProviderAuth::Credential,
+                status: ProviderStatus::Ready,
+                credential: CredentialInfo {
+                    configured: true,
+                    source: Some(CredentialSource::Stored),
+                    writable: true,
+                    masked: Some("****".to_string()),
+                },
+                models: vec![
+                    model("sonnet", "Sonnet", 200_000),
+                    model("haiku", "Haiku", 200_000),
+                ],
+            },
+            ProviderView {
+                id: "local".to_string(),
+                display_name: "Local".to_string(),
+                kind: "openai-compatible".to_string(),
+                auth: ProviderAuth::Credential,
+                status: ProviderStatus::CredentialMissing,
+                credential: CredentialInfo::default(),
+                models: vec![model("coder", "Coder", 131_072)],
+            },
+        ],
+    }
+}
+
+fn selection_view() -> SelectionView {
+    SelectionView {
+        selected: Some(aox_session::ModelSelectionRecord {
+            provider_id: "work".to_string(),
+            provider_kind: "anthropic".to_string(),
+            model_key: "sonnet".to_string(),
+            upstream_model: "claude-sonnet-5-5".to_string(),
+            reasoning_effort: Some("high".to_string()),
+        }),
+        last_used: None,
+        pending: false,
+        degraded: None,
+    }
+}
+
+#[test]
+fn snapshot_model_picker_and_providers() {
+    let mut app = app();
+    app.catalog = Some(catalog());
+    app.model_selection = selection_view();
+    app.model_picker = Some(aox_tui::model_picker::ModelPicker::new(
+        app.catalog.as_ref().unwrap(),
+        &app.model_selection,
+    ));
+    insta::assert_snapshot!("model_picker", draw(&mut app, 100, 30));
+
+    app.model_picker = None;
+    app.providers_open = true;
+    insta::assert_snapshot!("providers", draw(&mut app, 100, 30));
 }

@@ -29,7 +29,7 @@ use aox_agent::{
 use aox_attachment::AttachmentStore;
 use aox_config::AoxConfig;
 pub use aox_config::ProviderAuth;
-pub use aox_credentials::CredentialInfo;
+pub use aox_credentials::{CredentialInfo, CredentialSource};
 use aox_goal::{GoalProjection, GoalService};
 use aox_jobs::{job_completion_notice, JobNotifier, JobService};
 use aox_llm::{LlmAdapter, MockAdapter, StreamChunk};

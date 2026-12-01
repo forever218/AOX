@@ -2607,3 +2607,163 @@ fn the_palette_lists_actions_and_help_documents_the_model_shortcut() {
     assert!(text.contains("Alt+M"), "{text}");
     assert!(text.contains("providers"), "{text}");
 }
+
+#[test]
+fn model_picker_and_provider_panel_handle_keyboard_navigation() {
+    use aox_api::{
+        CredentialInfo, ModelSource, ModelStatus, ModelView, ProviderAuth, ProviderStatus,
+        ProviderView,
+    };
+    let model = || ModelView {
+        key: "sonnet".to_string(),
+        model: "claude-sonnet-5".to_string(),
+        display_name: "Sonnet".to_string(),
+        context_window: 200_000,
+        max_output_tokens: 8_192,
+        image_input: true,
+        reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+        default_reasoning: Some("low".to_string()),
+        price: None,
+        status: ModelStatus::Available,
+        source: ModelSource::Config,
+    };
+    let catalog = aox_api::ProviderCatalogView {
+        default: None,
+        fallback: None,
+        failures: Vec::new(),
+        providers: vec![ProviderView {
+            id: "work".to_string(),
+            display_name: "Work".to_string(),
+            kind: "anthropic".to_string(),
+            auth: ProviderAuth::Credential,
+            status: ProviderStatus::Ready,
+            credential: CredentialInfo {
+                configured: true,
+                source: None,
+                writable: true,
+                masked: None,
+            },
+            models: vec![model()],
+        }],
+    };
+    let mut app = app();
+    app.catalog = Some(catalog);
+    app.model_picker = Some(aox_tui::model_picker::ModelPicker::new(
+        app.catalog.as_ref().unwrap(),
+        &app.model_selection,
+    ));
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.model_picker.is_none());
+
+    app.providers_open = true;
+    app.handle_action(aox_tui::keymap::Action::Submit);
+    assert!(app.provider_edit.is_some());
+    app.handle_action(aox_tui::keymap::Action::Escape);
+    assert!(app.provider_edit.is_none());
+    assert!(app.providers_open);
+    app.handle_action(aox_tui::keymap::Action::Escape);
+    assert!(!app.providers_open);
+}
+
+#[tokio::test]
+async fn daily_driver_switch_send_and_resume() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let user = temp.path().join("user.toml");
+    std::fs::write(
+        &user,
+        r#"
+[provider.default]
+provider = "alpha"
+model = "first"
+
+[providers.alpha]
+kind = "mock"
+auth = "none"
+display_name = "Alpha"
+
+[providers.alpha.models.first]
+model = "mock-1"
+display_name = "First"
+context_window = 200000
+max_output_tokens = 8192
+
+[providers.beta]
+kind = "mock"
+auth = "none"
+display_name = "Beta"
+
+[providers.beta.models.second]
+model = "mock-2"
+display_name = "Second"
+context_window = 200000
+max_output_tokens = 8192
+"#,
+    )
+    .unwrap();
+    let (config, _) = AoxConfig::load(&aox_config::ConfigSources {
+        user: Some(user),
+        ..aox_config::ConfigSources::default()
+    })
+    .unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let settings = aox_api::CoreSettings::from_config(&config, workspace.clone());
+    let core = CoreHandle::open_local(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let id = core.session_id();
+    let mut app = app().with_core(core.clone());
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+    assert!(app.model_picker.is_some());
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.model_selection.pending);
+
+    app.input = "hello".to_string();
+    app.cursor = app.input.len();
+    let backend = TestBackend::new(100, 28);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let send = app
+        .hits
+        .iter()
+        .find(|hit| hit.action == aox_tui::hits::HitAction::Send)
+        .cloned()
+        .expect("send hit");
+    app.mouse_down(send.rect.x + 1, send.rect.y);
+    app.mouse_up(send.rect.x + 1, send.rect.y);
+    core.when_idle().await.unwrap();
+    while app.drain_events() {
+        terminal
+            .draw(|frame| screens::render(frame, &mut app))
+            .unwrap();
+    }
+    let view = app.model_selection.clone();
+    assert!(!view.pending, "{view:?}");
+    assert_eq!(view.last_used.as_ref().unwrap().model_key, "second");
+    core.shutdown().unwrap();
+
+    let core = CoreHandle::open_local(
+        temp.path().join("sessions"),
+        Some(id),
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let resumed = App::new(I18n::new(Locale::EnUs).unwrap()).with_core(core.clone());
+    assert_eq!(
+        resumed.model_selection.selected.as_ref().unwrap().model_key,
+        "second"
+    );
+    assert!(resumed.model_selection.degraded.is_none());
+    core.shutdown().unwrap();
+}

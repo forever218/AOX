@@ -1787,11 +1787,11 @@ fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         row_hits.push((lines.len(), index));
         lines.push(Line::from(Span::styled(
             format!(
-                "{marker} {:<18} {:<18} {status}  {} {}",
+                "{marker} {:<18} {:<18} {status}  {}: {}",
                 truncate_display(&provider.display_name, 18),
                 provider.kind,
-                provider.models.len(),
-                i18n.text("providers-models")
+                i18n.text("providers-models"),
+                provider.models.len()
             ),
             style,
         )));
