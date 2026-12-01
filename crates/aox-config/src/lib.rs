@@ -433,6 +433,10 @@ pub struct McpServerSettings {
     pub sandbox: Option<McpSandboxMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<McpOAuthSettings>,
+    /// Opt-in browser preset; conflicts with command, url, cwd, headers, auth, and oauth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub preset: Option<aox_types::BrowserPreset>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]

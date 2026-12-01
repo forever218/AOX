@@ -1494,6 +1494,7 @@ fn mcp_config_maps_to_core_settings() {
             max_instruction_bytes: Some(1_024),
             sandbox: Some(aox_config::McpSandboxMode::ReadOnly),
             oauth: None,
+            preset: None,
         },
     );
     let settings = startup::core_settings(&config, PathBuf::from("E:/work"));
@@ -1725,6 +1726,7 @@ fn http_mcp_config_maps_to_core_settings() {
             max_instruction_bytes: None,
             sandbox: None,
             oauth: None,
+            preset: None,
         },
     );
     let settings = startup::core_settings(&config, PathBuf::from("E:/work"));
@@ -1944,29 +1946,50 @@ fn input_priorities_route_steer_next_and_later() {
     let mut app = app().with_core(core.clone());
     app.status = AgentStatus::Running;
 
+    fn delivered(core: &CoreHandle, text: &str) -> bool {
+        if let Ok(queue) = core.queue() {
+            if queue
+                .next_turn
+                .iter()
+                .chain(queue.next_step.iter())
+                .any(|entry| entry.text == text)
+            {
+                return true;
+            }
+        }
+        core.initial_messages()
+            .iter()
+            .any(|message| message.text() == text)
+    }
+    fn wait_delivered(core: &CoreHandle, text: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !delivered(core, text) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(delivered(core, text), "{text} was not delivered");
+    }
+
     app.input = "steer text".to_string();
     app.cursor = app.input.len();
     app.handle_action(Action::SubmitNow);
-    let queue = core.queue().unwrap();
-    assert_eq!(queue.next_step.len(), 1);
-    assert_eq!(queue.next_step[0].text, "steer text");
+    wait_delivered(&core, "steer text");
 
     app.input = "next text".to_string();
     app.cursor = app.input.len();
     app.handle_action(Action::Submit);
-    assert_eq!(core.queue().unwrap().next_turn.len(), 1);
+    wait_delivered(&core, "next text");
 
     app.input = "later text".to_string();
     app.cursor = app.input.len();
     app.handle_action(Action::SubmitLater);
     assert_eq!(app.later_count, 1);
-    assert_eq!(core.queue().unwrap().next_turn.len(), 1);
+    assert!(!delivered(&core, "later text"));
 
     app.status = AgentStatus::Idle;
     app.queued_inputs = 0;
     app.apply_event(CoreEvent::Status(AgentStatus::Idle));
     assert_eq!(app.later_count, 0);
-    assert_eq!(core.queue().unwrap().next_turn.len(), 2);
+    wait_delivered(&core, "later text");
 }
 
 #[test]

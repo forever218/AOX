@@ -3147,3 +3147,26 @@ adding a remote dependency or content to diagnostics.
 
 Reason: V2-39 requires no per-step full message clone or full log re-derivation
 while keeping the session log as the only message store.
+
+## D-105 Browser automation is an external MCP preset
+
+- DSH's browser-use subsystem registers one in-process browser backend and
+  owns each Session's browser resources through that provider. AOX has no
+  in-process browser runtime; it launches Playwright's or Chrome DevTools' MCP
+  server through `npx` as a normal stdio MCP client.
+- The preset pins the reference package versions, passes `--isolated`, and keeps
+  the browser headed unless the user appends a headless flag; DSH's experimental
+  providers default to headless and resolve a local CLI through Node. AOX uses
+  `npx`, so the first start may download the pinned package.
+- The preset is per session because every core owns its MCP manager. Tools are
+  namespaced by the manager (`mcp__<server>__<tool>`) and keep the MCP
+  open-world capability and approval policy. The preset disables MCP sandboxing
+  so the Windows batch launcher and browser process can run; this is an
+  explicit opt-in, and the browser remains outside the workspace sandbox.
+- The TUI `/mcp` panel adds the Playwright preset to the running session; the
+  configuration form is `[mcp.servers.<name>] preset = "playwright"` or
+  `"chrome-devtools"`, with optional extra args and env.
+
+Reason: V2-40 requires an opt-in browser MCP preset, one client per session,
+namespacing, shutdown on close, open-world policy, and a mock-server test
+without adding an in-process browser stack.

@@ -882,6 +882,18 @@ templates are listed with a marker, text and image contents are preserved, and
 other binary or audio content is explicitly omitted with its MIME type and
 size. No MCP content is silently dropped.
 
+An opt-in browser preset selects a pinned Playwright (`@playwright/mcp@0.0.80`)
+or Chrome DevTools (`chrome-devtools-mcp@1.9.0`) Node stdio server. Both launch
+isolated profiles; the browser is headed by default, and extra args can add
+headless or endpoint options. A preset entry conflicts
+with command, URL, cwd, headers, auth, and OAuth fields; extra args and env are
+appended. The preset disables MCP sandboxing because the Windows launcher is a
+batch file and the browser must leave the workspace, but every browser tool is
+still open-world and requires approval. Each session assembles its own manager,
+so the preset starts one browser client per session, namespaces tools as
+`mcp__<name>__<tool>`, and stops the client on session shutdown. The `/mcp`
+panel's `b` action adds the Playwright preset to the current session.
+
 MCP tools are fail-closed: they are open-world and require approval unless a
 rule allows them. Rules can target `mcp__<server>` for a whole server or
 `mcp__<server>__*` for its tools; names cannot cross those scopes, and

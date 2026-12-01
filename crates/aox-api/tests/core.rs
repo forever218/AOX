@@ -3741,3 +3741,54 @@ fn traces_record_recovery_and_cwd_changes_without_content() {
     assert!(!text.contains(&*sub.to_string_lossy()));
     assert!(!text.contains("do the work"));
 }
+
+#[test]
+fn browser_preset_config_maps_to_a_browser_mcp_server() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("aox.toml");
+    std::fs::write(
+        &config_path,
+        "[mcp]\nenabled = true\n\n[mcp.servers.browser]\npreset = \"playwright\"\nargs = [\"--headless\"]\n",
+    )
+    .unwrap();
+    let (config, _) = aox_config::AoxConfig::load(&aox_config::ConfigSources {
+        flag: Some(config_path),
+        ..aox_config::ConfigSources::default()
+    })
+    .unwrap();
+    let settings = CoreSettings::from_config(&config, temp.path().to_path_buf());
+    let server = settings
+        .mcp_servers
+        .iter()
+        .find(|server| server.name == "browser")
+        .expect("browser preset server");
+    assert_eq!(server.command, "npx");
+    assert!(server
+        .args
+        .iter()
+        .any(|arg| arg.contains("@playwright/mcp@")));
+    assert!(server.args.iter().any(|arg| arg == "--headless"));
+    assert!(server.sandbox.is_none());
+    assert!(server.requires_approval);
+
+    let conflict_path = temp.path().join("conflict.toml");
+    std::fs::write(
+        &conflict_path,
+        "[mcp]\nenabled = true\n\n[mcp.servers.browser]\npreset = \"playwright\"\ncommand = \"/bin/other\"\n",
+    )
+    .unwrap();
+    let (config, _) = aox_config::AoxConfig::load(&aox_config::ConfigSources {
+        flag: Some(conflict_path),
+        ..aox_config::ConfigSources::default()
+    })
+    .unwrap();
+    let settings = CoreSettings::from_config(&config, temp.path().to_path_buf());
+    assert!(settings
+        .plugin_errors
+        .iter()
+        .any(|error| error.contains("preset conflicts")));
+    assert!(settings
+        .mcp_servers
+        .iter()
+        .all(|server| server.name != "browser"));
+}

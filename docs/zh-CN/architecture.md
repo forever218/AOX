@@ -690,6 +690,15 @@ GET SSE 流按退避重连并转发通知；`tools/list_changed` 会原子替换
 订阅工具；资源模板以标记列出，文本和图片内容原样保留，其他二进制或音频内容
 会带着 MIME 和大小显式省略，不会静默丢失。
 
+可选浏览器预设把固定版本的 Playwright（`@playwright/mcp@0.0.80`）或
+Chrome DevTools（`chrome-devtools-mcp@1.9.0`）作为 Node stdio 服务器启动；
+两者使用隔离 profile，默认有界面，额外 args 可添加 headless 或端点选项。预设条目不能与 command、
+URL、cwd、header、auth 或 OAuth 字段同时出现；额外的 args 和 env 会追加。
+预设关闭 MCP 沙箱，因为 Windows 启动器是批处理文件且浏览器必须离开工作区，
+但所有浏览器工具仍是 open-world 且需要审批。每个会话装配自己的管理器，
+因此每个会话各有一个浏览器客户端，工具命名为 `mcp__<name>__<tool>`，会话
+关闭时停止；`/mcp` 面板的 `b` 动作把 Playwright 预设加入当前会话。
+
 MCP 工具按 fail-closed 处理：open-world、非只读，默认需要审批；规则可以
 用 `mcp__<server>` 覆盖整个服务器，或用 `mcp__<server>__*` 覆盖其工具；
 服务器名不能包含 `__` 或首尾 `_`，内容级 MCP 规则会被拒绝，annotations

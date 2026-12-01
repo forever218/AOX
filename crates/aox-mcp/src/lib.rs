@@ -8,6 +8,7 @@ mod credentials;
 mod http;
 mod manager;
 mod oauth;
+mod preset;
 mod protocol;
 mod tool;
 mod transport;
@@ -24,4 +25,5 @@ pub use oauth::{
     challenge_scopes, default_oauth_store, validate_oauth_url, OAuthAttempt, OAuthAttemptView,
     OAuthError, OAuthPhase, OAuthStore,
 };
+pub use preset::{browser_server, BROWSER_SERVER_NAME};
 pub use tool::{McpResourceTool, McpTool};

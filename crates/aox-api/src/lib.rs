@@ -552,6 +552,7 @@ impl CoreSettings {
         });
         let credentials = aox_credentials::default_provider();
         let (lsp_servers, lsp_errors) = lsp_servers_from_config(config, credentials.as_ref());
+        let (mcp_servers, mcp_errors) = mcp_servers_from_config(config);
         let mut settings = Self {
             workspace,
             permission_mode: if config.permissions.mode == PermissionMode::Auto
@@ -601,7 +602,7 @@ impl CoreSettings {
             sandbox_read: ReadPolicy::Unrestricted,
             sandbox_network: NetworkPolicy::Unconfined,
             session_id: None,
-            mcp_servers: mcp_servers_from_config(config),
+            mcp_servers,
             mcp_approval_store: None,
             lsp_servers,
             subagent_enabled: config.subagent.enabled,
@@ -622,6 +623,7 @@ impl CoreSettings {
             managed_policy_error,
             ..Self::default()
         };
+        settings.plugin_errors.extend(mcp_errors);
         if config.mcp.enabled {
             settings
                 .plugin_errors
@@ -941,26 +943,45 @@ fn lsp_servers_from_config(
     (servers, errors)
 }
 
-fn mcp_servers_from_config(config: &AoxConfig) -> Vec<McpServerConfig> {
+fn mcp_servers_from_config(config: &AoxConfig) -> (Vec<McpServerConfig>, Vec<String>) {
     if !config.mcp.enabled {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    config
-        .mcp
-        .servers
-        .iter()
-        .map(|(name, server)| {
-            let mut runtime = if let Some(url) = &server.url {
-                McpServerConfig::new(name, "").with_url(url.clone())
-            } else {
-                McpServerConfig::new(name, server.command.clone())
-                    .with_args(server.args.clone())
-                    .with_env(server.env.clone())
-            }
-            .with_fail_on_startup(server.fail_on_startup)
-            .with_enabled(server.enabled)
-            .with_on_demand(server.on_demand);
-            runtime.requires_approval = true;
+    let mut servers = Vec::new();
+    let mut errors = Vec::new();
+    for (name, server) in &config.mcp.servers {
+        let preset = server.preset;
+        if preset.is_some()
+            && (!server.command.trim().is_empty()
+                || server.url.is_some()
+                || server.cwd.is_some()
+                || !server.headers.is_empty()
+                || server.auth_token_env.is_some()
+                || server.oauth.is_some())
+        {
+            errors.push(format!(
+                "mcp server {name}: preset conflicts with command, url, cwd, headers, auth, or oauth"
+            ));
+            continue;
+        }
+        let mut runtime = if let Some(preset) = preset {
+            let mut runtime = aox_mcp::browser_server(preset);
+            runtime.name = name.clone();
+            runtime.args.extend(server.args.iter().cloned());
+            runtime.env = server.env.clone();
+            runtime
+        } else if let Some(url) = &server.url {
+            McpServerConfig::new(name, "").with_url(url.clone())
+        } else {
+            McpServerConfig::new(name, server.command.clone())
+                .with_args(server.args.clone())
+                .with_env(server.env.clone())
+        }
+        .with_fail_on_startup(server.fail_on_startup)
+        .with_enabled(server.enabled)
+        .with_on_demand(server.on_demand);
+        runtime.requires_approval = true;
+        if preset.is_none() {
             runtime.headers = server.headers.clone();
             runtime.auth_token_env = server.auth_token_env.clone();
             if let Some(oauth) = &server.oauth {
@@ -980,38 +1001,39 @@ fn mcp_servers_from_config(config: &AoxConfig) -> Vec<McpServerConfig> {
                     store_path: oauth.store_path.as_ref().map(std::path::PathBuf::from),
                 });
             }
-            if let Some(retries) = server.max_retries {
-                let backoff = server.retry_backoff_ms.unwrap_or(250);
-                runtime = runtime.with_retries(retries, std::time::Duration::from_millis(backoff));
+        }
+        if let Some(retries) = server.max_retries {
+            let backoff = server.retry_backoff_ms.unwrap_or(250);
+            runtime = runtime.with_retries(retries, std::time::Duration::from_millis(backoff));
+        }
+        if preset.is_none() && server.url.is_none() {
+            if let Some(cwd) = &server.cwd {
+                runtime = runtime.with_cwd(cwd.as_str());
             }
-            if server.url.is_none() {
-                if let Some(cwd) = &server.cwd {
-                    runtime = runtime.with_cwd(cwd.as_str());
-                }
+        }
+        if let Some(timeout) = server.tool_timeout_ms {
+            runtime = runtime.with_tool_timeout(std::time::Duration::from_millis(timeout));
+        }
+        if let Some(timeout) = server.startup_timeout_ms {
+            runtime = runtime.with_startup_timeout(std::time::Duration::from_millis(timeout));
+        }
+        if let Some(bytes) = server.max_instruction_bytes {
+            runtime = runtime.with_max_instruction_bytes(bytes);
+        }
+        if preset.is_none() && server.url.is_none() {
+            let sandbox = server.sandbox.unwrap_or(config.mcp.default_sandbox);
+            let mode = match sandbox {
+                aox_config::McpSandboxMode::Off => None,
+                aox_config::McpSandboxMode::ReadOnly => Some(SandboxMode::ReadOnly),
+                aox_config::McpSandboxMode::WorkspaceWrite => Some(SandboxMode::WorkspaceWrite),
+            };
+            if let Some(mode) = mode {
+                runtime = runtime.with_sandbox(mode);
             }
-            if let Some(timeout) = server.tool_timeout_ms {
-                runtime = runtime.with_tool_timeout(std::time::Duration::from_millis(timeout));
-            }
-            if let Some(timeout) = server.startup_timeout_ms {
-                runtime = runtime.with_startup_timeout(std::time::Duration::from_millis(timeout));
-            }
-            if let Some(bytes) = server.max_instruction_bytes {
-                runtime = runtime.with_max_instruction_bytes(bytes);
-            }
-            if server.url.is_none() {
-                let sandbox = server.sandbox.unwrap_or(config.mcp.default_sandbox);
-                let mode = match sandbox {
-                    aox_config::McpSandboxMode::Off => None,
-                    aox_config::McpSandboxMode::ReadOnly => Some(SandboxMode::ReadOnly),
-                    aox_config::McpSandboxMode::WorkspaceWrite => Some(SandboxMode::WorkspaceWrite),
-                };
-                if let Some(mode) = mode {
-                    runtime = runtime.with_sandbox(mode);
-                }
-            }
-            runtime
-        })
-        .collect()
+        }
+        servers.push(runtime);
+    }
+    (servers, errors)
 }
 
 /// Tools that never require approval in the default mode.
@@ -3635,6 +3657,15 @@ impl CoreHandle {
         self.mcp_manager()?
             .edit_server(config)
             .map_err(CoreError::Plugin)
+    }
+
+    /// Adds an opt-in browser automation server to this session. The manager
+    /// starts it in this session only and stops it on shutdown.
+    pub fn mcp_add_browser_preset(
+        &self,
+        preset: aox_types::BrowserPreset,
+    ) -> Result<(), CoreError> {
+        self.mcp_add_server(aox_mcp::browser_server(preset))
     }
 
     /// Adds or replaces a digest-verified plugin server without an approval

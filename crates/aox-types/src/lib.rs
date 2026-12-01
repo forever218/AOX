@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod attachment;
+mod browser;
 mod content;
 mod decision;
 mod deliverable;
@@ -23,6 +24,7 @@ pub use attachment::{
     AttachmentError, AttachmentId, FileAttachmentRef, ImageAttachmentRef, OriginalDimensions,
     MAX_ATTACHMENT_FILE_BYTES,
 };
+pub use browser::BrowserPreset;
 pub use content::{ContentBlock, ToolErrorInfo, ToolResult};
 pub use decision::{
     parse_plan_argument, parse_user_questions, plan_review_question, AbortReason, ApiErrorClass,

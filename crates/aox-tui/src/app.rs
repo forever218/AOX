@@ -2865,6 +2865,21 @@ impl App {
                 }
                 self.refresh_mcp();
             }
+            Action::Char('b') | Action::Char('B') => {
+                match self
+                    .core
+                    .as_ref()
+                    .map(|core| core.mcp_add_browser_preset(aox_types::BrowserPreset::Playwright))
+                {
+                    Some(Ok(())) => {
+                        self.mcp_notice = Some("browser preset added: playwright".to_string());
+                        self.mcp_error = None;
+                    }
+                    Some(Err(error)) => self.mcp_error = Some(error.to_string()),
+                    None => self.mcp_error = Some("no core is attached".to_string()),
+                }
+                self.refresh_mcp();
+            }
             Action::Char('p') | Action::Char('P') => {
                 let Some(server) = self.selected_mcp() else {
                     return;
