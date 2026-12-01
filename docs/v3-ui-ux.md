@@ -1092,6 +1092,9 @@ Migration and compatibility:
   - first-run: trust -> choose provider -> enter/reference credential -> test ->
     choose model -> first prompt, with "Configure later" and recovery for a
     missing/locked credential store.
+  - legacy single-route configs synthesize a one-provider/one-model catalog, so
+    the picker shows the configured route instead of an empty list until V3a-04
+    adds the editor.
 - Shared provider-management API (do not implement this in the TUI):
   `CoreHandle::provider_catalog()`, `mutate_provider(ProviderMutation)`,
   `test_provider(id)`, `set_credential(provider, secret)`,
@@ -1728,10 +1731,12 @@ selection semantics is misleading.
    fields and ~20 overlay flags. A big-bang rewrite risks regressions. Migrate surface by surface
    behind the UI kernel; keep snapshot/behavior tests for every moved surface.
 2. **Provider switching semantics.** Mid-turn switching changes prompt caching,
-   compaction, and cost accounting. V3a-02 fixes the semantics: log a pending
-   selection immediately, capture it at the next step preparation (including a
-   tool continuation), never mutate an in-flight stream, and let "Switch now"
-   cancel after confirmation while preserving queued input.
+   compaction, and cost accounting. V3a-02 fixes the semantics: an idle switch
+   logs immediately; a running turn hands the validated selection to the agent,
+   which logs and applies it at the next step preparation (including a tool
+   continuation), never mutating an in-flight stream. A selection queued when
+   the process exits before that boundary is lost; the active turn keeps its
+   captured route.
 3. **Session format migration.** A durable selection event requires a v5
    migration. Old v3/v4 logs derive `last_used` from the latest
    `RequestHeader`; a missing route/credential opens history in a degraded

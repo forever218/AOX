@@ -4,12 +4,14 @@
 pub mod app;
 pub mod attachments;
 pub mod commands;
+pub mod hits;
 pub mod host;
 pub mod input;
 pub mod keybindings;
 pub mod keymap;
 pub mod launch;
 pub mod markdown;
+pub mod model_picker;
 pub mod mouse;
 pub mod notifications;
 pub mod screens;
@@ -312,13 +314,13 @@ fn event_loop(
                 Event::Key(key) => app.handle_key(key),
                 Event::Mouse(mouse) if app.accepts_mouse() => match mouse.kind {
                     MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                        app.selection.start(mouse.column, mouse.row);
+                        app.mouse_down(mouse.column, mouse.row);
                     }
                     MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
-                        app.selection.drag(mouse.column, mouse.row);
+                        app.mouse_drag(mouse.column, mouse.row);
                     }
                     MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
-                        if let Some(text) = app.finish_selection() {
+                        if let Some(text) = app.mouse_up(mouse.column, mouse.row) {
                             let _ = execute!(stdout(), Print(crate::mouse::osc52(&text)));
                         }
                     }

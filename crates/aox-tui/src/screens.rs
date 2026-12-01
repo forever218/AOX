@@ -17,6 +17,7 @@ use crate::app::App;
 use crate::keymap::Action;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
+    app.reset_hits();
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         render_minimum_size(frame, app, area);
@@ -51,6 +52,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         render_directory_picker(frame, area, app);
     } else if app.picker.is_some() {
         render_sessions(frame, area, app);
+    } else if app.model_picker.is_some() {
+        render_model_picker(frame, area, app);
     } else if app.palette.is_some() {
         render_palette(frame, area, app);
     } else if app.queue_open {
@@ -107,18 +110,12 @@ fn render_minimum_size(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(message, area);
 }
 
-fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let mut parts = vec![
         app.i18n.text("app-name"),
         app.i18n.locale().as_str().to_string(),
         app.status_text(),
     ];
-    if !app.diagnostics.provider.is_empty() {
-        parts.push(format!(
-            "{}/{}",
-            app.diagnostics.provider, app.diagnostics.model
-        ));
-    }
     if !app.working_directory.is_empty()
         && app.working_directory != app.diagnostics.workspace
         && !app.diagnostics.workspace.is_empty()
@@ -156,10 +153,111 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if let Some(usage) = app.usage_text() {
         parts.push(usage);
     }
+    let chip = model_chip(app);
+    let chip_width = chip
+        .as_ref()
+        .map_or(0, |(text, _)| text.chars().count() as u16 + 2)
+        .min(area.width.saturating_sub(12));
+    let chunks =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(chip_width)]).split(area);
     let header = Paragraph::new(format!(" {} ", parts.join(" | ")))
         .style(Style::default().fg(Color::Cyan))
         .alignment(Alignment::Left);
-    frame.render_widget(header, area);
+    frame.render_widget(header, chunks[0]);
+    if let Some((text, style)) = chip {
+        let text = truncate_display(&text, usize::from(chip_width.saturating_sub(2)));
+        let widget =
+            Paragraph::new(Span::styled(format!(" {text} "), style)).alignment(Alignment::Center);
+        frame.render_widget(widget, chunks[1]);
+        app.push_hit(chunks[1], crate::hits::HitAction::OpenModelPicker);
+    }
+}
+
+fn model_chip(app: &App) -> Option<(String, Style)> {
+    let record = app
+        .model_selection
+        .selected
+        .as_ref()
+        .or(app.model_selection.last_used.as_ref());
+    let default = app
+        .catalog
+        .as_ref()
+        .and_then(|catalog| catalog.default.as_ref());
+    let (provider_id, model_key, effort, legacy_kind) = if let Some(record) = record {
+        (
+            record.provider_id.clone(),
+            record.model_key.clone(),
+            record.reasoning_effort.clone(),
+            record.provider_kind.clone(),
+        )
+    } else if let Some(default) = default {
+        (
+            default.provider.clone(),
+            default.model.clone(),
+            default.reasoning_effort.clone(),
+            String::new(),
+        )
+    } else {
+        if app.diagnostics.provider.is_empty() {
+            return None;
+        }
+        (String::new(), String::new(), None, String::new())
+    };
+    let (provider, model) = if provider_id.is_empty() {
+        (
+            app.diagnostics.provider.clone(),
+            app.diagnostics.model.clone(),
+        )
+    } else {
+        let provider = app
+            .catalog
+            .as_ref()
+            .and_then(|catalog| {
+                catalog
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == provider_id)
+            })
+            .map(|provider| {
+                if provider.display_name.starts_with("Legacy ") {
+                    legacy_kind.clone()
+                } else {
+                    provider.display_name.clone()
+                }
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| provider_id.clone());
+        let model = app
+            .catalog
+            .as_ref()
+            .and_then(|catalog| {
+                catalog
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == provider_id)
+            })
+            .and_then(|provider| provider.models.iter().find(|model| model.key == model_key))
+            .map(|model| model.display_name.clone())
+            .unwrap_or(model_key);
+        (provider, model)
+    };
+    let mut text = format!("{provider} / {model}");
+    if let Some(effort) = effort {
+        text.push_str(" · ");
+        text.push_str(&effort);
+    }
+    let style = if app.model_selection.degraded.is_some() {
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::Red)
+            .add_modifier(Modifier::BOLD)
+    } else if app.model_selection.pending {
+        text.insert_str(0, "* ");
+        Style::default().fg(Color::Black).bg(Color::Yellow)
+    } else {
+        Style::default().fg(Color::Black).bg(Color::Cyan)
+    };
+    Some((text, style))
 }
 
 fn render_plan(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -1428,6 +1526,130 @@ fn render_palette(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .block(Block::bordered().title(app.i18n.text("palette-title")))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
+}
+
+fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let popup = centered_rect(70, 70, area);
+    frame.render_widget(Clear, popup);
+    let i18n = &app.i18n;
+    let (lines, hit_rows) = {
+        let Some(picker) = app.model_picker.as_ref() else {
+            return;
+        };
+        let mut lines = vec![Line::from(format!("> {}", picker.filter)), Line::from("")];
+        let mut hit_rows = Vec::new();
+        let visible = picker.visible_rows().count();
+        if picker.rows().is_empty() {
+            lines.push(Line::from(Span::styled(
+                i18n.text("model-picker-empty"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else if visible == 0 {
+            lines.push(Line::from(Span::styled(
+                i18n.text("model-picker-no-match"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        let height = usize::from(popup.height.saturating_sub(6));
+        let start = picker.selected.saturating_sub(height.saturating_sub(1));
+        let current = app
+            .model_selection
+            .selected
+            .as_ref()
+            .or(app.model_selection.last_used.as_ref());
+        let mut last_provider: Option<&str> = None;
+        for (offset, (visible_index, row)) in
+            picker.visible_rows().skip(start).take(height).enumerate()
+        {
+            if last_provider != Some(row.provider_id.as_str()) {
+                last_provider = Some(row.provider_id.as_str());
+                lines.push(Line::from(Span::styled(
+                    row.provider_name.clone(),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            let is_current = current.is_some_and(|record| {
+                record.provider_id == row.provider_id && record.model_key == row.model_key
+            });
+            let marker = if is_current { "\u{25cf}" } else { " " };
+            let selected = picker.selected == start + offset;
+            let mut style = if selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if row.selectable() {
+                Style::default()
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            if selected && !row.selectable() {
+                style = style.fg(Color::Black).bg(Color::DarkGray);
+            }
+            let mut text = format!(
+                "{marker} {:<22} {}k/{}k",
+                truncate_display(&row.model_name, 22),
+                row.context_window / 1000,
+                row.max_output_tokens / 1000
+            );
+            if !row.selectable() {
+                text.push_str("  ");
+                text.push_str(&i18n.text("model-picker-unavailable"));
+            }
+            hit_rows.push((lines.len(), visible_index));
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+        if let Some(row) = picker.selected_row() {
+            if !row.efforts.is_empty() {
+                lines.push(Line::from(""));
+                let mut spans = vec![Span::styled(
+                    format!("{}: ", i18n.text("model-picker-effort")),
+                    Style::default().fg(Color::DarkGray),
+                )];
+                for effort in &row.efforts {
+                    let selected = picker.effort.as_deref() == Some(effort.as_str());
+                    spans.push(Span::styled(
+                        format!(" {effort} "),
+                        if selected {
+                            Style::default().fg(Color::Black).bg(Color::Yellow)
+                        } else {
+                            Style::default().fg(Color::Gray)
+                        },
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+        if app.model_selection.pending {
+            lines.push(Line::from(Span::styled(
+                i18n.text("model-picker-pending"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            i18n.text("model-picker-hint"),
+            Style::default().fg(Color::DarkGray),
+        )));
+        (lines, hit_rows)
+    };
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(i18n.text("model-picker-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+    for (line_index, visible_index) in hit_rows {
+        let row = popup.y.saturating_add(1 + line_index as u16);
+        if row < popup.y.saturating_add(popup.height.saturating_sub(1)) {
+            let rect = Rect::new(
+                popup.x.saturating_add(1),
+                row,
+                popup.width.saturating_sub(2),
+                1,
+            );
+            app.push_hit(rect, crate::hits::HitAction::PickModel(visible_index));
+        }
+    }
 }
 
 fn short_id(id: aox_api::SessionId) -> String {

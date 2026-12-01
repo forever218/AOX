@@ -87,6 +87,15 @@ palette-compact = Compact session
 palette-help = Help
 palette-cancel = Cancel running turn
 palette-quit = Quit
+model-picker-title = Models
+model-picker-search = Search models
+model-picker-empty = No models available
+model-picker-no-match = No matching models
+model-picker-effort = Effort
+model-picker-pending = Pending: next step
+model-picker-unavailable = unavailable
+model-picker-hint = Up/Down select · Left/Right effort · Enter switch · Esc close
+
 settings-title = Settings
 settings-locale = Locale
 settings-provider = Provider

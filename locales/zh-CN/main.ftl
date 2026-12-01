@@ -87,6 +87,15 @@ palette-compact = 压缩会话
 palette-help = 帮助
 palette-cancel = 取消当前回合
 palette-quit = 退出
+model-picker-title = 模型
+model-picker-search = 搜索模型
+model-picker-empty = 没有可用模型
+model-picker-no-match = 没有匹配的模型
+model-picker-effort = 推理强度
+model-picker-pending = 等待下一步应用
+model-picker-unavailable = 不可用
+model-picker-hint = 上下选择 · 左右调整强度 · Enter 切换 · Esc 关闭
+
 settings-title = 设置
 settings-locale = 语言
 settings-provider = 提供方

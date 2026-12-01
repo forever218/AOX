@@ -28,6 +28,8 @@ use aox_agent::{
 };
 use aox_attachment::AttachmentStore;
 use aox_config::AoxConfig;
+pub use aox_config::ProviderAuth;
+pub use aox_credentials::CredentialInfo;
 use aox_goal::{GoalProjection, GoalService};
 use aox_jobs::{job_completion_notice, JobNotifier, JobService};
 use aox_llm::{LlmAdapter, MockAdapter, StreamChunk};
@@ -740,20 +742,15 @@ impl CoreSettings {
             managed_policy_error,
             ..Self::default()
         };
-        if !config.providers.is_empty()
-            || config.provider.default.is_some()
-            || config.provider.fallback.is_some()
-        {
-            match aox_config::resolve_catalog(config) {
-                Ok(plan) => {
-                    apply_catalog_default(&mut settings, &plan);
-                    settings.provider_catalog = Some(crate::catalog::build_catalog(
-                        &plan,
-                        catalog_credentials.as_ref(),
-                    ));
-                }
-                Err(error) => settings.provider_catalog_error = Some(error.to_string()),
+        match aox_config::resolve_catalog(config) {
+            Ok(plan) => {
+                apply_catalog_default(&mut settings, &plan);
+                settings.provider_catalog = Some(crate::catalog::build_catalog(
+                    &plan,
+                    catalog_credentials.as_ref(),
+                ));
             }
+            Err(error) => settings.provider_catalog_error = Some(error.to_string()),
         }
         settings.plugin_errors.extend(mcp_errors);
         if config.mcp.enabled {

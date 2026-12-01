@@ -560,7 +560,7 @@ fn header_shows_provider_and_workspace() {
         .draw(|frame| screens::render(frame, &mut app))
         .unwrap();
     let text = buffer_text(terminal.backend().buffer());
-    assert!(text.contains("anthropic/claude-sonnet-5"));
+    assert!(text.contains("anthropic / claude-sonnet-5"));
     assert!(text.contains("E:/work"));
 }
 
@@ -1593,7 +1593,11 @@ fn composer_slash_commands_dispatch_builtins_without_a_core() {
 
     app.input = "/model".to_string();
     app.submit();
-    assert!(app.settings_open);
+    assert_eq!(
+        app.error.as_ref().map(Notice::code),
+        Some(ErrorCode::CoreUnavailable)
+    );
+    app.error = None;
 
     app.input = "/quit".to_string();
     app.submit();
@@ -2255,4 +2259,95 @@ fn diagnostics_show_runtime_health_and_export_a_report() {
     assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
     assert!(value["metrics"]["turns_completed"].is_number());
     assert!(value["diagnostics"]["credential_present"].is_boolean());
+}
+
+#[test]
+fn the_model_chip_opens_a_picker_that_switches_the_route() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let user = temp.path().join("user.toml");
+    std::fs::write(
+        &user,
+        r#"
+[provider.default]
+provider = "alpha"
+model = "first"
+
+[providers.alpha]
+kind = "mock"
+auth = "none"
+display_name = "Alpha"
+
+[providers.alpha.models.first]
+model = "mock-1"
+display_name = "First"
+context_window = 200000
+max_output_tokens = 8192
+
+[providers.beta]
+kind = "mock"
+auth = "none"
+display_name = "Beta"
+
+[providers.beta.models.second]
+model = "mock-2"
+display_name = "Second"
+context_window = 200000
+max_output_tokens = 8192
+"#,
+    )
+    .unwrap();
+    let (config, _) = AoxConfig::load(&aox_config::ConfigSources {
+        user: Some(user),
+        ..aox_config::ConfigSources::default()
+    })
+    .unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let settings = aox_api::CoreSettings::from_config(&config, workspace.clone());
+    let core = CoreHandle::open_local(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let mut app = app().with_core(core.clone());
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Alpha / First"), "{text}");
+
+    let chip = app
+        .hits
+        .iter()
+        .find(|hit| hit.action == aox_tui::hits::HitAction::OpenModelPicker)
+        .cloned()
+        .expect("chip hit region");
+    let column = chip.rect.x + chip.rect.width / 2;
+    let row = chip.rect.y;
+    app.mouse_down(column, row);
+    app.mouse_up(column, row);
+    assert!(app.model_picker.is_some());
+
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.model_picker.is_none(), "{:?}", app.error);
+    let selected = app
+        .model_selection
+        .selected
+        .as_ref()
+        .expect("selection applied");
+    assert_eq!(selected.provider_id, "beta");
+    assert_eq!(selected.model_key, "second");
+    assert!(app.model_selection.pending);
+
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("* Beta / Second"), "{text}");
+    core.shutdown().unwrap();
 }

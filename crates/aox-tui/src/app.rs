@@ -18,9 +18,11 @@ use tokio::sync::broadcast::Receiver;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::commands::{Builtin, CommandRegistry, Panel, ParsedCommand};
+use crate::hits::{hit_at, HitAction, HitRegion};
 use crate::input::{self, Pasted};
 use crate::keybindings::{Context as KeyContext, KeyBindings, Resolved};
 use crate::keymap::{map_key_with_question_mode, Action};
+use crate::model_picker::ModelPicker;
 use crate::mouse::Selection;
 use crate::theme::Theme;
 
@@ -277,6 +279,12 @@ pub struct App {
     pub diagnostics_notice: Option<String>,
     pub theme: Theme,
     pub diff_expanded: bool,
+    pub catalog: Option<aox_api::ProviderCatalogView>,
+    pub model_selection: aox_api::SelectionView,
+    pub model_picker: Option<ModelPicker>,
+    pub hits: Vec<HitRegion>,
+    press: Option<(u16, u16)>,
+    pending_click: Option<HitAction>,
     core: Option<CoreHandle>,
     events: Option<Receiver<CoreEvent>>,
 }
@@ -403,6 +411,12 @@ impl App {
             diagnostics_notice: None,
             theme: Theme::from_env(),
             diff_expanded: false,
+            catalog: None,
+            model_selection: aox_api::SelectionView::default(),
+            model_picker: None,
+            hits: Vec::new(),
+            press: None,
+            pending_click: None,
             core: None,
             events: None,
         }
@@ -498,6 +512,8 @@ impl App {
         self.sync_projections(&snapshot);
         self.projections = Some(snapshot);
         self.queued_inputs = core.queue().map_or(0, |queue| queue.len());
+        self.catalog = core.provider_catalog();
+        self.model_selection = core.selection_view();
         self.transcript_dirty = true;
         self.events = Some(core.subscribe());
         self.core = Some(core);
@@ -532,6 +548,10 @@ impl App {
                 Action::Quit => self.should_quit = true,
                 _ => {}
             }
+            return;
+        }
+        if self.pending_approval.is_none() && self.model_picker.is_some() {
+            self.handle_model_picker_action(action);
             return;
         }
         if self.pending_approval.is_none() && self.pending_question.is_some() {
@@ -664,6 +684,7 @@ impl App {
             | Action::QuestionSkip
             | Action::QuestionCancel
             | Action::QuestionScroll(_) => {}
+            Action::OpenModelPicker => self.open_model_picker(),
             Action::OpenSessions => {
                 self.help_open = false;
                 self.open_sessions();
@@ -781,6 +802,10 @@ impl App {
     /// Vim, and the built-in map in that order.
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.keybindings.reload_if_changed();
+        if self.model_picker.is_some() {
+            self.handle_model_picker_key(key);
+            return;
+        }
         let context = self.key_context();
         match self
             .keybindings
@@ -849,7 +874,210 @@ impl App {
 
     #[must_use]
     pub fn accepts_mouse(&self) -> bool {
-        self.composer_active() && self.search.is_none() && self.mention.is_none()
+        self.model_picker.is_some()
+            || (self.composer_active() && self.search.is_none() && self.mention.is_none())
+    }
+
+    pub fn reset_hits(&mut self) {
+        self.hits.clear();
+    }
+
+    pub fn push_hit(&mut self, rect: ratatui::layout::Rect, action: HitAction) {
+        if rect.width > 0 && rect.height > 0 {
+            self.hits.push(HitRegion { rect, action });
+        }
+    }
+
+    fn hit_at(&self, column: u16, row: u16) -> Option<HitAction> {
+        hit_at(&self.hits, column, row)
+    }
+
+    pub fn mouse_down(&mut self, column: u16, row: u16) {
+        self.press = Some((column, row));
+        if let Some(action) = self.hit_at(column, row) {
+            self.pending_click = Some(action);
+            return;
+        }
+        if self.model_picker.is_none() {
+            self.selection.start(column, row);
+        }
+    }
+
+    pub fn mouse_drag(&mut self, column: u16, row: u16) {
+        if self.pending_click.is_some() {
+            if let Some((x, y)) = self.press {
+                if x != column || y != row {
+                    self.pending_click = None;
+                    self.selection.start(x, y);
+                    self.selection.drag(column, row);
+                }
+            }
+            return;
+        }
+        self.selection.drag(column, row);
+    }
+
+    pub fn mouse_up(&mut self, column: u16, row: u16) -> Option<String> {
+        self.press = None;
+        if let Some(action) = self.pending_click.take() {
+            if self.hit_at(column, row) == Some(action.clone()) {
+                self.run_hit(action);
+            }
+            return None;
+        }
+        self.finish_selection()
+    }
+
+    fn run_hit(&mut self, action: HitAction) {
+        match action {
+            HitAction::OpenModelPicker => self.open_model_picker(),
+            HitAction::PickModel(index) => {
+                if let Some(picker) = &mut self.model_picker {
+                    if picker.selected == index {
+                        self.confirm_model_picker();
+                    } else {
+                        picker.select_visible(index);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn open_model_picker(&mut self) {
+        self.help_open = false;
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        self.catalog = core.provider_catalog();
+        self.model_selection = core.selection_view();
+        let Some(catalog) = &self.catalog else {
+            self.error = Some(Notice::new(
+                aox_api::ErrorCode::CoreConfig,
+                "the provider catalog is unavailable",
+            ));
+            return;
+        };
+        self.model_picker = Some(ModelPicker::new(catalog, &self.model_selection));
+    }
+
+    fn handle_model_picker_key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.model_picker = None,
+            KeyCode::Enter => self.confirm_model_picker(),
+            KeyCode::Up => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.move_by(-1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.move_by(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.move_by(-8);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.move_by(8);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.home();
+                }
+            }
+            KeyCode::End => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.end();
+                }
+            }
+            KeyCode::Left => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.cycle_effort(-1);
+                }
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.cycle_effort(1);
+                }
+            }
+            KeyCode::BackTab => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.cycle_effort(-1);
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.backspace();
+                }
+            }
+            KeyCode::Char(character) if !control => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.push_char(character);
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn handle_model_picker_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp | Action::OpenModelPicker => {
+                self.model_picker = None;
+            }
+            Action::Up => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.move_by(-1);
+                }
+            }
+            Action::Down => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.move_by(1);
+                }
+            }
+            Action::Submit => self.confirm_model_picker(),
+            Action::Char(character) => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.push_char(character);
+                }
+            }
+            Action::Backspace => {
+                if let Some(picker) = &mut self.model_picker {
+                    picker.backspace();
+                }
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn confirm_model_picker(&mut self) {
+        let Some(selection) = self.model_picker.as_ref().and_then(ModelPicker::selection) else {
+            return;
+        };
+        let Some(core) = &self.core else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        match core.select_model(selection, aox_api::SelectionSource::Tui) {
+            Ok(view) => {
+                self.model_selection = view;
+                self.model_picker = None;
+                if !self.model_selection.pending {
+                    self.error = None;
+                }
+            }
+            Err(error) => {
+                self.error = Some(Notice::new(error.code(), error.to_string()));
+            }
+        }
+        self.dirty = true;
     }
 
     /// Completes a mouse selection against the rendered transcript. The
@@ -864,6 +1092,7 @@ impl App {
             && self.pending_question.is_none()
             && self.directory_picker.is_none()
             && self.picker.is_none()
+            && self.model_picker.is_none()
             && self.palette.is_none()
             && self.info_panel.is_none()
             && !self.help_open
@@ -1523,6 +1752,11 @@ impl App {
                 self.metrics = metrics;
                 self.dirty = true;
             }
+            let selection = core.selection_view();
+            if self.model_selection != selection {
+                self.model_selection = selection;
+                self.dirty = true;
+            }
         }
         had_events
     }
@@ -2017,7 +2251,8 @@ impl App {
                 self.help_open = false;
                 self.open_sessions();
             }
-            Builtin::Settings | Builtin::Model | Builtin::Permissions => {
+            Builtin::Model => self.open_model_picker(),
+            Builtin::Settings | Builtin::Permissions => {
                 self.help_open = false;
                 self.settings_open = true;
             }

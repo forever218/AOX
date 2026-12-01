@@ -228,6 +228,7 @@ pub fn action_from_name(name: &str) -> Option<Action> {
         "cancel" => Action::Cancel,
         "palette" => Action::PaletteOpen,
         "sessions" => Action::OpenSessions,
+        "model_picker" => Action::OpenModelPicker,
         "settings" => Action::SettingsOpen,
         "diagnostics" => Action::DiagnosticsOpen,
         "tasks" => Action::TasksOpen,

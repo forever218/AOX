@@ -63,7 +63,7 @@ impl Builtin {
             Self::AddDir => "Add a directory granted workspace access",
             Self::Sessions => "Open the session picker",
             Self::Settings => "Open settings",
-            Self::Model => "Show the provider and model settings",
+            Self::Model => "Open the model picker",
             Self::Permissions => "Show the permission mode",
             Self::Plan => "Enter plan mode; /plan off leaves it",
             Self::Goal => "Set or view the goal for a long-running task",

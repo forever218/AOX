@@ -237,7 +237,7 @@ fn legacy_provider(
             format!("unsupported provider kind: {kind}"),
         ));
     }
-    let keyless = api_key_env.as_deref() == Some("");
+    let keyless = api_key_env.as_deref() == Some("") || kind == "mock";
     let definition = ProviderDefinition {
         kind: kind.to_string(),
         display_name: Some(display_name),

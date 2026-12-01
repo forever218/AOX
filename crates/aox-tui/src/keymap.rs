@@ -40,6 +40,7 @@ pub enum Action {
     QuestionSkip,
     QuestionCancel,
     QuestionScroll(i32),
+    OpenModelPicker,
     OpenSessions,
     SessionNew,
     SessionFork,
@@ -158,7 +159,11 @@ pub fn map_key_with_question_mode(
             _ => Action::None,
         };
     }
+    if alt && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) {
+        return Action::OpenModelPicker;
+    }
     match key.code {
+        KeyCode::F(9) => Action::OpenModelPicker,
         KeyCode::F(2) => Action::OpenSessions,
         KeyCode::F(3) => Action::DiagnosticsOpen,
         KeyCode::F(4) => Action::SettingsOpen,
