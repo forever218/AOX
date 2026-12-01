@@ -765,6 +765,8 @@ pub struct Agent {
     tools: ToolRegistry,
     policy: Arc<dyn Policy>,
     config: AgentConfig,
+    model_override: Mutex<Option<String>>,
+    effort_override: Mutex<Option<String>>,
     approval: Option<Arc<ApprovalService>>,
     approval_gate: Option<Arc<dyn ApprovalGate>>,
     question_gate: Option<Arc<dyn QuestionGate>>,
@@ -819,6 +821,30 @@ impl Agent {
         }
         drop(pre_plan);
         self.policy.set_mode(mode);
+    }
+
+    /// Applies a command-scoped model and effort override. `None` restores the
+    /// configured model. The durable request header records whichever model
+    /// each request actually used.
+    pub fn set_model_override(&self, model: Option<String>, effort: Option<String>) {
+        *self
+            .model_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            model.filter(|model| !model.is_empty());
+        *self
+            .effort_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            effort.filter(|effort| !effort.is_empty());
+    }
+
+    fn current_model(&self) -> String {
+        self.model_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.config.model.clone())
     }
 
     #[must_use]
@@ -978,6 +1004,8 @@ impl Agent {
             tools,
             policy,
             config,
+            model_override: Mutex::new(None),
+            effort_override: Mutex::new(None),
             approval: None,
             approval_gate: None,
             question_gate: None,
@@ -1419,7 +1447,7 @@ impl Agent {
             workspace: cwd.to_string(),
             additional_directories: session.additional_directories(),
             provider: self.config.provider.clone(),
-            model: self.config.model.clone(),
+            model: self.current_model(),
             todo: todo.to_string(),
             now: aox_prompt::unix_now(),
         };
@@ -1768,7 +1796,7 @@ impl Agent {
         };
         let mut compaction_succeeded = false;
         let mut next_header_reason: Option<RequestHeaderReason> = None;
-        let mut active_model = self.config.model.clone();
+        let mut active_model = self.current_model();
         let mut active_provider = self.config.provider.clone();
         let mut estimator = ContextEstimator::new();
         let mut max_output_override: Option<u32> = None;
@@ -2740,10 +2768,10 @@ impl Agent {
             job_tools,
             schedule_tools,
         ));
-        let (_, max_output_tokens) = self.model_limits(&self.config.model);
+        let (_, max_output_tokens) = self.model_limits(&self.current_model());
         let base = ModelRequest {
             provider: self.config.provider.clone(),
-            model: self.config.model.clone(),
+            model: self.current_model(),
             system: (!prompt.text.is_empty()).then(|| prompt.text.clone()),
             cache_boundary: prompt.cache_boundary,
             messages: Vec::new(),
@@ -3515,6 +3543,14 @@ impl Agent {
     }
 
     fn reasoning_effort(&self, model: &str) -> Option<String> {
+        if let Some(override_effort) = self
+            .effort_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref()
+        {
+            return normalize_effort(override_effort);
+        }
         if let Some(configured) = &self.config.reasoning_effort {
             return normalize_effort(configured);
         }

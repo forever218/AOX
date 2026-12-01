@@ -760,9 +760,16 @@ read-only client opens a session with `Access::Read`, takes no writer lock, and
 rejects every mutation. F3 also shows credential presence, sandbox and disk
 state, locale, runtime metrics, and observed provider health; `x` exports a
 redacted report, and `AOX_DIAGNOSTICS_FILE` enables the JSONL trace. The palette is generated
-from the slash-command registry: built-ins plus user prompt files and, when the
-workspace is trusted, project prompt files; the composer also executes
-`/name args` directly. The approval modal defaults to deny; Ctrl+C cancels the
+from the typed slash-command registry: prompt, local, and panel commands, plus
+user prompt files and, when the workspace is trusted, project prompt files.
+Aliases resolve at parse time; hidden and idle-only commands stay out of the
+palette while a turn runs; the selected entry shows its description and
+argument hint. Panel commands execute immediately even during a turn. Prompt
+input is queued by priority: Ctrl+Enter steers the running turn (`now`), Enter
+queues the next turn (`next`), and F8 holds input client-side (`later`) until
+the core is idle with no queued message. `/context`, `/cost`, `/diff`,
+`/export`, `/theme`, `/keybindings`, and `/doctor` open read-only panels; the
+composer also executes `/name args` directly. The approval modal defaults to deny; Ctrl+C cancels the
 turn. Rendering is dirty-driven, token
 deltas are coalesced per frame, and the terminal is restored on every exit
 path.

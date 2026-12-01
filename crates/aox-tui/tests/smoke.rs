@@ -1894,8 +1894,65 @@ fn queue_panel_renders_next_turn_and_step_entries() {
         .unwrap();
     let text = buffer_text(terminal.backend().buffer());
     assert!(text.contains("Queue"));
-    assert!(text.contains("[next turn] first queued"));
-    assert!(text.contains("[next step] steer text"));
+    assert!(text.contains("[next] first queued"));
+    assert!(text.contains("[now] steer text"));
+}
+
+#[test]
+fn panel_commands_execute_immediately_while_a_turn_runs() {
+    let mut app = app().with_core(CoreHandle::mock().unwrap());
+    app.status = AgentStatus::Running;
+    app.input = "/cost".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    let panel = app.info_panel.as_ref().expect("cost panel");
+    assert_eq!(panel.title, "Usage");
+    assert!(panel
+        .lines
+        .iter()
+        .any(|line| line.contains("Tokens") || line.contains("tokens")));
+    assert!(app.input.is_empty());
+}
+
+#[test]
+fn input_priorities_route_steer_next_and_later() {
+    let core = CoreHandle::mock().unwrap();
+    let mut app = app().with_core(core.clone());
+    app.status = AgentStatus::Running;
+
+    app.input = "steer text".to_string();
+    app.cursor = app.input.len();
+    app.handle_action(Action::SubmitNow);
+    let queue = core.queue().unwrap();
+    assert_eq!(queue.next_step.len(), 1);
+    assert_eq!(queue.next_step[0].text, "steer text");
+
+    app.input = "next text".to_string();
+    app.cursor = app.input.len();
+    app.handle_action(Action::Submit);
+    assert_eq!(core.queue().unwrap().next_turn.len(), 1);
+
+    app.input = "later text".to_string();
+    app.cursor = app.input.len();
+    app.handle_action(Action::SubmitLater);
+    assert_eq!(app.later_count, 1);
+    assert_eq!(core.queue().unwrap().next_turn.len(), 1);
+
+    app.status = AgentStatus::Idle;
+    app.queued_inputs = 0;
+    app.apply_event(CoreEvent::Status(AgentStatus::Idle));
+    assert_eq!(app.later_count, 0);
+    assert_eq!(core.queue().unwrap().next_turn.len(), 2);
+}
+
+#[test]
+fn command_hints_show_descriptions_and_argument_forms() {
+    let app = app();
+    assert_eq!(
+        app.command_hint("compact").as_deref(),
+        Some("Compact the current session")
+    );
+    assert!(app.command_hint("cost").unwrap().contains("token usage"));
 }
 
 #[test]

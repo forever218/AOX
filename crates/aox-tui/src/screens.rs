@@ -14,6 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
+use crate::keymap::Action;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
@@ -72,6 +73,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         render_schedules(frame, area, app);
     } else if app.error_details {
         render_error_details(frame, area, app);
+    } else if app.info_panel.is_some() {
+        render_info_panel(frame, area, app);
     } else if app.help_open {
         render_help(frame, area, app);
     } else {
@@ -1349,6 +1352,14 @@ fn render_palette(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let marker = if index == palette.selected { ">" } else { " " };
         lines.push(Line::from(Span::styled(format!("{marker} {label}"), style)));
     }
+    if let Some((_, Action::RunCommand(name))) = items.get(palette.selected) {
+        if let Some(hint) = app.command_hint(name) {
+            lines.push(Line::from(Span::styled(
+                truncate_display(&hint, usize::from(popup.width.saturating_sub(4))),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+    }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         app.i18n.text("palette-hint"),
@@ -1770,15 +1781,15 @@ fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .queue
         .next_turn
         .iter()
-        .map(|entry| (app.i18n.text("queue-next-turn"), entry))
+        .map(|entry| (app.i18n.text("queue-next"), entry))
         .chain(
             app.queue
                 .next_step
                 .iter()
-                .map(|entry| (app.i18n.text("queue-next-step"), entry)),
+                .map(|entry| (app.i18n.text("queue-now"), entry)),
         )
         .collect::<Vec<_>>();
-    if entries.is_empty() {
+    if entries.is_empty() && app.later_count == 0 {
         lines.push(Line::from(app.i18n.text("queue-empty")));
     } else {
         for (index, (target, entry)) in entries.iter().enumerate() {
@@ -1788,6 +1799,12 @@ fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 "  "
             };
             lines.push(Line::from(format!("{marker}[{target}] {}", entry.text)));
+        }
+        if app.later_count > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  [{}] {}", app.i18n.text("queue-later"), app.later_count),
+                Style::default().fg(Color::DarkGray),
+            )));
         }
     }
     lines.push(Line::from(""));
@@ -2421,12 +2438,38 @@ fn render_error_details(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
+fn render_info_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(panel) = &app.info_panel else {
+        return;
+    };
+    let popup = centered_rect(76, 70, area);
+    frame.render_widget(Clear, popup);
+    let visible = usize::from(popup.height.saturating_sub(2)) as usize;
+    let lines = panel
+        .lines
+        .iter()
+        .skip(panel.scroll)
+        .take(visible)
+        .map(|line| {
+            Line::from(truncate_display(
+                line,
+                usize::from(popup.width.saturating_sub(4)),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(panel.title.clone()))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
 fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let popup = centered_rect(64, 60, area);
     frame.render_widget(Clear, popup);
     let lines = vec![
         Line::from(app.i18n.text("help-title")),
         Line::from(app.i18n.text("help-submit")),
+        Line::from(app.i18n.text("help-priority")),
         Line::from(app.i18n.text("help-newline")),
         Line::from(app.i18n.text("help-cancel")),
         Line::from(app.i18n.text("help-sessions")),

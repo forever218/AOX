@@ -2906,3 +2906,37 @@ post-compaction restoration, and built-in commands.
 Reason: V2-31 requires the event bus, command/HTTP/prompt executors,
 additionalContext/updatedInput, bounded async injection, and unchanged deny
 precedence.
+
+## D-97 Commands are typed prompt/local/panel actions with priority input
+
+- CC models commands as a tagged `prompt`/`local`/`local-jsx` union with seven
+  aggregation sources, aliases, availability filters, argument hints, model and
+  effort overrides, allowed-tools, and forked execution. AOX uses
+  `Prompt | Local | Panel`: prompt commands carry body, allowed-tools, model,
+  effort, `context: fork`, and an argument hint; local commands are built-ins
+  or user-invocable skills; panel commands open read-only ratatui surfaces.
+  There is no rendered-JSX command and no seven-source merge; markdown files
+  under the user and trusted project command directories remain the extension
+  source, and built-ins win name and alias collisions.
+- Panel commands (`/context`, `/cost`, `/diff`, `/export`, `/theme`,
+  `/keybindings`, `/doctor`) execute immediately even while a turn runs because
+  they read client state only. `/keybindings` and `/doctor` reuse the existing
+  help and diagnostics overlays; the others build a scrollable info panel.
+  `/export` writes a Markdown transcript into the session directory.
+- Input priority is user-selectable: Ctrl+Enter steers the current turn, Enter
+  queues the next turn, and F8 holds the message in a client-side Later queue
+  that drains once the core is idle with no queued input. The queue panel shows
+  core next-step entries as `now`, next-turn entries as `next`, and the local
+  count as `later`. CC assigns priorities internally instead of offering these
+  keys.
+- Command frontmatter adds `aliases`, `hidden`, `argument-hint`,
+  `allowed-tools`, `model`, `effort`, and `context: fork`. Allowed tools become
+  session allow rules under policy. A command model/effort override applies
+  session-wide from its next request (the durable request header records the
+  actual model). A user-invoked forked command still runs inline in the current
+  session, matching the skill limitation; the model-facing `skill` tool is the
+  only fork path. Idle-only builtins (new, cd, add-dir, sessions) are hidden
+  from the palette while a turn runs but still parse.
+
+Reason: V2-32 requires a typed command union, aliases and hints, availability
+filtering, immediate panels, and now/next/later queueing.

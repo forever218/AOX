@@ -590,9 +590,14 @@ locale/通知设置，并可撤销工作区信任；权限模式立即生效，p
 F1 帮助、
 F2 会话列表、F3 诊断、F4 设置、F5 任务、Ctrl+K 命令面板。F3 显示凭据是否存在、
 沙箱与磁盘状态、locale、运行指标和观测到的 provider 健康；`x` 导出脱敏报告，
-`AOX_DIAGNOSTICS_FILE` 开启 JSONL trace。命令面板由
-斜杠命令注册表生成：内置命令、用户 prompt 文件，以及工作区受信任时的
-项目 prompt 文件；composer 也直接执行 `/name args`。审批弹窗
+`AOX_DIAGNOSTICS_FILE` 开启 JSONL trace。命令面板由类型化的斜杠命令
+注册表生成：prompt、local、panel 三类命令，加上用户 prompt 文件，以及
+工作区受信任时的项目 prompt 文件。别名在解析时展开；隐藏命令与仅空闲可用的
+命令在回合运行时不出现在面板中；选中项显示描述与参数提示。panel 命令在回合
+运行期间也会立即执行。prompt 输入按优先级排队：Ctrl+Enter 立即插入当前轮
+（now），Enter 排到下一轮（next），F8 在客户端暂存（later），待核心空闲且
+无排队消息时再提交。`/context`、`/cost`、`/diff`、`/export`、`/theme`、
+`/keybindings`、`/doctor` 打开只读面板；composer 也直接执行 `/name args`。审批弹窗
 默认焦点是拒绝，`y` 允许一次，`a` 始终允许并显示会话规则预览，
 `n`/Esc 拒绝，Ctrl+C 取消整个 turn。终端在正常退出、错误和 panic 路径
 都会恢复；渲染是脏驱动并合并流式增量。

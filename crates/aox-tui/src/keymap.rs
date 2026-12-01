@@ -9,6 +9,8 @@ pub enum Action {
     Up,
     Down,
     Submit,
+    SubmitNow,
+    SubmitLater,
     Cancel,
     Backspace,
     Delete,
@@ -160,6 +162,7 @@ pub fn map_key_with_question_mode(
         KeyCode::Char('b') if ctrl && !alt => Action::JobsOpen,
         KeyCode::F(7) => Action::ScheduleOpen,
         KeyCode::Char('u') if ctrl && !alt => Action::QueueOpen,
+        KeyCode::F(8) => Action::SubmitLater,
         KeyCode::F(6) => Action::ErrorDetails,
         KeyCode::Char('e') if ctrl && !alt => Action::ToggleDiff,
         KeyCode::Char('k') if ctrl && !alt => Action::PaletteOpen,
@@ -184,6 +187,7 @@ pub fn map_key_with_question_mode(
         KeyCode::Right if !help_open => Action::CursorRight,
         KeyCode::Home if !help_open => Action::CursorHome,
         KeyCode::End if !help_open => Action::CursorEnd,
+        KeyCode::Enter if ctrl && !alt && !help_open => Action::SubmitNow,
         KeyCode::Enter if !help_open => Action::Submit,
         KeyCode::Char(character) if inserts_text(ctrl, alt) && !help_open => {
             Action::Char(character)

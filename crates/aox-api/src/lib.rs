@@ -2417,6 +2417,10 @@ enum Command {
         name: String,
         body: String,
     },
+    SetModelOverride {
+        model: Option<String>,
+        effort: Option<String>,
+    },
     Goal {
         command: GoalCommand,
         reply: std::sync::mpsc::SyncSender<Result<Option<GoalView>, GoalError>>,
@@ -3560,6 +3564,18 @@ impl CoreHandle {
             .map_err(|_| CoreError::Closed)
     }
 
+    /// Applies a command-scoped model and effort override. `None` restores the
+    /// configured model.
+    pub fn set_model_override(
+        &self,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.commands
+            .send(Command::SetModelOverride { model, effort })
+            .map_err(|_| CoreError::Closed)
+    }
+
     /// Records a user-invoked skill so compaction can restore its body.
     pub fn record_skill(&self, name: &str, body: &str) -> Result<(), CoreError> {
         self.commands
@@ -4592,6 +4608,9 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     Some(Command::RecordSkill { name, body }) => {
                         agent.record_invoked_skill(&name, &body);
                     }
+                    Some(Command::SetModelOverride { model, effort }) => {
+                        agent.set_model_override(model, effort);
+                    }
                     Some(Command::SetPermissionMode(mode)) => {
                         apply_permission_mode(&mut *session, &agent, &io, mode);
                     }
@@ -4776,6 +4795,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         }
                         Some(Command::RecordSkill { name, body }) => {
                             agent.record_invoked_skill(&name, &body);
+                            continue;
+                        }
+                        Some(Command::SetModelOverride { model, effort }) => {
+                            agent.set_model_override(model, effort);
                             continue;
                         }
                         Some(Command::SetPermissionMode(mode)) => {
@@ -4977,6 +5000,9 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             }
                             Some(Command::RecordSkill { name, body }) => {
                                 agent.record_invoked_skill(&name, &body);
+                            }
+                            Some(Command::SetModelOverride { model, effort }) => {
+                                agent.set_model_override(model, effort);
                             }
                             Some(Command::SetPermissionMode(mode)) => {
                                 // The session is borrowed by the running turn,
@@ -5410,6 +5436,9 @@ fn drain_idle_commands(
             }
             Ok(Command::RecordSkill { name, body }) => {
                 agent.record_invoked_skill(&name, &body);
+            }
+            Ok(Command::SetModelOverride { model, effort }) => {
+                agent.set_model_override(model, effort);
             }
             Ok(Command::Goal { command, reply }) => {
                 let result = apply_goal_command(session, io.goal, io, command);

@@ -3092,6 +3092,26 @@ async fn invoked_skills_are_restored_after_compaction() {
 }
 
 #[tokio::test]
+async fn a_model_override_governs_the_next_request() {
+    let adapter = Arc::new(MockAdapter::new(vec![MockResponse::text("done")]));
+    let agent = Agent::new(
+        adapter.clone(),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        AgentConfig::default(),
+    );
+    agent.set_model_override(Some("override-model".to_string()), Some("high".to_string()));
+    let mut session = MemorySession::new(".");
+    agent
+        .run_turn(&mut session, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let requests = adapter.requests();
+    assert_eq!(requests[0].model, "override-model");
+    assert_eq!(requests[0].reasoning_effort.as_deref(), Some("high"));
+}
+
+#[tokio::test]
 async fn session_start_runs_once_and_hook_context_reaches_the_model() {
     let config = AgentConfig {
         hooks: vec![

@@ -15,7 +15,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::commands::{Builtin, CommandRegistry, ParsedCommand};
+use crate::commands::{Builtin, CommandRegistry, Panel, ParsedCommand};
 use crate::keymap::Action;
 use crate::theme::Theme;
 
@@ -28,6 +28,36 @@ pub(crate) struct TranscriptCache {
 pub struct PaletteState {
     pub selected: usize,
     pub filter: String,
+}
+
+/// A scrollable read-only panel produced by a panel command.
+#[derive(Clone, Debug, Default)]
+pub struct InfoPanel {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub scroll: usize,
+}
+
+impl InfoPanel {
+    #[must_use]
+    pub fn new(title: impl Into<String>, lines: Vec<String>) -> Self {
+        Self {
+            title: title.into(),
+            lines,
+            scroll: 0,
+        }
+    }
+}
+
+/// Priority of input submitted through the TUI. Panels execute immediately;
+/// `Now` steers the running turn, `Next` queues for the next turn, and `Later`
+/// waits until the core is idle with no queued input.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QueuePriority {
+    Now,
+    #[default]
+    Next,
+    Later,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -163,6 +193,9 @@ pub struct App {
     pub schedule_selected: usize,
     pub schedule_notice: Option<String>,
     pub schedule_error: Option<String>,
+    pub info_panel: Option<InfoPanel>,
+    pub later_count: usize,
+    later_queue: Vec<Message>,
     pub queue_open: bool,
     pub queue: QueueView,
     pub queue_selected: usize,
@@ -272,6 +305,9 @@ impl App {
             schedule_selected: 0,
             schedule_notice: None,
             schedule_error: None,
+            info_panel: None,
+            later_count: 0,
+            later_queue: Vec::new(),
             queue_open: false,
             queue: QueueView::default(),
             queue_selected: 0,
@@ -422,6 +458,24 @@ impl App {
             }
             return;
         }
+        if self.info_panel.is_some() {
+            match action {
+                Action::Escape | Action::CloseHelp => self.info_panel = None,
+                Action::Up => {
+                    if let Some(panel) = &mut self.info_panel {
+                        panel.scroll = panel.scroll.saturating_sub(1);
+                    }
+                }
+                Action::Down => {
+                    if let Some(panel) = &mut self.info_panel {
+                        panel.scroll = panel.scroll.saturating_add(1);
+                    }
+                }
+                Action::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return;
+        }
         if self.pending_approval.is_none() && self.pending_question.is_some() {
             self.handle_question_action(action);
             return;
@@ -503,6 +557,8 @@ impl App {
             Action::ToggleHelp => self.help_open = !self.help_open,
             Action::CloseHelp => self.help_open = false,
             Action::Submit => self.submit(),
+            Action::SubmitNow => self.submit_with_priority(QueuePriority::Now),
+            Action::SubmitLater => self.submit_with_priority(QueuePriority::Later),
             Action::Cancel => self.cancel_turn(),
             Action::Backspace => self.backspace(),
             Action::Delete => self.delete(),
@@ -651,6 +707,10 @@ impl App {
     }
 
     pub fn submit(&mut self) {
+        self.submit_with_priority(QueuePriority::Next);
+    }
+
+    pub fn submit_with_priority(&mut self, priority: QueuePriority) {
         let input = self.input.trim().to_string();
         if input.is_empty() {
             return;
@@ -700,7 +760,33 @@ impl App {
                 }
                 message_text = args;
             }
-            ParsedCommand::Prompt(text) => message_text = text,
+            ParsedCommand::Prompt(prompt) => {
+                if !prompt.allowed_tools.is_empty() {
+                    if let Some(core) = &self.core {
+                        if let Err(error) = core.grant_tools(&prompt.allowed_tools) {
+                            self.error = Some(error.notice());
+                            return;
+                        }
+                    }
+                }
+                if prompt.model.is_some() || prompt.effort.is_some() {
+                    if let Some(core) = &self.core {
+                        if let Err(error) =
+                            core.set_model_override(prompt.model.clone(), prompt.effort.clone())
+                        {
+                            self.error = Some(error.notice());
+                            return;
+                        }
+                    }
+                }
+                message_text = prompt.text;
+            }
+            ParsedCommand::Panel { panel, args } => {
+                self.remember_input(&input);
+                self.clear_composer();
+                self.run_panel(panel, &args);
+                return;
+            }
             ParsedCommand::Skill {
                 name: skill_name,
                 text,
@@ -727,10 +813,10 @@ impl App {
             }
             ParsedCommand::None => {}
         }
-        self.submit_message_text(&input, &message_text);
+        self.submit_message_text(&input, &message_text, priority);
     }
 
-    fn submit_message_text(&mut self, original: &str, message_text: &str) {
+    fn submit_message_text(&mut self, original: &str, message_text: &str, priority: QueuePriority) {
         let Some(core) = &self.core else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
@@ -751,7 +837,20 @@ impl App {
                     return;
                 }
             };
-        if let Err(error) = core.submit_message(message) {
+        let running = self.status == AgentStatus::Running;
+        if running && priority == QueuePriority::Later {
+            self.later_queue.push(message);
+            self.later_count = self.later_queue.len();
+            self.remember_input(original);
+            self.clear_composer();
+            return;
+        }
+        let submitted = if running && priority == QueuePriority::Now {
+            core.steer_message(message)
+        } else {
+            core.submit_message(message)
+        };
+        if let Err(error) = submitted {
             self.error = Some(error.notice());
             return;
         }
@@ -759,6 +858,23 @@ impl App {
         self.recovery_banner = false;
         self.remember_input(original);
         self.clear_composer();
+    }
+
+    /// Drains the Later queue once the core is idle and has nothing queued.
+    fn flush_later(&mut self) {
+        if self.status != AgentStatus::Idle || self.queued_inputs > 0 {
+            return;
+        }
+        let Some(message) = self.later_queue.first().cloned() else {
+            return;
+        };
+        let Some(core) = &self.core else {
+            return;
+        };
+        if core.submit_message(message).is_ok() {
+            self.later_queue.remove(0);
+            self.later_count = self.later_queue.len();
+        }
     }
 
     fn remember_input(&mut self, input: &str) {
@@ -1003,6 +1119,7 @@ impl App {
                 self.status = status;
                 if status == AgentStatus::Idle {
                     self.clear_stream();
+                    self.flush_later();
                 }
             }
             CoreEvent::Error(notice) => {
@@ -1056,9 +1173,10 @@ impl App {
     }
 
     fn palette_items(&self) -> Vec<(String, Action)> {
+        let running = matches!(self.status, AgentStatus::Running | AgentStatus::Maintenance);
         self.commands
-            .commands()
-            .iter()
+            .visible_commands(running)
+            .into_iter()
             .map(|command| {
                 (
                     format!("/{}", command.name),
@@ -1066,6 +1184,16 @@ impl App {
                 )
             })
             .collect()
+    }
+
+    /// Palette detail line: description plus the command's argument hint.
+    #[must_use]
+    pub fn command_hint(&self, name: &str) -> Option<String> {
+        let command = self.commands.command(name)?;
+        Some(match command.hint() {
+            Some(hint) => format!("{}  {hint}", command.description),
+            None => command.description.clone(),
+        })
     }
 
     pub fn filtered_palette(&self) -> Vec<(String, Action)> {
@@ -1086,10 +1214,28 @@ impl App {
             ParsedCommand::AddDir(args) => self.add_directory(&args),
             ParsedCommand::Plan(args) => self.plan_command(&args),
             ParsedCommand::Goal(args) => self.run_goal_command(&args),
-            ParsedCommand::Prompt(text) => {
-                self.set_input(text);
-                self.submit();
+            ParsedCommand::Prompt(prompt) => {
+                if !prompt.allowed_tools.is_empty() {
+                    if let Some(core) = &self.core {
+                        if let Err(error) = core.grant_tools(&prompt.allowed_tools) {
+                            self.error = Some(error.notice());
+                            return;
+                        }
+                    }
+                }
+                if prompt.model.is_some() || prompt.effort.is_some() {
+                    if let Some(core) = &self.core {
+                        if let Err(error) =
+                            core.set_model_override(prompt.model.clone(), prompt.effort.clone())
+                        {
+                            self.error = Some(error.notice());
+                            return;
+                        }
+                    }
+                }
+                self.submit_message_text(&format!("/{name}"), &prompt.text, QueuePriority::Next);
             }
+            ParsedCommand::Panel { panel, args } => self.run_panel(panel, &args),
             ParsedCommand::Skill {
                 name,
                 text,
@@ -1105,7 +1251,7 @@ impl App {
                         return;
                     }
                 }
-                self.submit_message_text(&format!("/{name}"), &text);
+                self.submit_message_text(&format!("/{name}"), &text, QueuePriority::Next);
             }
             ParsedCommand::Unknown(name) => {
                 self.error = Some(Notice::new(
@@ -1114,6 +1260,231 @@ impl App {
                 ));
             }
             ParsedCommand::None => {}
+        }
+    }
+
+    fn run_panel(&mut self, panel: Panel, args: &str) {
+        match panel {
+            Panel::Keybindings => self.help_open = true,
+            Panel::Doctor => {
+                self.help_open = false;
+                self.diagnostics_open = true;
+            }
+            Panel::Theme => {
+                let requested = args.trim().to_ascii_lowercase();
+                self.theme = match requested.as_str() {
+                    "dark" => Theme::Dark,
+                    "light" => Theme::Light,
+                    "mono" => Theme::Mono,
+                    "" => match self.theme {
+                        Theme::Dark => Theme::Light,
+                        Theme::Light => Theme::Mono,
+                        Theme::Mono => Theme::Dark,
+                    },
+                    other => {
+                        self.error = Some(Notice::new(
+                            aox_api::ErrorCode::InvalidInput,
+                            format!("unknown theme: {other}"),
+                        ));
+                        return;
+                    }
+                };
+                let name = match self.theme {
+                    Theme::Dark => self.i18n.text("theme-dark"),
+                    Theme::Light => self.i18n.text("theme-light"),
+                    Theme::Mono => self.i18n.text("theme-mono"),
+                };
+                self.info_panel = Some(InfoPanel::new(
+                    self.i18n.text("panel-theme-title"),
+                    vec![
+                        self.i18n.text_args("panel-theme-name", &[("theme", &name)]),
+                        self.i18n.text("panel-theme-hint"),
+                    ],
+                ));
+            }
+            Panel::Context => {
+                let usage = self.i18n.text_args(
+                    "diagnostics-usage-values",
+                    &[
+                        ("input", &self.usage.input_tokens.to_string()),
+                        ("output", &self.usage.output_tokens.to_string()),
+                        ("cache", &self.usage.cache_read_input_tokens.to_string()),
+                    ],
+                );
+                let lines = vec![
+                    format!(
+                        "{}: {} / {}",
+                        self.i18n.text("diagnostics-provider"),
+                        self.diagnostics.provider,
+                        self.diagnostics.model
+                    ),
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("diagnostics-session"),
+                        self.diagnostics.session_id
+                    ),
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("panel-working-dir"),
+                        self.working_directory
+                    ),
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("diagnostics-status"),
+                        match self.status {
+                            AgentStatus::Idle => self.i18n.text("status-idle"),
+                            AgentStatus::Running => self.i18n.text("status-running"),
+                            AgentStatus::Maintenance => self.i18n.text("status-maintenance"),
+                            AgentStatus::Disposed => self.i18n.text("status-disposed"),
+                        }
+                    ),
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("panel-messages"),
+                        self.messages.len()
+                    ),
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("panel-tool-cards"),
+                        self.tool_cards.len()
+                    ),
+                    format!("{}: {usage}", self.i18n.text("diagnostics-usage")),
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("diagnostics-queue"),
+                        self.queued_inputs + self.later_count
+                    ),
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("panel-pending-approval"),
+                        if self.pending_approval.is_some() {
+                            self.i18n.text("panel-yes")
+                        } else {
+                            self.i18n.text("panel-no")
+                        }
+                    ),
+                    self.i18n.text("panel-hint"),
+                ];
+                self.info_panel =
+                    Some(InfoPanel::new(self.i18n.text("panel-context-title"), lines));
+            }
+            Panel::Cost => {
+                let usage = self.i18n.text_args(
+                    "diagnostics-usage-values",
+                    &[
+                        ("input", &self.usage.input_tokens.to_string()),
+                        ("output", &self.usage.output_tokens.to_string()),
+                        ("cache", &self.usage.cache_read_input_tokens.to_string()),
+                    ],
+                );
+                let lines = vec![
+                    format!("{}: {usage}", self.i18n.text("diagnostics-usage")),
+                    format!(
+                        "{}: {} / {}",
+                        self.i18n.text("panel-turns"),
+                        self.metrics.turns_started,
+                        self.metrics.turns_completed
+                    ),
+                    format!("{}: {}", self.i18n.text("panel-steps"), self.metrics.steps),
+                    format!(
+                        "{}: {} / {}",
+                        self.i18n.text("panel-tool-calls"),
+                        self.metrics.tool_calls,
+                        self.metrics.tool_failures
+                    ),
+                    format!(
+                        "{}: {} / {} / {}",
+                        self.i18n.text("panel-approvals"),
+                        self.metrics.approvals_asked,
+                        self.metrics.approvals_allowed,
+                        self.metrics.approvals_denied
+                    ),
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("panel-compactions"),
+                        self.metrics.compactions
+                    ),
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("panel-errors"),
+                        self.metrics.errors
+                    ),
+                    self.i18n.text("panel-hint"),
+                ];
+                self.info_panel = Some(InfoPanel::new(self.i18n.text("panel-cost-title"), lines));
+            }
+            Panel::Diff => {
+                let mut lines = Vec::new();
+                for summary in self.workspace_changes.iter().rev().take(5) {
+                    lines.push(format!(
+                        "{} {} (+{} / -{})",
+                        self.i18n.text("panel-turn"),
+                        summary.turn,
+                        summary.added,
+                        summary.deleted
+                    ));
+                    for file in summary.files.iter().take(40) {
+                        lines.push(self.i18n.text_args(
+                            "panel-changes-line",
+                            &[
+                                ("path", &file.display),
+                                ("added", &file.added.to_string()),
+                                ("deleted", &file.deleted.to_string()),
+                            ],
+                        ));
+                    }
+                }
+                if lines.is_empty() {
+                    lines.push(self.i18n.text("panel-no-changes"));
+                }
+                lines.push(self.i18n.text("panel-hint"));
+                self.info_panel = Some(InfoPanel::new(self.i18n.text("panel-diff-title"), lines));
+            }
+            Panel::Export => {
+                let mut text = format!(
+                    "# AOX transcript\n\nSession: {}\nWorkspace: {}\n\n",
+                    self.diagnostics.session_id, self.diagnostics.workspace
+                );
+                for message in self.messages.iter() {
+                    let role = match message.role {
+                        MessageRole::System | MessageRole::Developer => "System",
+                        MessageRole::User => "User",
+                        MessageRole::Assistant => "Assistant",
+                        MessageRole::Tool => "Tool result",
+                    };
+                    if message.text().trim().is_empty() {
+                        continue;
+                    }
+                    text.push_str(&format!("## {role}\n\n{}\n\n", message.text()));
+                }
+                let root = if self.diagnostics.session_root.is_empty() {
+                    self.session_root
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default()
+                } else {
+                    self.diagnostics.session_root.clone()
+                };
+                let result = if root.is_empty() {
+                    Err("the session directory is unknown".to_string())
+                } else {
+                    let path = PathBuf::from(root)
+                        .join(format!("export-{}.md", self.diagnostics.session_id));
+                    std::fs::write(&path, &text)
+                        .map(|()| path.display().to_string())
+                        .map_err(|error| error.to_string())
+                };
+                let lines = match result {
+                    Ok(path) => vec![self.i18n.text_args(
+                        "panel-exported",
+                        &[("count", &self.messages.len().to_string()), ("path", &path)],
+                    )],
+                    Err(error) => vec![self
+                        .i18n
+                        .text_args("panel-export-failed", &[("error", &error)])],
+                };
+                self.info_panel = Some(InfoPanel::new(self.i18n.text("panel-export-title"), lines));
+            }
         }
     }
 

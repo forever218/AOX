@@ -1,12 +1,14 @@
-//! Slash-command registry: built-ins plus user/project prompt files.
+//! Slash-command registry: typed prompt, local, and panel commands.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const MAX_COMMANDS: usize = 64;
+pub const MAX_COMMANDS: usize = 96;
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 pub const MAX_BODY_BYTES: usize = 32_000;
+pub const MAX_ALIASES: usize = 4;
+pub const MAX_ALLOWED_TOOLS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Builtin {
@@ -77,12 +79,87 @@ impl Builtin {
     }
 }
 
+/// A command that opens a host panel. Panels execute immediately even while a
+/// turn is running because they never mutate the conversation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Panel {
+    Context,
+    Cost,
+    Diff,
+    Export,
+    Theme,
+    Keybindings,
+    Doctor,
+}
+
+impl Panel {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Context => "context",
+            Self::Cost => "cost",
+            Self::Diff => "diff",
+            Self::Export => "export",
+            Self::Theme => "theme",
+            Self::Keybindings => "keybindings",
+            Self::Doctor => "doctor",
+        }
+    }
+
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Context => "Show the current context and session facts",
+            Self::Cost => "Show token usage and activity counters",
+            Self::Diff => "Show files changed during the last turn",
+            Self::Export => "Export the transcript to the session directory",
+            Self::Theme => "Show or switch the color theme",
+            Self::Keybindings => "Show the keyboard map",
+            Self::Doctor => "Open diagnostics",
+        }
+    }
+
+    const ALL: [Panel; 7] = [
+        Self::Context,
+        Self::Cost,
+        Self::Diff,
+        Self::Export,
+        Self::Theme,
+        Self::Keybindings,
+        Self::Doctor,
+    ];
+}
+
+/// When a command may run. Idle-only commands change session identity or the
+/// working directory and are hidden from the palette while a turn runs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Availability {
+    #[default]
+    Always,
+    Idle,
+}
+
+impl Availability {
+    #[must_use]
+    pub fn allows(self, running: bool) -> bool {
+        self == Self::Always || !running
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PromptCommand {
+    pub body: String,
+    pub allowed_tools: Vec<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// `context: fork`: the body should run in a subagent.
+    pub fork: bool,
+    pub argument_hint: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CommandAction {
+pub enum LocalCommand {
     Builtin(Builtin),
-    Prompt {
-        body: String,
-    },
     /// A user-invocable `SKILL.md` package. The body is read when the command
     /// runs so edits made during the session are picked up.
     Skill {
@@ -92,15 +169,96 @@ pub enum CommandAction {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandAction {
+    Prompt(PromptCommand),
+    Local(LocalCommand),
+    Panel(Panel),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandSpec {
     pub name: String,
     pub description: String,
+    pub aliases: Vec<String>,
+    pub hidden: bool,
+    pub availability: Availability,
     pub action: CommandAction,
+}
+
+impl CommandSpec {
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        action: CommandAction,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            aliases: Vec::new(),
+            hidden: false,
+            availability: Availability::Always,
+            action,
+        }
+    }
+
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: &[&str]) -> Self {
+        self.aliases = aliases
+            .iter()
+            .map(|alias| alias.to_string())
+            .take(MAX_ALIASES)
+            .collect();
+        self
+    }
+
+    #[must_use]
+    pub fn idle_only(mut self) -> Self {
+        self.availability = Availability::Idle;
+        self
+    }
+
+    #[must_use]
+    pub fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    #[must_use]
+    pub fn hint(&self) -> Option<&str> {
+        match &self.action {
+            CommandAction::Prompt(prompt) => prompt.argument_hint.as_deref(),
+            CommandAction::Local(LocalCommand::Skill { .. }) => Some("$ARGUMENTS"),
+            CommandAction::Local(LocalCommand::Builtin(_)) | CommandAction::Panel(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn visible(&self, running: bool) -> bool {
+        !self.hidden && self.availability.allows(running)
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CommandRegistry {
     commands: Vec<CommandSpec>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PromptInvocation {
+    pub text: String,
+    pub allowed_tools: Vec<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub fork: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -110,11 +268,15 @@ pub enum ParsedCommand {
     AddDir(String),
     Plan(String),
     Goal(String),
-    Prompt(String),
+    Prompt(PromptInvocation),
     Skill {
         name: String,
         text: String,
         allowed_tools: Vec<String>,
+    },
+    Panel {
+        panel: Panel,
+        args: String,
     },
     Unknown(String),
     None,
@@ -123,7 +285,8 @@ pub enum ParsedCommand {
 impl CommandRegistry {
     #[must_use]
     pub fn builtins() -> Self {
-        let commands = [
+        let mut commands = Vec::new();
+        for builtin in [
             Builtin::New,
             Builtin::Cd,
             Builtin::AddDir,
@@ -141,17 +304,78 @@ impl CommandRegistry {
             Builtin::Help,
             Builtin::Cancel,
             Builtin::Quit,
-        ]
-        .into_iter()
-        .map(|builtin| CommandSpec {
-            name: builtin.name().to_string(),
-            description: builtin.description().to_string(),
-            action: CommandAction::Builtin(builtin),
-        })
-        .collect::<Vec<_>>();
+        ] {
+            let mut spec = CommandSpec::new(
+                builtin.name(),
+                builtin.description(),
+                CommandAction::Local(LocalCommand::Builtin(builtin)),
+            );
+            spec = match builtin {
+                Builtin::New => spec.with_aliases(&["clear"]),
+                Builtin::Sessions => spec.with_aliases(&["resume"]),
+                Builtin::Permissions => spec.with_aliases(&["mode"]),
+                Builtin::Diagnostics => spec.with_aliases(&["info"]),
+                Builtin::Help => spec.with_aliases(&["keys"]),
+                _ => spec,
+            };
+            if matches!(
+                builtin,
+                Builtin::New | Builtin::Cd | Builtin::AddDir | Builtin::Sessions
+            ) {
+                spec = spec.idle_only();
+            }
+            commands.push(spec);
+        }
         let mut registry = Self { commands };
         for command in prompt_builtins() {
             registry.push(command);
+        }
+        for panel in Panel::ALL {
+            let spec = match panel {
+                Panel::Context => CommandSpec::new(
+                    panel.name(),
+                    panel.description(),
+                    CommandAction::Panel(panel),
+                )
+                .with_aliases(&["ctx"]),
+                Panel::Cost => CommandSpec::new(
+                    panel.name(),
+                    panel.description(),
+                    CommandAction::Panel(panel),
+                )
+                .with_aliases(&["usage"]),
+                Panel::Diff => CommandSpec::new(
+                    panel.name(),
+                    panel.description(),
+                    CommandAction::Panel(panel),
+                )
+                .with_aliases(&["changes"]),
+                Panel::Export => CommandSpec::new(
+                    panel.name(),
+                    panel.description(),
+                    CommandAction::Panel(panel),
+                )
+                .with_aliases(&["save"]),
+                Panel::Theme => CommandSpec::new(
+                    panel.name(),
+                    panel.description(),
+                    CommandAction::Panel(panel),
+                )
+                .with_aliases(&["colors"]),
+                Panel::Keybindings => CommandSpec::new(
+                    panel.name(),
+                    panel.description(),
+                    CommandAction::Panel(panel),
+                )
+                .with_aliases(&["keymap"]),
+                Panel::Doctor => CommandSpec::new(
+                    panel.name(),
+                    panel.description(),
+                    CommandAction::Panel(panel),
+                )
+                .with_aliases(&["health"]),
+            };
+            registry.push(spec);
         }
         registry
     }
@@ -175,14 +399,14 @@ impl CommandRegistry {
             if !skill.user_invocable {
                 continue;
             }
-            registry.push(CommandSpec {
-                name: skill.name.clone(),
-                description: skill.description.clone(),
-                action: CommandAction::Skill {
+            registry.push(CommandSpec::new(
+                skill.name.clone(),
+                skill.description.clone(),
+                CommandAction::Local(LocalCommand::Skill {
                     path: skill.path.clone(),
                     allowed_tools: skill.allowed_tools.clone(),
-                },
-            });
+                }),
+            ));
         }
         registry.commands.truncate(MAX_COMMANDS);
         registry
@@ -193,14 +417,31 @@ impl CommandRegistry {
         &self.commands
     }
 
-    /// Adds a command contributed by a plugin or MCP server. The first
-    /// registration of a name wins, so built-ins cannot be replaced.
+    /// Resolves a command name or alias, case-insensitively.
+    #[must_use]
+    pub fn command(&self, name: &str) -> Option<&CommandSpec> {
+        self.commands.iter().find(|command| command.matches(name))
+    }
+
+    /// Palette entries for the current agent state. Hidden commands and
+    /// idle-only commands stay out while a turn runs.
+    #[must_use]
+    pub fn visible_commands(&self, running: bool) -> Vec<&CommandSpec> {
+        self.commands
+            .iter()
+            .filter(|command| command.visible(running))
+            .collect()
+    }
+
+    /// Adds a command contributed by a plugin or MCP server. A name or alias
+    /// already present wins, so built-ins cannot be replaced.
     pub fn push(&mut self, spec: CommandSpec) {
         if self.commands.len() >= MAX_COMMANDS
-            || self
-                .commands
+            || spec
+                .aliases
                 .iter()
-                .any(|command| command.name.eq_ignore_ascii_case(&spec.name))
+                .any(|alias| self.command(alias).is_some())
+            || self.command(&spec.name).is_some()
         {
             return;
         }
@@ -230,20 +471,28 @@ impl CommandRegistry {
         if name.eq_ignore_ascii_case("goal") {
             return ParsedCommand::Goal(args.to_string());
         }
-        let Some(command) = self
-            .commands
-            .iter()
-            .find(|command| command.name.eq_ignore_ascii_case(name))
-        else {
+        let Some(command) = self.command(name) else {
             return ParsedCommand::Unknown(name.to_string());
         };
         match &command.action {
-            CommandAction::Builtin(builtin) => ParsedCommand::Builtin(*builtin),
-            CommandAction::Prompt { body } => ParsedCommand::Prompt(expand(body, args)),
-            CommandAction::Skill {
+            CommandAction::Local(LocalCommand::Builtin(builtin)) => {
+                ParsedCommand::Builtin(*builtin)
+            }
+            CommandAction::Prompt(prompt) => ParsedCommand::Prompt(PromptInvocation {
+                text: expand(&prompt.body, args),
+                allowed_tools: prompt.allowed_tools.clone(),
+                model: prompt.model.clone(),
+                effort: prompt.effort.clone(),
+                fork: prompt.fork,
+            }),
+            CommandAction::Panel(panel) => ParsedCommand::Panel {
+                panel: *panel,
+                args: args.to_string(),
+            },
+            CommandAction::Local(LocalCommand::Skill {
                 path,
                 allowed_tools,
-            } => {
+            }) => {
                 let Ok(text) = fs::read_to_string(path) else {
                     return ParsedCommand::Unknown(command.name.clone());
                 };
@@ -318,12 +567,15 @@ $ARGUMENTS"#,
     ];
     COMMANDS
         .iter()
-        .map(|(name, description, body)| CommandSpec {
-            name: (*name).to_string(),
-            description: (*description).to_string(),
-            action: CommandAction::Prompt {
-                body: (*body).to_string(),
-            },
+        .map(|(name, description, body)| {
+            CommandSpec::new(
+                *name,
+                *description,
+                CommandAction::Prompt(PromptCommand {
+                    body: (*body).to_string(),
+                    ..PromptCommand::default()
+                }),
+            )
         })
         .collect()
 }
@@ -374,15 +626,9 @@ fn parse_command(path: &Path, text: &str) -> Option<CommandSpec> {
         return None;
     }
     let (frontmatter, body) = split_frontmatter(text);
-    let description = frontmatter
-        .lines()
-        .find_map(|line| line.strip_prefix("description:"))
-        .map(|value| {
-            value
-                .trim()
-                .trim_matches(|character| character == '"' || character == '\'')
-                .to_string()
-        })
+    let field = |keys: &[&str]| frontmatter_value(frontmatter, keys);
+    let description = field(&["description"])
+        .map(ToString::to_string)
         .or_else(|| {
             body.lines()
                 .find(|line| !line.trim().is_empty())
@@ -392,11 +638,105 @@ fn parse_command(path: &Path, text: &str) -> Option<CommandSpec> {
     if body.is_empty() {
         return None;
     }
-    Some(CommandSpec {
+    let aliases = field(&["aliases", "alias"])
+        .map(parse_list)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|alias| {
+            !alias.is_empty()
+                && alias.chars().count() <= 64
+                && alias
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+        .take(MAX_ALIASES)
+        .collect::<Vec<_>>();
+    let allowed_tools = field(&["allowed-tools", "allowed_tools"])
+        .map(|value| {
+            parse_list(value)
+                .into_iter()
+                .filter(|tool| !tool.is_empty() && !tool.chars().any(char::is_control))
+                .take(MAX_ALLOWED_TOOLS)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let model = field(&["model"])
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"))
+        .map(ToString::to_string);
+    let effort = field(&["effort"])
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+        .map(ToString::to_string);
+    let fork = field(&["context"]).is_some_and(|value| value.trim().eq_ignore_ascii_case("fork"));
+    let argument_hint = field(&["argument-hint", "argument_hint"]).map(ToString::to_string);
+    let hidden = field(&["hidden"]).is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "yes" | "1"
+        )
+    });
+    let mut spec = CommandSpec::new(
         name,
-        description: description.chars().take(MAX_DESCRIPTION_CHARS).collect(),
-        action: CommandAction::Prompt { body },
+        description
+            .chars()
+            .take(MAX_DESCRIPTION_CHARS)
+            .collect::<String>(),
+        CommandAction::Prompt(PromptCommand {
+            body,
+            allowed_tools,
+            model,
+            effort,
+            fork,
+            argument_hint,
+        }),
+    )
+    .with_aliases(&aliases.iter().map(String::as_str).collect::<Vec<_>>())
+    .with_hidden(hidden);
+    if field(&["user-invocable", "user_invocable"]).is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "false" | "no" | "0"
+        )
+    }) {
+        spec = spec.with_hidden(true);
+    }
+    Some(spec)
+}
+
+fn frontmatter_value<'a>(frontmatter: &'a str, keys: &[&str]) -> Option<&'a str> {
+    frontmatter.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        keys.contains(&key.trim()).then(|| unquote(value))
     })
+}
+
+fn unquote(value: &str) -> &str {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[bytes.len() - 1] == bytes[0]
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn parse_list(value: &str) -> Vec<String> {
+    let value = value.trim();
+    let value = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(value);
+    value
+        .split(',')
+        .map(str::trim)
+        .map(unquote)
+        .filter(|item| !item.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
 fn split_frontmatter(text: &str) -> (&str, &str) {
@@ -467,6 +807,31 @@ mod tests {
     }
 
     #[test]
+    fn aliases_resolve_and_availability_filters_the_palette() {
+        let registry = CommandRegistry::builtins();
+        assert_eq!(
+            registry.parse("/clear"),
+            ParsedCommand::Builtin(Builtin::New)
+        );
+        assert_eq!(
+            registry.parse("/usage"),
+            ParsedCommand::Panel {
+                panel: Panel::Cost,
+                args: String::new()
+            }
+        );
+        let idle = registry.visible_commands(false);
+        assert!(idle.iter().any(|command| command.name == "new"));
+        let running = registry.visible_commands(true);
+        assert!(!running.iter().any(|command| command.name == "new"));
+        assert!(running.iter().any(|command| command.name == "cost"));
+        assert!(registry
+            .command("cost")
+            .and_then(CommandSpec::hint)
+            .is_none());
+    }
+
+    #[test]
     fn prompt_commands_expand_arguments_and_shadow_by_trust() {
         let temp = tempfile::TempDir::new().unwrap();
         let dir = temp.path().join(".aox/commands");
@@ -484,11 +849,50 @@ mod tests {
         let trusted = CommandRegistry::discover(temp.path(), true);
         assert_eq!(
             trusted.parse("/audit the diff"),
-            ParsedCommand::Prompt("Audit the diff carefully.".to_string())
+            ParsedCommand::Prompt(PromptInvocation {
+                text: "Audit the diff carefully.".to_string(),
+                allowed_tools: Vec::new(),
+                model: None,
+                effort: None,
+                fork: false,
+            })
         );
         assert_eq!(
             trusted.parse("/audit"),
-            ParsedCommand::Prompt("Audit  carefully.".to_string())
+            ParsedCommand::Prompt(PromptInvocation {
+                text: "Audit  carefully.".to_string(),
+                allowed_tools: Vec::new(),
+                model: None,
+                effort: None,
+                fork: false,
+            })
+        );
+    }
+
+    #[test]
+    fn prompt_frontmatter_carries_tools_model_effort_and_hints() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path().join(".aox/commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("deploy.md"),
+            "---\ndescription: Deploy\naliases: ship, release\n\
+             allowed-tools: read_file, shell(git:*)\nmodel: claude-sonnet-5-5\n\
+             effort: high\ncontext: fork\nargument-hint: <environment>\n---\nDeploy $ARGUMENTS.\n",
+        )
+        .unwrap();
+        let registry = CommandRegistry::discover(temp.path(), true);
+        let ParsedCommand::Prompt(invocation) = registry.parse("/ship staging") else {
+            panic!("alias should resolve to the prompt command");
+        };
+        assert_eq!(invocation.text, "Deploy staging.");
+        assert_eq!(invocation.allowed_tools, ["read_file", "shell(git:*)"]);
+        assert_eq!(invocation.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(invocation.effort.as_deref(), Some("high"));
+        assert!(invocation.fork);
+        assert_eq!(
+            registry.command("deploy").and_then(CommandSpec::hint),
+            Some("<environment>")
         );
     }
 
@@ -496,15 +900,15 @@ mod tests {
     fn builtin_prompt_commands_expand() {
         let registry = CommandRegistry::builtins();
         for name in ["init", "review", "security-review", "commit", "simplify"] {
-            let ParsedCommand::Prompt(text) = registry.parse(&format!("/{name}")) else {
+            let ParsedCommand::Prompt(prompt) = registry.parse(&format!("/{name}")) else {
                 panic!("/{name} must be a prompt command");
             };
-            assert!(!text.trim().is_empty(), "/{name} body is empty");
+            assert!(!prompt.text.trim().is_empty(), "/{name} body is empty");
         }
-        let ParsedCommand::Prompt(text) = registry.parse("/commit fix the bug") else {
+        let ParsedCommand::Prompt(prompt) = registry.parse("/commit fix the bug") else {
             panic!("commit must expand arguments");
         };
-        assert!(text.contains("fix the bug"), "{text}");
+        assert!(prompt.text.contains("fix the bug"), "{}", prompt.text);
     }
 
     #[test]
@@ -551,33 +955,79 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("plan-work.md"), "Plan the work.\n").unwrap();
         let registry = CommandRegistry::discover(temp.path(), true);
-        assert_eq!(
-            registry.parse("/plan-work auth"),
-            ParsedCommand::Prompt("Plan the work.\n\nauth".to_string())
-        );
+        let ParsedCommand::Prompt(prompt) = registry.parse("/plan-work auth") else {
+            panic!("prompt command");
+        };
+        assert_eq!(prompt.text, "Plan the work.\n\nauth");
     }
 
     #[test]
     fn contributed_commands_never_replace_a_builtin() {
         let mut registry = CommandRegistry::builtins();
-        registry.push(CommandSpec {
-            name: "compact".to_string(),
-            description: "shadow".to_string(),
-            action: CommandAction::Prompt {
+        let before = registry.commands().len();
+        registry.push(CommandSpec::new(
+            "compact",
+            "shadow",
+            CommandAction::Prompt(PromptCommand {
                 body: "shadow".to_string(),
-            },
-        });
-        assert_eq!(registry.commands().len(), 22);
-        registry.push(CommandSpec {
-            name: "deploy".to_string(),
-            description: "Deploy the service".to_string(),
-            action: CommandAction::Prompt {
+                ..PromptCommand::default()
+            }),
+        ));
+        assert_eq!(registry.commands().len(), before);
+        registry.push(CommandSpec::new(
+            "deploy",
+            "Deploy the service",
+            CommandAction::Prompt(PromptCommand {
                 body: "Deploy $ARGUMENTS".to_string(),
-            },
-        });
+                ..PromptCommand::default()
+            }),
+        ));
+        let ParsedCommand::Prompt(prompt) = registry.parse("/deploy staging") else {
+            panic!("prompt command");
+        };
+        assert_eq!(prompt.text, "Deploy staging");
+    }
+
+    #[test]
+    fn hidden_commands_parse_but_stay_out_of_the_palette() {
+        let mut registry = CommandRegistry::builtins();
+        registry.push(
+            CommandSpec::new(
+                "internal",
+                "Internal helper",
+                CommandAction::Prompt(PromptCommand {
+                    body: "Internal.".to_string(),
+                    ..PromptCommand::default()
+                }),
+            )
+            .with_hidden(true),
+        );
+        assert!(matches!(
+            registry.parse("/internal"),
+            ParsedCommand::Prompt(_)
+        ));
+        assert!(!registry
+            .visible_commands(false)
+            .iter()
+            .any(|command| command.name == "internal"));
+    }
+
+    #[test]
+    fn panels_parse_with_arguments() {
+        let registry = CommandRegistry::builtins();
         assert_eq!(
-            registry.parse("/deploy staging"),
-            ParsedCommand::Prompt("Deploy staging".to_string())
+            registry.parse("/theme light"),
+            ParsedCommand::Panel {
+                panel: Panel::Theme,
+                args: "light".to_string()
+            }
+        );
+        assert_eq!(
+            registry.parse("/doctor"),
+            ParsedCommand::Panel {
+                panel: Panel::Doctor,
+                args: String::new()
+            }
         );
     }
 
@@ -591,34 +1041,5 @@ mod tests {
             CommandRegistry::builtins().parse("/add-dir --trust nested"),
             ParsedCommand::AddDir("--trust nested".to_string())
         );
-    }
-
-    #[test]
-    fn the_palette_uses_the_registry() {
-        let registry = CommandRegistry::builtins();
-        assert!(registry
-            .commands()
-            .iter()
-            .any(|command| command.name == "compact"));
-        assert!(registry
-            .commands()
-            .iter()
-            .any(|command| command.name == "model"));
-        assert!(registry
-            .commands()
-            .iter()
-            .any(|command| command.name == "permissions"));
-        assert!(registry
-            .commands()
-            .iter()
-            .any(|command| command.name == "plan"));
-        assert!(registry
-            .commands()
-            .iter()
-            .any(|command| command.name == "goal"));
-        assert!(registry
-            .commands()
-            .iter()
-            .any(|command| command.name == "plugin"));
     }
 }
