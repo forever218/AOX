@@ -59,7 +59,7 @@ pub use media::{supported_image_mime, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQU
 pub use message::{Message, MessageRole, MessageSource};
 pub use model::{
     model_context_window, model_info, model_max_output_tokens, model_price, ModelInfo, ModelPrice,
-    DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, MODEL_CATALOG,
+    ModelSelection, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, MODEL_CATALOG,
 };
 pub use path::display_path;
 pub use redact::{redact_secrets, redact_value};

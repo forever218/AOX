@@ -5,14 +5,14 @@ use tempfile::TempDir;
 #[test]
 fn credential_references_survive_loading_and_resolve_on_demand() {
     let temp = TempDir::new().unwrap();
-    let project = temp.path().join("project.toml");
+    let user = temp.path().join("user.toml");
     std::fs::write(
-        &project,
+        &user,
         "[provider]\nheaders = { Authorization = \"Bearer ${credential:PROJECT_TOKEN}\" }\n",
     )
     .unwrap();
     let (config, _) = AoxConfig::load(&ConfigSources {
-        project: Some(project),
+        user: Some(user),
         ..ConfigSources::default()
     })
     .unwrap();
@@ -46,17 +46,17 @@ fn missing_or_invalid_references_fail_closed() {
 #[test]
 fn config_files_reject_malformed_credential_references() {
     let temp = TempDir::new().unwrap();
-    let project = temp.path().join("project.toml");
+    let user = temp.path().join("user.toml");
     std::fs::write(
-        &project,
+        &user,
         "[provider]\nheaders = { Authorization = \"${credential:bad-name}\" }\n",
     )
     .unwrap();
     let error = AoxConfig::load(&ConfigSources {
-        project: Some(project),
+        user: Some(user),
         ..ConfigSources::default()
     })
     .unwrap_err();
-    assert_eq!(error.origin, ConfigSource::Project);
+    assert_eq!(error.origin, ConfigSource::User);
     assert!(error.message.contains("invalid credential reference"));
 }

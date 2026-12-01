@@ -74,7 +74,7 @@ fn source_precedence_and_interpolation() {
         "[provider]\nname = \"user\"\nmodel = \"${MODEL_NAME}\"\n",
     )
     .unwrap();
-    std::fs::write(&project, "[provider]\nname = \"project\"\n").unwrap();
+    std::fs::write(&project, "[compaction]\nretain_percent = 20\n").unwrap();
     let mut environment = BTreeMap::new();
     environment.insert("MODEL_NAME".to_string(), "from-env".to_string());
     let mut launch = BTreeMap::new();
@@ -87,10 +87,11 @@ fn source_precedence_and_interpolation() {
         launch,
     };
     let (config, origins) = AoxConfig::load(&sources).unwrap();
-    assert_eq!(config.provider.name, "project");
+    assert_eq!(config.provider.name, "user");
     assert_eq!(config.provider.model, "from-env");
+    assert_eq!(config.compaction.retain_percent, 20);
     assert_eq!(config.ui.locale, "zh-CN");
-    assert_eq!(origins["provider"], ConfigSource::Project);
+    assert_eq!(origins["provider"], ConfigSource::User);
     assert_eq!(origins["ui.locale"], ConfigSource::Launch);
 }
 
@@ -157,16 +158,16 @@ fn conversion_errors_report_the_leaf_source() {
     let temp = TempDir::new().unwrap();
     let user = temp.path().join("user.toml");
     let project = temp.path().join("project.toml");
-    std::fs::write(&user, "[agent]\nmax_steps = \"nine\"\n").unwrap();
-    std::fs::write(&project, "[provider]\nname = \"project\"\n").unwrap();
+    std::fs::write(&user, "[agent]\nmax_steps = 9\n").unwrap();
+    std::fs::write(&project, "[compaction]\nretain_percent = \"bad\"\n").unwrap();
     let sources = ConfigSources {
         user: Some(user),
         project: Some(project),
         ..ConfigSources::default()
     };
     let error = AoxConfig::load(&sources).unwrap_err();
-    assert_eq!(error.origin, ConfigSource::User, "{error}");
-    assert!(error.message.contains("agent.max_steps"), "{error}");
+    assert_eq!(error.origin, ConfigSource::Project, "{error}");
+    assert!(error.message.contains("retain_percent"), "{error}");
 }
 
 #[test]
@@ -195,13 +196,7 @@ max_steps = 9
 ",
     )
     .unwrap();
-    std::fs::write(
-        &project,
-        "[provider]
-name = \"project\"
-",
-    )
-    .unwrap();
+    std::fs::write(&project, "[compaction]\nretain_percent = 21\n").unwrap();
     std::fs::write(
         &flag,
         "[provider]
@@ -443,9 +438,9 @@ default_sandbox = \"off\"
 #[test]
 fn provider_transport_and_reasoning_effort_parse() {
     let temp = TempDir::new().unwrap();
-    let project = temp.path().join("project.toml");
+    let user = temp.path().join("user.toml");
     std::fs::write(
-        &project,
+        &user,
         "[provider]
 headers = { x-extra = \"1\" }
 request_timeout_ms = 120000
@@ -457,7 +452,7 @@ max_output_tokens = 4096
     )
     .unwrap();
     let (config, _) = AoxConfig::load(&ConfigSources {
-        project: Some(project.clone()),
+        user: Some(user.clone()),
         ..ConfigSources::default()
     })
     .unwrap();
@@ -467,14 +462,14 @@ max_output_tokens = 4096
     assert_eq!(config.agent.max_output_tokens, Some(4096));
 
     std::fs::write(
-        &project,
+        &user,
         "[agent]
 reasoning_effort = \"bogus\"
 ",
     )
     .unwrap();
     let error = AoxConfig::load(&ConfigSources {
-        project: Some(project),
+        user: Some(user),
         ..ConfigSources::default()
     })
     .unwrap_err();

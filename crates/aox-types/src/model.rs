@@ -8,6 +8,15 @@ pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 /// configure one. Large enough for a normal agent turn.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
+/// A provider/model route selected by a user or configuration.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelSelection {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ModelInfo {
     pub id: &'static str,

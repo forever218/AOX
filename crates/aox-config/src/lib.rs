@@ -6,11 +6,14 @@ use aox_types::PermissionMode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AoxConfig {
     #[serde(default)]
     pub provider: ProviderConfig,
+    /// Named provider routes. Empty keeps the legacy `[provider]` route.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderDefinition>,
     #[serde(default)]
     pub agent: AgentSettings,
     #[serde(default)]
@@ -112,6 +115,330 @@ pub fn resolve_profile(
         name,
         patches: definition.patches.clone(),
     }))
+}
+
+/// Resolves the legacy route or validates the named provider catalog.
+///
+/// The returned plan is runtime input: it contains no network state. A named
+/// catalog must define `[provider.default]`; a legacy-only config synthesizes
+/// one from `[provider]`/`fallback_*`.
+pub fn resolve_catalog(config: &AoxConfig) -> Result<CatalogPlan, ConfigError> {
+    let mut providers = config.providers.clone();
+    for (id, provider) in &providers {
+        validate_provider(id, provider, false)?;
+    }
+
+    let (default, legacy) = if let Some(default) = &config.provider.default {
+        validate_route(&providers, default, "provider.default")?;
+        (default.clone(), false)
+    } else if config.providers.is_empty() || config.provider.explicit {
+        let route = synthesize_legacy_route(config, &mut providers)?;
+        (route, true)
+    } else {
+        return Err(catalog_error(
+            "provider.default",
+            "named providers require provider.default; legacy provider defaults are not explicit",
+        ));
+    };
+
+    let fallback = if let Some(fallback) = &config.provider.fallback {
+        validate_route(&providers, fallback, "provider.fallback")?;
+        Some(fallback.clone())
+    } else {
+        let fallback_provider = config
+            .agent
+            .fallback_provider
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        let fallback_model = config
+            .agent
+            .fallback_model
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        match (fallback_provider, fallback_model) {
+            (Some(provider), Some(model)) => {
+                let id = unique_provider_id(&providers, &format!("legacy-fallback-{provider}"));
+                providers.insert(
+                    id.clone(),
+                    legacy_provider(
+                        provider,
+                        format!("Legacy fallback ({provider})"),
+                        config.agent.fallback_base_url.clone(),
+                        config.agent.fallback_api_key_env.clone(),
+                        model,
+                        config.provider.context_window,
+                    )?,
+                );
+                Some(RouteSelectionConfig {
+                    provider: id,
+                    model: model.to_string(),
+                    reasoning_effort: None,
+                })
+            }
+            _ => None,
+        }
+    };
+
+    Ok(CatalogPlan {
+        providers,
+        default,
+        fallback,
+        legacy,
+    })
+}
+
+fn synthesize_legacy_route(
+    config: &AoxConfig,
+    providers: &mut BTreeMap<String, ProviderDefinition>,
+) -> Result<RouteSelectionConfig, ConfigError> {
+    let kind = config.provider.name.trim();
+    if kind.is_empty() {
+        return Err(catalog_error(
+            "provider.name",
+            "provider name must not be empty",
+        ));
+    }
+    let model = config.provider.model.trim();
+    if model.is_empty() {
+        return Err(catalog_error(
+            "provider.model",
+            "provider model must not be empty",
+        ));
+    }
+    let id = unique_provider_id(providers, &format!("legacy-{kind}"));
+    let provider = legacy_provider(
+        kind,
+        format!("Legacy {kind}"),
+        config.provider.base_url.clone(),
+        config.provider.api_key_env.clone(),
+        model,
+        config.provider.context_window,
+    )?;
+    providers.insert(id.clone(), provider);
+    Ok(RouteSelectionConfig {
+        provider: id,
+        model: model.to_string(),
+        reasoning_effort: config.agent.reasoning_effort.clone(),
+    })
+}
+
+fn legacy_provider(
+    kind: &str,
+    display_name: String,
+    base_url: Option<String>,
+    api_key_env: Option<String>,
+    model: &str,
+    context_window: Option<u64>,
+) -> Result<ProviderDefinition, ConfigError> {
+    let key = format!("legacy-{kind}");
+    if !supported_kind(kind) {
+        return Err(catalog_error(
+            format!("provider.{key}.kind"),
+            format!("unsupported provider kind: {kind}"),
+        ));
+    }
+    let keyless = api_key_env.as_deref() == Some("");
+    let definition = ProviderDefinition {
+        kind: kind.to_string(),
+        display_name: Some(display_name),
+        auth: if keyless {
+            ProviderAuth::None
+        } else {
+            ProviderAuth::Credential
+        },
+        credential: api_key_env.filter(|value| !value.is_empty()),
+        base_url,
+        headers: BTreeMap::new(),
+        request_timeout_ms: None,
+        models: BTreeMap::from([(
+            model.to_string(),
+            ModelDefinition {
+                model: model.to_string(),
+                display_name: None,
+                context_window,
+                max_output_tokens: None,
+                image_input: None,
+                reasoning_efforts: Vec::new(),
+                default_reasoning: None,
+                price: None,
+                tags: Vec::new(),
+            },
+        )]),
+    };
+    Ok(definition)
+}
+
+fn validate_provider(
+    id: &str,
+    provider: &ProviderDefinition,
+    legacy: bool,
+) -> Result<(), ConfigError> {
+    validate_key(id, format!("providers.{id}"))?;
+    if !supported_kind(&provider.kind) {
+        return Err(catalog_error(
+            format!("providers.{id}.kind"),
+            format!("unsupported provider kind: {}", provider.kind),
+        ));
+    }
+    if provider.auth == ProviderAuth::None && provider.credential.is_some() {
+        return Err(catalog_error(
+            format!("providers.{id}.credential"),
+            "auth = none cannot be combined with a credential reference",
+        ));
+    }
+    if provider.auth == ProviderAuth::Credential
+        && provider.credential.is_none()
+        && provider.kind != "mock"
+        && !legacy
+    {
+        return Err(catalog_error(
+            format!("providers.{id}.credential"),
+            "a named provider requires credential or auth = none",
+        ));
+    }
+    if let Some(credential) = &provider.credential {
+        aox_credentials::CredentialRef::new(credential.clone()).map_err(|error| {
+            catalog_error(
+                format!("providers.{id}.credential"),
+                format!("invalid credential reference: {error}"),
+            )
+        })?;
+    }
+    for (key, model) in &provider.models {
+        validate_model(id, key, model)?;
+    }
+    Ok(())
+}
+
+fn validate_model(provider: &str, key: &str, model: &ModelDefinition) -> Result<(), ConfigError> {
+    validate_key(key, format!("providers.{provider}.models.{key}"))?;
+    if model.model.trim().is_empty() {
+        return Err(catalog_error(
+            format!("providers.{provider}.models.{key}.model"),
+            "upstream model id must not be empty",
+        ));
+    }
+    if let Some(window) = model.context_window {
+        if window == 0 {
+            return Err(catalog_error(
+                format!("providers.{provider}.models.{key}.context_window"),
+                "context window must be positive",
+            ));
+        }
+    } else if aox_types::model_info(&model.model).is_none() {
+        return Err(catalog_error(
+            format!("providers.{provider}.models.{key}.context_window"),
+            "custom models must declare context_window",
+        ));
+    }
+    if model.max_output_tokens == Some(0) {
+        return Err(catalog_error(
+            format!("providers.{provider}.models.{key}.max_output_tokens"),
+            "max output tokens must be positive",
+        ));
+    }
+    if let Some(default) = &model.default_reasoning {
+        if !model.reasoning_efforts.is_empty()
+            && !model
+                .reasoning_efforts
+                .iter()
+                .any(|effort| effort == default)
+        {
+            return Err(catalog_error(
+                format!("providers.{provider}.models.{key}.default_reasoning"),
+                "default reasoning must be one of reasoning_efforts",
+            ));
+        }
+    }
+    if let Some(price) = model.price {
+        for (name, value) in [
+            ("input", price.input),
+            ("output", price.output),
+            ("cache_write", price.cache_write),
+            ("cache_read", price.cache_read),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(catalog_error(
+                    format!("providers.{provider}.models.{key}.price.{name}"),
+                    "price must be a finite non-negative number",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_route(
+    providers: &BTreeMap<String, ProviderDefinition>,
+    route: &RouteSelectionConfig,
+    field: &str,
+) -> Result<(), ConfigError> {
+    let provider = providers.get(&route.provider).ok_or_else(|| {
+        catalog_error(
+            format!("{field}.provider"),
+            format!("unknown provider: {}", route.provider),
+        )
+    })?;
+    let model = provider.models.get(&route.model).ok_or_else(|| {
+        catalog_error(
+            format!("{field}.model"),
+            format!(
+                "unknown model {} for provider {}",
+                route.model, route.provider
+            ),
+        )
+    })?;
+    if let Some(effort) = &route.reasoning_effort {
+        if !model.reasoning_efforts.is_empty()
+            && !model.reasoning_efforts.iter().any(|value| value == effort)
+        {
+            return Err(catalog_error(
+                format!("{field}.reasoning_effort"),
+                format!("unsupported reasoning effort for {}: {effort}", route.model),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn unique_provider_id(providers: &BTreeMap<String, ProviderDefinition>, base: &str) -> String {
+    if !providers.contains_key(base) {
+        return base.to_string();
+    }
+    for index in 2.. {
+        let candidate = format!("{base}-{index}");
+        if !providers.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn supported_kind(kind: &str) -> bool {
+    matches!(kind, "mock" | "openai" | "openai-compatible" | "anthropic")
+}
+
+fn validate_key(value: &str, field: impl Into<String>) -> Result<(), ConfigError> {
+    if value.is_empty()
+        || value.len() > 128
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(catalog_error(
+            field,
+            "identifier must be 1-128 visible characters with no whitespace",
+        ));
+    }
+    Ok(())
+}
+
+fn catalog_error(key: impl Into<String>, message: impl Into<String>) -> ConfigError {
+    ConfigError {
+        origin: ConfigSource::User,
+        key: key.into(),
+        message: message.into(),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -247,7 +574,7 @@ fn default_lsp_timeout_ms() -> u64 {
     15_000
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     #[serde(default = "default_provider")]
@@ -266,6 +593,16 @@ pub struct ProviderConfig {
     /// Total request timeout; unset keeps the idle watchdog as the only limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_timeout_ms: Option<u64>,
+    /// New named route selection. Wins over the legacy fields when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<RouteSelectionConfig>,
+    /// New named route fallback. Unset keeps legacy `[agent].fallback_*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<RouteSelectionConfig>,
+    /// Set by `AoxConfig::load` from the source origin map. It distinguishes
+    /// an explicitly configured legacy route from the shipped mock defaults.
+    #[serde(skip)]
+    pub explicit: bool,
 }
 
 impl Default for ProviderConfig {
@@ -278,8 +615,104 @@ impl Default for ProviderConfig {
             context_window: None,
             headers: BTreeMap::new(),
             request_timeout_ms: None,
+            default: None,
+            fallback: None,
+            explicit: false,
         }
     }
+}
+
+/// Authentication mode for a named provider.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAuth {
+    /// Resolve a credential reference (stored value, environment, or `.env`).
+    #[default]
+    Credential,
+    /// Explicitly keyless; never inherit a provider-kind environment key.
+    None,
+}
+
+/// One named provider route, stored in `[providers.<id>]`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderDefinition {
+    /// Adapter kind: mock, openai, openai-compatible, or anthropic.
+    #[serde(default = "default_provider")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub auth: ProviderAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelDefinition>,
+}
+
+/// One model under a named provider, stored in
+/// `[providers.<id>.models.<key>]`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDefinition {
+    /// Upstream model id sent to the provider.
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<ModelPriceConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// Advisory USD prices per million tokens.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPriceConfig {
+    pub input: f64,
+    pub output: f64,
+    #[serde(default)]
+    pub cache_write: f64,
+    #[serde(default)]
+    pub cache_read: f64,
+}
+
+/// A provider/model pair selected as default or fallback.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSelectionConfig {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// The catalog after legacy synthesis and validation. Runtime adapters and
+/// views consume this plan rather than reading the raw config again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogPlan {
+    pub providers: BTreeMap<String, ProviderDefinition>,
+    pub default: RouteSelectionConfig,
+    pub fallback: Option<RouteSelectionConfig>,
+    /// True when the default route was synthesized from the legacy
+    /// `[provider]` fields.
+    pub legacy: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -992,6 +1425,17 @@ impl AoxConfig {
             }
         })?;
         apply_launch(&mut config, &sources.launch, &mut origins);
+        config.provider.explicit = [
+            "provider.name",
+            "provider.model",
+            "provider.base_url",
+            "provider.api_key_env",
+            "provider.context_window",
+            "provider.headers",
+            "provider.request_timeout_ms",
+        ]
+        .iter()
+        .any(|key| origins.contains_key(*key));
         Ok((config, origins))
     }
 
@@ -1061,6 +1505,69 @@ fn reject_project_widening(table: &toml::Table, path: &Path) -> Result<(), Confi
         key: format!("{}: {key}", path.display()),
         message: message.to_string(),
     };
+    if table
+        .get("providers")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|providers| !providers.is_empty())
+    {
+        return Err(project_error(
+            "providers",
+            "project config cannot define providers; move them to user config or --config",
+        ));
+    }
+    if let Some(provider) = table.get("provider").and_then(toml::Value::as_table) {
+        for key in [
+            "name",
+            "model",
+            "base_url",
+            "api_key_env",
+            "context_window",
+            "headers",
+            "request_timeout_ms",
+            "default",
+            "fallback",
+        ] {
+            if provider.contains_key(key) {
+                return Err(project_error(
+                    &format!("provider.{key}"),
+                    "project config cannot select or redirect a provider route; move it to user config or --config",
+                ));
+            }
+        }
+    }
+    if let Some(agent) = table.get("agent").and_then(toml::Value::as_table) {
+        for key in [
+            "fallback_model",
+            "fallback_provider",
+            "fallback_base_url",
+            "fallback_api_key_env",
+        ] {
+            if agent.contains_key(key) {
+                return Err(project_error(
+                    &format!("agent.{key}"),
+                    "project config cannot define a fallback provider route; move it to user config or --config",
+                ));
+            }
+        }
+    }
+    if table
+        .get("profiles")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|profiles| {
+            profiles
+                .get("active")
+                .is_some_and(|value| !value.as_str().unwrap_or_default().is_empty())
+                || profiles
+                    .get("definitions")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|definitions| !definitions.is_empty())
+        })
+    {
+        return Err(project_error(
+            "profiles",
+            "project config cannot select profiles or define route patches; move them to user config or --config",
+        ));
+    }
     let permissions = table.get("permissions").and_then(toml::Value::as_table);
     if permissions
         .and_then(|permissions| permissions.get("allow"))

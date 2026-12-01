@@ -3,6 +3,7 @@
 
 mod acp_subagent;
 mod cards;
+pub mod catalog;
 mod mcp_elicitation;
 mod metrics;
 mod profiles;
@@ -74,13 +75,17 @@ pub use aox_types::{
     AbortReason, AoxError as Notice, ApprovalId, ApprovalOutcome, ApprovalRequest, ContentBlock,
     DeliverableView, ErrorCode, GoalActivation, GoalBlockReason, GoalError, GoalId, GoalPhase,
     GoalRef, GoalView, JobId, JobStatus, JobView, Message, MessageId, MessageKey, MessageRole,
-    MessageSource, PermissionMode, PresentedFile, QuestionIntent, QuestionOutcome, ScheduleId,
-    ScheduleStatus, ScheduleView, SessionId, StepId, TodoItem, TodoStatus, TokenUsage, ToolCallId,
-    TurnId, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption, UserQuestionRequest,
-    WorkspaceChangedFile, WorkspaceChangesSummary,
+    MessageSource, ModelSelection, PermissionMode, PresentedFile, QuestionIntent, QuestionOutcome,
+    ScheduleId, ScheduleStatus, ScheduleView, SessionId, StepId, TodoItem, TodoStatus, TokenUsage,
+    ToolCallId, TurnId, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption,
+    UserQuestionRequest, WorkspaceChangedFile, WorkspaceChangesSummary,
 };
 pub use cards::{
     derive_tool_cards, DiffKind, DiffLine, DiffView, ToolCardError, ToolCardStatus, ToolCardView,
+};
+pub use catalog::{
+    build_catalog, catalog_from_config, CatalogFailure, ModelPriceView, ModelSource, ModelStatus,
+    ModelView, ProviderCatalogView, ProviderStatus, ProviderView,
 };
 pub use metrics::MetricsView;
 pub use profiles::{apply_profile, AppliedProfile, ProfileRegistry, SettingsPatch};
@@ -457,6 +462,11 @@ pub struct CoreSettings {
     pub profile: Option<String>,
     /// Named profile definitions available to the runtime.
     pub profiles: aox_config::ProfilesSettings,
+    /// Read-only provider/model catalog for named configs; `None` keeps the
+    /// legacy single-route path.
+    pub provider_catalog: Option<crate::ProviderCatalogView>,
+    /// A named catalog failed validation and the session must not open.
+    pub provider_catalog_error: Option<String>,
     /// Host-provided prompt hook execution; unset uses the session model.
     pub hook_prompt_runner: Option<Arc<dyn aox_hooks::PromptHookRunner>>,
     pub managed_policy: aox_config::ManagedPolicy,
@@ -521,6 +531,8 @@ impl Default for CoreSettings {
             hooks: Vec::new(),
             profile: None,
             profiles: aox_config::ProfilesSettings::default(),
+            provider_catalog: None,
+            provider_catalog_error: None,
             hook_prompt_runner: None,
             managed_policy: aox_config::ManagedPolicy::default(),
             managed_policy_source: None,
@@ -559,6 +571,7 @@ impl CoreSettings {
             }
         });
         let credentials = aox_credentials::default_provider();
+        let catalog_credentials = credentials.clone();
         let (lsp_servers, lsp_errors) = lsp_servers_from_config(config, credentials.as_ref());
         let (mcp_servers, mcp_errors) = mcp_servers_from_config(config);
         let mut settings = Self {
@@ -633,6 +646,21 @@ impl CoreSettings {
             managed_policy_error,
             ..Self::default()
         };
+        if !config.providers.is_empty()
+            || config.provider.default.is_some()
+            || config.provider.fallback.is_some()
+        {
+            match aox_config::resolve_catalog(config) {
+                Ok(plan) => {
+                    apply_catalog_default(&mut settings, &plan);
+                    settings.provider_catalog = Some(crate::catalog::build_catalog(
+                        &plan,
+                        catalog_credentials.as_ref(),
+                    ));
+                }
+                Err(error) => settings.provider_catalog_error = Some(error.to_string()),
+            }
+        }
         settings.plugin_errors.extend(mcp_errors);
         if config.mcp.enabled {
             settings
@@ -642,6 +670,38 @@ impl CoreSettings {
                 ));
         }
         settings
+    }
+}
+
+/// Applies the named default route to the legacy single-route runtime fields.
+/// V3a-02 replaces this bridge with a catalog router; keeping the bridge here
+/// means a named default works with the existing adapter path in the meantime.
+fn apply_catalog_default(settings: &mut CoreSettings, plan: &aox_config::CatalogPlan) {
+    let Some(provider) = plan.providers.get(&plan.default.provider) else {
+        return;
+    };
+    let Some(model) = provider.models.get(&plan.default.model) else {
+        return;
+    };
+    settings.provider = provider.kind.clone();
+    settings.model = model.model.clone();
+    settings.base_url = provider.base_url.clone();
+    settings.api_key_env = match provider.auth {
+        aox_config::ProviderAuth::None => Some(String::new()),
+        aox_config::ProviderAuth::Credential => provider.credential.clone(),
+    };
+    settings.provider_headers = provider.headers.clone();
+    settings.request_timeout_ms = provider.request_timeout_ms;
+    if let Some(window) = model.context_window {
+        settings.context_window = window;
+        settings.context_window_explicit = true;
+    }
+    if let Some(output) = model.max_output_tokens {
+        settings.max_output_tokens = output;
+        settings.max_output_tokens_explicit = true;
+    }
+    if let Some(effort) = plan.default.reasoning_effort.clone() {
+        settings.reasoning_effort = Some(effort);
     }
 }
 
@@ -2608,6 +2668,7 @@ pub struct CoreHandle {
     resume_state: aox_session::ResumeState,
     continuation_queued: Arc<std::sync::atomic::AtomicBool>,
     diagnostics: DiagnosticsView,
+    provider_catalog: Option<ProviderCatalogView>,
     runtime_state: Arc<Mutex<RuntimeContext>>,
     trust_store: Option<TrustStore>,
     approval_gate: Arc<CoreApprovalGate>,
@@ -2756,6 +2817,9 @@ impl CoreHandle {
         let requested = owned_settings.profile.clone();
         crate::profiles::apply_profile(&mut owned_settings, requested.as_deref())?;
         let settings = &owned_settings;
+        if let Some(error) = &settings.provider_catalog_error {
+            return Err(CoreError::Config(format!("provider catalog: {error}")));
+        }
         let adapter = builder.resolve_adapter(settings)?;
         local_rules(settings)?;
         let cwd = cwd.into();
@@ -2951,6 +3015,7 @@ impl CoreHandle {
         }
         // A recorded mode from the log wins over the configured one on resume.
         core.trust_store = settings.trust_store.clone();
+        core.provider_catalog = settings.provider_catalog.clone();
         core.read_only = read_only;
         core.goal_round_driver
             .store(settings.goal_round_driver, Ordering::Relaxed);
@@ -3402,6 +3467,7 @@ impl CoreHandle {
             resume_state,
             continuation_queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             diagnostics: DiagnosticsView::default(),
+            provider_catalog: None,
             runtime_state,
             trust_store: None,
             approval_gate,
@@ -3479,6 +3545,13 @@ impl CoreHandle {
     #[must_use]
     pub fn initial_tool_cards(&self) -> std::sync::Arc<Vec<ToolCardView>> {
         self.initial_tool_cards.clone()
+    }
+
+    /// The validated named provider/model catalog, if this session uses one.
+    /// Legacy single-route configs return `None` until V3a-02 migrates them.
+    #[must_use]
+    pub fn provider_catalog(&self) -> Option<ProviderCatalogView> {
+        self.provider_catalog.clone()
     }
 
     #[must_use]
