@@ -12,10 +12,32 @@ const MAX_INLINE_FILE_CHARS: usize = 64 * 1024;
 /// Replaces image references with inline base64 images projected for the
 /// route, and file references with bounded text. References beyond the request
 /// media cap become a text placeholder instead of being loaded.
+pub(crate) fn needs_resolution(messages: &[Message]) -> bool {
+    messages.iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::ImageRef { .. } | ContentBlock::FileRef { .. }
+            )
+        })
+    })
+}
+
 pub(crate) fn resolve(store: Option<&AttachmentStore>, messages: &mut [Message], provider: &str) {
+    if !needs_resolution(messages) {
+        return;
+    }
     let target = aox_attachment::ImageRequestTarget::route(provider);
     let mut images = 0usize;
     for message in messages {
+        if !message.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::ImageRef { .. } | ContentBlock::FileRef { .. }
+            )
+        }) {
+            continue;
+        }
         let mut content = Vec::with_capacity(message.content.len());
         for block in std::mem::take(&mut message.content) {
             match block {

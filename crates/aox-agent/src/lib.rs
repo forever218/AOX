@@ -39,9 +39,9 @@ use aox_prompt::{
 use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_session::{
     normalize_for_request, text_digest, ContextItemKind, ContextItemRecord, NewSessionEvent,
-    RequestContext, RequestHeader, RequestHeaderReason, SessionEvent, SessionEventData,
-    SessionHeader, SessionOrigin, StoreError, StreamRecord, StreamRecordKind, SurfaceCache,
-    SurfaceRow, ToolSetChange, TurnEndReason,
+    RequestAssembler, RequestContext, RequestHeader, RequestHeaderReason, SessionEvent,
+    SessionEventData, SessionHeader, SessionOrigin, StoreError, StreamRecord, StreamRecordKind,
+    SurfaceCache, SurfaceRow, ToolSetChange, TurnEndReason,
 };
 use aox_tools::{
     FileState, GoalControl, JobControl, PreToolDecision, QuestionGate, ScheduleControl,
@@ -750,7 +750,8 @@ impl aox_hooks::PromptHookRunner for ModelPromptHookRunner {
                 cache_boundary: None,
                 messages: vec![Message::user(format!(
                     "{condition}\n\nHook input:\n{payload}"
-                ))],
+                ))]
+                .into(),
                 tools: Vec::new(),
                 max_output_tokens: 512,
                 reasoning_effort: None,
@@ -802,6 +803,10 @@ pub struct Agent {
     invoked_skills: Arc<Mutex<Vec<InvokedSkill>>>,
     pending_hook_context: Arc<Mutex<Vec<String>>>,
     last_cwd: Mutex<Option<String>>,
+    /// Surface and request messages carried between turns; taken for a turn
+    /// and restored when it returns.
+    surface_cache: Mutex<Option<SurfaceCache>>,
+    request_assembler: Mutex<Option<RequestAssembler>>,
     watched_files: Mutex<BTreeMap<PathBuf, FileFingerprint>>,
     watch_restored: Mutex<bool>,
     workspace: WorkspaceRecorder,
@@ -1043,6 +1048,8 @@ impl Agent {
             invoked_skills: Arc::new(Mutex::new(Vec::new())),
             pending_hook_context: Arc::new(Mutex::new(Vec::new())),
             last_cwd: Mutex::new(None),
+            surface_cache: Mutex::new(None),
+            request_assembler: Mutex::new(None),
             watched_files: Mutex::new(BTreeMap::new()),
             watch_restored: Mutex::new(false),
             workspace: WorkspaceRecorder::default(),
@@ -1677,6 +1684,53 @@ impl Agent {
         observer: Option<EventObserver>,
         preloaded: Option<Vec<SessionEvent>>,
     ) -> Result<TurnOutcome, AgentError> {
+        let mut surface = self
+            .surface_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .unwrap_or_default();
+        let mut assembler = self
+            .request_assembler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .unwrap_or_default();
+        let result = self
+            .run_turn_body(
+                session,
+                input,
+                cancel,
+                abort_reason,
+                observer,
+                preloaded,
+                &mut surface,
+                &mut assembler,
+            )
+            .await;
+        *self
+            .surface_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(surface);
+        *self
+            .request_assembler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(assembler);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_turn_body(
+        &self,
+        session: &mut dyn AgentSession,
+        input: impl TurnInput,
+        cancel: CancellationToken,
+        abort_reason: AbortReasonHandle,
+        observer: Option<EventObserver>,
+        preloaded: Option<Vec<SessionEvent>>,
+        surface: &mut SurfaceCache,
+        assembler: &mut RequestAssembler,
+    ) -> Result<TurnOutcome, AgentError> {
         let message = input.into_message();
         if message.role != MessageRole::User || message.text().trim().is_empty() {
             return Err(AgentError::InvalidInput("message is empty".to_string()));
@@ -1686,7 +1740,8 @@ impl Agent {
             Some(events) => events,
             None => session.events()?,
         };
-        let mut surface = SurfaceCache::from_events(&events)
+        surface
+            .sync(&events)
             .map_err(|error| AgentError::Derive(error.to_string()))?;
         let mut tool_history = ToolHistoryProjection::from_events(&events);
         let turn = next_turn(&events);
@@ -1729,7 +1784,7 @@ impl Agent {
             session,
             observer.as_ref(),
             &mut events,
-            &surface,
+            surface,
             &cwd,
             &carried_todos,
         )?;
@@ -1883,7 +1938,7 @@ impl Agent {
                 session,
                 observer.as_ref(),
                 &mut events,
-                &mut surface,
+                surface,
                 &turn_spiller,
             )? {
                 // The request was rewritten after the last measured response;
@@ -1918,7 +1973,7 @@ impl Agent {
                         model: active_model.clone(),
                         system: system_prompt.clone(),
                         cache_boundary,
-                        messages: Vec::new(),
+                        messages: Vec::new().into(),
                         tools: tool_specs.clone(),
                         max_output_tokens,
                         reasoning_effort: None,
@@ -1928,7 +1983,7 @@ impl Agent {
                             session,
                             observer.as_ref(),
                             &mut events,
-                            &mut surface,
+                            surface,
                             turn,
                             &base,
                             &cancel,
@@ -2029,8 +2084,16 @@ impl Agent {
             surface
                 .sync(&events)
                 .map_err(|error| AgentError::Derive(error.to_string()))?;
-            let mut messages = normalize_for_request(surface.messages());
-            attachments::resolve(self.attachments.as_deref(), &mut messages, &active_provider);
+            assembler.sync(surface);
+            let mut messages = assembler.messages();
+            if attachments::needs_resolution(&messages) {
+                let unique = std::sync::Arc::make_mut(&mut messages);
+                attachments::resolve(
+                    self.attachments.as_deref(),
+                    unique.as_mut_slice(),
+                    &active_provider,
+                );
+            }
             let request = ModelRequest {
                 provider: active_provider.clone(),
                 model: active_model.clone(),
@@ -2102,7 +2165,7 @@ impl Agent {
                             model: active_model.clone(),
                             system: system_prompt.clone(),
                             cache_boundary,
-                            messages: Vec::new(),
+                            messages: Vec::new().into(),
                             tools: tool_specs.clone(),
                             max_output_tokens,
                             reasoning_effort: None,
@@ -2112,7 +2175,7 @@ impl Agent {
                                 session,
                                 observer.as_ref(),
                                 &mut events,
-                                &mut surface,
+                                surface,
                                 turn,
                                 &base,
                                 &cancel,
@@ -2789,7 +2852,7 @@ impl Agent {
             model: self.current_model(),
             system: (!prompt.text.is_empty()).then(|| prompt.text.clone()),
             cache_boundary: prompt.cache_boundary,
-            messages: Vec::new(),
+            messages: Vec::new().into(),
             tools: tool_specs,
             max_output_tokens,
             reasoning_effort: None,
@@ -5106,7 +5169,7 @@ mod tests {
             model: "deepseek-flash".to_string(),
             system: None,
             cache_boundary: None,
-            messages: vec![Message::user("x".repeat(900_000))],
+            messages: vec![Message::user("x".repeat(900_000))].into(),
             tools: Vec::new(),
             max_output_tokens: 8_192,
             reasoning_effort: None,
@@ -5684,7 +5747,7 @@ mod recovery_tests {
             model: "mock-1".to_string(),
             system: None,
             cache_boundary: None,
-            messages: Vec::new(),
+            messages: Vec::new().into(),
             tools: Vec::new(),
             max_output_tokens: 1_024,
             reasoning_effort: None,
@@ -5894,5 +5957,54 @@ mod recovery_tests {
             })
             .count();
         assert_eq!(recoveries, MAX_OUTPUT_RESUMES as usize);
+    }
+
+    #[test]
+    fn a_replayed_assembler_reconstructs_the_same_provider_request() {
+        use aox_types::EventSeq;
+
+        let events = vec![
+            SessionEvent::materialize(
+                NewSessionEvent::visible(SessionEventData::UserMessage {
+                    message: Message::user("one"),
+                }),
+                EventSeq::new(1),
+            ),
+            SessionEvent::materialize(
+                NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    message: Message::assistant("reply", "mock", "mock-1"),
+                    usage: None,
+                    interrupted: false,
+                }),
+                EventSeq::new(2),
+            ),
+            SessionEvent::materialize(
+                NewSessionEvent::visible(SessionEventData::UserMessage {
+                    message: Message::user("two"),
+                }),
+                EventSeq::new(3),
+            ),
+        ];
+        let surface = SurfaceCache::from_events(&events).unwrap();
+        let mut assembler = RequestAssembler::new();
+        assembler.sync(&surface);
+        let request = |messages| ModelRequest {
+            provider: "mock".to_string(),
+            model: "mock-1".to_string(),
+            system: Some("system".to_string()),
+            cache_boundary: None,
+            messages,
+            tools: Vec::new(),
+            max_output_tokens: 128,
+            reasoning_effort: None,
+        };
+        let incremental = request(assembler.messages());
+        let replayed = request(std::sync::Arc::new(normalize_for_request(
+            surface.messages(),
+        )));
+        assert_eq!(incremental, replayed);
+        assert_eq!(incremental.messages.len(), 3);
     }
 }

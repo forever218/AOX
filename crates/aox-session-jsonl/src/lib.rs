@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod header;
+mod index;
 mod migrations;
 mod reader;
 mod recovery;
@@ -142,11 +143,17 @@ impl JsonlSessionStore {
         &self.root
     }
 
-    /// Reads only the header, without locking or touching the event log.
+    /// Reads only the header, without locking or touching the event log. The
+    /// session index is checked first; a changed or missing file falls back to
+    /// the header itself and refreshes the entry.
     pub fn header(&self, id: SessionId) -> Result<SessionHeader, StoreError> {
         let dir = self.session_dir(id);
         if !dir.exists() {
             return Err(StoreError::NotFound(id));
+        }
+        let index = index::SessionIndex::load(&self.root);
+        if let Some(header) = index.header(&dir, id) {
+            return Ok(header);
         }
         read_header(&dir, id)
     }
@@ -156,7 +163,10 @@ impl JsonlSessionStore {
         self.root.join(id.to_string())
     }
 
-    fn list_headers(&self) -> Result<Vec<SessionHeader>, StoreError> {
+    fn list_headers(
+        &self,
+        index: &mut index::SessionIndex,
+    ) -> Result<Vec<SessionHeader>, StoreError> {
         let mut headers = Vec::new();
         if !self.root.exists() {
             return Ok(headers);
@@ -167,26 +177,29 @@ impl JsonlSessionStore {
                 continue;
             }
             let dir = entry.path();
-            if dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with('.'))
-            {
+            let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
                 continue;
             }
+            let Ok(id) = name.parse::<SessionId>() else {
+                continue;
+            };
             if !dir.join("header.json").exists() {
                 continue;
             }
-            match header::read(&dir) {
-                Ok(header) => {
-                    let id_text = header.id.to_string();
-                    if dir.file_name().and_then(|name| name.to_str()) != Some(id_text.as_str()) {
-                        continue;
+            let header = match index.header(&dir, id) {
+                Some(header) => header,
+                None => match header::read(&dir) {
+                    Ok(header) if header.id == id => {
+                        index.record_header(&dir, &header);
+                        header
                     }
-                    headers.push(header);
-                }
-                Err(_) => continue,
-            }
+                    _ => continue,
+                },
+            };
+            headers.push(header);
         }
         Ok(headers)
     }
@@ -230,7 +243,7 @@ impl JsonlSessionStore {
             return Err(StoreError::NotFound(id));
         }
         let lock = LockGuard::acquire(&dir)?;
-        let mut header = read_header(&dir, id)?;
+        let mut header = self.header(id)?;
         self.migrations.ensure_supported(header.version, &dir)?;
         if header.version < CURRENT_FORMAT_VERSION {
             header = self.migrate_generation(&dir, header)?;
@@ -329,7 +342,7 @@ impl JsonlSessionStore {
             Access::Read => None,
             Access::Write => Some(LockGuard::acquire(&dir)?),
         };
-        let mut header = read_header(&dir, id)?;
+        let mut header = self.header(id)?;
         self.migrations.ensure_supported(header.version, &dir)?;
         if header.version < CURRENT_FORMAT_VERSION {
             if access == Access::Read {
@@ -501,6 +514,73 @@ impl JsonlSessionStore {
     }
 }
 
+fn compute_summary(dir: &Path, header: &SessionHeader) -> SessionSummary {
+    let events_path = events_path(dir, header.version);
+    // Activity time comes from the durable events, not a mutable file
+    // mtime; a future format is read only for its envelope time. An
+    // unreadable log falls back to its file time for display/sort only
+    // and is never prunable.
+    let (events, last_time, mut interpretable) = if !events_path.exists() {
+        (
+            Vec::new(),
+            None,
+            header.version == CURRENT_FORMAT_VERSION
+                && !other_generation_exists(dir, header.version),
+        )
+    } else if header.version == CURRENT_FORMAT_VERSION {
+        match reader::read_events(&events_path) {
+            Ok(outcome) => {
+                let last = outcome.max_time.unwrap_or(header.created_at);
+                (outcome.events, Some(last), true)
+            }
+            Err(_) => {
+                let fallback = fs::metadata(&events_path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_millis() as i64);
+                (Vec::new(), fallback, false)
+            }
+        }
+    } else {
+        // An older generation is envelope-only until it is migrated; an
+        // unreadable envelope falls back to its file time.
+        let last = match reader::read_raw(&events_path) {
+            Ok(values) => values
+                .iter()
+                .filter_map(|value| value.get("time").and_then(serde_json::Value::as_i64))
+                .max()
+                .or(Some(header.created_at)),
+            Err(_) => fs::metadata(&events_path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as i64),
+        };
+        (Vec::new(), last, false)
+    };
+    let surface = try_derive_surface(&events);
+    interpretable &= surface.is_ok();
+    let message_count = surface.map_or(0, |rows| rows.len());
+    let updated_at = last_time
+        .unwrap_or(header.created_at)
+        .max(header.created_at);
+    SessionSummary {
+        id: header.id,
+        created_at: header.created_at,
+        updated_at,
+        cwd: header.cwd.clone(),
+        parent: header.parent,
+        title: title_for(&events),
+        message_count,
+        bytes: dir_bytes(dir),
+        origin: header.origin,
+        format_version: header.version,
+        delegation_depth: header.delegation_depth,
+        interpretable,
+    }
+}
+
 impl SessionStore for JsonlSessionStore {
     type Handle = JsonlSessionHandle;
 
@@ -513,74 +593,25 @@ impl SessionStore for JsonlSessionStore {
     }
 
     fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
-        let mut sessions = Vec::new();
-        for header in self.list_headers()? {
+        let mut index = index::SessionIndex::load(&self.root);
+        let headers = self.list_headers(&mut index)?;
+        let mut sessions = Vec::with_capacity(headers.len());
+        let mut seen = Vec::with_capacity(headers.len());
+        for header in headers {
+            seen.push(header.id);
             let dir = self.session_dir(header.id);
-            let events_path = events_path(&dir, header.version);
-            // Activity time comes from the durable events, not a mutable file
-            // mtime; a future format is read only for its envelope time. An
-            // unreadable log falls back to its file time for display/sort only
-            // and is never prunable.
-            let (events, last_time, mut interpretable) = if !events_path.exists() {
-                (
-                    Vec::new(),
-                    None,
-                    header.version == CURRENT_FORMAT_VERSION
-                        && !other_generation_exists(&dir, header.version),
-                )
-            } else if header.version == CURRENT_FORMAT_VERSION {
-                match reader::read_events(&events_path) {
-                    Ok(outcome) => {
-                        let last = outcome.max_time.unwrap_or(header.created_at);
-                        (outcome.events, Some(last), true)
-                    }
-                    Err(_) => {
-                        let fallback = fs::metadata(&events_path)
-                            .and_then(|metadata| metadata.modified())
-                            .ok()
-                            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|duration| duration.as_millis() as i64);
-                        (Vec::new(), fallback, false)
-                    }
+            let summary = match index.summary(&dir, &header) {
+                Some(summary) => summary,
+                None => {
+                    let summary = compute_summary(&dir, &header);
+                    index.record(&dir, &header, &summary);
+                    summary
                 }
-            } else {
-                // An older generation is envelope-only until it is migrated;
-                // an unreadable envelope falls back to its file time.
-                let last = match reader::read_raw(&events_path) {
-                    Ok(values) => values
-                        .iter()
-                        .filter_map(|value| value.get("time").and_then(serde_json::Value::as_i64))
-                        .max()
-                        .or(Some(header.created_at)),
-                    Err(_) => fs::metadata(&events_path)
-                        .and_then(|metadata| metadata.modified())
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|duration| duration.as_millis() as i64),
-                };
-                (Vec::new(), last, false)
             };
-            let surface = try_derive_surface(&events);
-            interpretable &= surface.is_ok();
-            let message_count = surface.map_or(0, |rows| rows.len());
-            let updated_at = last_time
-                .unwrap_or(header.created_at)
-                .max(header.created_at);
-            sessions.push(SessionSummary {
-                id: header.id,
-                created_at: header.created_at,
-                updated_at,
-                cwd: header.cwd,
-                parent: header.parent,
-                title: title_for(&events),
-                message_count,
-                bytes: dir_bytes(&dir),
-                origin: header.origin,
-                format_version: header.version,
-                delegation_depth: header.delegation_depth,
-                interpretable,
-            });
+            sessions.push(summary);
         }
+        index.retain(&seen);
+        index.save();
         sessions.sort_by_key(|session| session.updated_at);
         sessions.reverse();
         Ok(sessions)

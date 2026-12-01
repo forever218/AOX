@@ -2,13 +2,14 @@
   "format": 1,
   "generated_at_unix_ms": 1795784584469,
   "metrics": {
-    "append_1k_ms": 1.5862999999999998,
-    "cached_append_10k_ms": 0.000065,
+    "append_1k_ms": 3.5,
+    "cached_append_10k_ms": 6.5e-05,
     "derive_10k_ms": 1.7355,
     "session_open_10k_ms": 43.1229,
     "startup_version_ms": 7.998099999999999,
     "surface_append_messages_10k_ms": 1.1542,
-    "tool_schedule_ms": 0.0031
+    "tool_schedule_ms": 0.0031,
+    "request_assembly_10k_ms": 0.1555
   },
   "target": "x86_64-windows"
 }

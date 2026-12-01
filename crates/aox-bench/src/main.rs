@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aox_session::{
-    derive_messages, Access, NewSessionEvent, SessionEvent, SessionEventData, SessionHandle,
-    SessionHeader, SessionStore, SurfaceCache,
+    derive_messages, Access, NewSessionEvent, RequestAssembler, SessionEvent, SessionEventData,
+    SessionHandle, SessionHeader, SessionStore, SurfaceCache,
 };
 use aox_session_jsonl::JsonlSessionStore;
 use aox_tools::{Tool, ToolContext, ToolInvocation, ToolScheduler, ToolSpec};
@@ -119,6 +119,9 @@ fn run_report() -> Value {
     let tool = measure(ROUNDS, || {
         tool_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
+    let request_assembly = measure(ROUNDS, || {
+        request_assembly_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
+    });
 
     json!({
         "format": 1,
@@ -135,6 +138,7 @@ fn run_report() -> Value {
             "session_open_10k_ms": open,
             "append_1k_ms": append,
             "tool_schedule_ms": tool,
+            "request_assembly_10k_ms": request_assembly,
         },
     })
 }
@@ -304,6 +308,23 @@ fn cached_append_messages_once(workspace: &Path) -> Option<Duration> {
     Some(duration)
 }
 
+/// One new request after a cached 10k-event surface: assembly must touch only
+/// the appended row and share the existing messages.
+fn request_assembly_once(workspace: &Path) -> Option<Duration> {
+    let mut cache = cached_surface(workspace)?;
+    let mut assembler = RequestAssembler::new();
+    assembler.sync(&cache);
+    let _ = assembler.messages();
+    let event = tail_event(SESSION_EVENTS as u64);
+    cache.apply(&event).ok()?;
+    let started = Instant::now();
+    assembler.sync(&cache);
+    let messages = assembler.messages();
+    let duration = started.elapsed();
+    std::hint::black_box(messages);
+    Some(duration)
+}
+
 /// One step's context estimate after a cached tail append. The estimator must
 /// only pay for the appended row and the anchor lookup.
 fn context_estimate_once(workspace: &Path) -> Option<Duration> {
@@ -411,6 +432,7 @@ fn check_baseline(path: &Path, current: &Value) -> Result<(), String> {
         "cached_append_10k_ms",
         "surface_append_messages_10k_ms",
         "context_estimate_10k_ms",
+        "request_assembly_10k_ms",
     ] {
         let Some(current) = metrics.get(name).and_then(Value::as_f64) else {
             return Err(format!("current report has no {name}"));
@@ -433,6 +455,7 @@ fn check_baseline(path: &Path, current: &Value) -> Result<(), String> {
                 | "cached_append_10k_ms"
                 | "surface_append_messages_10k_ms"
                 | "context_estimate_10k_ms"
+                | "request_assembly_10k_ms"
                 | "session_open_10k_ms"
                 | "append_1k_ms"
         ) {
@@ -464,6 +487,7 @@ mod tests {
         metrics.insert("cached_append_10k_ms".to_string(), json!(0.000065));
         metrics.insert("surface_append_messages_10k_ms".to_string(), json!(1.0));
         metrics.insert("context_estimate_10k_ms".to_string(), json!(0.03));
+        metrics.insert("request_assembly_10k_ms".to_string(), json!(0.1));
         metrics.insert("derive_10k_ms".to_string(), json!(1.0));
         if let Some(extra) = extra.as_object() {
             for (name, value) in extra {

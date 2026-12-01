@@ -12,7 +12,7 @@ fn request() -> ModelRequest {
         model: "gpt-test".to_string(),
         system: Some("be concise".to_string()),
         cache_boundary: None,
-        messages: vec![Message::user("hello")],
+        messages: vec![Message::user("hello")].into(),
         tools: Vec::new(),
         max_output_tokens: 128,
         reasoning_effort: None,
@@ -74,7 +74,7 @@ async fn maps_tool_call_arguments_and_request_shape() {
         .await;
 
     let mut request = request();
-    request.messages = vec![Message::user("read a.txt")];
+    request.messages = vec![Message::user("read a.txt")].into();
     let cancel = CancellationToken::new();
     let adapter = adapter(&server);
     let stream = adapter.stream(&request, cancel.clone());
@@ -141,7 +141,7 @@ async fn maps_assistant_tool_calls_and_tool_results_back_to_the_wire() {
         canonical: None,
     });
     let mut request = request();
-    request.messages = vec![Message::user("go"), assistant, tool];
+    request.messages = vec![Message::user("go"), assistant, tool].into();
     let cancel = CancellationToken::new();
     let adapter = adapter(&server);
     let stream = adapter.stream(&request, cancel.clone());
@@ -248,7 +248,7 @@ async fn preserves_tool_result_images_and_marks_capped_media() {
         canonical: None,
     }));
     let mut request = request();
-    request.messages = messages;
+    request.messages = messages.into();
     let cancel = CancellationToken::new();
     let adapter = adapter(&server);
     let stream = adapter.stream(&request, cancel.clone());

@@ -791,6 +791,13 @@ SDK 面比 DSH 小：结构化用户提问通过可选的 `userQuestions` 能力
 附带非空文本；审批只授予单次操作。stdout 只包含协议帧。`aox-adapter` 提供两个适配器共用的换行分帧、配置加载与 MCP
 配置校验。
 
+会话根目录的 `session-index.json` 以文件长度和修改时间为键缓存 header 与
+summary；列表和 header 读取命中时直接使用，未命中时重算并刷新。索引是
+可再生的辅助数据，删除或损坏只会触发重扫，绝不是事实来源。Agent 跨回合
+保留一个 `SurfaceCache` 和一个 `RequestAssembler`；追加在原地扩展共享消息
+向量，只有位置替换或历史修复才重建。请求构造克隆共享 `Arc`，因此新增一条
+消息不会复制整个对话；replay 测试从日志重建出相同的 provider 请求。
+
 ## 12. 配置与发布
 
 配置优先级：启动参数 > 环境变量 > 项目 `.aox/config.toml` > 用户

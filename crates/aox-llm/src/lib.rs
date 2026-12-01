@@ -51,7 +51,8 @@ pub struct ModelRequest {
     pub system: Option<String>,
     /// Byte offset in `system` where the cached stable prefix ends.
     pub cache_boundary: Option<usize>,
-    pub messages: Vec<Message>,
+    /// Shared assembled messages; cloning the request does not copy history.
+    pub messages: std::sync::Arc<Vec<Message>>,
     pub tools: Vec<ToolSchema>,
     pub max_output_tokens: u32,
     pub reasoning_effort: Option<String>,

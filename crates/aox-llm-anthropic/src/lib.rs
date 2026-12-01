@@ -468,7 +468,7 @@ fn request_body(request: &ModelRequest) -> Value {
             None => system_parts.push(json!({"type": "text", "text": system})),
         }
     }
-    for message in &request.messages {
+    for message in request.messages.iter() {
         if matches!(message.role, MessageRole::System | MessageRole::Developer) {
             let text = text_content(&message.content);
             if !text.is_empty() {

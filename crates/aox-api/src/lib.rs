@@ -6610,7 +6610,7 @@ mod tests {
             model: "mock-1".to_string(),
             system: None,
             cache_boundary: None,
-            messages: vec![Message::user("hello")],
+            messages: vec![Message::user("hello")].into(),
             tools: Vec::new(),
             max_output_tokens: 128,
             reasoning_effort: None,

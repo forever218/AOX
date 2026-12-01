@@ -9,6 +9,7 @@ description = "JSONL session persistence, locking, and crash recovery"
 [dependencies]
 aox-session.workspace = true
 aox-types.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 fs2.workspace = true

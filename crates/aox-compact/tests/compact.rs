@@ -172,7 +172,7 @@ fn summary_request_has_no_instruction_tools_and_uses_the_checkpoint_budget() {
         model: "mock".to_string(),
         system: Some("system".to_string()),
         cache_boundary: None,
-        messages: vec![Message::user("old")],
+        messages: vec![Message::user("old")].into(),
         tools: vec![aox_types::ToolSchema::new(
             "read_file",
             "read",

@@ -38,7 +38,10 @@ impl LlmAdapter for CaptureAdapter {
         request: &'a ModelRequest,
         _cancel: CancellationToken,
     ) -> BoxStream<'a, Result<StreamChunk, LlmError>> {
-        self.requests.lock().unwrap().push(request.messages.clone());
+        self.requests
+            .lock()
+            .unwrap()
+            .push(request.messages.as_ref().clone());
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async_stream::stream! {
             yield Ok(StreamChunk::BlockStart { index: 0, block_type: BlockType::Text });

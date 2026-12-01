@@ -43,7 +43,11 @@ contains `header.json`, the current event generation (`events.jsonl` for the
 released v1 generation; a generation at vN where N > 1 uses `events.vN.jsonl`,
 so a v1 -> v2 migration targets `events.v2.jsonl`, and the current v4 targets
 `events.v4.jsonl`), `artifacts/tool-results/`,
-and `memory/summary.md`. Events carry a contiguous `seq`, a timestamp, surface
+and `memory/summary.md`. `session-index.json` at the session root caches each
+header and summary keyed by file length and modification time; list and header
+reads use a matching entry and refresh it on a miss. The index is advisory and
+regenerable: deleting or corrupting it only causes a rescan, and it never
+replaces the log. Events carry a contiguous `seq`, a timestamp, surface
 intent, and an ignorable flag. `derive_messages()` replays the surface to the
 model-visible history; replacements rebuild it deterministically.
 
@@ -1060,6 +1064,12 @@ rules union and can only widen. A missing explicit `--config` is an error.
 `[session].retention_days` (default 30; 0 = no age filter) is accepted only
 from user config or `--config`; project config cannot set it. The default
 provider is `mock`.
+
+The agent keeps one `SurfaceCache` and one `RequestAssembler` across turns.
+Appends extend one shared message vector in place; a positional replacement or
+a malformed-history repair rebuilds it. Request construction clones the shared
+`Arc`, so a step that adds one message does not copy the transcript. A replay
+test rebuilds the same provider request from the log.
 
 `crates/aox-bench` records startup, 10k-event derivation, cached surface tail
 append (fold only and with message materialization), 10k-event session open,

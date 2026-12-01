@@ -1,6 +1,7 @@
 //! Session event model, surface derivation, and projections.
 #![forbid(unsafe_code)]
 
+mod assembler;
 mod chain;
 mod derive;
 mod digest;
@@ -11,6 +12,7 @@ mod resume;
 mod store;
 mod surface;
 
+pub use assembler::RequestAssembler;
 pub use chain::{ChainLink, SessionChain};
 pub use derive::{
     derive_messages, try_derive_messages, try_derive_surface, DeriveError, SurfaceCache, SurfaceRow,

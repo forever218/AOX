@@ -486,6 +486,7 @@ dependencies = [
  "aox-session",
  "aox-types",
  "fs2",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",

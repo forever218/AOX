@@ -3125,3 +3125,25 @@ keeping the no-CLI, no-plugin-runtime surface.
 Reason: V2-38 requires per-session cost, token histogram, cache read/write,
 cache-break attribution, auto decision counts, and recovery/cwd traces without
 adding a remote dependency or content to diagnostics.
+
+## D-104 Request assembly is incremental; the session index is advisory
+
+- AOX keeps one surface cache and one request assembler per agent across turns.
+  Appends merge into a shared message vector; positional replacements rebuild
+  it, and histories whose normalization would change (trailing reasoning,
+  orphan reasoning, invalid tool pairs, empty messages) take a full
+  normalization copy. The provider request shares the assembled `Arc<Vec>`
+  instead of cloning messages per step.
+- The JSONL store writes a best-effort `session-index.json` at the session root.
+  Entries are keyed by file length and modification time and hold a header and
+  summary. List and header reads use a matching entry; a miss recomputes and
+  refreshes it. The index is never the source of truth, has no lock of its own,
+  and a missing or corrupt file only costs a rescan.
+- AOX stores no derived checkpoint of provider messages. Reconstructing a
+  request after resume still replays the logged surface; the index accelerates
+  listing and header lookup, not message derivation.
+- The benchmark records a 10k-event open and a 1k-event append, plus a cached
+  tail request assembly; the recorded runner is in `benchmarks/baseline.json`.
+
+Reason: V2-39 requires no per-step full message clone or full log re-derivation
+while keeping the session log as the only message store.

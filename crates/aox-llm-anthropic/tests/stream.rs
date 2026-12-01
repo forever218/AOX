@@ -12,7 +12,7 @@ fn request() -> ModelRequest {
         model: "claude-test".to_string(),
         system: Some("be concise".to_string()),
         cache_boundary: None,
-        messages: vec![Message::user("hello")],
+        messages: vec![Message::user("hello")].into(),
         tools: Vec::new(),
         max_output_tokens: 128,
         reasoning_effort: None,
@@ -189,7 +189,7 @@ async fn maps_tool_history_back_to_the_wire() {
         canonical: None,
     });
     let mut request = request();
-    request.messages = vec![Message::user("go"), assistant, tool];
+    request.messages = vec![Message::user("go"), assistant, tool].into();
     request.tools = vec![aox_types::ToolSchema::new(
         "read_file",
         "read",
@@ -259,7 +259,7 @@ async fn preserves_tool_result_images_and_marks_capped_media() {
         canonical: None,
     }));
     let mut request = request();
-    request.messages = messages;
+    request.messages = messages.into();
     let cancel = CancellationToken::new();
     let adapter = adapter(&server);
     let stream = adapter.stream(&request, cancel.clone());

@@ -1847,3 +1847,67 @@ fn next_random(seed: &mut u64) -> u64 {
     *seed ^= *seed << 17;
     *seed
 }
+
+#[test]
+fn the_session_index_is_written_and_reused() {
+    let (_temp, store) = setup();
+    let header = SessionHeader::new("E:/work");
+    let id = header.id;
+    {
+        let mut handle = store.create(header).unwrap();
+        handle
+            .append(&[NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: Message::user("indexed"),
+            })])
+            .unwrap();
+        handle.close().unwrap();
+    }
+    let first = store.list().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].message_count, 1);
+    let index_path = store.root().join("session-index.json");
+    let index_bytes = std::fs::read(&index_path).unwrap();
+    let index: serde_json::Value = serde_json::from_slice(&index_bytes).unwrap();
+    assert_eq!(
+        index["sessions"][id.to_string()]["summary"]["message_count"],
+        1
+    );
+    assert_eq!(store.header(id).unwrap().id, id);
+
+    let second = store.list().unwrap();
+    assert_eq!(second, first);
+    assert_eq!(std::fs::read(&index_path).unwrap(), index_bytes);
+}
+
+#[test]
+fn index_entries_are_refreshed_when_the_log_changes() {
+    let (_temp, store) = setup();
+    let header = SessionHeader::new("E:/work");
+    let id = header.id;
+    {
+        let mut handle = store.create(header).unwrap();
+        handle
+            .append(&[NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: Message::user("one"),
+            })])
+            .unwrap();
+        handle.close().unwrap();
+    }
+    assert_eq!(store.list().unwrap()[0].message_count, 1);
+    {
+        let mut handle = store.open(id, Access::Write).unwrap();
+        handle
+            .append(&[NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: Message::user("two"),
+            })])
+            .unwrap();
+        handle.close().unwrap();
+    }
+    assert_eq!(store.list().unwrap()[0].message_count, 2);
+
+    let events = store.session_dir(id).join(events_file());
+    std::fs::write(&events, b"{not-json}\n").unwrap();
+    let refreshed = store.list().unwrap();
+    assert_eq!(refreshed.len(), 1);
+    assert!(!refreshed[0].interpretable);
+}
