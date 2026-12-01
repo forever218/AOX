@@ -776,8 +776,10 @@ tasks, and Ctrl+K commands are the primary surfaces. Switching sessions parks
 the whole app and keeps its core running; returning drains queued events. The
 read-only client opens a session with `Access::Read`, takes no writer lock, and
 rejects every mutation. F3 also shows credential presence, sandbox and disk
-state, locale, runtime metrics, and observed provider health; `x` exports a
-redacted report, and `AOX_DIAGNOSTICS_FILE` enables the JSONL trace. The palette is generated
+state, locale, session cost, cache read/write and break attribution, token-size
+counters, automatic decision counts, runtime metrics, and observed provider
+health; `x` exports a redacted report, and `AOX_DIAGNOSTICS_FILE` enables the
+JSONL trace. The palette is generated
 from the typed slash-command registry: prompt, local, and panel commands, plus
 user prompt files and, when the workspace is trusted, project prompt files.
 Aliases resolve at parse time; hidden and idle-only commands stay out of the

@@ -1573,6 +1573,18 @@ fn auto_decision_line(app: &App) -> Line<'static> {
     )
 }
 
+fn token_histogram_text(app: &App) -> String {
+    if app.metrics.token_histogram.is_empty() {
+        return "—".to_string();
+    }
+    app.metrics
+        .token_histogram
+        .iter()
+        .map(|(bucket, count)| format!("{bucket}: {count}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn setting_line(label: String, value: &str) -> Line<'static> {
     Line::from(vec![
         Span::styled(
@@ -2384,6 +2396,41 @@ fn render_diagnostics(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 ],
             ),
         ),
+        setting_line(
+            app.i18n.text("diagnostics-cache-write-read"),
+            &app.i18n.text_args(
+                "diagnostics-cache-write-read-values",
+                &[
+                    ("write", &app.metrics.cache_creation_tokens.to_string()),
+                    ("read", &app.metrics.cache_read_tokens.to_string()),
+                ],
+            ),
+        ),
+        setting_line(
+            app.i18n.text("diagnostics-cost"),
+            &if app.metrics.cost_known {
+                format!("USD {:.4}", app.metrics.cost_usd)
+            } else {
+                app.i18n.text("diagnostics-value-unavailable")
+            },
+        ),
+        setting_line(
+            app.i18n.text("diagnostics-token-sizes"),
+            &token_histogram_text(app),
+        ),
+        {
+            let reason = app.metrics.last_cache_break.as_deref().unwrap_or("—");
+            setting_line(
+                app.i18n.text("diagnostics-cache-breaks"),
+                &app.i18n.text_args(
+                    "diagnostics-cache-breaks-values",
+                    &[
+                        ("count", &app.metrics.cache_breaks.to_string()),
+                        ("reason", reason),
+                    ],
+                ),
+            )
+        },
         setting_line(
             app.i18n.text("diagnostics-queue"),
             &app.queued_inputs.to_string(),

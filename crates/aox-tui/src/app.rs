@@ -1855,14 +1855,56 @@ impl App {
                         ("cache", &self.usage.cache_read_input_tokens.to_string()),
                     ],
                 );
+                let cost = if self.metrics.cost_known {
+                    format!("USD {:.4}", self.metrics.cost_usd)
+                } else {
+                    self.i18n.text("panel-cost-unknown")
+                };
+                let cache = self.i18n.text_args(
+                    "panel-cache-write-read",
+                    &[
+                        ("write", &self.metrics.cache_creation_tokens.to_string()),
+                        ("read", &self.metrics.cache_read_tokens.to_string()),
+                    ],
+                );
+                let auto = self.i18n.text_args(
+                    "panel-auto",
+                    &[
+                        ("allowed", &self.metrics.auto_allowed.to_string()),
+                        ("asked", &self.metrics.auto_asked.to_string()),
+                        ("denied", &self.metrics.auto_denied.to_string()),
+                    ],
+                );
+                let breaks = self.i18n.text_args(
+                    "panel-cache-break",
+                    &[
+                        ("count", &self.metrics.cache_breaks.to_string()),
+                        (
+                            "reason",
+                            self.metrics.last_cache_break.as_deref().unwrap_or("—"),
+                        ),
+                    ],
+                );
+                let sizes = self
+                    .metrics
+                    .token_histogram
+                    .iter()
+                    .map(|(bucket, count)| format!("{bucket}: {count}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
                 let lines = vec![
                     format!("{}: {usage}", self.i18n.text("diagnostics-usage")),
+                    format!("{}: {cost}", self.i18n.text("panel-cost-estimate")),
                     format!(
                         "{}: {} / {}",
                         self.i18n.text("panel-turns"),
                         self.metrics.turns_started,
                         self.metrics.turns_completed
                     ),
+                    cache,
+                    auto,
+                    breaks,
+                    format!("{}: {sizes}", self.i18n.text("panel-token-sizes")),
                     format!("{}: {}", self.i18n.text("panel-steps"), self.metrics.steps),
                     format!(
                         "{}: {} / {}",

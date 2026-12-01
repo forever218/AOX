@@ -71,6 +71,93 @@ pub const MODEL_CATALOG: &[ModelInfo] = &[
     },
 ];
 
+/// Advisory USD prices per million tokens. Unknown models report no cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelPrice {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    pub cache_write_per_million: f64,
+    pub cache_read_per_million: f64,
+}
+
+impl ModelPrice {
+    #[must_use]
+    pub fn cost(&self, usage: &crate::TokenUsage) -> f64 {
+        (usage.input_tokens as f64 * self.input_per_million
+            + usage.output_tokens as f64 * self.output_per_million
+            + usage.cache_creation_input_tokens as f64 * self.cache_write_per_million
+            + usage.cache_read_input_tokens as f64 * self.cache_read_per_million)
+            / 1_000_000.0
+    }
+}
+
+/// Prices for catalog models. They are advisory and used only for the local
+/// cost estimate; the provider invoice remains authoritative.
+pub const MODEL_PRICES: &[(&str, ModelPrice)] = &[
+    (
+        "claude-fable-5-2",
+        ModelPrice {
+            input_per_million: 10.0,
+            output_per_million: 50.0,
+            cache_write_per_million: 12.5,
+            cache_read_per_million: 1.0,
+        },
+    ),
+    (
+        "claude-opus-5-5",
+        ModelPrice {
+            input_per_million: 5.0,
+            output_per_million: 25.0,
+            cache_write_per_million: 6.25,
+            cache_read_per_million: 0.5,
+        },
+    ),
+    (
+        "claude-sonnet-5-5",
+        ModelPrice {
+            input_per_million: 3.0,
+            output_per_million: 15.0,
+            cache_write_per_million: 3.75,
+            cache_read_per_million: 0.3,
+        },
+    ),
+    (
+        "claude-haiku-5-5",
+        ModelPrice {
+            input_per_million: 1.0,
+            output_per_million: 5.0,
+            cache_write_per_million: 1.25,
+            cache_read_per_million: 0.1,
+        },
+    ),
+    (
+        "deepseek-flash",
+        ModelPrice {
+            input_per_million: 0.28,
+            output_per_million: 0.42,
+            cache_write_per_million: 0.28,
+            cache_read_per_million: 0.028,
+        },
+    ),
+    (
+        "deepseek-v4-pro",
+        ModelPrice {
+            input_per_million: 0.56,
+            output_per_million: 1.68,
+            cache_write_per_million: 0.56,
+            cache_read_per_million: 0.056,
+        },
+    ),
+];
+
+#[must_use]
+pub fn model_price(model: &str) -> Option<ModelPrice> {
+    MODEL_PRICES
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(model))
+        .map(|(_, price)| *price)
+}
+
 #[must_use]
 pub fn model_info(model: &str) -> Option<&'static ModelInfo> {
     MODEL_CATALOG
@@ -108,6 +195,16 @@ mod tests {
             model_max_output_tokens("not-a-model"),
             DEFAULT_MAX_OUTPUT_TOKENS
         );
+        let price = model_price("claude-sonnet-5-5").unwrap();
+        let usage = crate::TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_creation_input_tokens: 1_000_000,
+            cache_read_input_tokens: 1_000_000,
+            reasoning_tokens: 0,
+        };
+        assert!((price.cost(&usage) - 22.05).abs() < 1e-9);
+        assert!(model_price("not-a-model").is_none());
         assert_eq!(model_context_window("deepseek-flash"), 1_048_576);
     }
 }

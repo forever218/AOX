@@ -3102,3 +3102,26 @@ second credential format or leaking values into logs.
 Reason: V2-37 requires ACP HTTP MCP mounting, pagination, `loadSession`, SDK
 command list/dispatch without a model turn, host hooks, and live reloads while
 keeping the no-CLI, no-plugin-runtime surface.
+
+## D-103 Observability stays local, session-sourced, and content-free
+
+- CC exposes richer usage accounting and diagnostics surfaces; DSH keeps a
+  host/remote observability composition. AOX keeps an in-process metrics view
+  and an opt-in JSONL trace. There is no OpenTelemetry exporter, remote
+  collector, log rotation, or upload.
+- Per-session cost is derived from recorded token usage and a static advisory
+  price table for catalog models; unknown models report no cost. It is not an
+  invoice and does not model discounts, cache pricing changes, or provider
+  credits.
+- Metrics are replayed from the session log at open, so resumed sessions report
+  session totals. Live counters include events observed in this process. Trace
+  records cover recovery and working-directory changes with booleans and
+  counts only; paths, prompts, arguments, and outputs never enter a trace.
+- Cache-break attribution reuses the existing request-header reasons (tools,
+  system prefix, parameters/model, retry, compaction) instead of inferring
+  breaks from provider cache counters. A provider reporting zero cache reads
+  without a header change therefore does not create a break.
+
+Reason: V2-38 requires per-session cost, token histogram, cache read/write,
+cache-break attribution, auto decision counts, and recovery/cwd traces without
+adding a remote dependency or content to diagnostics.

@@ -1905,6 +1905,14 @@ fn queue_panel_renders_next_turn_and_step_entries() {
 fn panel_commands_execute_immediately_while_a_turn_runs() {
     let mut app = app().with_core(CoreHandle::mock().unwrap());
     app.status = AgentStatus::Running;
+    app.metrics.cost_usd = 1.2345;
+    app.metrics.cost_known = true;
+    app.metrics.cache_creation_tokens = 10;
+    app.metrics.cache_read_tokens = 20;
+    app.metrics.cache_breaks = 1;
+    app.metrics.last_cache_break = Some("tools_changed".to_string());
+    app.metrics.auto_allowed = 2;
+    app.metrics.token_histogram.insert("1k-8k".to_string(), 3);
     app.input = "/cost".to_string();
     app.cursor = app.input.len();
     app.submit();
@@ -1914,6 +1922,19 @@ fn panel_commands_execute_immediately_while_a_turn_runs() {
         .lines
         .iter()
         .any(|line| line.contains("Tokens") || line.contains("tokens")));
+    assert!(panel.lines.iter().any(|line| line.contains("USD 1.2345")));
+    assert!(panel
+        .lines
+        .iter()
+        .any(|line| line.contains("Cache write / read: 10 / 20")));
+    assert!(panel
+        .lines
+        .iter()
+        .any(|line| line.contains("tools_changed")));
+    assert!(panel
+        .lines
+        .iter()
+        .any(|line| line.contains("Auto decisions")));
     assert!(app.input.is_empty());
 }
 

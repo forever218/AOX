@@ -298,6 +298,20 @@ pub enum RequestHeaderReason {
     Compaction,
 }
 
+impl RequestHeaderReason {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::ToolsChanged => "tools_changed",
+            Self::SystemChanged => "system_changed",
+            Self::ParamsChanged => "params_changed",
+            Self::Retry => "retry",
+            Self::Compaction => "compaction",
+        }
+    }
+}
+
 /// Tool names added to and removed from a route's request declarations. A
 /// retained name whose schema changed is not a set change.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

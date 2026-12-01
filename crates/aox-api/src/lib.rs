@@ -2974,6 +2974,19 @@ impl CoreHandle {
             replay_rules,
             read_only,
         )?;
+        if recovery.recovered() {
+            core.trace.record(
+                "info",
+                "session.recovered",
+                serde_json::json!({
+                    "interrupted_turn": recovery.interrupted_turn,
+                    "closed_tool_calls": recovery.closed_tool_calls,
+                    "closed_approvals": recovery.closed_approvals,
+                    "closed_compaction": recovery.closed_compaction,
+                    "truncated_tail_bytes": recovery.truncated_tail_bytes,
+                }),
+            );
+        }
         core.initial_recovery = recovery;
         Ok(core)
     }
@@ -3134,6 +3147,8 @@ impl CoreHandle {
                 }
             }
         }
+        let metrics = Metrics::default();
+        metrics.replay(&initial_events);
         let mut initial_view = SessionView::rebuild(initial_events).map_err(|error| {
             CoreError::Derive(format!("cannot derive session history: {error}"))
         })?;
@@ -3177,7 +3192,6 @@ impl CoreHandle {
             activity.begin();
         }
         let trace = TraceSink::from_env(session.session_dir().as_deref());
-        let metrics = Metrics::default();
         let schedule_root = session
             .session_dir()
             .and_then(|dir| dir.parent().map(Path::to_path_buf));
@@ -3869,6 +3883,11 @@ impl CoreHandle {
                 .is_some_and(|store| store.is_trusted(&canonical));
         if !allow_outside {
             if !trust_outside {
+                self.trace.record(
+                    "warn",
+                    "cwd.rejected",
+                    serde_json::json!({"reason": "untrusted"}),
+                );
                 return Err(WorkingDirectoryError::Untrusted.into());
             }
             let store = self
@@ -3892,6 +3911,15 @@ impl CoreHandle {
             })?;
         match result {
             Ok(cwd) => {
+                self.trace.record(
+                    "info",
+                    "cwd.changed",
+                    serde_json::json!({
+                        "inside_project": inside,
+                        "trusted": allow_outside,
+                        "granted": trust_outside,
+                    }),
+                );
                 self.runtime_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())

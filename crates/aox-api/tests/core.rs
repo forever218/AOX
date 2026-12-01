@@ -3632,3 +3632,112 @@ async fn permission_mode_change_is_durable_and_wins_on_resume() {
     );
     reopened.shutdown().unwrap();
 }
+
+#[test]
+fn diagnostics_metrics_replay_recorded_cost_cache_and_histogram() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let root = temp.path().join("sessions");
+    let store = JsonlSessionStore::new(&root);
+    let header = SessionHeader::new(workspace.to_string_lossy());
+    let id = header.id;
+    {
+        let mut handle = store.create(header).unwrap();
+        handle
+            .append(&[
+                NewSessionEvent::new(SessionEventData::RequestHeader {
+                    header: aox_session::RequestHeader {
+                        provider: "mock".to_string(),
+                        model: "claude-haiku-5-5".to_string(),
+                        tools: Vec::new(),
+                        params: serde_json::Value::Null,
+                        context_window: None,
+                        system_digest: None,
+                        tools_digest: String::new(),
+                        tool_schemas: Vec::new(),
+                    },
+                    reason: aox_session::RequestHeaderReason::Initial,
+                }),
+                NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                    turn: aox_types::TurnId::new(1),
+                    step: aox_types::StepId::new(1),
+                    message: Message::assistant("ok", "mock", "claude-haiku-5-5"),
+                    usage: Some(aox_api::TokenUsage {
+                        input_tokens: 1_000_000,
+                        output_tokens: 0,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                        reasoning_tokens: 0,
+                    }),
+                    interrupted: false,
+                }),
+            ])
+            .unwrap();
+        handle.close().unwrap();
+    }
+    let agent = Agent::new(
+        std::sync::Arc::new(MockAdapter::echo()),
+        ToolRegistry::new(),
+        std::sync::Arc::new(AllowAllPolicy),
+        AgentConfig::default(),
+    );
+    let core = CoreHandle::open_jsonl(store, id, agent).unwrap();
+    let metrics = core.metrics();
+    assert!(metrics.cost_known);
+    assert!((metrics.cost_usd - 1.0).abs() < 1e-9);
+    assert_eq!(metrics.token_histogram.values().sum::<u64>(), 1);
+    assert_eq!(metrics.input_tokens, 1_000_000);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn traces_record_recovery_and_cwd_changes_without_content() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    let sub = workspace.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let root = temp.path().join("sessions");
+    let store = JsonlSessionStore::new(&root);
+    let header = SessionHeader::new(workspace.to_string_lossy());
+    let id = header.id;
+    {
+        let mut handle = store.create(header).unwrap();
+        handle
+            .append(&[
+                NewSessionEvent::new(SessionEventData::TurnStart {
+                    turn: aox_types::TurnId::new(1),
+                }),
+                NewSessionEvent::visible(SessionEventData::UserMessage {
+                    message: Message::user("do the work"),
+                }),
+            ])
+            .unwrap();
+        handle.close().unwrap();
+    }
+    let trace_path = temp.path().join("trace.jsonl");
+    std::env::set_var("AOX_DIAGNOSTICS_FILE", &trace_path);
+    let settings = CoreSettings {
+        workspace: workspace.clone(),
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        ..CoreSettings::default()
+    };
+    let core =
+        CoreHandle::open_local(&root, Some(id), workspace.to_string_lossy(), &settings).unwrap();
+    assert!(core.initial_recovery().recovered());
+    core.set_working_directory(&sub).unwrap();
+    core.shutdown().unwrap();
+    std::env::remove_var("AOX_DIAGNOSTICS_FILE");
+
+    let text = std::fs::read_to_string(&trace_path).unwrap();
+    let events = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|value| value["event"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    assert!(events.iter().any(|event| event == "session.recovered"));
+    assert!(events.iter().any(|event| event == "cwd.changed"));
+    assert!(!text.contains(&*sub.to_string_lossy()));
+    assert!(!text.contains("do the work"));
+}
