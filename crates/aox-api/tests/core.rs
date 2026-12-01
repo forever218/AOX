@@ -2415,6 +2415,7 @@ async fn projections_match_a_replay_and_drive_the_view() {
     replay.register(Box::new(StatusProjection::default()));
     replay.register(Box::new(DeliverablesProjection::default()));
     replay.register(Box::new(WorkspaceChangesProjection::default()));
+    replay.register(Box::new(aox_session::ModelSelectionProjection::default()));
     replay.replay(&session_events);
     assert_eq!(live, replay.snapshot());
     assert_eq!(live.as_of_seq, session_events.last().unwrap().seq);
@@ -3656,6 +3657,7 @@ fn diagnostics_metrics_replay_recorded_cost_cache_and_histogram() {
                         system_digest: None,
                         tools_digest: String::new(),
                         tool_schemas: Vec::new(),
+                        route: None,
                     },
                     reason: aox_session::RequestHeaderReason::Initial,
                 }),

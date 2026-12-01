@@ -7,9 +7,9 @@ use crate::event::{NewSessionEvent, SessionEvent};
 
 /// v2 adds runtime-state events (`WorkingDirectoryChanged`,
 /// `PermissionModeChanged`, `PolicyDecided`) that a v1 reader cannot decode.
-/// v3 adds the context snapshot, and v4 the client-only `DeliverablePresented`
-/// and `WorkspaceChanges` events.
-pub const CURRENT_FORMAT_VERSION: u32 = 4;
+/// v3 adds the context snapshot, v4 the client-only `DeliverablePresented` and
+/// `WorkspaceChanges` events, and v5 the durable model selection event.
+pub const CURRENT_FORMAT_VERSION: u32 = 5;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

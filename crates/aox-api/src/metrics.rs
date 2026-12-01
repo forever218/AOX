@@ -153,7 +153,11 @@ impl Metrics {
                 }
             }
             SessionEventData::RequestHeader { header, reason, .. } => {
-                inner.price = aox_types::model_price(&header.model);
+                inner.price = header
+                    .route
+                    .as_ref()
+                    .and_then(|route| route.price)
+                    .or_else(|| aox_types::model_price(&header.model));
                 if *reason != RequestHeaderReason::Initial {
                     inner.view.cache_breaks = inner.view.cache_breaks.saturating_add(1);
                     *inner
@@ -247,6 +251,7 @@ mod tests {
             system_digest: None,
             tools_digest: String::new(),
             tool_schemas: Vec::new(),
+            route: None,
         }
     }
 

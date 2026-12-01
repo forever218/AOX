@@ -211,10 +211,63 @@ impl AgentError {
     }
 }
 
+/// A resolved catalog route captured at step preparation. It is immutable for
+/// one request: retries and running streams keep the route they started with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveRoute {
+    pub provider_id: String,
+    pub provider_kind: String,
+    pub model_key: String,
+    pub upstream_model: String,
+    pub context_window: u64,
+    pub max_output_tokens: u32,
+    pub image_input: bool,
+    pub reasoning_effort: Option<String>,
+    pub price: Option<aox_types::ModelPrice>,
+}
+
+impl ActiveRoute {
+    #[must_use]
+    pub fn record(&self) -> aox_session::ModelSelectionRecord {
+        aox_session::ModelSelectionRecord {
+            provider_id: self.provider_id.clone(),
+            provider_kind: self.provider_kind.clone(),
+            model_key: self.model_key.clone(),
+            upstream_model: self.upstream_model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn header_route(&self) -> aox_session::ModelRoute {
+        aox_session::ModelRoute {
+            provider_id: self.provider_id.clone(),
+            provider_kind: self.provider_kind.clone(),
+            model_key: self.model_key.clone(),
+            upstream_model: self.upstream_model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            price: self.price,
+        }
+    }
+}
+
+/// A validated selection waiting for the next step boundary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSelection {
+    pub route: ActiveRoute,
+    pub reason: aox_session::SelectionReason,
+    pub source: aox_session::SelectionSource,
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
     pub provider: String,
     pub model: String,
+    /// A resolved named route. `None` keeps the legacy provider/model fields
+    /// and synthesizes a route from them.
+    pub route: Option<ActiveRoute>,
+    /// The resolved configured fallback route.
+    pub fallback_route: Option<ActiveRoute>,
     pub system_prompt: Option<String>,
     /// Internal suffix used by embedded agents such as subagents; not config.
     pub system_prompt_append: Option<String>,
@@ -252,6 +305,8 @@ impl Default for AgentConfig {
         Self {
             provider: "mock".to_string(),
             model: "mock-1".to_string(),
+            route: None,
+            fallback_route: None,
             system_prompt: None,
             system_prompt_append: None,
             max_turns: 0,
@@ -781,6 +836,8 @@ pub struct Agent {
     config: AgentConfig,
     model_override: Mutex<Option<String>>,
     effort_override: Mutex<Option<String>>,
+    route_override: Mutex<Option<ActiveRoute>>,
+    pending_selection: Mutex<Option<PendingSelection>>,
     approval: Option<Arc<ApprovalService>>,
     approval_gate: Option<Arc<dyn ApprovalGate>>,
     question_gate: Option<Arc<dyn QuestionGate>>,
@@ -857,12 +914,134 @@ impl Agent {
             effort.filter(|effort| !effort.is_empty());
     }
 
-    fn current_model(&self) -> String {
-        self.model_override
+    /// Sets the named route for subsequent steps. `None` restores the
+    /// configured route or legacy provider/model fallback.
+    pub fn set_route_override(&self, route: Option<ActiveRoute>) {
+        *self
+            .route_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = route;
+    }
+
+    /// Queues a validated selection for the next step boundary. A running
+    /// stream and its request keep the route they started with.
+    pub fn set_pending_selection(&self, selection: PendingSelection) {
+        *self
+            .pending_selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(selection);
+    }
+
+    /// Clears a queued selection, for example when a turn is cancelled before
+    /// the next step starts.
+    pub fn clear_pending_selection(&self) {
+        self.pending_selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+
+    #[must_use]
+    pub fn current_route(&self) -> ActiveRoute {
+        if let Some(route) = self
+            .route_override
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-            .unwrap_or_else(|| self.config.model.clone())
+        {
+            return route;
+        }
+        let mut route =
+            self.config.route.clone().unwrap_or_else(|| {
+                self.legacy_route_for(&self.config.provider, &self.config.model)
+            });
+        let override_model = self
+            .model_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(model) = override_model {
+            if model != route.upstream_model && model != route.model_key {
+                route = self.legacy_route_for(&self.config.provider, &model);
+            }
+        }
+        if let Some(effort) = self
+            .effort_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref()
+        {
+            if let Some(effort) = normalize_effort(effort) {
+                route.reasoning_effort = Some(effort);
+            }
+        }
+        route
+    }
+
+    fn legacy_route_for(&self, provider: &str, model: &str) -> ActiveRoute {
+        let (context_window, max_output_tokens) = self.legacy_model_limits(model);
+        ActiveRoute {
+            provider_id: provider.to_string(),
+            provider_kind: provider.to_string(),
+            model_key: model.to_string(),
+            upstream_model: model.to_string(),
+            context_window,
+            max_output_tokens,
+            image_input: aox_types::model_info(model).is_none_or(|info| info.image_input),
+            reasoning_effort: self.legacy_reasoning_effort(model),
+            price: aox_types::model_price(model),
+        }
+    }
+
+    fn route_for_used(&self, previous: &ActiveRoute, provider: &str, model: &str) -> ActiveRoute {
+        if provider == previous.provider_id && model == previous.upstream_model {
+            return previous.clone();
+        }
+        if let Some(route) = &self.config.fallback_route {
+            if route.provider_id == provider && route.upstream_model == model {
+                return route.clone();
+            }
+        }
+        self.legacy_route_for(provider, model)
+    }
+
+    /// Applies a queued selection at a step boundary and records the durable
+    /// event through the turn sink.
+    fn apply_pending_selection(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        active_route: &mut ActiveRoute,
+    ) -> Result<(), AgentError> {
+        let Some(pending) = self
+            .pending_selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        else {
+            return Ok(());
+        };
+        let from = (pending.route != *active_route).then(|| active_route.record());
+        append(
+            session,
+            observer,
+            events,
+            vec![NewSessionEvent::new(
+                SessionEventData::ModelSelectionChanged {
+                    from,
+                    to: pending.route.record(),
+                    reason: pending.reason,
+                    source: pending.source,
+                },
+            )],
+        )?;
+        *self
+            .route_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pending.route.clone());
+        *active_route = pending.route;
+        Ok(())
     }
 
     #[must_use]
@@ -1026,6 +1205,8 @@ impl Agent {
             config,
             model_override: Mutex::new(None),
             effort_override: Mutex::new(None),
+            route_override: Mutex::new(None),
+            pending_selection: Mutex::new(None),
             approval: None,
             approval_gate: None,
             question_gate: None,
@@ -1465,11 +1646,12 @@ impl Agent {
         cwd: &str,
         todo: &str,
     ) -> Result<(), AgentError> {
+        let route = self.current_route();
         let input = ContextInput {
             workspace: cwd.to_string(),
             additional_directories: session.additional_directories(),
-            provider: self.config.provider.clone(),
-            model: self.current_model(),
+            provider: route.provider_kind.clone(),
+            model: route.upstream_model.clone(),
             todo: todo.to_string(),
             now: aox_prompt::unix_now(),
         };
@@ -1866,8 +2048,7 @@ impl Agent {
         };
         let mut compaction_succeeded = false;
         let mut next_header_reason: Option<RequestHeaderReason> = None;
-        let mut active_model = self.current_model();
-        let mut active_provider = self.config.provider.clone();
+        let mut active_route = self.current_route();
         let mut estimator = ContextEstimator::new();
         let mut max_output_override: Option<u32> = None;
         let mut output_escalated = false;
@@ -1887,6 +2068,12 @@ impl Agent {
                     )
                     .await;
             }
+            self.apply_pending_selection(
+                session,
+                observer.as_ref(),
+                &mut events,
+                &mut active_route,
+            )?;
             self.flush_hook_context(session, observer.as_ref(), &mut events)?;
             if step.get() > self.config.max_steps {
                 return self
@@ -1946,9 +2133,10 @@ impl Agent {
                 last_usage = None;
                 usage_anchor = None;
             }
-            let (context_window, model_max_output) = self.model_limits(&active_model);
-            let max_output_tokens = max_output_override.unwrap_or(model_max_output);
-            let effort = self.reasoning_effort(&active_model);
+            let context_window = active_route.context_window;
+            let max_output_tokens =
+                max_output_override.unwrap_or(active_route.max_output_tokens.max(1));
+            let effort = active_route.reasoning_effort.clone();
             let mut header_override = next_header_reason.take();
             let failures = self.compaction_failures.load(Ordering::Relaxed);
             if !compaction_succeeded && failures < MAX_CONSECUTIVE_FAILURES {
@@ -1969,8 +2157,8 @@ impl Agent {
                     u64::from(max_output_tokens),
                 ) {
                     let base = ModelRequest {
-                        provider: active_provider.clone(),
-                        model: active_model.clone(),
+                        provider: active_route.provider_id.clone(),
+                        model: active_route.upstream_model.clone(),
                         system: system_prompt.clone(),
                         cache_boundary,
                         messages: Vec::new().into(),
@@ -2048,14 +2236,15 @@ impl Agent {
             }
 
             let header = request_header(
-                &active_provider,
-                &active_model,
+                &active_route.provider_kind,
+                &active_route.upstream_model,
                 context_window,
                 max_output_tokens,
                 effort.as_deref(),
                 system_prompt.as_deref(),
                 cache_boundary,
                 &tool_specs,
+                Some(&active_route),
             );
             let reason = header_override.or_else(|| header_reason(last_header.as_ref(), &header));
             if let Some(reason) = reason {
@@ -2069,8 +2258,8 @@ impl Agent {
                     header.clone(),
                     reason,
                     Some(RequestContext {
-                        provider: active_provider.clone(),
-                        model: active_model.clone(),
+                        provider: active_route.provider_kind.clone(),
+                        model: active_route.upstream_model.clone(),
                         context_window: Some(context_window),
                         max_output_tokens: Some(u64::from(max_output_tokens)),
                     }),
@@ -2091,12 +2280,12 @@ impl Agent {
                 attachments::resolve(
                     self.attachments.as_deref(),
                     unique.as_mut_slice(),
-                    &active_provider,
+                    &active_route.provider_kind,
                 );
             }
             let request = ModelRequest {
-                provider: active_provider.clone(),
-                model: active_model.clone(),
+                provider: active_route.provider_id.clone(),
+                model: active_route.upstream_model.clone(),
                 system: system_prompt.clone(),
                 cache_boundary,
                 messages,
@@ -2115,6 +2304,7 @@ impl Agent {
                 };
                 self.collect_with_retry(
                     &request,
+                    &active_route,
                     &cancel,
                     &mut sink,
                     turn,
@@ -2161,8 +2351,8 @@ impl Agent {
                             json!({"code": ErrorCode::ContextWindowExceeded.as_str()}),
                         )?;
                         let base = ModelRequest {
-                            provider: active_provider.clone(),
-                            model: active_model.clone(),
+                            provider: active_route.provider_id.clone(),
+                            model: active_route.upstream_model.clone(),
                             system: system_prompt.clone(),
                             cache_boundary,
                             messages: Vec::new().into(),
@@ -2225,8 +2415,7 @@ impl Agent {
                 }
             };
 
-            active_model = model_used.clone();
-            active_provider = provider_used.clone();
+            active_route = self.route_for_used(&active_route, &provider_used, &model_used);
             append(
                 session,
                 observer.as_ref(),
@@ -2846,10 +3035,11 @@ impl Agent {
             job_tools,
             schedule_tools,
         ));
-        let (_, max_output_tokens) = self.model_limits(&self.current_model());
+        let route = self.current_route();
+        let max_output_tokens = route.max_output_tokens.max(1);
         let base = ModelRequest {
-            provider: self.config.provider.clone(),
-            model: self.current_model(),
+            provider: route.provider_id.clone(),
+            model: route.upstream_model.clone(),
             system: (!prompt.text.is_empty()).then(|| prompt.text.clone()),
             cache_boundary: prompt.cache_boundary,
             messages: Vec::new().into(),
@@ -2895,7 +3085,9 @@ impl Agent {
             turn,
         )
         .await?;
-        let (context_window, max_output_tokens) = self.model_limits(&base.model);
+        let route = self.route_for_request(&base.provider, &base.model);
+        let (context_window, max_output_tokens) =
+            (route.context_window, route.max_output_tokens.max(1));
         let mut outcome = CompactionOutcome::default();
         let candidates = self
             .compaction_provider
@@ -3606,7 +3798,7 @@ impl Agent {
         }
     }
 
-    fn model_limits(&self, model: &str) -> (u64, u32) {
+    fn legacy_model_limits(&self, model: &str) -> (u64, u32) {
         let context_window = if self.config.context_window_explicit {
             self.config.context_window
         } else {
@@ -3620,7 +3812,7 @@ impl Agent {
         (context_window, max_output_tokens.max(1))
     }
 
-    fn reasoning_effort(&self, model: &str) -> Option<String> {
+    fn legacy_reasoning_effort(&self, model: &str) -> Option<String> {
         if let Some(override_effort) = self
             .effort_override
             .lock()
@@ -3637,8 +3829,9 @@ impl Agent {
             .and_then(normalize_effort)
     }
 
+    #[cfg(test)]
     fn fallback_pressure_ok(&self, request: &ModelRequest, model: &str) -> bool {
-        let (context_window, max_output_tokens) = self.model_limits(model);
+        let (context_window, max_output_tokens) = self.legacy_model_limits(model);
         !self.compaction_provider.is_blocking(
             &self.config.compaction,
             request_tokens(request),
@@ -3647,9 +3840,26 @@ impl Agent {
         )
     }
 
-    fn check_modalities(&self, model: &str, messages: &[Message]) -> Result<(), AgentError> {
-        let model_allows_images = aox_types::model_info(model).is_none_or(|info| info.image_input);
-        if self.llm.supports_images() && model_allows_images {
+    fn fallback_pressure_ok_route(&self, request: &ModelRequest, route: &ActiveRoute) -> bool {
+        !self.compaction_provider.is_blocking(
+            &self.config.compaction,
+            request_tokens(request),
+            route.context_window,
+            u64::from(route.max_output_tokens.max(1)),
+        )
+    }
+
+    fn route_for_request(&self, provider: &str, model: &str) -> ActiveRoute {
+        let current = self.current_route();
+        self.route_for_used(&current, provider, model)
+    }
+
+    fn check_modalities(
+        &self,
+        route: &ActiveRoute,
+        messages: &[Message],
+    ) -> Result<(), AgentError> {
+        if self.llm.supports_images() && route.image_input {
             return Ok(());
         }
         let has_image = messages
@@ -3807,6 +4017,7 @@ impl Agent {
     async fn collect_with_retry(
         &self,
         request: &ModelRequest,
+        route: &ActiveRoute,
         cancel: &CancellationToken,
         sink: &mut EventSink<'_>,
         turn: TurnId,
@@ -3816,7 +4027,7 @@ impl Agent {
         limit: Arc<tokio::sync::Semaphore>,
         tool_history: &mut ToolHistoryProjection,
     ) -> Result<(aox_llm::Collected, String, String, StreamingTools), AgentError> {
-        self.check_modalities(&request.model, &request.messages)?;
+        self.check_modalities(route, &request.messages)?;
         let mut request = request.clone();
         let mut attempt = 0u32;
         let mut fallback_used = false;
@@ -3878,12 +4089,13 @@ impl Agent {
                             .unwrap_or_else(|| request.provider.clone());
                         request.provider = fallback_provider.clone();
                         request.model = fallback.clone();
-                        let (fallback_context, fallback_output) = self.model_limits(&request.model);
-                        request.max_output_tokens = fallback_output;
-                        request.reasoning_effort = self.reasoning_effort(&request.model);
+                        let fallback_route =
+                            self.route_for_used(route, &request.provider, &request.model);
+                        request.max_output_tokens = fallback_route.max_output_tokens.max(1);
+                        request.reasoning_effort = fallback_route.reasoning_effort.clone();
                         fallback_used = true;
                         attempt = 0;
-                        if !self.fallback_pressure_ok(&request, &request.model) {
+                        if !self.fallback_pressure_ok_route(&request, &fallback_route) {
                             return Err(AgentError::Llm(
                                 LlmError::new(
                                     ApiErrorClass::Fallback,
@@ -3908,14 +4120,15 @@ impl Agent {
                             turn,
                             step,
                             request_header(
-                                &request.provider,
-                                &request.model,
-                                fallback_context,
-                                fallback_output,
+                                &fallback_route.provider_kind,
+                                &fallback_route.upstream_model,
+                                fallback_route.context_window,
+                                request.max_output_tokens,
                                 request.reasoning_effort.as_deref(),
                                 request.system.as_deref(),
                                 request.cache_boundary,
                                 &request.tools,
+                                Some(&fallback_route),
                             ),
                             RequestHeaderReason::Retry,
                             None,
@@ -4724,10 +4937,12 @@ fn request_header(
     system: Option<&str>,
     cache_boundary: Option<usize>,
     tools: &[ToolSchema],
+    route: Option<&ActiveRoute>,
 ) -> RequestHeader {
     RequestHeader {
         provider: provider.to_string(),
         model: model.to_string(),
+        route: route.map(ActiveRoute::header_route),
         tools: tools.iter().map(|tool| tool.name.clone()).collect(),
         params: json!({
             "max_output_tokens": max_output_tokens,
@@ -5192,6 +5407,7 @@ mod tests {
             Some("system"),
             None,
             &tools,
+            None,
         );
         assert!(first.system_digest.is_some());
         assert!(!first.tools_digest.is_empty());
@@ -5211,6 +5427,7 @@ mod tests {
             Some("other"),
             None,
             &tools,
+            None,
         );
         assert_eq!(
             header_reason(Some(&first), &changed_system),
@@ -5228,6 +5445,7 @@ mod tests {
             Some("system"),
             None,
             &[changed_tool],
+            None,
         );
         assert_eq!(
             header_reason(Some(&first), &changed_tools),
@@ -5243,6 +5461,7 @@ mod tests {
             Some("system"),
             None,
             &tools,
+            None,
         );
         assert_eq!(
             header_reason(Some(&first), &changed_model),
@@ -5262,6 +5481,7 @@ dynamic one",
             ),
             Some("stable".len()),
             &tools,
+            None,
         );
         let moved = request_header(
             &config.provider,
@@ -5276,6 +5496,7 @@ dynamic two",
             ),
             Some("stable".len()),
             &tools,
+            None,
         );
         assert_eq!(stable.system_digest, moved.system_digest);
         assert_eq!(header_reason(Some(&stable), &moved), None);

@@ -327,6 +327,7 @@ mod tests {
                     system_digest: None,
                     tools_digest: String::new(),
                     tool_schemas: tools.to_vec(),
+                    route: None,
                 },
                 reason,
             }),

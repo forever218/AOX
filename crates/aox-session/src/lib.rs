@@ -19,16 +19,17 @@ pub use derive::{
 };
 pub use digest::{system_digest, text_digest, tools_digest};
 pub use event::{
-    ContextItemKind, ContextItemRecord, InboxOutcome, InboxTarget, NewSessionEvent, PolicyOutcome,
-    RequestContext, RequestHeader, RequestHeaderReason, SessionEvent, SessionEventData,
+    ContextItemKind, ContextItemRecord, InboxOutcome, InboxTarget, ModelRoute,
+    ModelSelectionRecord, NewSessionEvent, PolicyOutcome, RequestContext, RequestHeader,
+    RequestHeaderReason, SelectionReason, SelectionSource, SessionEvent, SessionEventData,
     StreamRecord, StreamRecordKind, ToolSetChange, TurnEndReason,
 };
 pub use normalize::normalize_for_request;
 pub use projection::{
     EventCountProjection, InboxProjection, InboxState, MessageCountProjection,
-    PermissionProjection, PolicyAuditProjection, Projection, ProjectionRegistry,
-    ProjectionSnapshot, RequestProjection, TodoProjection, TurnProjection, UsageProjection,
-    WorkingDirectoryProjection,
+    ModelSelectionProjection, PermissionProjection, PolicyAuditProjection, Projection,
+    ProjectionRegistry, ProjectionSnapshot, RequestProjection, TodoProjection, TurnProjection,
+    UsageProjection, WorkingDirectoryProjection,
 };
 pub use resume::{continuation_message, resume_state, ResumeState, CONTINUATION_TEXT};
 pub use store::{

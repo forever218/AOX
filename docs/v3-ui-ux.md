@@ -930,12 +930,16 @@ Rules:
 
 - `select_model(selection, scope)` validates provider kind, credential, model,
   effort, context fit, and modality compatibility before logging.
-- Append a durable `ModelSelectionChanged { from, to, reason, source }` event
-  immediately for the session. Pendingness is derived: a selection newer than
-  the latest `RequestHeader` that used it is pending; a matching header clears
-  it. A pending selection survives a restart; fold only applied session changes
-  into `last_used`. `Default` changes are a separate config write and do not
-  become session history.
+- An idle switch appends the durable `ModelSelectionChanged { from, to,
+  reason, source }` event immediately. While a turn runs, core validates the
+  selection and hands it to the agent, which appends the event at the next step
+  boundary when it applies the route; the active turn keeps its captured route.
+  A queued selection is therefore durable once applied, and a process exit
+  before that boundary drops it (V3a divergence: the running turn owns the
+  single session writer). Pendingness is derived: a selection newer than the
+  latest `RequestHeader` that used it is pending; a matching header clears it;
+  fold only applied session changes into `last_used`. `Default` changes are a
+  separate config write and do not become session history.
 - Capture the selection at step preparation, before building the request;
   retries retain the captured route. Do not mutate a running stream or a request
   already handed to an adapter.
@@ -943,10 +947,10 @@ Rules:
   `Switch now` action. `Switch now` requires confirmation, cancels the current
   turn (preserving queued input), then applies the pending selection.
 - Before applying, estimate transcript tokens against the destination context
-  window. If over budget, attempt compaction; if it fails, keep the previous
-  selection and return a typed `MODEL_SWITCH_COMPACTION_FAILED`. If images are
-  present and the destination is text-only, block with a typed capability
-  error and offer removal or another model.
+  window. V3a rejects an over-budget switch with a typed `ContextExceeded` and
+  offers compaction; automatic pre-switch compaction lands with the V3a-07
+  hardening pass. If images are present and the destination is text-only, block
+  with a typed capability error and offer removal or another model.
 - Effort is a separate control/intent (`SetEffort`) with the same pending
   semantics; do not hide it inside model selection. Validate against the
   destination model's supported efforts.
@@ -1057,10 +1061,11 @@ Migration and compatibility:
   and per-provider failure states; model id, context window, output cap,
   vision, reasoning levels, price, and credential availability. The picker is
   driven only by `ProviderCatalogView`; it stores no provider/model literals.
-- Actions: `Enter` switches this session; a secondary action or `Ctrl+D` sets
-  the default for new sessions; `Esc` restores the recorded trigger (chip,
-  composer, palette, or slash invocation, not always the chip). Alt+M and
-  `/model` share the same picker and selection state.
+- Actions: `Enter` switches this session; the default-for-new-sessions action
+  (provider-manager scope, V3a-04) is disabled until config writes land; `Esc`
+  restores the recorded trigger (chip, composer, palette, or slash invocation,
+  not always the chip). Alt+M and `/model` share the same picker and selection
+  state.
 - Effort is a separate row/control with its own `SetEffort` intent and the same
   pending semantics; unavailable efforts are disabled with a reason.
 - While a turn is running, show `Pending: next step` and never mutate the
@@ -1686,7 +1691,7 @@ proven TUI slice; they do not precede it.
 | V3a-04 | Provider manager + first-run credential setup: list/add/edit/remove, model catalog editing, write-only credential entry, test connection | V3a-01, V3a-03 | First-run flow completes; missing/locked credential recovery; destructive confirmations; config revision tests |
 | V3a-05 | Clickable shell slice: composer chips (model/effort/permission/attachments), send/stop, transcript card action bar, session rail with model badge, contextual hint bar | V3a-03 | Every visible action clickable and keyboard-reachable; selection copy exact when scrolled/live; session rail actions |
 | V3a-06 | Command/action registry + unified palette + slash completion + shortcut conflict detection + generated help/footer | V3a-05 | One descriptor source; palette/slash/help agree; Alt+M/F9 documented; keyboard/mouse parity |
-| V3a-07 | Daily-driver hardening: scenario matrix, snapshots, latency budgets, accessibility baseline, i18n keys for new surfaces | V3a-02..06 | Launch -> provider setup -> switch mid-turn -> send -> approve -> resume passes; measured budgets; no hardcoded strings/colors in new code |
+| V3a-07 | Daily-driver hardening: scenario matrix, snapshots, latency budgets, pre-switch compaction, accessibility baseline, i18n keys for new surfaces | V3a-02..06 | Launch -> provider setup -> switch mid-turn -> send -> approve -> resume passes; measured budgets; no hardcoded strings/colors in new code |
 
 The first user-visible milestone is **V3a-03**, not the completion of a general
 UI kernel. V3a-01/V3a-02 are required because a picker without catalog and

@@ -81,7 +81,7 @@ pub const MODEL_CATALOG: &[ModelInfo] = &[
 ];
 
 /// Advisory USD prices per million tokens. Unknown models report no cost.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelPrice {
     pub input_per_million: f64,
     pub output_per_million: f64,

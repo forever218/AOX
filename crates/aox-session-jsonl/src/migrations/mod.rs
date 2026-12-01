@@ -12,6 +12,7 @@ mod v0_to_v1;
 mod v1_to_v2;
 mod v2_to_v3;
 mod v3_to_v4;
+mod v4_to_v5;
 
 /// One migration edge. A step must preserve the event count, order, and
 /// sequence numbers because surface ranges reference them.
@@ -42,7 +43,12 @@ pub(crate) struct Migrations {
 impl Migrations {
     pub(crate) fn production() -> Self {
         // v0_to_v1 stays test-only: v0 was never released.
-        Self::new(vec![v1_to_v2::step(), v2_to_v3::step(), v3_to_v4::step()])
+        Self::new(vec![
+            v1_to_v2::step(),
+            v2_to_v3::step(),
+            v3_to_v4::step(),
+            v4_to_v5::step(),
+        ])
     }
 
     fn new(steps: Vec<MigrationStep>) -> Self {
@@ -77,6 +83,7 @@ impl Migrations {
             v1_to_v2::step(),
             v2_to_v3::step(),
             v3_to_v4::step(),
+            v4_to_v5::step(),
         ])
     }
 

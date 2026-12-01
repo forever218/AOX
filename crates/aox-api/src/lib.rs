@@ -44,10 +44,10 @@ use aox_prompt::{ContextInput, ContextItem, ContextSource};
 pub use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
 use aox_schedule::{ScheduleConfig, ScheduleService};
 use aox_session::{
-    Access, ContextItemKind, InboxProjection, InboxState, InboxTarget, NewSessionEvent,
-    PermissionProjection, PolicyAuditProjection, ProjectionRegistry, RequestProjection,
-    SessionHandle, SessionHeader, SessionStore, SurfaceCache, SurfaceRow, TodoProjection,
-    TurnProjection, UsageProjection, WorkingDirectoryProjection,
+    Access, ContextItemKind, InboxProjection, InboxState, InboxTarget, ModelSelectionProjection,
+    NewSessionEvent, PermissionProjection, PolicyAuditProjection, ProjectionRegistry,
+    RequestProjection, SessionHandle, SessionHeader, SessionStore, SurfaceCache, SurfaceRow,
+    TodoProjection, TurnProjection, UsageProjection, WorkingDirectoryProjection,
 };
 use aox_session_jsonl::{JsonlSessionHandle, JsonlSessionStore, StoreError};
 use aox_subagent::{
@@ -67,7 +67,8 @@ pub use aox_goal::{render_goal_round_prompt as goal_round_prompt, GoalCommand};
 pub use aox_jobs::JobService as Jobs;
 pub use aox_schedule::format_instant;
 pub use aox_session::{
-    ProjectionSnapshot, PrunePreview, ResumeState, SessionEvent, SessionEventData, SessionOrigin,
+    ModelRoute, ModelSelectionRecord, ProjectionSnapshot, PrunePreview, ResumeState,
+    SelectionReason, SelectionSource, SessionEvent, SessionEventData, SessionOrigin,
     SessionSummary, TurnEndReason,
 };
 pub use aox_session_jsonl::RecoveryReport;
@@ -315,6 +316,90 @@ pub enum CoreEvent {
     Stream(StreamDelta),
 }
 
+/// One concrete selection change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionScope {
+    /// This conversation only.
+    Session,
+    /// The default for future sessions; a configuration write.
+    Default,
+}
+
+/// The effective model selection for a session and whether it has been used.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SelectionView {
+    /// The latest durable selection; the next request uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<ModelSelectionRecord>,
+    /// The route recorded by the latest request header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<ModelSelectionRecord>,
+    /// A selection newer than the latest request that used it.
+    pub pending: bool,
+    /// Set when the recorded route cannot be used; history stays readable but
+    /// sending requires a new selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SelectionError {
+    #[error("the provider catalog is unavailable: {0}")]
+    CatalogUnavailable(String),
+    #[error("unknown provider: {0}")]
+    UnknownProvider(String),
+    #[error("unknown model {model} for provider {provider}")]
+    UnknownModel { provider: String, model: String },
+    #[error("provider {0} has no usable credential")]
+    CredentialMissing(String),
+    #[error("reasoning effort {effort} is not supported by {model}")]
+    UnsupportedEffort { model: String, effort: String },
+    #[error("the model does not accept image content; remove attachments or choose another model")]
+    UnsupportedContent,
+    #[error("the transcript needs about {estimated} tokens but {model} allows {context_window}")]
+    ContextExceeded {
+        model: String,
+        estimated: u64,
+        context_window: u64,
+    },
+    #[error("the default-scope switch is not available yet")]
+    DefaultScopeUnavailable,
+    #[error("the session log could not be read: {0}")]
+    Session(String),
+    #[error("the selection command timed out")]
+    Timeout,
+    #[error("the core is closed")]
+    Closed,
+}
+
+impl SelectionError {
+    #[must_use]
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::CatalogUnavailable(_) | Self::CredentialMissing(_) => ErrorCode::CoreConfig,
+            Self::UnknownProvider(_) | Self::UnknownModel { .. } => ErrorCode::ModelNotFound,
+            Self::UnsupportedEffort { .. } | Self::DefaultScopeUnavailable => {
+                ErrorCode::InvalidInput
+            }
+            Self::UnsupportedContent => ErrorCode::UnsupportedContent,
+            Self::ContextExceeded { .. } => ErrorCode::ContextWindowExceeded,
+            Self::Session(_) => ErrorCode::SessionDerive,
+            Self::Timeout => ErrorCode::Timeout,
+            Self::Closed => ErrorCode::CoreClosed,
+        }
+    }
+}
+
+/// Settings the core needs to validate and resolve model selections.
+#[derive(Clone, Default)]
+struct SelectionRuntime {
+    plan: Option<aox_config::CatalogPlan>,
+    credentials: Option<aox_credentials::SharedCredentials>,
+    configured_effort: Option<String>,
+    degraded: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     #[error("core is closed")]
@@ -467,6 +552,12 @@ pub struct CoreSettings {
     pub provider_catalog: Option<crate::ProviderCatalogView>,
     /// A named catalog failed validation and the session must not open.
     pub provider_catalog_error: Option<String>,
+    /// The validated catalog plan used for runtime routing and selection.
+    pub provider_plan: Option<aox_config::CatalogPlan>,
+    /// The resolved default route for a named catalog.
+    pub route: Option<aox_agent::ActiveRoute>,
+    /// The resolved configured fallback route for a named catalog.
+    pub fallback_route: Option<aox_agent::ActiveRoute>,
     /// Host-provided prompt hook execution; unset uses the session model.
     pub hook_prompt_runner: Option<Arc<dyn aox_hooks::PromptHookRunner>>,
     pub managed_policy: aox_config::ManagedPolicy,
@@ -533,6 +624,9 @@ impl Default for CoreSettings {
             profiles: aox_config::ProfilesSettings::default(),
             provider_catalog: None,
             provider_catalog_error: None,
+            provider_plan: None,
+            route: None,
+            fallback_route: None,
             hook_prompt_runner: None,
             managed_policy: aox_config::ManagedPolicy::default(),
             managed_policy_source: None,
@@ -677,6 +771,7 @@ impl CoreSettings {
 /// V3a-02 replaces this bridge with a catalog router; keeping the bridge here
 /// means a named default works with the existing adapter path in the meantime.
 fn apply_catalog_default(settings: &mut CoreSettings, plan: &aox_config::CatalogPlan) {
+    settings.provider_plan = Some(plan.clone());
     let Some(provider) = plan.providers.get(&plan.default.provider) else {
         return;
     };
@@ -692,16 +787,30 @@ fn apply_catalog_default(settings: &mut CoreSettings, plan: &aox_config::Catalog
     };
     settings.provider_headers = provider.headers.clone();
     settings.request_timeout_ms = provider.request_timeout_ms;
-    if let Some(window) = model.context_window {
-        settings.context_window = window;
-        settings.context_window_explicit = true;
+    let mut route =
+        crate::catalog::route_for(plan, &plan.default, settings.reasoning_effort.as_deref());
+    if let Some(route) = route.as_mut() {
+        if settings.context_window_explicit {
+            route.context_window = settings.context_window;
+        }
+        if settings.max_output_tokens_explicit {
+            route.max_output_tokens = settings.max_output_tokens;
+        }
     }
-    if let Some(output) = model.max_output_tokens {
-        settings.max_output_tokens = output;
-        settings.max_output_tokens_explicit = true;
+    if let Some(route) = &route {
+        settings.context_window = route.context_window;
+        settings.max_output_tokens = route.max_output_tokens;
+        settings.reasoning_effort = route.reasoning_effort.clone();
     }
-    if let Some(effort) = plan.default.reasoning_effort.clone() {
-        settings.reasoning_effort = Some(effort);
+    settings.route = route;
+    if let Some(fallback) = &plan.fallback {
+        let fallback_route =
+            crate::catalog::route_for(plan, fallback, settings.reasoning_effort.as_deref());
+        if let Some(fallback_route) = &fallback_route {
+            settings.fallback_model = Some(fallback_route.upstream_model.clone());
+            settings.fallback_provider = Some(fallback_route.provider_id.clone());
+        }
+        settings.fallback_route = fallback_route;
     }
 }
 
@@ -1306,10 +1415,26 @@ fn mcp_diagnostic(manager: &Option<McpManager>) -> String {
         .join("; ")
 }
 
+fn selection_runtime(settings: &CoreSettings) -> Arc<Mutex<SelectionRuntime>> {
+    Arc::new(Mutex::new(SelectionRuntime {
+        plan: settings.provider_plan.clone(),
+        credentials: Some(
+            settings
+                .credentials
+                .clone()
+                .unwrap_or_else(aox_credentials::default_provider),
+        ),
+        configured_effort: settings.reasoning_effort.clone(),
+        degraded: None,
+    }))
+}
+
 fn agent_config(settings: &CoreSettings) -> AgentConfig {
     AgentConfig {
         provider: settings.provider.clone(),
         model: settings.model.clone(),
+        route: settings.route.clone(),
+        fallback_route: settings.fallback_route.clone(),
         system_prompt: settings.system_prompt.clone(),
         system_prompt_append: None,
         max_turns: settings.max_turns,
@@ -1523,6 +1648,12 @@ pub fn provider_adapter(settings: &CoreSettings) -> Result<Arc<dyn LlmAdapter>, 
         .credentials
         .clone()
         .unwrap_or_else(aox_credentials::default_provider);
+    if let Some(plan) = &settings.provider_plan {
+        return Ok(Arc::new(CatalogAdapter::build(
+            plan.providers.clone(),
+            credentials.as_ref(),
+        )));
+    }
     let headers = expand_provider_headers(&settings.provider_headers, credentials.as_ref())?;
     let primary = adapter_for(
         &settings.provider,
@@ -1686,6 +1817,309 @@ impl LlmAdapter for RoutingAdapter {
             .with_code(aox_types::ErrorCode::ConfigError));
         })
     }
+}
+
+/// Dispatches each request to the adapter for its named provider route.
+/// Adapter construction is per provider, so one missing credential does not
+/// prevent another provider from opening or serving requests.
+struct CatalogAdapter {
+    routes: BTreeMap<String, Result<Arc<dyn LlmAdapter>, String>>,
+}
+
+impl CatalogAdapter {
+    fn build(
+        providers: BTreeMap<String, aox_config::ProviderDefinition>,
+        credentials: &dyn aox_credentials::CredentialProvider,
+    ) -> Self {
+        let routes = providers
+            .into_iter()
+            .map(|(id, definition)| {
+                let route = expand_provider_headers(&definition.headers, credentials)
+                    .and_then(|headers| {
+                        let api_key_env = match definition.auth {
+                            aox_config::ProviderAuth::None => Some(String::new()),
+                            aox_config::ProviderAuth::Credential => definition.credential.clone(),
+                        };
+                        adapter_for(
+                            &definition.kind,
+                            definition.base_url.as_deref(),
+                            api_key_env.as_deref(),
+                            credentials,
+                            headers,
+                            definition.request_timeout_ms,
+                        )
+                    })
+                    .map_err(|error| error.to_string());
+                (id, route)
+            })
+            .collect();
+        Self { routes }
+    }
+}
+
+impl LlmAdapter for CatalogAdapter {
+    fn name(&self) -> &str {
+        "catalog"
+    }
+
+    fn supports_images(&self) -> bool {
+        // A per-route capability check uses the model descriptor; a mixed
+        // catalog must not disable images for routes that accept them.
+        true
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a aox_llm::ModelRequest,
+        cancel: CancellationToken,
+    ) -> futures_core::stream::BoxStream<'a, Result<StreamChunk, aox_llm::LlmError>> {
+        match self.routes.get(&request.provider) {
+            Some(Ok(adapter)) => adapter.stream(request, cancel),
+            Some(Err(message)) => {
+                let message = message.clone();
+                Box::pin(async_stream::stream! {
+                    yield Err(aox_llm::LlmError::fatal(message)
+                        .with_code(aox_types::ErrorCode::ConfigError));
+                })
+            }
+            None => {
+                let provider = request.provider.clone();
+                Box::pin(async_stream::stream! {
+                    yield Err(aox_llm::LlmError::fatal(format!(
+                        "no adapter route for provider '{provider}'"
+                    ))
+                    .with_code(aox_types::ErrorCode::ModelNotFound));
+                })
+            }
+        }
+    }
+}
+
+fn selection_route(
+    runtime: &SelectionRuntime,
+    selection: &ModelSelection,
+) -> Result<aox_agent::ActiveRoute, SelectionError> {
+    let plan = runtime.plan.as_ref().ok_or_else(|| {
+        SelectionError::CatalogUnavailable("named providers are not configured".to_string())
+    })?;
+    let provider = plan
+        .providers
+        .get(&selection.provider)
+        .ok_or_else(|| SelectionError::UnknownProvider(selection.provider.clone()))?;
+    let model =
+        provider
+            .models
+            .get(&selection.model)
+            .ok_or_else(|| SelectionError::UnknownModel {
+                provider: selection.provider.clone(),
+                model: selection.model.clone(),
+            })?;
+    if let Some(effort) = &selection.reasoning_effort {
+        if !model.reasoning_efforts.is_empty()
+            && !model.reasoning_efforts.iter().any(|value| value == effort)
+        {
+            return Err(SelectionError::UnsupportedEffort {
+                model: selection.model.clone(),
+                effort: effort.clone(),
+            });
+        }
+    }
+    let credentials = runtime.credentials.as_ref().ok_or_else(|| {
+        SelectionError::CatalogUnavailable("the credential store is unavailable".to_string())
+    })?;
+    match crate::catalog::provider_ready(plan, &selection.provider, credentials.as_ref()) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(SelectionError::CredentialMissing(
+                selection.provider.clone(),
+            ))
+        }
+        Err(message) => return Err(SelectionError::CatalogUnavailable(message)),
+    }
+    let route = crate::catalog::route_for(
+        plan,
+        &aox_config::RouteSelectionConfig {
+            provider: selection.provider.clone(),
+            model: selection.model.clone(),
+            reasoning_effort: selection.reasoning_effort.clone(),
+        },
+        runtime.configured_effort.as_deref(),
+    )
+    .ok_or_else(|| SelectionError::UnknownModel {
+        provider: selection.provider.clone(),
+        model: selection.model.clone(),
+    })?;
+    if let Some(effort) = &route.reasoning_effort {
+        if !model.reasoning_efforts.is_empty()
+            && !model.reasoning_efforts.iter().any(|value| value == effort)
+        {
+            return Err(SelectionError::UnsupportedEffort {
+                model: selection.model.clone(),
+                effort: effort.clone(),
+            });
+        }
+    }
+    Ok(route)
+}
+
+fn selection_preflight(
+    events: &[SessionEvent],
+    route: &aox_agent::ActiveRoute,
+) -> Result<(), SelectionError> {
+    let messages = aox_session::try_derive_messages(events)
+        .map_err(|error| SelectionError::Session(error.to_string()))?;
+    let has_image = messages
+        .iter()
+        .any(|message| message.content.iter().any(ContentBlock::is_image));
+    if has_image && !route.image_input {
+        return Err(SelectionError::UnsupportedContent);
+    }
+    let estimated = aox_compact::estimate_messages(&messages);
+    let budget = route
+        .context_window
+        .saturating_sub(u64::from(route.max_output_tokens));
+    if estimated > budget {
+        return Err(SelectionError::ContextExceeded {
+            model: route.model_key.clone(),
+            estimated,
+            context_window: route.context_window,
+        });
+    }
+    Ok(())
+}
+
+fn read_selection_view(
+    projections: &Arc<Mutex<ProjectionRegistry>>,
+    pending: &Arc<Mutex<Option<ModelSelectionRecord>>>,
+    selection: &Arc<Mutex<SelectionRuntime>>,
+) -> SelectionView {
+    let (selected_event, last_used, event_pending) = {
+        let registry = projections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match registry.projection::<ModelSelectionProjection>("model_selection") {
+            Some(projection) => (
+                projection.selected().cloned(),
+                projection.last_used().cloned(),
+                projection.pending(),
+            ),
+            None => (None, None, false),
+        }
+    };
+    let pending_value = pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let degraded = selection
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .degraded
+        .clone();
+    let pending_flag = event_pending
+        || pending_value
+            .as_ref()
+            .is_some_and(|value| selected_event.as_ref() != Some(value));
+    SelectionView {
+        selected: pending_value.or(selected_event),
+        last_used,
+        pending: pending_flag,
+        degraded,
+    }
+}
+
+fn apply_idle_selection(
+    session: &mut dyn AgentSession,
+    agent: &Agent,
+    io: &CoreIO<'_>,
+    selection: ModelSelection,
+    source: SelectionSource,
+    scope: SelectionScope,
+) -> Result<SelectionView, SelectionError> {
+    if scope == SelectionScope::Default {
+        return Err(SelectionError::DefaultScopeUnavailable);
+    }
+    let route = {
+        let runtime = io
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        selection_route(&runtime, &selection)?
+    };
+    let events = session
+        .events()
+        .map_err(|error| SelectionError::Session(error.to_string()))?;
+    selection_preflight(&events, &route)?;
+    let from = {
+        let registry = io
+            .projections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .projection::<ModelSelectionProjection>("model_selection")
+            .and_then(|projection| projection.selected().cloned())
+    };
+    let appended = session
+        .append(&[NewSessionEvent::new(
+            SessionEventData::ModelSelectionChanged {
+                from,
+                to: route.record(),
+                reason: SelectionReason::User,
+                source,
+            },
+        )])
+        .map_err(|error| SelectionError::Session(error.to_string()))?;
+    session
+        .flush()
+        .map_err(|error| SelectionError::Session(error.to_string()))?;
+    publish_appended(io, &appended);
+    agent.set_model_override(None, None);
+    agent.set_route_override(Some(route));
+    io.pending_selection
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    io.selection
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .degraded = None;
+    Ok(read_selection_view(
+        io.projections,
+        io.pending_selection,
+        io.selection,
+    ))
+}
+
+fn queue_running_selection(
+    agent: &Agent,
+    io: &CoreIO<'_>,
+    selection: ModelSelection,
+    source: SelectionSource,
+    scope: SelectionScope,
+) -> Result<SelectionView, SelectionError> {
+    if scope == SelectionScope::Default {
+        return Err(SelectionError::DefaultScopeUnavailable);
+    }
+    let route = {
+        let runtime = io
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        selection_route(&runtime, &selection)?
+    };
+    agent.set_model_override(None, None);
+    agent.set_pending_selection(aox_agent::PendingSelection {
+        route: route.clone(),
+        reason: SelectionReason::User,
+        source,
+    });
+    *io.pending_selection
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(route.record());
+    Ok(read_selection_view(
+        io.projections,
+        io.pending_selection,
+        io.selection,
+    ))
 }
 
 fn redact_url_userinfo(value: &str) -> String {
@@ -2606,6 +3040,12 @@ enum Command {
         model: Option<String>,
         effort: Option<String>,
     },
+    SelectModel {
+        selection: ModelSelection,
+        source: SelectionSource,
+        scope: SelectionScope,
+        reply: std::sync::mpsc::SyncSender<Result<SelectionView, SelectionError>>,
+    },
     Goal {
         command: GoalCommand,
         reply: std::sync::mpsc::SyncSender<Result<Option<GoalView>, GoalError>>,
@@ -2669,6 +3109,8 @@ pub struct CoreHandle {
     continuation_queued: Arc<std::sync::atomic::AtomicBool>,
     diagnostics: DiagnosticsView,
     provider_catalog: Option<ProviderCatalogView>,
+    selection: Arc<Mutex<SelectionRuntime>>,
+    pending_selection: Arc<Mutex<Option<ModelSelectionRecord>>>,
     runtime_state: Arc<Mutex<RuntimeContext>>,
     trust_store: Option<TrustStore>,
     approval_gate: Arc<CoreApprovalGate>,
@@ -3004,6 +3446,7 @@ impl CoreHandle {
             Some(subagents),
             replay_rules,
             read_only,
+            selection_runtime(&settings),
         )?;
         if let Some(manager) = &mcp {
             manager.set_elicitation_handler(Some(Arc::new(
@@ -3065,9 +3508,19 @@ impl CoreHandle {
 
     pub fn from_jsonl_handle(handle: JsonlSessionHandle, agent: Agent) -> Result<Self, CoreError> {
         let memory = agent.memory_provider();
-        Self::from_jsonl_handle_with_memory(handle, agent, None, memory, None, true, false)
+        Self::from_jsonl_handle_with_memory(
+            handle,
+            agent,
+            None,
+            memory,
+            None,
+            true,
+            false,
+            Arc::new(Mutex::new(SelectionRuntime::default())),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_jsonl_handle_with_memory(
         handle: JsonlSessionHandle,
         agent: Agent,
@@ -3076,6 +3529,7 @@ impl CoreHandle {
         subagents: Option<Arc<InProcessSubagentProvider>>,
         replay_rules: bool,
         read_only: bool,
+        selection: Arc<Mutex<SelectionRuntime>>,
     ) -> Result<Self, CoreError> {
         let recovery = handle.recovery().clone();
         let session = if read_only {
@@ -3091,6 +3545,7 @@ impl CoreHandle {
             subagents,
             replay_rules,
             read_only,
+            selection,
         )?;
         if recovery.recovered() {
             core.trace.record(
@@ -3111,9 +3566,19 @@ impl CoreHandle {
 
     pub fn new(session: Box<dyn AgentSession>, agent: Agent) -> Result<Self, CoreError> {
         let memory = agent.memory_provider();
-        Self::start(session, agent, None, memory, None, true, false)
+        Self::start(
+            session,
+            agent,
+            None,
+            memory,
+            None,
+            true,
+            false,
+            Arc::new(Mutex::new(SelectionRuntime::default())),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         mut session: Box<dyn AgentSession>,
         mut agent: Agent,
@@ -3122,6 +3587,7 @@ impl CoreHandle {
         subagents: Option<Arc<InProcessSubagentProvider>>,
         replay_rules: bool,
         read_only: bool,
+        selection: Arc<Mutex<SelectionRuntime>>,
     ) -> Result<Self, CoreError> {
         let session_id = session.header().id;
         let initial_cwd = session.working_directory();
@@ -3199,6 +3665,7 @@ impl CoreHandle {
         projections.register(Box::new(GoalProjection::default()));
         projections.register(Box::new(DeliverablesProjection::default()));
         projections.register(Box::new(WorkspaceChangesProjection::default()));
+        projections.register(Box::new(ModelSelectionProjection::default()));
         projections.replay(&initial_events);
         let recorded_mode = projections
             .projection::<PermissionProjection>("permission")
@@ -3213,6 +3680,31 @@ impl CoreHandle {
             agent.set_permission_mode(recorded_mode);
         }
         agent.set_plan_resume_mode(recorded_restore);
+        {
+            let recorded = projections
+                .projection::<ModelSelectionProjection>("model_selection")
+                .and_then(|projection| projection.selected().cloned());
+            if let Some(record) = recorded {
+                let runtime = selection
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let selection_input = ModelSelection {
+                    provider: record.provider_id.clone(),
+                    model: record.model_key.clone(),
+                    reasoning_effort: record.reasoning_effort.clone(),
+                };
+                match selection_route(&runtime, &selection_input) {
+                    Ok(route) => agent.set_route_override(Some(route)),
+                    Err(error) => {
+                        selection
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .degraded = Some(error.to_string());
+                    }
+                }
+            }
+        }
         let recorded_roots = aox_session::session_additional_directories(&initial_events)
             .into_iter()
             .map(PathBuf::from)
@@ -3368,6 +3860,9 @@ impl CoreHandle {
         let thread_goal = goal.clone();
         let goal_round_driver = Arc::new(AtomicBool::new(true));
         let thread_driver = goal_round_driver.clone();
+        let thread_selection = selection.clone();
+        let pending_selection = Arc::new(Mutex::new(None));
+        let thread_pending_selection = pending_selection.clone();
         let thread = std::thread::Builder::new()
             .name("aox-core".to_string())
             .spawn(move || {
@@ -3433,6 +3928,8 @@ impl CoreHandle {
                             question_gate: thread_question_gate,
                             goal: thread_goal,
                             goal_round_driver: thread_driver,
+                            selection: thread_selection,
+                            pending_selection: thread_pending_selection,
                         },
                     ));
                 }));
@@ -3468,6 +3965,8 @@ impl CoreHandle {
             continuation_queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             diagnostics: DiagnosticsView::default(),
             provider_catalog: None,
+            selection,
+            pending_selection,
             runtime_state,
             trust_store: None,
             approval_gate,
@@ -3547,8 +4046,41 @@ impl CoreHandle {
         self.initial_tool_cards.clone()
     }
 
+    /// Switches this session's model through the configured catalog. The
+    /// selection is validated against the route, credentials, effort, image
+    /// capability, and context fit before it is recorded.
+    pub fn select_model(
+        &self,
+        selection: ModelSelection,
+        source: SelectionSource,
+    ) -> Result<SelectionView, SelectionError> {
+        if self.read_only {
+            return Err(SelectionError::Session(
+                "the session is read-only".to_string(),
+            ));
+        }
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.commands
+            .send(Command::SelectModel {
+                selection,
+                source,
+                scope: SelectionScope::Session,
+                reply,
+            })
+            .map_err(|_| SelectionError::Closed)?;
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| SelectionError::Timeout)?
+    }
+
+    /// The effective selection and its pending state.
+    #[must_use]
+    pub fn selection_view(&self) -> SelectionView {
+        read_selection_view(&self.projections, &self.pending_selection, &self.selection)
+    }
+
     /// The validated named provider/model catalog, if this session uses one.
-    /// Legacy single-route configs return `None` until V3a-02 migrates them.
+    /// Legacy single-route configs return `None`.
     #[must_use]
     pub fn provider_catalog(&self) -> Option<ProviderCatalogView> {
         self.provider_catalog.clone()
@@ -3870,6 +4402,15 @@ impl CoreHandle {
     /// this returns, so the identity and the message are durable together.
     pub fn submit_message(&self, message: Message) -> Result<MessageId, CoreError> {
         queueable(&message)?;
+        if let Some(reason) = self
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .degraded
+            .clone()
+        {
+            return Err(CoreError::InvalidInput(reason));
+        }
         self.enqueue(message)
     }
 
@@ -4828,6 +5369,8 @@ struct CoreLoop {
     question_gate: Arc<CoreQuestionGate>,
     goal: Arc<GoalService>,
     goal_round_driver: Arc<AtomicBool>,
+    selection: Arc<Mutex<SelectionRuntime>>,
+    pending_selection: Arc<Mutex<Option<ModelSelectionRecord>>>,
 }
 
 async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreLoop) {
@@ -4850,6 +5393,8 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         question_gate,
         goal,
         goal_round_driver,
+        selection,
+        pending_selection,
     } = core;
     let _core_span = trace.span(
         "core.loop",
@@ -4869,6 +5414,8 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         inbox: &inbox,
         subagents: subagents.as_ref(),
         goal: &goal,
+        selection: &selection,
+        pending_selection: &pending_selection,
     };
     loop {
         tokio::select! {
@@ -4899,6 +5446,22 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     }
                     Some(Command::SetModelOverride { model, effort }) => {
                         agent.set_model_override(model, effort);
+                    }
+                    Some(Command::SelectModel {
+                        selection,
+                        source,
+                        scope,
+                        reply,
+                    }) => {
+                        let result = apply_idle_selection(
+                            &mut *session,
+                            &agent,
+                            &io,
+                            selection,
+                            source,
+                            scope,
+                        );
+                        let _ = reply.send(result);
                     }
                     Some(Command::SetPermissionMode(mode)) => {
                         apply_permission_mode(&mut *session, &agent, &io, mode);
@@ -5088,6 +5651,23 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         }
                         Some(Command::SetModelOverride { model, effort }) => {
                             agent.set_model_override(model, effort);
+                            continue;
+                        }
+                        Some(Command::SelectModel {
+                            selection,
+                            source,
+                            scope,
+                            reply,
+                        }) => {
+                            let result = apply_idle_selection(
+                                &mut *session,
+                                &agent,
+                                &io,
+                                selection,
+                                source,
+                                scope,
+                            );
+                            let _ = reply.send(result);
                             continue;
                         }
                         Some(Command::SetPermissionMode(mode)) => {
@@ -5292,6 +5872,17 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             }
                             Some(Command::SetModelOverride { model, effort }) => {
                                 agent.set_model_override(model, effort);
+                            }
+                            Some(Command::SelectModel {
+                                selection,
+                                source,
+                                scope,
+                                reply,
+                            }) => {
+                                let result = queue_running_selection(
+                                    &agent, &io, selection, source, scope,
+                                );
+                                let _ = reply.send(result);
                             }
                             Some(Command::SetPermissionMode(mode)) => {
                                 // The session is borrowed by the running turn,
@@ -5697,6 +6288,8 @@ struct CoreIO<'a> {
     inbox: &'a Arc<InboxWriter>,
     subagents: Option<&'a Arc<InProcessSubagentProvider>>,
     goal: &'a Arc<GoalService>,
+    selection: &'a Arc<Mutex<SelectionRuntime>>,
+    pending_selection: &'a Arc<Mutex<Option<ModelSelectionRecord>>>,
 }
 
 fn drain_idle_commands(
@@ -5728,6 +6321,15 @@ fn drain_idle_commands(
             }
             Ok(Command::SetModelOverride { model, effort }) => {
                 agent.set_model_override(model, effort);
+            }
+            Ok(Command::SelectModel {
+                selection,
+                source,
+                scope,
+                reply,
+            }) => {
+                let result = apply_idle_selection(session, agent, io, selection, source, scope);
+                let _ = reply.send(result);
             }
             Ok(Command::Goal { command, reply }) => {
                 let result = apply_goal_command(session, io.goal, io, command);
@@ -6884,6 +7486,7 @@ Remember the note.
             None,
             true,
             false,
+            Arc::new(Mutex::new(SelectionRuntime::default())),
         )
         .unwrap();
         core.submit("continue").unwrap();

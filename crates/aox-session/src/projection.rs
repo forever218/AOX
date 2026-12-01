@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::event::{
-    InboxTarget, RequestHeader, RequestHeaderReason, SessionEvent, SessionEventData, TurnEndReason,
+    InboxTarget, ModelRoute, ModelSelectionRecord, RequestHeader, RequestHeaderReason,
+    SessionEvent, SessionEventData, TurnEndReason,
 };
 
 pub trait Projection: Send {
@@ -716,6 +717,106 @@ impl Projection for PermissionProjection {
 
     fn snapshot(&self) -> Value {
         json!({"mode": self.mode, "previous": self.previous})
+    }
+}
+
+/// Durable model selection state. A selection is pending until a later request
+/// header records the same route; a fallback header does not clear it.
+#[derive(Default)]
+pub struct ModelSelectionProjection {
+    selected: Option<(EventSeq, ModelSelectionRecord)>,
+    selected_applied: bool,
+    last_header: Option<(EventSeq, ModelSelectionRecord)>,
+}
+
+impl ModelSelectionProjection {
+    /// The latest recorded selection, which is the effective next route.
+    #[must_use]
+    pub fn selected(&self) -> Option<&ModelSelectionRecord> {
+        self.selected.as_ref().map(|(_, record)| record)
+    }
+
+    /// The route recorded by the latest request header, synthesized from
+    /// `provider`/`model` for logs written before route records existed.
+    #[must_use]
+    pub fn last_used(&self) -> Option<&ModelSelectionRecord> {
+        self.last_header.as_ref().map(|(_, record)| record)
+    }
+
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.selected.is_some() && !self.selected_applied
+    }
+}
+
+fn record_from_header(header: &RequestHeader) -> ModelSelectionRecord {
+    header.route.as_ref().map_or_else(
+        || ModelSelectionRecord {
+            provider_id: header.provider.clone(),
+            provider_kind: header.provider.clone(),
+            model_key: header.model.clone(),
+            upstream_model: header.model.clone(),
+            reasoning_effort: header
+                .params
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        },
+        |route| ModelSelectionRecord {
+            provider_id: route.provider_id.clone(),
+            provider_kind: route.provider_kind.clone(),
+            model_key: route.model_key.clone(),
+            upstream_model: route.upstream_model.clone(),
+            reasoning_effort: route.reasoning_effort.clone(),
+        },
+    )
+}
+
+fn route_matches(route: &ModelRoute, record: &ModelSelectionRecord) -> bool {
+    route.provider_id == record.provider_id
+        && route.model_key == record.model_key
+        && route.reasoning_effort == record.reasoning_effort
+}
+
+impl Projection for ModelSelectionProjection {
+    fn key(&self) -> &str {
+        "model_selection"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn apply(&mut self, event: &SessionEvent) {
+        match &event.data {
+            SessionEventData::ModelSelectionChanged { to, .. } => {
+                self.selected = Some((event.seq, to.clone()));
+                self.selected_applied = false;
+            }
+            SessionEventData::RequestHeader { header, .. } => {
+                self.last_header = Some((event.seq, record_from_header(header)));
+                if let (Some(route), Some((selected_seq, record))) =
+                    (header.route.as_ref(), self.selected.as_ref())
+                {
+                    if event.seq > *selected_seq && route_matches(route, record) {
+                        self.selected_applied = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({
+            "selected": self.selected.as_ref().map(|(_, record)| record),
+            "pending": self.pending(),
+            "last_used": self.last_used(),
+        })
     }
 }
 

@@ -185,6 +185,15 @@ pub enum SessionEventData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous: Option<PermissionMode>,
     },
+    /// A durable session model selection. Pendingness is derived: a selection
+    /// newer than the latest request header that used it has not been applied.
+    ModelSelectionChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<ModelSelectionRecord>,
+        to: ModelSelectionRecord,
+        reason: SelectionReason,
+        source: SelectionSource,
+    },
     /// An automatic policy decision that produced no approval prompt.
     PolicyDecided {
         tool: String,
@@ -269,10 +278,56 @@ pub struct StreamRecord {
     pub data: Value,
 }
 
+/// A durable model selection with the route identity needed to replay it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelectionRecord {
+    pub provider_id: String,
+    pub provider_kind: String,
+    pub model_key: String,
+    pub upstream_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionReason {
+    User,
+    Profile,
+    Resume,
+    Migration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionSource {
+    Tui,
+    Gui,
+    Sdk,
+    Acp,
+    Config,
+}
+
+/// The catalog route a request used. Old logs carry only `provider`/`model`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelRoute {
+    pub provider_id: String,
+    pub provider_kind: String,
+    pub model_key: String,
+    pub upstream_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<aox_types::ModelPrice>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestHeader {
     pub provider: String,
     pub model: String,
+    /// Route identity for named providers; absent on old logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ModelRoute>,
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
@@ -539,7 +594,8 @@ fn redact_event_data(data: &mut SessionEventData) {
         | Data::AdditionalDirectoriesChanged { .. }
         | Data::GoalChange { .. }
         | Data::WorkspaceChanges { .. }
-        | Data::PermissionModeChanged { .. } => {}
+        | Data::PermissionModeChanged { .. }
+        | Data::ModelSelectionChanged { .. } => {}
     }
 }
 

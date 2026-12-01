@@ -300,6 +300,85 @@ fn model_status(definition: &ModelDefinition) -> ModelStatus {
     }
 }
 
+/// Resolves one plan route to the runtime descriptor without reading secrets.
+#[must_use]
+pub fn route_for(
+    plan: &CatalogPlan,
+    selection: &aox_config::RouteSelectionConfig,
+    configured_effort: Option<&str>,
+) -> Option<aox_agent::ActiveRoute> {
+    let provider = plan.providers.get(&selection.provider)?;
+    let model = provider.models.get(&selection.model)?;
+    let info = model_info(&model.model);
+    let context_window = model
+        .context_window
+        .or_else(|| info.map(|info| info.context_window))
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    let max_output_tokens = model
+        .max_output_tokens
+        .or_else(|| info.map(|info| info.max_output_tokens))
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let image_input = model
+        .image_input
+        .or_else(|| info.map(|info| info.image_input))
+        .unwrap_or(false);
+    let default_effort = model
+        .default_reasoning
+        .clone()
+        .or_else(|| info.and_then(|info| info.default_reasoning.map(str::to_string)));
+    let price = model
+        .price
+        .map(|price| ModelPrice {
+            input_per_million: price.input,
+            output_per_million: price.output,
+            cache_write_per_million: price.cache_write,
+            cache_read_per_million: price.cache_read,
+        })
+        .or_else(|| model_price(&model.model));
+    Some(aox_agent::ActiveRoute {
+        provider_id: selection.provider.clone(),
+        provider_kind: provider.kind.clone(),
+        model_key: selection.model.clone(),
+        upstream_model: model.model.clone(),
+        context_window,
+        max_output_tokens,
+        image_input,
+        reasoning_effort: selection
+            .reasoning_effort
+            .clone()
+            .or_else(|| configured_effort.map(str::to_string))
+            .or(default_effort),
+        price,
+    })
+}
+
+/// Reports whether a provider has the credential its definition requires.
+pub fn provider_ready(
+    plan: &CatalogPlan,
+    id: &str,
+    credentials: &dyn CredentialProvider,
+) -> Result<bool, String> {
+    let Some(provider) = plan.providers.get(id) else {
+        return Err("provider is not configured".to_string());
+    };
+    if provider.auth == ProviderAuth::None {
+        return Ok(true);
+    }
+    let Some(reference) = provider
+        .credential
+        .clone()
+        .or_else(|| default_credential(&provider.kind))
+    else {
+        return Ok(false);
+    };
+    let reference = CredentialRef::new(reference)
+        .map_err(|error| format!("invalid credential reference: {error}"))?;
+    credentials
+        .describe(&reference)
+        .map(|info| info.configured)
+        .map_err(|error| format!("credential lookup failed: {error}"))
+}
+
 /// Builds a catalog from an explicit plan for tests and embedding hosts.
 pub fn catalog_from_config(
     config: &aox_config::AoxConfig,

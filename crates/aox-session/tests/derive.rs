@@ -671,6 +671,7 @@ fn non_conversation_fields_are_redacted() {
                 system_digest: None,
                 tools_digest: String::new(),
                 tool_schemas: Vec::new(),
+                route: None,
             },
             reason: RequestHeaderReason::Initial,
         },

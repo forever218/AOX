@@ -906,6 +906,30 @@ fn future_format_versions_fail_closed_with_the_session_path() {
 }
 
 #[test]
+fn v4_generations_migrate_to_v5_on_a_write_open() {
+    let (_temp, store) = setup();
+    let mut handle = store.create(SessionHeader::new("E:/work")).unwrap();
+    let id = handle.header().id;
+    handle
+        .append(&[NewSessionEvent::new(turn_start(1))])
+        .unwrap();
+    handle.flush().unwrap();
+    handle.close().unwrap();
+    rewrite_header_version(&store, id, 4);
+    let dir = store.session_dir(id);
+    std::fs::rename(dir.join(events_file()), dir.join("events.v4.jsonl")).unwrap();
+
+    let mut handle = store.open(id, Access::Write).unwrap();
+    assert_eq!(handle.header().version, CURRENT_FORMAT_VERSION);
+    assert!(handle
+        .read_all()
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event.data, SessionEventData::TurnStart { .. })));
+    assert!(dir.join(events_file()).exists());
+}
+
+#[test]
 fn old_versions_without_a_migration_path_fail_closed() {
     let (_temp, store) = setup();
     let mut handle = store.create(SessionHeader::new("E:/work")).unwrap();

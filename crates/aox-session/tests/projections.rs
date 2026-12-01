@@ -31,6 +31,7 @@ fn typed_projections_fold_once_and_replay_equal() {
         system_digest: Some("system".to_string()),
         tools_digest: "tools".to_string(),
         tool_schemas: Vec::new(),
+        route: None,
     };
     let events = vec![
         event(
@@ -98,4 +99,107 @@ fn permission_projection_can_be_updated() {
         registry.snapshot().values["permission"]["mode"],
         serde_json::json!("plan")
     );
+}
+
+#[test]
+fn model_selection_stays_pending_until_a_matching_header() {
+    use aox_session::{
+        ModelRoute, ModelSelectionProjection, ModelSelectionRecord, Projection, SelectionReason,
+        SelectionSource,
+    };
+
+    let record = ModelSelectionRecord {
+        provider_id: "work".to_string(),
+        provider_kind: "anthropic".to_string(),
+        model_key: "sonnet".to_string(),
+        upstream_model: "claude-sonnet-5-5".to_string(),
+        reasoning_effort: None,
+    };
+    let route = ModelRoute {
+        provider_id: record.provider_id.clone(),
+        provider_kind: record.provider_kind.clone(),
+        model_key: record.model_key.clone(),
+        upstream_model: record.upstream_model.clone(),
+        reasoning_effort: None,
+        price: None,
+    };
+    let header = |route: Option<ModelRoute>| RequestHeader {
+        provider: "anthropic".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        tools: Vec::new(),
+        params: serde_json::Value::Null,
+        context_window: None,
+        system_digest: None,
+        tools_digest: String::new(),
+        tool_schemas: Vec::new(),
+        route,
+    };
+    let mut projection = ModelSelectionProjection::default();
+    projection.apply(&event(
+        1,
+        SessionEventData::ModelSelectionChanged {
+            from: None,
+            to: record.clone(),
+            reason: SelectionReason::User,
+            source: SelectionSource::Tui,
+        },
+    ));
+    assert!(projection.pending());
+    assert_eq!(projection.selected(), Some(&record));
+    assert_eq!(projection.last_used(), None);
+
+    let other = ModelRoute {
+        provider_id: "home".to_string(),
+        model_key: "opus".to_string(),
+        upstream_model: "claude-opus-5-5".to_string(),
+        ..route.clone()
+    };
+    projection.apply(&event(
+        2,
+        SessionEventData::RequestHeader {
+            header: header(Some(other)),
+            reason: RequestHeaderReason::Retry,
+        },
+    ));
+    assert!(projection.pending());
+
+    projection.apply(&event(
+        3,
+        SessionEventData::RequestHeader {
+            header: header(Some(route)),
+            reason: RequestHeaderReason::Initial,
+        },
+    ));
+    assert!(!projection.pending());
+    assert_eq!(projection.last_used().unwrap().model_key, "sonnet");
+}
+
+#[test]
+fn legacy_headers_synthesize_a_last_used_selection() {
+    use aox_session::{ModelSelectionProjection, Projection};
+
+    let header = RequestHeader {
+        provider: "anthropic".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        tools: Vec::new(),
+        params: serde_json::json!({"reasoning_effort": "high"}),
+        context_window: None,
+        system_digest: None,
+        tools_digest: String::new(),
+        tool_schemas: Vec::new(),
+        route: None,
+    };
+    let mut projection = ModelSelectionProjection::default();
+    projection.apply(&event(
+        1,
+        SessionEventData::RequestHeader {
+            header,
+            reason: RequestHeaderReason::Initial,
+        },
+    ));
+    let last = projection.last_used().expect("last used");
+    assert_eq!(last.provider_id, "anthropic");
+    assert_eq!(last.model_key, "claude-sonnet-5-5");
+    assert_eq!(last.reasoning_effort.as_deref(), Some("high"));
+    assert!(!projection.pending());
 }

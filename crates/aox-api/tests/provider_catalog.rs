@@ -68,3 +68,136 @@ context_window = 200000
         .as_deref()
         .is_some_and(|error| error.contains("provider.default")));
 }
+
+fn named_mock_config(body: &[u8]) -> (AoxConfig, TempDir) {
+    let temp = TempDir::new().unwrap();
+    let user = temp.path().join("user.toml");
+    std::fs::write(&user, body).unwrap();
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(user),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    (config, temp)
+}
+
+#[tokio::test]
+async fn selecting_a_model_is_durable_and_resumes_on_open() {
+    use aox_api::{ModelSelection, SelectionError, SelectionSource};
+    use aox_session::{Access, SessionEventData, SessionHandle, SessionStore};
+    use aox_session_jsonl::JsonlSessionStore;
+
+    let (config, temp) = named_mock_config(
+        br#"
+[provider.default]
+provider = "alpha"
+model = "first"
+
+[providers.alpha]
+kind = "mock"
+auth = "none"
+
+[providers.alpha.models.first]
+model = "mock-1"
+context_window = 200000
+max_output_tokens = 8192
+
+[providers.beta]
+kind = "mock"
+auth = "none"
+
+[providers.beta.models.second]
+model = "mock-2"
+context_window = 200000
+max_output_tokens = 8192
+"#,
+    );
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let sessions = temp.path().join("sessions");
+    let settings = CoreSettings::from_config(&config, workspace.clone());
+    let core =
+        aox_api::CoreHandle::open_local(&sessions, None, workspace.to_string_lossy(), &settings)
+            .unwrap();
+    let id = core.session_id();
+    assert!(core.selection_view().selected.is_none());
+
+    let unknown = core
+        .select_model(
+            ModelSelection {
+                provider: "beta".to_string(),
+                model: "missing".to_string(),
+                reasoning_effort: None,
+            },
+            SelectionSource::Tui,
+        )
+        .unwrap_err();
+    assert!(matches!(unknown, SelectionError::UnknownModel { .. }));
+    let unknown = core
+        .select_model(
+            ModelSelection {
+                provider: "nope".to_string(),
+                model: "second".to_string(),
+                reasoning_effort: None,
+            },
+            SelectionSource::Tui,
+        )
+        .unwrap_err();
+    assert!(matches!(unknown, SelectionError::UnknownProvider(_)));
+
+    let selection = ModelSelection {
+        provider: "beta".to_string(),
+        model: "second".to_string(),
+        reasoning_effort: None,
+    };
+    let view = core
+        .select_model(selection.clone(), SelectionSource::Tui)
+        .unwrap();
+    assert_eq!(view.selected.as_ref().unwrap().model_key, "second");
+    assert!(view.pending);
+    assert!(view.last_used.is_none());
+
+    core.submit("hello").unwrap();
+    core.when_idle().await.unwrap();
+    let view = core.selection_view();
+    assert!(!view.pending, "{view:?}");
+    assert_eq!(view.last_used.as_ref().unwrap().provider_id, "beta");
+    assert_eq!(view.last_used.as_ref().unwrap().model_key, "second");
+    core.shutdown().unwrap();
+
+    let store = JsonlSessionStore::new(&sessions);
+    let mut handle = store.open(id, Access::Read).unwrap();
+    let events = handle.read_all().unwrap();
+    let changed = events
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::ModelSelectionChanged { from, to, .. } => Some((from, to)),
+            _ => None,
+        })
+        .expect("selection event");
+    assert!(changed.0.is_none());
+    assert_eq!(changed.1.model_key, "second");
+    let route = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.data {
+            SessionEventData::RequestHeader { header, .. } => header.route.clone(),
+            _ => None,
+        })
+        .expect("header route");
+    assert_eq!(route.provider_id, "beta");
+    assert_eq!(route.upstream_model, "mock-2");
+    drop(handle);
+
+    let core = aox_api::CoreHandle::open_local(
+        &sessions,
+        Some(id),
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let view = core.selection_view();
+    assert_eq!(view.selected.as_ref().unwrap().model_key, "second");
+    assert!(view.degraded.is_none(), "{view:?}");
+    core.shutdown().unwrap();
+}
