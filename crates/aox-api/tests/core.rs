@@ -3792,3 +3792,76 @@ fn browser_preset_config_maps_to_a_browser_mcp_server() {
         .iter()
         .all(|server| server.name != "browser"));
 }
+
+fn profile_settings(active: &str, patches: Vec<&str>) -> aox_config::ProfilesSettings {
+    aox_config::ProfilesSettings {
+        active: Some(active.to_string()),
+        definitions: std::collections::BTreeMap::from([(
+            active.to_string(),
+            aox_config::ProfileDefinition {
+                patches: patches.into_iter().map(str::to_string).collect(),
+            },
+        )]),
+    }
+}
+
+#[test]
+fn a_profile_selection_is_durable_in_the_session_header() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let root = temp.path().join("sessions");
+    let settings = CoreSettings {
+        workspace: workspace.clone(),
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        profiles: profile_settings("review", vec!["tools.read-only", "policy.manual"]),
+        profile: Some("review".to_string()),
+        ..CoreSettings::default()
+    };
+    let core = CoreHandle::open_local(&root, None, workspace.to_string_lossy(), &settings).unwrap();
+    let id = core.session_id();
+    assert_eq!(core.diagnostics().permission_mode, "default");
+    core.shutdown().unwrap();
+    let header = aox_session_jsonl::JsonlSessionStore::new(&root)
+        .header(id)
+        .unwrap();
+    assert_eq!(header.profile.as_deref(), Some("review"));
+
+    let mut reopened = settings.clone();
+    reopened.profiles.active = Some("auto".to_string());
+    reopened.profiles.definitions.insert(
+        "auto".to_string(),
+        aox_config::ProfileDefinition {
+            patches: vec!["policy.auto".to_string()],
+        },
+    );
+    reopened.profile = Some("auto".to_string());
+    reopened.permission_mode = PermissionMode::Auto;
+    let core =
+        CoreHandle::open_local(&root, Some(id), workspace.to_string_lossy(), &reopened).unwrap();
+    assert_eq!(core.diagnostics().permission_mode, "default");
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn an_unknown_patch_id_fails_closed() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let settings = CoreSettings {
+        workspace: workspace.clone(),
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        profiles: profile_settings("broken", vec!["missing.patch"]),
+        profile: Some("broken".to_string()),
+        ..CoreSettings::default()
+    };
+    let error = CoreHandle::open_local(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+    );
+    assert!(matches!(error, Err(aox_api::CoreError::Config(_))));
+}

@@ -1066,6 +1066,25 @@ protocol-only.
 `crates/aox-adapter` holds the shared newline framing, config loader, and MCP
 config validation used by both adapters.
 
+## Profiles and patch layers
+
+`[profiles]` names ordered patch stacks: `active` selects the default profile
+and `definitions.<name>.patches` lists patch ids in application order. Patch
+ids are plain Rust values registered by the runtime (`provider.anthropic`,
+`provider.openai`, `model.sonnet`, `model.haiku`, `tools.read-only`,
+`policy.manual`, `policy.auto`); a profile can overlay provider, model, allow
+and deny rules, and permission mode without executing configuration code.
+Unknown profile names, empty or duplicate patch lists, and unknown patch ids
+fail closed before the session is created. Applying a profile returns an
+`AppliedProfile` that records each patch's prior settings; reverting restores
+entries newest-first, so each layer's lifetime is reversible independently.
+
+The selected profile is applied before adapter resolution and runtime assembly.
+A new session writes the selection into its header; reopening uses the header
+profile even when the current configuration selects another one. A missing
+profile definition still fails the open, so a selection is replayable only when
+its definition exists. There is no Cordis or in-process plugin runtime.
+
 ## Configuration, performance, and quality
 
 Configuration precedence is launch flags > explicit `--config` >

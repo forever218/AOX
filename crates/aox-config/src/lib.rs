@@ -33,6 +33,85 @@ pub struct AoxConfig {
     pub plugins: PluginSettings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<aox_hooks::HookConfig>,
+    #[serde(default)]
+    pub profiles: ProfilesSettings,
+}
+
+/// Named, ordered profile definitions over registered patch ids.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfilesSettings {
+    /// Profile applied when none is requested explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    #[serde(default)]
+    pub definitions: BTreeMap<String, ProfileDefinition>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileDefinition {
+    /// Patch ids applied in order; ids are resolved by the runtime registry.
+    #[serde(default)]
+    pub patches: Vec<String>,
+}
+
+/// One resolved profile: its name and ordered patch ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfilePlan {
+    pub name: String,
+    pub patches: Vec<String>,
+}
+
+/// Resolves the requested profile, or the configured active profile.
+pub fn resolve_profile(
+    settings: &ProfilesSettings,
+    requested: Option<&str>,
+) -> Result<Option<ProfilePlan>, ConfigError> {
+    let name = requested
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| settings.active.clone())
+        .filter(|name| !name.is_empty());
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let Some(definition) = settings.definitions.get(&name) else {
+        return Err(ConfigError {
+            origin: ConfigSource::User,
+            key: "profiles.active".to_string(),
+            message: format!("unknown profile: {name}"),
+        });
+    };
+    if definition.patches.is_empty() {
+        return Err(ConfigError {
+            origin: ConfigSource::User,
+            key: format!("profiles.definitions.{name}.patches"),
+            message: "a profile must name at least one patch".to_string(),
+        });
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &definition.patches {
+        if id.is_empty() || id.chars().any(char::is_whitespace) {
+            return Err(ConfigError {
+                origin: ConfigSource::User,
+                key: format!("profiles.definitions.{name}.patches"),
+                message: format!("invalid patch id: {id:?}"),
+            });
+        }
+        if !seen.insert(id) {
+            return Err(ConfigError {
+                origin: ConfigSource::User,
+                key: format!("profiles.definitions.{name}.patches"),
+                message: format!("duplicate patch id: {id}"),
+            });
+        }
+    }
+    Ok(Some(ProfilePlan {
+        name,
+        patches: definition.patches.clone(),
+    }))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

@@ -3170,3 +3170,25 @@ while keeping the session log as the only message store.
 Reason: V2-40 requires an opt-in browser MCP preset, one client per session,
 namespacing, shutdown on close, open-world policy, and a mock-server test
 without adding an in-process browser stack.
+
+## D-106 Profiles are config-selected Rust patches, not a composition runtime
+
+- CC and DSH compose settings through host-specific profile or plugin layers.
+  AOX keeps a closed registry of plain-Rust patch ids and applies them to
+  `CoreSettings`; configuration selects a named profile and lists ids in order
+  but cannot introduce code, a Cordis plugin, or an in-process runtime.
+- Built-in ids cover provider, model, read-only tool policy, and manual/auto
+  permission mode. Unknown names, duplicate or empty lists, and unknown ids
+  fail closed before session creation. The selected name is written to the
+  session header and wins over the current configuration on reopen; a header
+  profile whose definition is missing fails the open rather than silently
+  falling back.
+- `AppliedProfile` keeps one snapshot per applied patch. Reverting restores
+  snapshots newest-first, which makes each entry's lifetime reversible without
+  re-deriving the base configuration.
+- Profiles are applied before adapter resolution and runtime assembly, so the
+  route, tools, and policy all see the same overlay.
+
+Reason: V2-41 requires ordered id-addressed patch layers, named profiles,
+durable selection, reversible entries, fail-closed unknown ids, and no plugin
+runtime.

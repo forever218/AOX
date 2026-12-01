@@ -5,6 +5,7 @@ mod acp_subagent;
 mod cards;
 mod mcp_elicitation;
 mod metrics;
+mod profiles;
 mod projections;
 mod runtime;
 mod subagents;
@@ -82,6 +83,7 @@ pub use cards::{
     derive_tool_cards, DiffKind, DiffLine, DiffView, ToolCardError, ToolCardStatus, ToolCardView,
 };
 pub use metrics::MetricsView;
+pub use profiles::{apply_profile, AppliedProfile, ProfileRegistry, SettingsPatch};
 pub use runtime::{Runtime, RuntimeBuilder, RuntimeProviders, SessionWorkspace, WorkspaceProvider};
 
 use crate::metrics::Metrics;
@@ -451,6 +453,10 @@ pub struct CoreSettings {
     pub plugin_market_strict: bool,
     pub plugin_keep_versions: usize,
     pub hooks: Vec<aox_hooks::HookConfig>,
+    /// Selected named profile; a session header wins over this value on open.
+    pub profile: Option<String>,
+    /// Named profile definitions available to the runtime.
+    pub profiles: aox_config::ProfilesSettings,
     /// Host-provided prompt hook execution; unset uses the session model.
     pub hook_prompt_runner: Option<Arc<dyn aox_hooks::PromptHookRunner>>,
     pub managed_policy: aox_config::ManagedPolicy,
@@ -513,6 +519,8 @@ impl Default for CoreSettings {
             plugin_market_strict: false,
             plugin_keep_versions: 5,
             hooks: Vec::new(),
+            profile: None,
+            profiles: aox_config::ProfilesSettings::default(),
             hook_prompt_runner: None,
             managed_policy: aox_config::ManagedPolicy::default(),
             managed_policy_source: None,
@@ -617,6 +625,8 @@ impl CoreSettings {
             plugin_market_strict: config.plugins.market_strict,
             plugin_keep_versions: config.plugins.keep_versions.clamp(1, 50),
             hooks: config.hooks.clone(),
+            profile: config.profiles.active.clone(),
+            profiles: config.profiles.clone(),
             hook_prompt_runner: None,
             managed_policy,
             managed_policy_source,
@@ -2728,10 +2738,26 @@ impl CoreHandle {
                 "read-only mode requires an existing session".to_string(),
             ));
         }
+        let session_root: PathBuf = session_root.into();
+        let store = JsonlSessionStore::new(session_root.clone());
+        let profile = builder
+            .profile()
+            .map(str::to_string)
+            .or_else(|| match &session {
+                SessionSpec::Open(id) => store
+                    .header(*id)
+                    .ok()
+                    .and_then(|header| header.profile)
+                    .or_else(|| settings.profile.clone()),
+                SessionSpec::New | SessionSpec::Create(_) => settings.profile.clone(),
+            });
+        let mut owned_settings = settings.clone();
+        owned_settings.profile = profile;
+        let requested = owned_settings.profile.clone();
+        crate::profiles::apply_profile(&mut owned_settings, requested.as_deref())?;
+        let settings = &owned_settings;
         let adapter = builder.resolve_adapter(settings)?;
         local_rules(settings)?;
-        let session_root = session_root.into();
-        let store = JsonlSessionStore::new(session_root.clone());
         let cwd = cwd.into();
         let cwd = match &session {
             SessionSpec::Open(_) => cwd,
@@ -2747,10 +2773,15 @@ impl CoreHandle {
         };
         let mut handle = match session {
             SessionSpec::Open(id) => store.open(id, access),
-            SessionSpec::New => store.create(SessionHeader::new(cwd)),
+            SessionSpec::New => {
+                let mut header = SessionHeader::new(cwd);
+                header.profile = settings.profile.clone();
+                store.create(header)
+            }
             SessionSpec::Create(id) => {
                 let mut header = SessionHeader::new(cwd);
                 header.id = id;
+                header.profile = settings.profile.clone();
                 store.create(header)
             }
         }

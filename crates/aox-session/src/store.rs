@@ -35,6 +35,9 @@ pub struct SessionHeader {
     pub delegation_depth: u32,
     #[serde(default)]
     pub origin: SessionOrigin,
+    /// Named runtime profile selected when the session was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 impl SessionHeader {
@@ -50,6 +53,7 @@ impl SessionHeader {
             seeded: false,
             delegation_depth: 0,
             origin: SessionOrigin::User,
+            profile: None,
         }
     }
 }

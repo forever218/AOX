@@ -807,6 +807,22 @@ summary；列表和 header 读取命中时直接使用，未命中时重算并�
 向量，只有位置替换或历史修复才重建。请求构造克隆共享 `Arc`，因此新增一条
 消息不会复制整个对话；replay 测试从日志重建出相同的 provider 请求。
 
+## 命名 profile 与补丁层
+
+`[profiles]` 定义有序补丁栈：`active` 选择默认 profile，
+`definitions.<name>.patches` 按顺序列出补丁 id。补丁 id 是运行时注册的
+纯 Rust 值（`provider.anthropic`、`provider.openai`、`model.sonnet`、
+`model.haiku`、`tools.read-only`、`policy.manual`、`policy.auto`）。
+profile 可以覆盖 provider、model、allow/deny 规则和权限模式，配置中不执行
+任何代码。未知 profile 名、空或重复补丁列表、未知补丁 id 都会在创建会话前
+失败关闭。应用 profile 返回记录每个补丁之前设置的 `AppliedProfile`；revert
+按从新到旧恢复条目，因此每层生命周期可独立回退。
+
+选中的 profile 在 adapter 解析和运行时装配之前应用。新会话把选择写入
+header；重新打开时 header profile 优先于当前配置的选择。缺少 profile 定义
+仍会使打开失败，因此只有定义存在时选择才可重放。不存在 Cordis 或进程内
+插件运行时。
+
 ## 12. 配置与发布
 
 配置优先级：启动参数 > 环境变量 > 项目 `.aox/config.toml` > 用户

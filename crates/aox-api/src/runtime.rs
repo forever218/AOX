@@ -72,6 +72,7 @@ impl Default for RuntimeProviders {
 #[derive(Clone, Default)]
 pub struct RuntimeBuilder {
     providers: RuntimeProviders,
+    profile: Option<String>,
 }
 
 impl RuntimeBuilder {
@@ -116,6 +117,18 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Selects a named profile for this assembly, overriding the settings
+    /// selection. Unknown names or patch ids fail closed.
+    #[must_use]
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
+        self
+    }
+
+    pub(crate) fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
     pub(crate) fn workspace_root(&self, requested: &Path) -> PathBuf {
         self.providers.workspace.project_root(requested)
     }
@@ -131,6 +144,10 @@ impl RuntimeBuilder {
     }
 
     pub fn build(&self, settings: &CoreSettings, start_mcp: bool) -> Result<Runtime, CoreError> {
+        let mut settings = settings.clone();
+        let requested = self.profile.clone().or_else(|| settings.profile.clone());
+        crate::profiles::apply_profile(&mut settings, requested.as_deref())?;
+        let settings = &settings;
         let workspace = self.providers.workspace.project_root(&settings.workspace);
         let adapter = self.resolve_adapter(settings)?;
         self.build_with_adapter(settings, &workspace, start_mcp, adapter)
