@@ -1,6 +1,7 @@
 //! Frontend API: a cloneable core handle, events, and conversation views.
 #![forbid(unsafe_code)]
 
+mod acp_subagent;
 mod cards;
 mod mcp_elicitation;
 mod metrics;
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use acp_subagent::AcpSubagentProvider;
 use aox_agent::{
     Agent, AgentConfig, AgentError, AgentSession, ApprovalFuture, ApprovalGate, EventObserver,
     Inbox, MemorySession, SessionAppender, StepInbox,
@@ -46,7 +48,8 @@ use aox_session::{
 };
 use aox_session_jsonl::{JsonlSessionHandle, JsonlSessionStore, StoreError};
 use aox_subagent::{
-    InProcessSubagentProvider, SubagentProvider, TaskTool, DEFAULT_MAX_ACTIVE, DEFAULT_MAX_DEPTH,
+    InProcessSubagentProvider, SubagentProvider, SubagentProviderRegistry, TaskTool,
+    DEFAULT_MAX_ACTIVE, DEFAULT_MAX_DEPTH,
 };
 pub use aox_subagent::{SubagentTaskStatus, SubagentTaskView};
 use aox_tools::QuestionGate;
@@ -439,6 +442,7 @@ pub struct CoreSettings {
     pub subagent_max_active: usize,
     pub subagent_model: Option<String>,
     pub subagent_prompt: Option<String>,
+    pub subagent_acp: Option<aox_config::AcpSettings>,
     pub team: Option<aox_team::TeamHandle>,
     pub plugin_errors: Vec<String>,
     pub plugin_market_index: Option<PathBuf>,
@@ -497,6 +501,7 @@ impl Default for CoreSettings {
             subagent_max_active: DEFAULT_MAX_ACTIVE,
             subagent_model: None,
             subagent_prompt: None,
+            subagent_acp: None,
             team: None,
             plugin_errors: Vec::new(),
             plugin_market_index: None,
@@ -595,6 +600,7 @@ impl CoreSettings {
             subagent_max_active: config.subagent.max_active.clamp(1, 16),
             subagent_model: config.subagent.model.clone(),
             subagent_prompt: config.subagent.prompt.clone(),
+            subagent_acp: config.subagent.acp.clone(),
             team: None,
             plugin_errors: Vec::new(),
             plugin_market_index,
@@ -2758,9 +2764,18 @@ impl CoreHandle {
                 provider.clone(),
                 agent_presets.clone(),
             )));
+            let mut provider_registry = SubagentProviderRegistry::new("in-process", task.clone());
+            if let Some(acp) = &settings.subagent_acp {
+                let provider: Arc<dyn SubagentProvider> = Arc::new(AcpSubagentProvider::new(
+                    acp.clone(),
+                    handle.header().clone(),
+                    agent.inbox(),
+                ));
+                provider_registry.register("acp", provider);
+            }
             agent = agent
-                .with_tool(Arc::new(TaskTool::with_catalog(
-                    task.clone(),
+                .with_tool(Arc::new(TaskTool::with_registry(
+                    Arc::new(provider_registry),
                     agent_presets,
                 )))
                 .with_tool(Arc::new(aox_subagent::ListAgentsTool::new(task.clone())))

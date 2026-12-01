@@ -128,6 +128,9 @@ async fn synchronous_subagent_returns_the_child_result() {
             preset: None,
             delivery: Delivery::Caller,
             cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: None,
+            max_depth: None,
         })
         .await
         .unwrap();
@@ -156,6 +159,9 @@ async fn background_task_can_be_stopped_from_the_registry() {
             preset: None,
             delivery: Delivery::Parent,
             cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: None,
+            max_depth: None,
         })
         .await
         .unwrap();
@@ -183,6 +189,9 @@ async fn background_subagent_submits_one_parent_notification() {
             preset: None,
             delivery: Delivery::Parent,
             cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: None,
+            max_depth: None,
         })
         .await
         .unwrap();
@@ -222,6 +231,9 @@ async fn cancelled_child_reports_aborted() {
             preset: None,
             delivery: Delivery::Caller,
             cancel: cancel.clone(),
+            cwd: None,
+            output_schema: None,
+            max_depth: None,
         })
         .await
         .unwrap();
@@ -240,6 +252,9 @@ async fn depth_and_capacity_are_enforced() {
             preset: None,
             delivery: Delivery::Caller,
             cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: None,
+            max_depth: None,
         })
         .await;
     assert!(matches!(error, Err(SubagentError::DepthExceeded)));
@@ -259,6 +274,9 @@ async fn depth_and_capacity_are_enforced() {
             preset: None,
             delivery: Delivery::Parent,
             cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: None,
+            max_depth: None,
         })
         .await
         .unwrap();
@@ -269,6 +287,9 @@ async fn depth_and_capacity_are_enforced() {
             preset: None,
             delivery: Delivery::Parent,
             cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: None,
+            max_depth: None,
         })
         .await;
     assert!(matches!(second, Err(SubagentError::Capacity)));
@@ -414,6 +435,9 @@ async fn agent_tools_list_wait_and_interrupt() {
             preset: None,
             delivery: Delivery::Caller,
             cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: None,
+            max_depth: None,
         })
         .await
         .unwrap();
@@ -459,6 +483,108 @@ async fn agent_tools_list_wait_and_interrupt() {
         .await
         .unwrap_err();
     assert!(error.message.contains("cannot resume"));
+}
+
+#[tokio::test]
+async fn output_schemas_validate_the_child_json() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"],
+        "additionalProperties": false
+    });
+    let (first, _) = provider(
+        factory(
+            vec![MockResponse::text(r#"{"answer": 42}"#)],
+            Duration::ZERO,
+        ),
+        1,
+        2,
+    );
+    let run = first
+        .start(SubagentStartRequest {
+            prompt: "answer".to_string(),
+            name: None,
+            preset: None,
+            delivery: Delivery::Caller,
+            cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: Some(schema.clone()),
+            max_depth: None,
+        })
+        .await
+        .unwrap();
+    let result = run.result.await.unwrap();
+    assert_eq!(result.stop_reason, SubagentStopReason::Completed);
+    assert_eq!(result.structured, Some(serde_json::json!({"answer": 42})));
+
+    let (second, _) = provider(
+        factory(
+            vec![MockResponse::text(r#"{"answer": "no"}"#)],
+            Duration::ZERO,
+        ),
+        1,
+        2,
+    );
+    let run = second
+        .start(SubagentStartRequest {
+            prompt: "answer".to_string(),
+            name: None,
+            preset: None,
+            delivery: Delivery::Caller,
+            cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: Some(schema),
+            max_depth: None,
+        })
+        .await
+        .unwrap();
+    let result = run.result.await.unwrap();
+    assert!(matches!(
+        result.stop_reason,
+        SubagentStopReason::Error { .. }
+    ));
+    assert!(result.structured.is_none());
+}
+
+#[test]
+fn capability_descriptors_reject_unsupported_requests() {
+    let capabilities = aox_subagent::SubagentCapabilities {
+        agent_preset: false,
+        output_schema: false,
+        depth_limit: false,
+    };
+    let base = || SubagentStartRequest {
+        prompt: "work".to_string(),
+        name: None,
+        preset: None,
+        delivery: Delivery::Caller,
+        cancel: CancellationToken::new(),
+        cwd: None,
+        output_schema: None,
+        max_depth: None,
+    };
+    let request = SubagentStartRequest {
+        preset: Some(AgentPreset {
+            name: "explore".to_string(),
+            description: "Explore".to_string(),
+            prompt: "Explore.".to_string(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: None,
+            permission_mode: None,
+            max_steps: None,
+            workspace_write: false,
+            shell_prefixes: Vec::new(),
+        }),
+        ..base()
+    };
+    assert!(capabilities.check(&request).is_err());
+    let request = SubagentStartRequest {
+        output_schema: Some(serde_json::json!({"type": "object"})),
+        ..base()
+    };
+    assert!(capabilities.check(&request).is_err());
 }
 
 #[test]

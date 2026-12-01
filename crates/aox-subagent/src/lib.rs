@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 
 mod presets;
+mod schema;
 mod tools;
+
+pub use schema::{validate_instance, validate_object_schema, MAX_SCHEMA_BYTES};
 
 pub use presets::{
     AgentCatalog, AgentPreset, DEFAULT_CHILD_STEPS, DEFAULT_PRESET, MAX_DESCRIPTION_CHARS,
@@ -80,6 +83,52 @@ pub struct SubagentStartRequest {
     pub preset: Option<AgentPreset>,
     pub delivery: Delivery,
     pub cancel: CancellationToken,
+    /// Child directory override. `None` inherits the parent's live directory.
+    pub cwd: Option<std::path::PathBuf>,
+    /// Object-rooted JSON Schema the child's final text must parse into.
+    pub output_schema: Option<Value>,
+    /// Absolute delegation-depth cap for this activation.
+    pub max_depth: Option<u32>,
+}
+
+/// Start-time options a provider supports. The provider rejects a request that
+/// asks for an unsupported option instead of silently ignoring it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubagentCapabilities {
+    pub agent_preset: bool,
+    pub output_schema: bool,
+    pub depth_limit: bool,
+}
+
+impl Default for SubagentCapabilities {
+    fn default() -> Self {
+        Self {
+            agent_preset: true,
+            output_schema: true,
+            depth_limit: true,
+        }
+    }
+}
+
+impl SubagentCapabilities {
+    pub fn check(&self, request: &SubagentStartRequest) -> Result<(), SubagentError> {
+        if request.preset.is_some() && !self.agent_preset {
+            return Err(SubagentError::Invalid(
+                "this subagent provider does not support agent presets".to_string(),
+            ));
+        }
+        if request.output_schema.is_some() && !self.output_schema {
+            return Err(SubagentError::Invalid(
+                "this subagent provider does not support output schemas".to_string(),
+            ));
+        }
+        if request.max_depth.is_some() && !self.depth_limit {
+            return Err(SubagentError::Invalid(
+                "this subagent provider does not support depth limits".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +175,8 @@ pub struct SubagentResult {
     pub child_id: SessionId,
     pub name: String,
     pub output: String,
+    /// Parsed result when the request declared an output schema.
+    pub structured: Option<Value>,
     pub usage: TokenUsage,
     pub tool_uses: usize,
     pub stop_reason: SubagentStopReason,
@@ -225,6 +276,11 @@ pub type SubagentFuture<'a> =
 
 pub trait SubagentProvider: Send + Sync {
     fn start<'a>(&'a self, request: SubagentStartRequest) -> SubagentFuture<'a>;
+
+    /// Start-time options this provider supports.
+    fn capabilities(&self) -> SubagentCapabilities {
+        SubagentCapabilities::default()
+    }
 
     fn continue_session<'a>(&'a self, _request: SubagentContinueRequest) -> SubagentFuture<'a> {
         Box::pin(async move {
@@ -442,8 +498,17 @@ impl InProcessSubagentProvider {
         if let Some(name) = &request.name {
             Self::validate_name(name)?;
         }
+        SubagentCapabilities::default().check(&request)?;
+        if let Some(schema) = &request.output_schema {
+            validate_object_schema(schema).map_err(|error| {
+                SubagentError::Invalid(format!("invalid output schema: {error}"))
+            })?;
+        }
         let depth = self.parent.delegation_depth.saturating_add(1);
-        if depth > self.max_depth {
+        let depth_cap = request
+            .max_depth
+            .map_or(self.max_depth, |cap| cap.min(self.max_depth));
+        if depth > depth_cap {
             return Err(SubagentError::DepthExceeded);
         }
         let previous = self.active.fetch_add(1, Ordering::SeqCst);
@@ -451,7 +516,15 @@ impl InProcessSubagentProvider {
             self.active.fetch_sub(1, Ordering::SeqCst);
             return Err(SubagentError::Capacity);
         }
-        let parent = self.parent_header();
+        let mut parent = self.parent_header();
+        if let Some(cwd) = &request.cwd {
+            let cwd = if cwd.is_absolute() {
+                cwd.clone()
+            } else {
+                std::path::Path::new(&parent.cwd).join(cwd)
+            };
+            parent.cwd = aox_types::display_path(&cwd);
+        }
         let child = match self.factory.create(&parent, depth, request.preset.as_ref()) {
             Ok(child) => child,
             Err(error) => {
@@ -465,6 +538,7 @@ impl InProcessSubagentProvider {
             request.name,
             request.delivery,
             request.cancel,
+            request.output_schema,
         ))
     }
 
@@ -475,6 +549,7 @@ impl InProcessSubagentProvider {
         name: Option<String>,
         delivery: Delivery,
         request_cancel: CancellationToken,
+        output_schema: Option<Value>,
     ) -> SubagentRun {
         let child_id = child.session.header().id;
         let name = name.unwrap_or_else(|| generated_name(child_id));
@@ -525,7 +600,14 @@ impl InProcessSubagentProvider {
         let records = self.records.clone();
         self.spawn(async move {
             let result = run_child(
-                child, prompt, run_cancel, delivery, inbox, child_id, run_name,
+                child,
+                prompt,
+                run_cancel,
+                delivery,
+                inbox,
+                child_id,
+                run_name,
+                output_schema,
             )
             .await;
             if let Some(record) = records
@@ -608,6 +690,7 @@ impl InProcessSubagentProvider {
             name,
             request.delivery,
             request.cancel,
+            None,
         ))
     }
 }
@@ -704,6 +787,7 @@ async fn run_child(
     inbox: Arc<Mutex<Inbox>>,
     child_id: SessionId,
     name: String,
+    output_schema: Option<Value>,
 ) -> SubagentResult {
     let start = Instant::now();
     let abort_reason: AbortReasonHandle = Arc::new(Mutex::new(AbortReason::UserCancel));
@@ -720,7 +804,7 @@ async fn run_child(
     let _ = child.session.flush();
     let events = child.session.events().unwrap_or_default();
     drop(child);
-    let stop_reason = match &outcome {
+    let mut stop_reason = match &outcome {
         Ok(TurnOutcome { reason, .. }) => stop_reason_for(reason),
         Err(error) => SubagentStopReason::Error {
             code: error.error_code(),
@@ -728,6 +812,28 @@ async fn run_child(
         },
     };
     let output = final_assistant_text(&events);
+    let mut structured = None;
+    if let (Some(schema), SubagentStopReason::Completed) = (&output_schema, &stop_reason) {
+        match serde_json::from_str::<Value>(output.trim()) {
+            Ok(value) => match validate_instance(schema, &value) {
+                Ok(()) => structured = Some(value),
+                Err(error) => {
+                    stop_reason = SubagentStopReason::Error {
+                        code: ErrorCode::SubagentFailed,
+                        message: format!(
+                            "subagent output did not match the requested schema: {error}"
+                        ),
+                    };
+                }
+            },
+            Err(error) => {
+                stop_reason = SubagentStopReason::Error {
+                    code: ErrorCode::SubagentFailed,
+                    message: format!("subagent output is not JSON: {error}"),
+                };
+            }
+        }
+    }
     let usage = usage_for(&events);
     let tool_uses = events
         .iter()
@@ -737,6 +843,7 @@ async fn run_child(
         child_id,
         name: name.clone(),
         output,
+        structured,
         usage,
         tool_uses,
         stop_reason,
@@ -931,7 +1038,7 @@ impl TaskTool {
 impl Tool for TaskTool {
     fn spec(&self) -> ToolSpec {
         let mut description = String::from(
-            "Delegate a task to an in-process subagent with its own session. Presets may be read-only or scoped to workspace writes and allowed shell prefixes.",
+            "Delegate a task to a subagent with its own session. In-process presets may be read-only or scoped to workspace writes and allowed shell prefixes; other providers run an isolated child.",
         );
         let names = self
             .agents
@@ -979,6 +1086,15 @@ impl Tool for TaskTool {
                         "wait": {
                             "type": "boolean",
                             "description": "Wait for the result (default true). Set false to run in the background and receive a task notification."
+                        },
+                        "output_schema": {
+                            "type": "object",
+                            "description": "Object-rooted JSON Schema the child's final message must parse into. The provider validates the schema and the result."
+                        },
+                        "max_depth": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Absolute delegation-depth cap for this child when the provider supports it."
                         }
                     },
                     "required": ["prompt"]
@@ -1009,21 +1125,11 @@ impl Tool for TaskTool {
                 .get("name")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let preset = match input
+            let explicit_agent = input
                 .get("agent")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                Some(agent) => Some(self.agents.get(agent).cloned().ok_or_else(|| {
-                    ToolError::new(format!(
-                        "unknown agent preset: {agent}; available: {}",
-                        self.agents.render_catalog()
-                    ))
-                    .with_code(ErrorCode::InvalidArguments)
-                })?),
-                None => self.agents.get(DEFAULT_PRESET).cloned(),
-            };
+                .filter(|name| !name.is_empty());
             let provider_name = input
                 .get("provider")
                 .and_then(Value::as_str)
@@ -1036,6 +1142,50 @@ impl Tool for TaskTool {
                 .map_err(|error| {
                     ToolError::new(error.to_string()).with_code(ErrorCode::InvalidArguments)
                 })?;
+            let capabilities = provider.capabilities();
+            let preset = if capabilities.agent_preset {
+                match explicit_agent {
+                    Some(agent) => Some(self.agents.get(agent).cloned().ok_or_else(|| {
+                        ToolError::new(format!(
+                            "unknown agent preset: {agent}; available: {}",
+                            self.agents.render_catalog()
+                        ))
+                        .with_code(ErrorCode::InvalidArguments)
+                    })?),
+                    None => self.agents.get(DEFAULT_PRESET).cloned(),
+                }
+            } else {
+                if let Some(agent) = explicit_agent {
+                    return Err(ToolError::new(format!(
+                        "this subagent provider does not support the agent preset: {agent}"
+                    ))
+                    .with_code(ErrorCode::InvalidArguments));
+                }
+                None
+            };
+            let output_schema = input.get("output_schema").cloned();
+            if let Some(schema) = &output_schema {
+                validate_object_schema(schema).map_err(|error| {
+                    ToolError::new(format!("invalid output schema: {error}"))
+                        .with_code(ErrorCode::InvalidArguments)
+                })?;
+                if !capabilities.output_schema {
+                    return Err(ToolError::new(
+                        "this subagent provider does not support output schemas",
+                    )
+                    .with_code(ErrorCode::InvalidArguments));
+                }
+            }
+            let max_depth = input
+                .get("max_depth")
+                .and_then(Value::as_u64)
+                .map(|depth| u32::try_from(depth).unwrap_or(u32::MAX));
+            if max_depth.is_some() && !capabilities.depth_limit {
+                return Err(
+                    ToolError::new("this subagent provider does not support depth limits")
+                        .with_code(ErrorCode::InvalidArguments),
+                );
+            }
             let agent_type = preset.as_ref().map(|preset| preset.name.clone());
             let wait = input.get("wait").and_then(Value::as_bool).unwrap_or(true);
             let request = SubagentStartRequest {
@@ -1048,6 +1198,9 @@ impl Tool for TaskTool {
                     Delivery::Parent
                 },
                 cancel: context.cancel.clone(),
+                cwd: Some(context.cwd.clone()),
+                output_schema,
+                max_depth,
             };
             let run = provider
                 .start(request)
@@ -1074,12 +1227,16 @@ impl Tool for TaskTool {
                     .with_code(ErrorCode::SubagentFailed)
             })?;
             let mut tool_result = if result.stop_reason.is_completed() {
-                let output = if result.output.trim().is_empty() {
+                let output = if let Some(structured) = &result.structured {
+                    serde_json::to_string_pretty(structured).unwrap_or_default()
+                } else if result.output.trim().is_empty() {
                     "(subagent returned no closing message)".to_string()
                 } else {
                     result.output.clone()
                 };
-                ToolResult::text(context.call_id, output, false)
+                let mut tool_result = ToolResult::text(context.call_id, output, false);
+                tool_result.canonical = result.structured.clone();
+                tool_result
             } else {
                 let (code, message) = match &result.stop_reason {
                     SubagentStopReason::Aborted => {
@@ -1104,6 +1261,7 @@ impl Tool for TaskTool {
                     "agent": agent_type,
                     "status": result.stop_reason.label(),
                     "output": truncate(&result.output, MAX_RESULT_CHARS),
+                    "structured": result.structured,
                     "usage": result.usage,
                     "tool_uses": result.tool_uses,
                     "duration_ms": result.duration.as_millis(),
@@ -1155,6 +1313,9 @@ mod tests {
             preset: None,
             delivery: Delivery::Parent,
             cancel: CancellationToken::new(),
+            cwd: None,
+            output_schema: None,
+            max_depth: None,
         };
         assert!(provider.start(request).await.is_err());
         let seen = factory

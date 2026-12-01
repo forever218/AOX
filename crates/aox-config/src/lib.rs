@@ -76,6 +76,41 @@ pub struct SubagentSettings {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Optional out-of-process Agent Client Protocol provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<AcpSettings>,
+}
+
+/// How the ACP client answers a child's `session/request_permission`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpPermission {
+    #[default]
+    Reject,
+    Allow,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AcpSettings {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub permission: AcpPermission,
+}
+
+impl Default for AcpSettings {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            permission: AcpPermission::Reject,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -98,6 +133,7 @@ impl Default for SubagentSettings {
             max_active: default_subagent_active(),
             model: None,
             prompt: None,
+            acp: None,
         }
     }
 }

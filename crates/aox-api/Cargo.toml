@@ -50,3 +50,8 @@ wiremock.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "aox-acp-fixture"
+path = "src/bin/acp-fixture.rs"
+test = false

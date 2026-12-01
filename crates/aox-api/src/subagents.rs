@@ -99,6 +99,9 @@ impl SkillForker for ProviderSkillForker {
                     preset,
                     delivery: Delivery::Caller,
                     cancel: request.cancel,
+                    cwd: None,
+                    output_schema: None,
+                    max_depth: None,
                 })
                 .await
                 .map_err(|error| error.to_string())?;
@@ -1105,6 +1108,9 @@ mod resume_tests {
                 preset: None,
                 delivery: Delivery::Caller,
                 cancel: CancellationToken::new(),
+                cwd: None,
+                output_schema: None,
+                max_depth: None,
             })
             .await
             .unwrap();

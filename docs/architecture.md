@@ -702,7 +702,18 @@ resumes an idle child or forks it, while `list_agents`, `wait_agent`, and
 and joined at shutdown. `[subagent]` configures
 enablement, depth, active capacity, a default model, and extra prompt text;
 providers are named in a registry and `task.provider` selects one (default
-`in-process`).
+`in-process`). Providers advertise `agentPreset`, `outputSchema`, and
+`depthLimit` capabilities; the task tool rejects a request for an unsupported
+option instead of ignoring it. An `output_schema` is an object-rooted schema in
+a closed subset; the provider parses the child's final message as JSON,
+validates it, and returns the value as the tool's canonical result. A child
+starts in the caller's directory unless the request names another one.
+`[subagent.acp]` registers an out-of-process `acp` provider: a fresh process
+per activation speaks newline-delimited JSON-RPC over stdio (`initialize`,
+`session/new`, one `session/prompt`, and `session/load` for a resumed child),
+collects committed `agent_message_chunk` text, auto-answers permission requests
+from configuration, scrubs credential-shaped environment variables, and maps
+the ACP stop reason. It advertises no preset, schema, or depth support.
 
 ## API and TUI
 

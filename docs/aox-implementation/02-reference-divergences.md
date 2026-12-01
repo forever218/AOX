@@ -2940,3 +2940,38 @@ precedence.
 
 Reason: V2-32 requires a typed command union, aliases and hints, availability
 filtering, immediate panels, and now/next/later queueing.
+
+## D-98 Subagents have capability-checked start options and an ACP provider
+
+- DSH advertises `agentOptions`, `agentPreset`, `outputSchema`, and
+  `depthLimit`; AOX advertises the latter three. The task tool drops its default
+  preset for a provider that does not support presets and rejects an explicit
+  preset, schema, or depth request before any child starts. There is no
+  model-route selection (`agentOptions`) yet.
+- `output_schema` is an object-rooted JSON Schema in a closed subset: type,
+  properties, required, additionalProperties, items, enum, const, oneOf/anyOf/
+  allOf, numeric/string/array bounds, and descriptions. `$ref`, pattern
+  properties, and other unbounded keywords are rejected. The schema is validated
+  before start; the child's final message must parse as JSON and validate, or the
+  run ends as `SubagentFailed`. A valid value becomes the task tool's canonical
+  result and appears under `meta.subagent.structured`.
+- A start request may set its own absolute-or-relative `cwd` and an absolute
+  depth cap. The in-process provider starts the child in that directory and
+  applies `min(request cap, provider max)`.
+- `[subagent.acp]` registers provider `acp`. Each activation starts a fresh
+  process (no pooling), performs `initialize`, `session/new` or `session/load`,
+  and one `session/prompt` over newline-delimited JSON-RPC on stdio. Only
+  committed `agent_message_chunk` text is collected; reasoning and tool traffic
+  stay in the child. Permission requests are auto-answered (`reject` by default,
+  or the first allow option with `allow`); credential-shaped environment
+  variables are removed before configured `env` is applied. Stop reasons map
+  `end_turn`/`max_tokens`/`cancelled` and treat everything else as an error.
+  The provider supports resume through `session/load`, does not support forking,
+  and advertises no preset, schema, or depth capability.
+- The task registry for ACP children is process-local and is not rebuilt from
+  the parent log after a restart; in-process children keep their durable
+  `aox.subagent` metadata.
+
+Reason: V2-33 requires object-rooted output schemas, capability checks before
+start, a per-child cwd and policy profile, and a registered ACP provider that
+spawns and resumes an out-of-process child.

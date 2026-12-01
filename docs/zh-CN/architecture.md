@@ -540,7 +540,16 @@ step 上限。声明 `write` 或 shell 前缀的预设可以增加工作区写�
 `list_agents`、`wait_agent`、`interrupt_agent` 操作同一份持久目录。所有子任务
 在核心关闭时取消并等待结束。`[subagent]` 可配置启用、
 深度、并发容量、默认模型和附加 prompt；provider 通过命名注册表管理，
-`task.provider` 选择，默认 `in-process`。
+`task.provider` 选择，默认 `in-process`。provider 声明 `agentPreset`、
+`outputSchema`、`depthLimit` 能力；`task` 工具对不支持的能力直接报错，而不是
+静默忽略。`output_schema` 必须是封闭子集内的对象根 schema；provider 将子代理
+最后一条消息解析为 JSON 并校验，校验值作为工具的 canonical 结果返回。子代理
+默认在调用方目录启动，请求可指定其他目录。`[subagent.acp]` 注册进程外
+`acp` provider：每次激活启动新进程，经 stdio 使用换行分隔的 JSON-RPC
+（`initialize`、`session/new`、一次 `session/prompt`，恢复时
+`session/load`），只收集已提交的 `agent_message_chunk` 文本，按配置自动应答
+权限请求，清除凭据形态的环境变量，并映射 ACP stop reason。它不声明预设、
+schema 或深度能力。
 
 ## 8. API 与 TUI
 
