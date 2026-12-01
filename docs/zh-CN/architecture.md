@@ -465,10 +465,13 @@ git 命令不再自动按只读放行：仓库的 `.git/config` 和 attributes �
 触发外部 diff、textconv、pager 或 fsmonitor 程序，因此 git 命令需要
 审批（除非显式启用 bypass）。
 
-工具边界支持声明式 `pre_tool_use`/`post_tool_use` hook：超时后按 JSON
-决策返回；policy 的拒绝始终优先，hook 的拒绝会短路，hook 的 ask 会强制
-进入审批，hook 的 allow 不能削弱拒绝或审批。每次执行记录为非 surface 的
-`hook_result` 事件。
+钩子是声明式事件总线而非第二套策略引擎：command、HTTP 与 prompt 执行器
+共享一套 JSON 协议，覆盖用户提交、会话开始/结束、Stop/SubagentStop、压缩
+前后、权限请求、通知、工作目录变化与受监视文件变化。hook 可以返回
+`additionalContext`、PreToolUse 的有界 `updatedInput`（派发前重新校验）或
+`watchPaths`；command hook 可先返回 `{"async":true}`，稍后以有界队列注入
+上下文。拒绝优先于询问，询问优先于允许；hook 的 allow 不能削弱策略拒绝或
+审批。每次执行记录为非 surface 的 `hook_result` 事件。
 
 ### 用户提问
 

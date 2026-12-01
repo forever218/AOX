@@ -458,6 +458,16 @@ Approvals reached during admission are deferred to the post-stream phase, so a
 prompt never blocks stream consumption. A shell failure skips later shell calls
 in the same batch (`ABORTED_BEFORE_DISPATCH`) while other tools continue.
 
+Hooks are a declarative event bus, not a second policy engine. Command, HTTP,
+and prompt executors share one JSON protocol; events cover the user prompt,
+session start/end, stop/subagent stop, compaction boundaries, permission
+requests, notifications, working-directory changes, and watched-file changes.
+A hook may return `additionalContext`, a bounded `updatedInput` for PreToolUse
+(re-validated before dispatch), or `watchPaths`; a command hook may answer
+`{"async":true}` early and deliver bounded context later through a queued
+injection. Deny precedes ask and ask precedes allow; a hook allow never
+overrides a policy deny or ask.
+
 Tools may call `ToolContext::report_progress`; the agent forwards each update to
 the host as an ephemeral `StreamDelta::ToolProgress` keyed by call id, redacted
 and length-capped. Progress is never written to the session log and may be

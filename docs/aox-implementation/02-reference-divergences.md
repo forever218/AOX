@@ -2866,3 +2866,43 @@ strict enterprise mode, and a Discover/install surface.
 Reason: V2-30 requires path activation, a watcher, invocation policy,
 policy-scoped allowed tools, fork execution through the subagent registry,
 post-compaction restoration, and built-in commands.
+
+## D-96 The hook bus has three executors and turn-boundary delivery
+
+- CC exposes 27 hook events with command, prompt, agent, and HTTP executors,
+  `if` matchers, async/rewake, `updatedInput`, and `additionalContext`. AOX
+  implements the V2-31 set: PreToolUse, PostToolUse, UserPromptSubmit,
+  SessionStart, SessionEnd, Stop, SubagentStop, PreCompact, PostCompact,
+  PermissionRequest, Notification, CwdChanged, FileChanged, and Elicitation,
+  with command, HTTP, and prompt executors. There is no agent executor and no
+  per-hook `if` matcher; `matcher` remains the tool-name prefix matcher.
+- `additionalContext` is accumulated per turn and delivered as one meta
+  `aox.context.hook` user message immediately before the next request, so tool
+  results stay adjacent to their assistant calls. A per-hook context cap and a
+  per-report cap bound the queue. `updatedInput` is honored only for
+  PreToolUse: it is schema-validated and the tool's own pre-check is re-run
+  before policy. PermissionRequest allow may also replace the input.
+- SessionStart fires once per durable session (a `hook_session_start` marker
+  prevents replay), SessionEnd fires once on a clean core shutdown, and
+  CwdChanged/FileChanged are observed at the next turn boundary. Watch paths
+  come from hook output, are capped, and are polled by modification stamp
+  rather than a background filesystem watcher. Async command hooks emit
+  `{"async":true}`, keep running, and deliver bounded context through a queue
+  drained on a later hook call or turn; output that arrives after the session
+  ends is dropped.
+- Stop and SubagentStop fire and are recorded, but a Stop decision does not
+  extend or block the turn (there is no Stop continuation loop). Notification
+  fires when the agent asks the user to approve a call or when a turn ends
+  blocked. Prompt hooks run through the agent's model adapter on a dedicated
+  runtime; the MCP elicitation registry has no prompt runner, so a prompt hook
+  on that path is an advisory warning.
+- HTTP hooks are redirect-free POSTs with a bounded response; header values
+  interpolate only environment variables listed in `allowed_env_vars`, and
+  CR/LF/NUL are stripped. AOX has no hook URL allowlist yet; the workspace
+  trust gate is the boundary. Hooks never become the report decision when they
+  only allow, and a PreToolUse allow still cannot override a policy deny or
+  ask.
+
+Reason: V2-31 requires the event bus, command/HTTP/prompt executors,
+additionalContext/updatedInput, bounded async injection, and unchanged deny
+precedence.

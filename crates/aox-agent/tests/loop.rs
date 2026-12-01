@@ -557,6 +557,8 @@ fn hook(event: HookEvent, matcher: Option<&str>, command: &str) -> HookConfig {
         event,
         matcher: matcher.map(ToOwned::to_owned),
         command: command.to_string(),
+        http: None,
+        prompt: None,
         timeout_ms: 10_000,
     }
 }
@@ -609,6 +611,53 @@ async fn a_pre_tool_hook_can_deny_and_is_audited() {
                 && payload["decision"] == "deny"
                 && payload["event"] == "pre_tool_use"
     )));
+}
+
+#[tokio::test]
+async fn a_hook_allow_cannot_override_a_policy_ask() {
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    let config = AgentConfig {
+        hooks: vec![hook(
+            HookEvent::PreToolUse,
+            Some("echo"),
+            &hook_command(r#"{"decision":"allow"}"#),
+        )],
+        ..AgentConfig::default()
+    };
+    let policy: Arc<dyn Policy> = Arc::new(PolicyEngine::new(
+        PermissionMode::Default,
+        RuleSet::default(),
+        ".",
+    ));
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![
+            MockResponse::tool_call(call_id, "echo", r#"{"text":"ok"}"#),
+            MockResponse::text("done"),
+        ])),
+        tools,
+        policy,
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    agent
+        .run_turn(&mut session, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let result = session
+        .events_snapshot()
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::ToolResult { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("tool result");
+    assert!(result.is_error);
+    assert_eq!(
+        result.error.as_ref().map(|error| error.code.as_str()),
+        Some("APPROVAL_UNAVAILABLE")
+    );
 }
 
 #[tokio::test]
@@ -3040,4 +3089,442 @@ async fn invoked_skills_are_restored_after_compaction() {
         1
     );
     assert_eq!(messages.last().unwrap().text(), "done");
+}
+
+#[tokio::test]
+async fn session_start_runs_once_and_hook_context_reaches_the_model() {
+    let config = AgentConfig {
+        hooks: vec![
+            hook(
+                HookEvent::SessionStart,
+                None,
+                &hook_command(r#"{"additionalContext":"start context"}"#),
+            ),
+            hook(
+                HookEvent::UserPromptSubmit,
+                None,
+                &hook_command(r#"{"additionalContext":"prompt context"}"#),
+            ),
+        ],
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![
+            MockResponse::text("one"),
+            MockResponse::text("two"),
+        ])),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    agent
+        .run_turn(&mut session, "first", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    agent
+        .run_turn(&mut session, "second", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let events = session.events_snapshot();
+    let session_starts = events
+        .iter()
+        .filter(|event| {
+            matches!(&event.data, SessionEventData::Custom { type_name, payload }
+                if type_name == "hook_result" && payload["event"] == "session_start")
+        })
+        .count();
+    assert_eq!(session_starts, 1);
+    let prompt_submits = events
+        .iter()
+        .filter(|event| {
+            matches!(&event.data, SessionEventData::Custom { type_name, payload }
+                if type_name == "hook_result" && payload["event"] == "user_prompt_submit")
+        })
+        .count();
+    assert_eq!(prompt_submits, 2);
+    let messages = try_derive_messages(events).unwrap();
+    let hook_context = messages
+        .iter()
+        .filter(|message| {
+            message.source
+                == MessageSource::Plugin {
+                    name: "aox.context.hook".to_string(),
+                }
+        })
+        .map(Message::text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(hook_context.contains("start context"), "{hook_context}");
+    assert!(hook_context.contains("prompt context"), "{hook_context}");
+}
+
+#[tokio::test]
+async fn a_user_prompt_hook_can_block_the_turn() {
+    let config = AgentConfig {
+        hooks: vec![hook(
+            HookEvent::UserPromptSubmit,
+            None,
+            &hook_command(r#"{"decision":"deny","reason":"not allowed"}"#),
+        )],
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(Vec::new())),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    let outcome = agent
+        .run_turn(&mut session, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.reason,
+        TurnEndReason::Blocked {
+            reason: "not allowed".to_string()
+        }
+    );
+    assert!(!session
+        .events_snapshot()
+        .iter()
+        .any(|event| matches!(event.data, SessionEventData::AssistantMessage { .. })));
+}
+
+#[tokio::test]
+async fn a_pre_tool_hook_can_replace_the_tool_input() {
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    let config = AgentConfig {
+        hooks: vec![hook(
+            HookEvent::PreToolUse,
+            Some("echo"),
+            &hook_command(r#"{"updatedInput":{"text":"hooked"}}"#),
+        )],
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![
+            MockResponse::tool_call(call_id, "echo", r#"{"text":"original"}"#),
+            MockResponse::text("done"),
+        ])),
+        tools,
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    let outcome = agent
+        .run_turn(&mut session, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    let result = session
+        .events_snapshot()
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::ToolResult { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("tool result");
+    assert!(!result.is_error);
+    assert_eq!(result.text_content(), "hooked");
+}
+
+#[tokio::test]
+async fn a_permission_request_hook_can_allow_without_the_gate() {
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    let policy: Arc<dyn Policy> = Arc::new(PolicyEngine::new(
+        PermissionMode::Default,
+        RuleSet::default(),
+        ".",
+    ));
+    let config = AgentConfig {
+        hooks: vec![hook(
+            HookEvent::PermissionRequest,
+            Some("echo"),
+            &hook_command(r#"{"decision":"allow"}"#),
+        )],
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![
+            MockResponse::tool_call(call_id, "echo", r#"{"text":"ok"}"#),
+            MockResponse::text("done"),
+        ])),
+        tools,
+        policy,
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    let outcome = agent
+        .run_turn(&mut session, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    let events = session.events_snapshot();
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::ApprovalDecided {
+            outcome: ApprovalOutcome::AllowedOnce,
+            ..
+        }
+    )));
+    let result = events
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::ToolResult { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("tool result");
+    assert!(!result.is_error, "{}", result.text_content());
+}
+
+#[tokio::test]
+async fn cwd_and_file_change_hooks_fire_at_turn_boundaries() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let watched = temp.path().join("watched.txt");
+    std::fs::write(&watched, "one").unwrap();
+    let start = serde_json::json!({"watchPaths": [watched.to_string_lossy()]}).to_string();
+    let config = AgentConfig {
+        hooks: vec![
+            hook(HookEvent::SessionStart, None, &hook_command(&start)),
+            hook(
+                HookEvent::CwdChanged,
+                None,
+                &hook_command(r#"{"additionalContext":"cwd changed"}"#),
+            ),
+            hook(
+                HookEvent::FileChanged,
+                None,
+                &hook_command(r#"{"additionalContext":"file changed"}"#),
+            ),
+        ],
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![
+            MockResponse::text("one"),
+            MockResponse::text("two"),
+        ])),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    agent
+        .run_turn(&mut session, "first", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let first_events = session.events_snapshot();
+    assert!(!first_events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::Custom { payload, .. }
+            if payload["event"] == "file_changed" || payload["event"] == "cwd_changed"
+    )));
+    std::fs::write(&watched, "two").unwrap();
+    let next = temp.path().join("next");
+    std::fs::create_dir_all(&next).unwrap();
+    session
+        .append(&[NewSessionEvent::new(
+            SessionEventData::WorkingDirectoryChanged {
+                cwd: next.to_string_lossy().to_string(),
+            },
+        )])
+        .unwrap();
+    session.flush().unwrap();
+    agent
+        .run_turn(&mut session, "second", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let events = session.events_snapshot();
+    for name in ["cwd_changed", "file_changed"] {
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.data,
+                SessionEventData::Custom { payload, .. } if payload["event"] == name
+            )),
+            "{name} did not fire"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stop_and_subagent_stop_hooks_follow_the_session_origin() {
+    let root_config = AgentConfig {
+        hooks: vec![hook(HookEvent::Stop, None, &hook_command("{}"))],
+        ..AgentConfig::default()
+    };
+    let root_agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![MockResponse::text("done")])),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        root_config,
+    );
+    let mut root = MemorySession::new(".");
+    root_agent
+        .run_turn(&mut root, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert!(root.events_snapshot().iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::Custom { payload, .. } if payload["event"] == "stop"
+    )));
+
+    let child_config = AgentConfig {
+        hooks: vec![hook(HookEvent::SubagentStop, None, &hook_command("{}"))],
+        ..AgentConfig::default()
+    };
+    let child_agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![MockResponse::text("done")])),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        child_config,
+    );
+    let mut header = SessionHeader::new(".");
+    header.origin = aox_session::SessionOrigin::Subagent;
+    header.delegation_depth = 1;
+    let mut child = MemorySession::from_events(header, Vec::new());
+    child_agent
+        .run_turn(&mut child, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let events = child.events_snapshot();
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::Custom { payload, .. } if payload["event"] == "subagent_stop"
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::Custom { payload, .. } if payload["event"] == "stop"
+    )));
+}
+
+#[tokio::test]
+async fn compaction_fires_pre_and_post_hooks() {
+    use aox_compact::CompactionPolicy;
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    let config = AgentConfig {
+        max_retries: 0,
+        compaction: CompactionPolicy {
+            trigger_tokens: Some(900),
+            retain_percent: 0,
+            ..CompactionPolicy::default()
+        },
+        hooks: vec![
+            hook(HookEvent::PreCompact, None, &hook_command("{}")),
+            hook(HookEvent::PostCompact, None, &hook_command("{}")),
+        ],
+        ..AgentConfig::default()
+    };
+    let responses = vec![
+        single_tool_call(call_id, "echo", r#"{"text":"tool output"}"#, 900),
+        MockResponse::text("<summary>condensed history</summary>"),
+        MockResponse::text("done"),
+    ];
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(responses)),
+        tools,
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    agent
+        .run_turn(&mut session, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let events = session.events_snapshot();
+    for name in ["pre_compact", "post_compact"] {
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.data,
+                SessionEventData::Custom { payload, .. } if payload["event"] == name
+            )),
+            "{name} did not fire"
+        );
+    }
+}
+
+#[tokio::test]
+async fn async_hook_output_is_injected_on_a_later_turn_within_budget() {
+    let command = if cfg!(windows) {
+        "Write-Output '{\"async\":true}'; Start-Sleep -Milliseconds 250; Write-Output '{\"additionalContext\":\"late hook context\"}'"
+    } else {
+        "printf '%s\n' '{\"async\":true}'; sleep 0.25; printf '%s\n' '{\"additionalContext\":\"late hook context\"}'"
+    };
+    let config = AgentConfig {
+        hooks: vec![hook(HookEvent::PostToolUse, Some("echo"), command)],
+        ..AgentConfig::default()
+    };
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![
+            MockResponse::tool_call(call_id, "echo", r#"{"text":"ok"}"#),
+            MockResponse::text("done"),
+            MockResponse::text("second"),
+        ])),
+        tools,
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    agent
+        .run_turn(&mut session, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    agent
+        .run_turn(&mut session, "again", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let messages = try_derive_messages(session.events_snapshot()).unwrap();
+    let context = messages
+        .iter()
+        .filter(|message| {
+            message.source
+                == MessageSource::Plugin {
+                    name: "aox.context.hook".to_string(),
+                }
+        })
+        .map(Message::text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(context.contains("late hook context"), "{context}");
+}
+
+#[tokio::test]
+async fn a_blocked_turn_fires_a_notification_hook() {
+    let config = AgentConfig {
+        hooks: vec![
+            hook(
+                HookEvent::UserPromptSubmit,
+                None,
+                &hook_command(r#"{"decision":"deny","reason":"no"}"#),
+            ),
+            hook(HookEvent::Notification, None, &hook_command("{}")),
+        ],
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(Vec::new())),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    agent
+        .run_turn(&mut session, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert!(session.events_snapshot().iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::Custom { payload, .. } if payload["event"] == "notification"
+    )));
 }

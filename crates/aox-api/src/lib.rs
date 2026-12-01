@@ -4570,7 +4570,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             _ = start_gate.wait() => break,
             command = commands.recv() => {
                 match command {
-                    Some(Command::Shutdown) | None => return,
+                    Some(Command::Shutdown) | None => {
+                        agent.session_end_hook().await;
+                        return;
+                    }
                     Some(Command::Cancel { keep_inbox, .. }) => {
                         if !keep_inbox {
                             clear_inbox(&inbox, &events);
@@ -5022,6 +5025,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             }
         };
         if shutdown {
+            agent.session_end_hook().await;
             if let Some(mode) = pending_mode.take() {
                 if agent.permission_mode() == Some(mode) {
                     apply_permission_mode(&mut *session, &agent, &io, mode);
@@ -5109,6 +5113,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             &goal,
         );
     }
+    agent.session_end_hook().await;
     if let Some(provider) = &subagents {
         provider.shutdown(std::time::Duration::from_secs(5)).await;
     }

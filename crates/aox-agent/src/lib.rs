@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use aox_attachment::AttachmentStore;
 use aox_compact::{
@@ -49,10 +49,10 @@ use aox_tools::{
     ToolRegistry, ToolResultSpiller, ToolScheduler, ToolScopeContext,
 };
 use aox_types::{
-    redact_secrets, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest, ContentBlock,
-    ErrorCode, GoalAuthority, GoalChange, Message, MessageKey, MessageRole, MessageSource,
-    PermissionDecision, PermissionMode, PresentedFile, StepId, TodoItem, ToolCallId, ToolResult,
-    ToolSchema, TurnId, EXIT_PLAN_MODE_TOOL,
+    display_path, redact_secrets, AbortReason, ApiErrorClass, ApprovalOutcome, ApprovalRequest,
+    ContentBlock, ErrorCode, GoalAuthority, GoalChange, Message, MessageKey, MessageRole,
+    MessageSource, PermissionDecision, PermissionMode, PresentedFile, StepId, TodoItem, ToolCallId,
+    ToolResult, ToolSchema, TurnId, EXIT_PLAN_MODE_TOOL,
 };
 use futures_util::{pin_mut, StreamExt};
 use serde_json::{json, Value};
@@ -74,6 +74,12 @@ const MAX_INVOKED_SKILLS: usize = 16;
 const MAX_INVOKED_SKILL_CHARS: usize = 8_000;
 const MAX_INVOKED_SKILLS_CHARS: usize = 32_000;
 const MAX_SKILL_ALLOWED_TOOLS: usize = 32;
+const MAX_HOOK_CONTEXT_CHARS: usize = 16_000;
+const MAX_HOOK_ASYNC_INJECTIONS: usize = 8;
+const MAX_WATCHED_FILES: usize = 64;
+const HOOK_PROMPT_SYSTEM: &str = "You evaluate a lifecycle hook condition. Respond with only a JSON object: {\"ok\": true} when the condition is met, or {\"ok\": false, \"reason\": \"short reason\"} otherwise. Do not use tools.";
+const SESSION_START_MARKER: &str = "hook_session_start";
+const HOOK_CONTEXT_SOURCE: &str = "aox.context.hook";
 
 /// Model-visible notice appended when the user approves leaving plan mode.
 const PLAN_APPROVED_MESSAGE: &str = "Plan mode is off. The user approved the plan shown in the previous tool result; start implementing it now. Do not repeat the plan or ask for approval again.";
@@ -689,6 +695,71 @@ enum TurnStreamFailure {
     Agent(AgentError),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileFingerprint {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileFingerprint {
+    fn read(path: &Path) -> Self {
+        let metadata = std::fs::metadata(path).ok();
+        Self {
+            modified: metadata
+                .as_ref()
+                .and_then(|metadata| metadata.modified().ok()),
+            len: metadata.map_or(0, |metadata| metadata.len()),
+        }
+    }
+}
+
+/// Evaluates prompt hooks with the agent's own adapter on a dedicated runtime.
+/// The registry runs inside a blocking task, so blocking on a fresh runtime is
+/// safe and keeps the hook off the async worker threads.
+struct ModelPromptHookRunner {
+    adapter: Arc<dyn LlmAdapter>,
+    provider: String,
+    model: String,
+}
+
+impl aox_hooks::PromptHookRunner for ModelPromptHookRunner {
+    fn run(&self, model: Option<&str>, condition: &str, payload: &Value) -> Result<Value, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("prompt hook runtime failed: {error}"))?;
+        let model = model.unwrap_or(&self.model).to_string();
+        runtime.block_on(async {
+            let request = ModelRequest {
+                provider: self.provider.clone(),
+                model,
+                system: Some(HOOK_PROMPT_SYSTEM.to_string()),
+                cache_boundary: None,
+                messages: vec![Message::user(format!(
+                    "{condition}\n\nHook input:\n{payload}"
+                ))],
+                tools: Vec::new(),
+                max_output_tokens: 512,
+                reasoning_effort: None,
+            };
+            let cancel = CancellationToken::new();
+            let stream = self.adapter.stream(&request, cancel.clone());
+            let collected =
+                collect_stream_with(stream, &cancel, Some(Duration::from_secs(30)), None)
+                    .await
+                    .map_err(|failure| failure.error.to_string())?;
+            let text = collected
+                .output
+                .content
+                .iter()
+                .filter_map(ContentBlock::as_text)
+                .collect::<String>();
+            serde_json::from_str(text.trim())
+                .map_err(|error| format!("prompt hook returned invalid JSON: {error}"))
+        })
+    }
+}
+
 pub struct Agent {
     llm: Arc<dyn LlmAdapter>,
     tools: ToolRegistry,
@@ -714,6 +785,10 @@ pub struct Agent {
     post_compact: Option<Arc<dyn PostCompactContext>>,
     skill_activator: Option<Arc<dyn SkillPathActivator>>,
     invoked_skills: Arc<Mutex<Vec<InvokedSkill>>>,
+    pending_hook_context: Arc<Mutex<Vec<String>>>,
+    last_cwd: Mutex<Option<String>>,
+    watched_files: Mutex<BTreeMap<PathBuf, FileFingerprint>>,
+    watch_restored: Mutex<bool>,
     workspace: WorkspaceRecorder,
     hooks: aox_hooks::HookRegistry,
     admission: std::sync::Arc<aox_tools::ToolAdmission>,
@@ -891,7 +966,13 @@ impl Agent {
         policy: Arc<dyn Policy>,
         config: AgentConfig,
     ) -> Self {
-        let hooks = aox_hooks::HookRegistry::new(config.hooks.clone());
+        let hooks = aox_hooks::HookRegistry::new(config.hooks.clone()).with_prompt_runner(
+            Arc::new(ModelPromptHookRunner {
+                adapter: llm.clone(),
+                provider: config.provider.clone(),
+                model: config.model.clone(),
+            }),
+        );
         Self {
             llm,
             tools,
@@ -917,6 +998,10 @@ impl Agent {
             post_compact: None,
             skill_activator: None,
             invoked_skills: Arc::new(Mutex::new(Vec::new())),
+            pending_hook_context: Arc::new(Mutex::new(Vec::new())),
+            last_cwd: Mutex::new(None),
+            watched_files: Mutex::new(BTreeMap::new()),
+            watch_restored: Mutex::new(false),
             workspace: WorkspaceRecorder::default(),
             hooks,
             admission: std::sync::Arc::new(aox_tools::ToolAdmission::new()),
@@ -1182,6 +1267,17 @@ impl Agent {
     #[must_use]
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    /// Fires SessionEnd hooks once during a clean shutdown. The host owns the
+    /// shutdown boundary; decisions and context are not actionable here.
+    pub async fn session_end_hook(&self) {
+        if self.hooks.is_empty() {
+            return;
+        }
+        let _ = self
+            .run_hooks(aox_hooks::HookEvent::SessionEnd, None, json!({}))
+            .await;
     }
 
     /// Replaces the runtime-context providers refreshed before each turn.
@@ -1496,6 +1592,7 @@ impl Agent {
             &cwd,
             &projection_todos(events),
         )?;
+        self.flush_hook_context(session, observer, events)?;
         if let Some(rebuilder) = &self.post_compact {
             surface
                 .sync(events)
@@ -1550,6 +1647,9 @@ impl Agent {
             .map_err(|error| AgentError::Derive(error.to_string()))?;
         let mut tool_history = ToolHistoryProjection::from_events(&events);
         let turn = next_turn(&events);
+        let resumed = events
+            .iter()
+            .any(|event| matches!(event.data, SessionEventData::TurnStart { .. }));
         self.restore_discovered_tools(&events);
         let cwd = session.working_directory();
         let mut scope = self.tool_scope(&cwd);
@@ -1590,6 +1690,38 @@ impl Agent {
             &cwd,
             &carried_todos,
         )?;
+        let prompt_text = message.text();
+        self.run_early_session_hooks(session, observer.as_ref(), &mut events, &cwd, resumed)
+            .await?;
+        let submit = self
+            .run_hooks(
+                aox_hooks::HookEvent::UserPromptSubmit,
+                None,
+                json!({"prompt": prompt_text, "cwd": cwd}),
+            )
+            .await;
+        self.record_hook_report(
+            session,
+            observer.as_ref(),
+            &mut events,
+            aox_hooks::HookEvent::UserPromptSubmit,
+            &submit,
+        )?;
+        if submit.is_deny() {
+            return self
+                .end_turn(
+                    session,
+                    observer.as_ref(),
+                    &mut events,
+                    turn,
+                    TurnEndReason::Blocked {
+                        reason: submit
+                            .reason
+                            .unwrap_or_else(|| "blocked by a UserPromptSubmit hook".to_string()),
+                    },
+                )
+                .await;
+        }
         append(
             session,
             observer.as_ref(),
@@ -1645,24 +1777,29 @@ impl Agent {
 
         loop {
             if cancel.is_cancelled() {
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::Aborted {
-                        reason: current_abort_reason(&abort_reason),
-                    },
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::Aborted {
+                            reason: current_abort_reason(&abort_reason),
+                        },
+                    )
+                    .await;
             }
+            self.flush_hook_context(session, observer.as_ref(), &mut events)?;
             if step.get() > self.config.max_steps {
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::MaxSteps,
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::MaxSteps,
+                    )
+                    .await;
             }
 
             let live_mode = self.policy.mode().unwrap_or(PermissionMode::Auto);
@@ -1768,15 +1905,17 @@ impl Agent {
 
             if cancel.is_cancelled() {
                 step_end(session, observer.as_ref(), &mut events, turn, step)?;
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::Aborted {
-                        reason: current_abort_reason(&abort_reason),
-                    },
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::Aborted {
+                            reason: current_abort_reason(&abort_reason),
+                        },
+                    )
+                    .await;
             }
 
             surface
@@ -1796,16 +1935,18 @@ impl Agent {
                 u64::from(max_output_tokens),
             ) {
                 step_end(session, observer.as_ref(), &mut events, turn, step)?;
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::Blocked {
-                        reason: "prompt is too long; compact the session before continuing"
-                            .to_string(),
-                    },
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::Blocked {
+                            reason: "prompt is too long; compact the session before continuing"
+                                .to_string(),
+                        },
+                    )
+                    .await;
             }
 
             let header = request_header(
@@ -1884,15 +2025,17 @@ impl Agent {
                 Err(error) => {
                     if cancel.is_cancelled() {
                         step_end(session, observer.as_ref(), &mut events, turn, step)?;
-                        return self.end_turn(
-                            session,
-                            observer.as_ref(),
-                            &mut events,
-                            turn,
-                            TurnEndReason::Aborted {
-                                reason: current_abort_reason(&abort_reason),
-                            },
-                        );
+                        return self
+                            .end_turn(
+                                session,
+                                observer.as_ref(),
+                                &mut events,
+                                turn,
+                                TurnEndReason::Aborted {
+                                    reason: current_abort_reason(&abort_reason),
+                                },
+                            )
+                            .await;
                     }
                     let overflow = matches!(
                         &error,
@@ -1946,15 +2089,17 @@ impl Agent {
                     }
                     if cancel.is_cancelled() {
                         step_end(session, observer.as_ref(), &mut events, turn, step)?;
-                        return self.end_turn(
-                            session,
-                            observer.as_ref(),
-                            &mut events,
-                            turn,
-                            TurnEndReason::Aborted {
-                                reason: current_abort_reason(&abort_reason),
-                            },
-                        );
+                        return self
+                            .end_turn(
+                                session,
+                                observer.as_ref(),
+                                &mut events,
+                                turn,
+                                TurnEndReason::Aborted {
+                                    reason: current_abort_reason(&abort_reason),
+                                },
+                            )
+                            .await;
                     }
                     step_end(session, observer.as_ref(), &mut events, turn, step)?;
                     self.record_workspace_changes(session, observer.as_ref(), &mut events, turn)?;
@@ -2039,15 +2184,17 @@ impl Agent {
                     false,
                 )?;
                 step_end(session, observer.as_ref(), &mut events, turn, step)?;
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::Aborted {
-                        reason: current_abort_reason(&abort_reason),
-                    },
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::Aborted {
+                            reason: current_abort_reason(&abort_reason),
+                        },
+                    )
+                    .await;
             }
             if output.finish == FinishReason::Length {
                 discard_early(
@@ -2124,13 +2271,15 @@ impl Agent {
                             step = step.next();
                             continue;
                         }
-                        return self.end_turn(
-                            session,
-                            observer.as_ref(),
-                            &mut events,
-                            turn,
-                            TurnEndReason::MaxTokens,
-                        );
+                        return self
+                            .end_turn(
+                                session,
+                                observer.as_ref(),
+                                &mut events,
+                                turn,
+                                TurnEndReason::MaxTokens,
+                            )
+                            .await;
                     }
                 }
             }
@@ -2159,13 +2308,15 @@ impl Agent {
                     step = step.next();
                     continue;
                 }
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::Completed,
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::Completed,
+                    )
+                    .await;
             }
 
             if cancel.is_cancelled() {
@@ -2180,15 +2331,17 @@ impl Agent {
                     true,
                 )?;
                 step_end(session, observer.as_ref(), &mut events, turn, step)?;
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::Aborted {
-                        reason: current_abort_reason(&abort_reason),
-                    },
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::Aborted {
+                            reason: current_abort_reason(&abort_reason),
+                        },
+                    )
+                    .await;
             }
 
             let live_mode = self.policy.mode().unwrap_or(PermissionMode::Auto);
@@ -2516,35 +2669,41 @@ impl Agent {
             step_end(session, observer.as_ref(), &mut events, turn, step)?;
 
             if cancel.is_cancelled() {
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::Aborted {
-                        reason: current_abort_reason(&abort_reason),
-                    },
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::Aborted {
+                            reason: current_abort_reason(&abort_reason),
+                        },
+                    )
+                    .await;
             }
             // A cancelled plan review concludes the turn, matching DSH; the
             // tool result and the still-active plan mode stay durable.
             if plan_review_cancelled {
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::Completed,
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::Completed,
+                    )
+                    .await;
             }
             if step.get() >= self.config.max_steps {
-                return self.end_turn(
-                    session,
-                    observer.as_ref(),
-                    &mut events,
-                    turn,
-                    TurnEndReason::MaxSteps,
-                );
+                return self
+                    .end_turn(
+                        session,
+                        observer.as_ref(),
+                        &mut events,
+                        turn,
+                        TurnEndReason::MaxSteps,
+                    )
+                    .await;
             }
             step = step.next();
         }
@@ -2622,6 +2781,14 @@ impl Agent {
         surface
             .sync(events)
             .map_err(|error| AgentError::Derive(error.to_string()))?;
+        self.run_compaction_hook(
+            aox_hooks::HookEvent::PreCompact,
+            session,
+            observer,
+            events,
+            turn,
+        )
+        .await?;
         let (context_window, max_output_tokens) = self.model_limits(&base.model);
         let mut outcome = CompactionOutcome::default();
         let candidates = self
@@ -2685,6 +2852,14 @@ impl Agent {
                     })],
                 )?;
                 session.flush()?;
+                self.run_compaction_hook(
+                    aox_hooks::HookEvent::PostCompact,
+                    session,
+                    observer,
+                    events,
+                    turn,
+                )
+                .await?;
                 self.compaction_failures.store(0, Ordering::Relaxed);
                 self.rebuild_context_after_compaction(session, observer, events, surface)?;
                 return Ok(outcome);
@@ -2708,6 +2883,14 @@ impl Agent {
                     })],
                 )?;
                 session.flush()?;
+                self.run_compaction_hook(
+                    aox_hooks::HookEvent::PostCompact,
+                    session,
+                    observer,
+                    events,
+                    turn,
+                )
+                .await?;
                 self.compaction_failures.store(0, Ordering::Relaxed);
                 self.rebuild_context_after_compaction(session, observer, events, surface)?;
             }
@@ -2949,6 +3132,14 @@ impl Agent {
                 })],
             )?;
             session.flush()?;
+            self.run_compaction_hook(
+                aox_hooks::HookEvent::PostCompact,
+                session,
+                observer,
+                events,
+                turn,
+            )
+            .await?;
             self.compaction_failures.store(0, Ordering::Relaxed);
             self.rebuild_context_after_compaction(session, observer, events, surface)?;
             outcome.summarized = true;
@@ -2980,9 +3171,286 @@ impl Agent {
         }
         let hooks = self.hooks.clone();
         let tool_name = tool_name.map(ToOwned::to_owned);
-        tokio::task::spawn_blocking(move || hooks.run(event, tool_name.as_deref(), &payload))
-            .await
-            .unwrap_or_default()
+        let report =
+            tokio::task::spawn_blocking(move || hooks.run(event, tool_name.as_deref(), &payload))
+                .await
+                .unwrap_or_default();
+        if !report.additional_context.is_empty() {
+            self.queue_hook_context(report.additional_context.iter().cloned());
+        }
+        let async_results = self.hooks.drain_async();
+        if !async_results.is_empty() {
+            let contexts = async_results
+                .into_iter()
+                .take(MAX_HOOK_ASYNC_INJECTIONS)
+                .filter_map(|result| result.additional_context)
+                .collect::<Vec<_>>();
+            self.queue_hook_context(contexts);
+        }
+        report
+    }
+
+    fn queue_hook_context(&self, contexts: impl IntoIterator<Item = String>) {
+        let mut pending = self
+            .pending_hook_context
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut used = pending.iter().map(String::len).sum::<usize>();
+        for context in contexts {
+            if context.trim().is_empty() || used + context.len() > MAX_HOOK_CONTEXT_CHARS {
+                continue;
+            }
+            used += context.len();
+            pending.push(context);
+        }
+    }
+
+    /// Delivers queued hook context as one meta user message before the next
+    /// request. Batching keeps tool results adjacent to their assistant calls.
+    fn flush_hook_context(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+    ) -> Result<(), AgentError> {
+        let contexts = {
+            let mut pending = self
+                .pending_hook_context
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut *pending)
+        };
+        let message = Message::new(
+            MessageRole::User,
+            MessageSource::Plugin {
+                name: HOOK_CONTEXT_SOURCE.to_string(),
+            },
+            vec![ContentBlock::text(format!(
+                "Additional context from lifecycle hooks:\n\n{}",
+                contexts.join("\n\n")
+            ))],
+        );
+        append(
+            session,
+            observer,
+            events,
+            vec![NewSessionEvent::visible(SessionEventData::UserMessage {
+                message,
+            })],
+        )?;
+        Ok(())
+    }
+
+    fn record_hook_report(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        event: aox_hooks::HookEvent,
+        report: &aox_hooks::HookReport,
+    ) -> Result<(), AgentError> {
+        let mut sink = EventSink {
+            session,
+            observer,
+            events,
+        };
+        self.record_hook_runs(&mut sink, event, report)
+    }
+
+    fn add_watch_paths(&self, paths: &[PathBuf]) {
+        let mut watched = self
+            .watched_files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for path in paths {
+            if watched.len() >= MAX_WATCHED_FILES {
+                break;
+            }
+            if path.is_absolute() {
+                watched
+                    .entry(path.clone())
+                    .or_insert_with(|| FileFingerprint::read(path));
+            }
+        }
+    }
+
+    fn changed_watched_files(&self) -> Vec<PathBuf> {
+        let mut watched = self
+            .watched_files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut changed = Vec::new();
+        for (path, previous) in watched.iter_mut() {
+            let current = FileFingerprint::read(path);
+            if current != *previous {
+                *previous = current;
+                changed.push(path.clone());
+            }
+        }
+        changed
+    }
+
+    /// Fires SessionStart once per durable session, CwdChanged when the
+    /// durable directory differs from the last observed one, and FileChanged
+    /// for watched paths whose stamp changed since the previous turn.
+    async fn run_early_session_hooks(
+        &self,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        cwd: &str,
+        resumed: bool,
+    ) -> Result<(), AgentError> {
+        let restore_watches = {
+            let mut restored = self
+                .watch_restored
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *restored {
+                false
+            } else {
+                *restored = true;
+                true
+            }
+        };
+        if restore_watches {
+            let mut paths = Vec::new();
+            for event in events.iter() {
+                let SessionEventData::Custom {
+                    type_name, payload, ..
+                } = &event.data
+                else {
+                    continue;
+                };
+                let list = if type_name == SESSION_START_MARKER {
+                    payload.get("watch_paths")
+                } else if type_name == "hook_watch_paths" {
+                    payload.get("paths")
+                } else {
+                    None
+                };
+                if let Some(list) = list.and_then(Value::as_array) {
+                    paths.extend(list.iter().filter_map(Value::as_str).map(PathBuf::from));
+                }
+            }
+            self.add_watch_paths(&paths);
+        }
+        let started = events.iter().any(|event| {
+            matches!(&event.data, SessionEventData::Custom { type_name, .. }
+                if type_name == SESSION_START_MARKER)
+        });
+        if !started {
+            let report = self
+                .run_hooks(
+                    aox_hooks::HookEvent::SessionStart,
+                    None,
+                    json!({
+                        "session_id": session.header().id.to_string(),
+                        "cwd": cwd,
+                        "resumed": resumed,
+                    }),
+                )
+                .await;
+            self.record_hook_report(
+                session,
+                observer,
+                events,
+                aox_hooks::HookEvent::SessionStart,
+                &report,
+            )?;
+            append(
+                session,
+                observer,
+                events,
+                vec![NewSessionEvent::new(SessionEventData::Custom {
+                    type_name: SESSION_START_MARKER.to_string(),
+                    payload: json!({"watch_paths": report.watch_paths}),
+                })],
+            )?;
+            self.add_watch_paths(&report.watch_paths);
+        }
+        let previous = self
+            .last_cwd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if previous.as_deref().is_some_and(|previous| previous != cwd) {
+            let report = self
+                .run_hooks(
+                    aox_hooks::HookEvent::CwdChanged,
+                    None,
+                    json!({"old_cwd": previous, "cwd": cwd}),
+                )
+                .await;
+            self.record_hook_report(
+                session,
+                observer,
+                events,
+                aox_hooks::HookEvent::CwdChanged,
+                &report,
+            )?;
+            self.add_watch_paths(&report.watch_paths);
+            if !report.watch_paths.is_empty() {
+                append(
+                    session,
+                    observer,
+                    events,
+                    vec![NewSessionEvent::new(SessionEventData::Custom {
+                        type_name: "hook_watch_paths".to_string(),
+                        payload: json!({"paths": report.watch_paths}),
+                    })],
+                )?;
+            }
+        }
+        *self
+            .last_cwd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cwd.to_string());
+        let changed = self.changed_watched_files();
+        for path in changed {
+            let report = self
+                .run_hooks(
+                    aox_hooks::HookEvent::FileChanged,
+                    None,
+                    json!({"path": display_path(&path), "cwd": cwd}),
+                )
+                .await;
+            self.record_hook_report(
+                session,
+                observer,
+                events,
+                aox_hooks::HookEvent::FileChanged,
+                &report,
+            )?;
+            self.add_watch_paths(&report.watch_paths);
+            if !report.watch_paths.is_empty() {
+                append(
+                    session,
+                    observer,
+                    events,
+                    vec![NewSessionEvent::new(SessionEventData::Custom {
+                        type_name: "hook_watch_paths".to_string(),
+                        payload: json!({"paths": report.watch_paths}),
+                    })],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_compaction_hook(
+        &self,
+        event: aox_hooks::HookEvent,
+        session: &mut dyn AgentSession,
+        observer: Option<&EventObserver>,
+        events: &mut Vec<SessionEvent>,
+        turn: TurnId,
+    ) -> Result<(), AgentError> {
+        let report = self.run_hooks(event, None, json!({"turn": turn})).await;
+        self.record_hook_report(session, observer, events, event, &report)
     }
 
     fn record_hook_runs(
@@ -3433,7 +3901,7 @@ impl Agent {
                 "Tool call was cancelled before dispatch",
             ));
         }
-        let input: Value = match serde_json::from_str(&call.arguments) {
+        let mut input: Value = match serde_json::from_str(&call.arguments) {
             Ok(input) => input,
             Err(error) => {
                 return Err(PrepareFailure::new(
@@ -3488,8 +3956,8 @@ impl Agent {
         if let Some(observer) = &self.tool_progress {
             context = context.with_progress(observer.clone());
         }
-        let view = ToolCallView::new(call.name.clone(), input.clone(), spec.capabilities);
-        let pre = self.pipeline.pre_execute(&view);
+        let mut view = ToolCallView::new(call.name.clone(), input.clone(), spec.capabilities);
+        let mut pre = self.pipeline.pre_execute(&view);
         match &pre {
             PreToolDecision::Deny(reason) => {
                 return Err(PrepareFailure::new(
@@ -3528,6 +3996,31 @@ impl Agent {
                     hook_report.reason.as_deref().unwrap_or("pre-tool hook")
                 ),
             ));
+        }
+        if let Some(updated) = hook_report.updated_input.clone() {
+            if let Err(error) = ToolPipeline::validate_input(&spec, &updated) {
+                return Err(PrepareFailure::new(&call_id, error.code, error.message));
+            }
+            input = updated;
+            view = ToolCallView::new(call.name.clone(), input.clone(), spec.capabilities);
+            pre = self.pipeline.pre_execute(&view);
+            match &pre {
+                PreToolDecision::Deny(reason) => {
+                    return Err(PrepareFailure::new(
+                        &call_id,
+                        ErrorCode::ToolDenied,
+                        format!("denied: {reason}"),
+                    ));
+                }
+                PreToolDecision::Cancel(reason) => {
+                    return Err(PrepareFailure::new(
+                        &call_id,
+                        ErrorCode::AbortedBeforeDispatch,
+                        format!("cancelled: {reason}"),
+                    ));
+                }
+                PreToolDecision::Allow | PreToolDecision::Ask(_) => {}
+            }
         }
 
         let self_check = merge_self_check(&pre, tool.check_permissions(&input, &context));
@@ -3592,14 +4085,14 @@ impl Agent {
     ) -> Result<PreparedTool, PrepareFailure> {
         let PendingTool {
             call_id,
-            view,
-            input,
+            mut view,
+            mut input,
             context,
             tool,
             decision,
         } = pending;
-        let input = match decision {
-            PermissionDecision::Allow { .. } | PermissionDecision::Passthrough => input,
+        match decision {
+            PermissionDecision::Allow { .. } | PermissionDecision::Passthrough => {}
             PermissionDecision::Deny { reason } => {
                 return Err(PrepareFailure::new(
                     &call_id,
@@ -3608,43 +4101,118 @@ impl Agent {
                 ));
             }
             PermissionDecision::Ask { reason } => {
-                if self.approval_gate.is_none() && self.approval.is_none() {
+                let hook_report = self
+                    .run_hooks(
+                        aox_hooks::HookEvent::PermissionRequest,
+                        Some(&view.name),
+                        json!({
+                            "tool_name": view.name,
+                            "tool_input": input,
+                            "reason": reason,
+                            "cwd": context.cwd.to_string_lossy(),
+                        }),
+                    )
+                    .await;
+                self.record_hook_runs(sink, aox_hooks::HookEvent::PermissionRequest, &hook_report)
+                    .map_err(|error| {
+                        PrepareFailure::new(&call_id, error.error_code(), error.detail_text())
+                    })?;
+                if hook_report.is_deny() {
                     return Err(PrepareFailure::new(
                         &call_id,
-                        ErrorCode::ApprovalUnavailable,
-                        "approval unavailable",
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "denied by PermissionRequest hook: {}",
+                            hook_report.reason.as_deref().unwrap_or("permission hook")
+                        ),
                     ));
+                }
+                if let Some(updated) = hook_report.updated_input.clone() {
+                    let spec = tool.spec();
+                    if let Err(error) = ToolPipeline::validate_input(&spec, &updated) {
+                        return Err(PrepareFailure::new(&call_id, error.code, error.message));
+                    }
+                    input = updated;
+                    view = ToolCallView::new(view.name.clone(), input.clone(), spec.capabilities);
                 }
                 let approval_request =
                     ApprovalRequest::new(call_id.clone(), view.name.clone(), reason)
                         .with_preview(input.clone());
-                let gate_future = self
-                    .approval_gate
-                    .as_ref()
-                    .map(|gate| gate.request(&approval_request, &context.cancel));
-                if sink
-                    .append(vec![NewSessionEvent::new(
-                        SessionEventData::ApprovalAsked {
-                            request: approval_request.clone(),
-                        },
-                    )])
-                    .and_then(|()| sink.flush())
-                    .is_err()
-                {
-                    return Err(PrepareFailure::new(
-                        &call_id,
-                        ErrorCode::ApprovalAuditFailed,
-                        "failed to record approval request",
-                    ));
-                }
-                let outcome = if let Some(future) = gate_future {
-                    future.await
+                let hook_allow = hook_report.has_allow()
+                    && hook_report.decision != Some(aox_hooks::HookDecisionKind::Ask);
+                let outcome = if hook_allow {
+                    if sink
+                        .append(vec![
+                            NewSessionEvent::new(SessionEventData::ApprovalAsked {
+                                request: approval_request.clone(),
+                            }),
+                            NewSessionEvent::new(SessionEventData::ApprovalDecided {
+                                id: approval_request.id,
+                                outcome: ApprovalOutcome::AllowedOnce,
+                                rule: None,
+                            }),
+                        ])
+                        .and_then(|()| sink.flush())
+                        .is_err()
+                    {
+                        return Err(PrepareFailure::new(
+                            &call_id,
+                            ErrorCode::ApprovalAuditFailed,
+                            "failed to record the hook approval",
+                        ));
+                    }
+                    ApprovalOutcome::AllowedOnce
                 } else {
-                    self.approval
+                    if self.approval_gate.is_none() && self.approval.is_none() {
+                        return Err(PrepareFailure::new(
+                            &call_id,
+                            ErrorCode::ApprovalUnavailable,
+                            "approval unavailable",
+                        ));
+                    }
+                    let notification = self
+                        .run_hooks(
+                            aox_hooks::HookEvent::Notification,
+                            Some(&view.name),
+                            json!({
+                                "type": "permission_request",
+                                "tool_name": view.name,
+                                "reason": approval_request.reason,
+                            }),
+                        )
+                        .await;
+                    self.record_hook_runs(sink, aox_hooks::HookEvent::Notification, &notification)
+                        .map_err(|error| {
+                            PrepareFailure::new(&call_id, error.error_code(), error.detail_text())
+                        })?;
+                    let gate_future = self
+                        .approval_gate
                         .as_ref()
-                        .map_or(ApprovalOutcome::Unavailable, |approval| {
-                            approval.decide(&approval_request)
-                        })
+                        .map(|gate| gate.request(&approval_request, &context.cancel));
+                    if sink
+                        .append(vec![NewSessionEvent::new(
+                            SessionEventData::ApprovalAsked {
+                                request: approval_request.clone(),
+                            },
+                        )])
+                        .and_then(|()| sink.flush())
+                        .is_err()
+                    {
+                        return Err(PrepareFailure::new(
+                            &call_id,
+                            ErrorCode::ApprovalAuditFailed,
+                            "failed to record approval request",
+                        ));
+                    }
+                    if let Some(future) = gate_future {
+                        future.await
+                    } else {
+                        self.approval
+                            .as_ref()
+                            .map_or(ApprovalOutcome::Unavailable, |approval| {
+                                approval.decide(&approval_request)
+                            })
+                    }
                 };
                 let mut rule = None;
                 let mut parsed_rule = None;
@@ -3687,7 +4255,7 @@ impl Agent {
                     self.policy.add_rule(parsed);
                 }
                 match outcome {
-                    ApprovalOutcome::AllowedOnce | ApprovalOutcome::AllowedAlways => input,
+                    ApprovalOutcome::AllowedOnce | ApprovalOutcome::AllowedAlways => {}
                     ApprovalOutcome::Unavailable => {
                         return Err(PrepareFailure::new(
                             &call_id,
@@ -3711,7 +4279,7 @@ impl Agent {
                     }
                 }
             }
-        };
+        }
 
         if let Err(error) = self.pipeline.check_guards(&view) {
             return Err(PrepareFailure::new(&call_id, error.code, error.message));
@@ -3780,7 +4348,7 @@ impl Agent {
         Ok(())
     }
 
-    fn end_turn(
+    async fn end_turn(
         &self,
         session: &mut dyn AgentSession,
         observer: Option<&EventObserver>,
@@ -3788,6 +4356,33 @@ impl Agent {
         turn: TurnId,
         reason: TurnEndReason,
     ) -> Result<TurnOutcome, AgentError> {
+        let stop_event = if session.header().origin == SessionOrigin::Subagent
+            || session.header().delegation_depth > 0
+        {
+            aox_hooks::HookEvent::SubagentStop
+        } else {
+            aox_hooks::HookEvent::Stop
+        };
+        let stop = self
+            .run_hooks(stop_event, None, json!({"turn": turn, "reason": reason}))
+            .await;
+        self.record_hook_report(session, observer, events, stop_event, &stop)?;
+        if matches!(reason, TurnEndReason::Blocked { .. }) {
+            let notification = self
+                .run_hooks(
+                    aox_hooks::HookEvent::Notification,
+                    None,
+                    json!({"type": "blocked", "reason": reason}),
+                )
+                .await;
+            self.record_hook_report(
+                session,
+                observer,
+                events,
+                aox_hooks::HookEvent::Notification,
+                &notification,
+            )?;
+        }
         self.record_workspace_changes(session, observer, events, turn)?;
         append(
             session,
