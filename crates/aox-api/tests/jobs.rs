@@ -29,7 +29,12 @@ fn open(
     responses: Vec<MockResponse>,
 ) -> (CoreHandle, Arc<MockAdapter>, SessionId) {
     let adapter = Arc::new(MockAdapter::new(responses));
-    let agent = aox_api::local_agent(adapter.clone(), &settings(workspace)).unwrap();
+    let agent = aox_api::RuntimeBuilder::new()
+        .with_adapter(adapter.clone())
+        .with_sandbox(Arc::new(aox_sandbox::LocalSandbox))
+        .build(&settings(workspace), false)
+        .unwrap()
+        .agent;
     let store = JsonlSessionStore::new(root);
     let header = aox_session::SessionHeader::new(workspace.to_string_lossy());
     let id = header.id;
@@ -57,8 +62,7 @@ async fn a_background_shell_job_notifies_the_idle_agent() {
             MockResponse::tool_call(
                 ToolCallId::new("call-shell").unwrap(),
                 "shell",
-                json!({"command": "Write-Output hello-from-job", "run_in_background": true})
-                    .to_string(),
+                json!({"command": "echo hello-from-job", "run_in_background": true}).to_string(),
             ),
             MockResponse::text("started"),
             MockResponse::text("notice handled"),

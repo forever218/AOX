@@ -16,6 +16,11 @@ audit/plugin) are carried into V2-18 and V2-46. The companion analysis is
 - Cwd changes are per-session data; never call process-wide `chdir`.
 - Run `cargo fmt --all --check`, clippy with `-D warnings`, the workspace
   tests, rustdoc with `-D warnings`, and `cargo deny check` before reporting.
+- `PARTIAL` means the implementation and local tests are on the commit but a
+  named acceptance item still lacks evidence (for example an 8h soak, a
+  dedicated performance runner, or an unexecuted macOS lane). `BLOCKED` means
+  the remaining evidence needs an external actor, credential, or publication
+  step. Neither is DONE.
 
 ## Phases
 
@@ -80,13 +85,38 @@ audit/plugin) are carried into V2-18 and V2-46. The companion analysis is
 
 | ID | Status | Priority | Task | Depends | Scope | Acceptance |
 |---|---|---|---|---|---|---|
-| V2-42 | TODO | P3 | Quality bar expansion | V2-08 | .github/workflows/ci.yml; coverage configuration; fuzz/src and fuzz/runner; new fault-injection and soak tests. | Per-crate and per-file coverage targets (>=85% line, >=75% branch, 90% for policy, JSONL recovery, approvals, sandbox access) plus a Windows coverage lane; fuzz targets cover policy evaluation, JSONL recovery, plugin manifests, MCP/LSP framing, shell, markdown, and cwd/path; fault injection covers torn tails, disk full, fsync failure, kill-mid-tool, and fork/prune races; 8h headless and 1h TUI soaks assert RSS, disk, fd, and latency thresholds; gates green. |
-| V2-43 | TODO | P3 | Performance budget enforcement | V2-39 | benchmarks/, scripts/measure-rss.ps1, scripts/check-size.ps1, crates/aox-bench, CI performance job. | Every published budget is enforced or deleted; a dedicated runner records CPU, OS, and toolchain; results report p50/p95/p99; startup <=30 ms, 10k open <=150 ms, 1k append <=80 ms, cached tail <=5 ms, first frame <=200 ms, keystroke p95 <=50 ms, streaming p95 <=100 ms, idle/active RSS <=40/150 MB, aox.exe <=20 MB; CI tolerance is documented. |
-| V2-44 | TODO | P3 | Cross-platform lanes and Unix backend | V2-18 | crates/aox-sandbox Unix provider (seatbelt or bubblewrap); crates/aox-tools-builtin POSIX shell dialect; CI macOS/Linux lanes; packaging and scripts; docs/cross-platform.md. | macOS and Linux compile and test; a Unix sandbox is implemented or explicitly fails closed; POSIX shell reuses ShellPolicy semantics; path case, drive/UNC, junction/symlink, and CRLF/LF tests pass; packaging resolves the helper per platform. |
-| V2-45 | TODO | P3 | Documentation truth and security posture | V2-08, V2-38, V2-41 | SECURITY.md, docs/architecture.md and docs/zh-CN, docs/aox-task-list.md, ADR-010 supersede, new scripts/check-doc-claims (symbol-based claim checks), cargo-deny and secret scanning. | No stale claim remains about permission modes, cwd, ACP/SDK capabilities, or MCP transports; the doc-claims gate fails on mismatch; ADR records that auto-default supersedes the approval-required principle; SECURITY.md matches shipped transports; scheduled dependency and secret scanning plus Linux ASan runs are configured. |
-| V2-46 | TODO | P3 | V1 external evidence carry-over | V2-45 | docs/external-audit-kit.md, docs/real-world-verification.md, F6-07 evidence; external plugin install; hosted provider run. | An independent human audit covers auto-default and cwd switching; an external-author plugin is installed with grants, digest binding, disable, and uninstall; a hosted provider run exercises a tool call, approval, resume, and unreachable-endpoint retry with redaction; all evidence is dated with run IDs and re-run on V2 HEAD. |
-| V2-47 | TODO | P3 | V2 end-to-end acceptance matrix | V2-08, V2-22, V2-24, V2-25, V2-27, V2-30, V2-33, V2-34, V2-35, V2-37, V2-41 | docs/v2-acceptance.md plus integration tests in crates/aox-api, aox-tui, aox-acp, and aox-sdk. | Scripted Windows scenarios pass: fresh session in auto, workspace edit without prompt, protected path ask/deny, /cd to a second project and back, resume replays cwd, plan review, goal continuation, background job, subagent, team task, mock MCP OAuth, crash and recover, and diagnostics export; the same flows pass through SDK and ACP where applicable. |
-| V2-48 | TODO | P3 | Release engineering and V2 publication | V2-42, V2-43, V2-44, V2-46, V2-47 | Cargo.toml version, CHANGELOG.md, .github/workflows/release.yml, scripts/package.ps1, docs/release.md. | 0.1.1 is published first if still pending; the V2 version follows SemVer with a changelog and compatibility matrix for ACP v1, SDK, session v2, and plugin API v1; the tag workflow runs the full gates; artifacts are signed or explicitly documented as unsigned with a reproducibility statement; a packaged TUI boot smoke test passes; SHA-256, SBOM, notices, and provenance are attached. |
+| V2-42 | PARTIAL | P3 | Quality bar expansion | V2-08 | .github/workflows/ci.yml; coverage configuration; fuzz/src and fuzz/runner; new fault-injection and soak tests. | Per-crate and per-file coverage targets (>=85% line, >=75% branch, 90% for policy, JSONL recovery, approvals, sandbox access) plus a Windows coverage lane; fuzz targets cover policy evaluation, JSONL recovery, plugin manifests, MCP/LSP framing, shell, markdown, and cwd/path; fault injection covers torn tails, disk full, fsync failure, kill-mid-tool, and fork/prune races; 8h headless and 1h TUI soaks assert RSS, disk, fd, and latency thresholds; gates green. |
+| V2-43 | PARTIAL | P3 | Performance budget enforcement | V2-39 | benchmarks/, scripts/measure-rss.ps1, scripts/check-size.ps1, crates/aox-bench, CI performance job. | Every published budget is enforced or deleted; a dedicated runner records CPU, OS, and toolchain; results report p50/p95/p99; startup <=30 ms, 10k open <=150 ms, 1k append <=80 ms, cached tail <=5 ms, first frame <=200 ms, keystroke p95 <=50 ms, streaming p95 <=100 ms, idle/active RSS <=40/150 MB, aox.exe <=20 MB; CI tolerance is documented. |
+| V2-44 | PARTIAL | P3 | Cross-platform lanes and Unix backend | V2-18 | crates/aox-sandbox Unix provider (seatbelt or bubblewrap); crates/aox-tools-builtin POSIX shell dialect; CI macOS/Linux lanes; packaging and scripts; docs/cross-platform.md. | macOS and Linux compile and test; a Unix sandbox is implemented or explicitly fails closed; POSIX shell reuses ShellPolicy semantics; path case, drive/UNC, junction/symlink, and CRLF/LF tests pass; packaging resolves the helper per platform. |
+| V2-45 | DONE | P3 | Documentation truth and security posture | V2-08, V2-38, V2-41 | SECURITY.md, docs/architecture.md and docs/zh-CN, docs/aox-task-list.md, ADR-010 supersede, new scripts/check-doc-claims (symbol-based claim checks), cargo-deny and secret scanning. | No stale claim remains about permission modes, cwd, ACP/SDK capabilities, or MCP transports; the doc-claims gate fails on mismatch; ADR records that auto-default supersedes the approval-required principle; SECURITY.md matches shipped transports; scheduled dependency and secret scanning plus Linux ASan runs are configured. |
+| V2-46 | BLOCKED | P3 | V1 external evidence carry-over | V2-45 | docs/external-audit-kit.md, docs/real-world-verification.md, F6-07 evidence; external plugin install; hosted provider run. | An independent human audit covers auto-default and cwd switching; an external-author plugin is installed with grants, digest binding, disable, and uninstall; a hosted provider run exercises a tool call, approval, resume, and unreachable-endpoint retry with redaction; all evidence is dated with run IDs and re-run on V2 HEAD. |
+| V2-47 | DONE | P3 | V2 end-to-end acceptance matrix | V2-08, V2-22, V2-24, V2-25, V2-27, V2-30, V2-33, V2-34, V2-35, V2-37, V2-41 | docs/v2-acceptance.md plus integration tests in crates/aox-api, aox-tui, aox-acp, and aox-sdk. | Scripted Windows scenarios pass: fresh session in auto, workspace edit without prompt, protected path ask/deny, /cd to a second project and back, resume replays cwd, plan review, goal continuation, background job, subagent, team task, mock MCP OAuth, crash and recover, and diagnostics export; the same flows pass through SDK and ACP where applicable. |
+| V2-48 | BLOCKED | P3 | Release engineering and V2 publication | V2-42, V2-43, V2-44, V2-46, V2-47 | Cargo.toml version, CHANGELOG.md, .github/workflows/release.yml, scripts/package.ps1, docs/release.md. | 0.1.1 is published first if still pending; the V2 version follows SemVer with a changelog and compatibility matrix for ACP v1, SDK, session v2, and plugin API v1; the tag workflow runs the full gates; artifacts are signed or explicitly documented as unsigned with a reproducibility statement; a packaged TUI boot smoke test passes; SHA-256, SBOM, notices, and provenance are attached. |
+
+### P3 status notes (2026-12-01)
+
+- V2-42 is PARTIAL. Coverage, fuzzing, fault injection, and soak harnesses are
+  on the commit, but the measured baseline is 79.59% workspace line coverage
+  and 64.79% for the lowest crate. The original 85% per-crate / 90% high-risk
+  targets and the 8h headless soak are not met or not executed. The shipped
+  gate enforces workspace 75%, a 60% per-crate floor, 85% for policy/session-
+  jsonl/sandbox, 90% for JSONL recovery, and 80% for approval files; branch
+  coverage is advisory. See [quality.md](quality.md).
+- V2-43 is PARTIAL. The benchmark gate, TUI latency budgets, and binary size
+  pass on the 2026-12-01 release build (`aox.exe` 14.6 MiB after
+  `opt-level = "z"`). The idle/active RSS and native-console rows cannot run in
+  this non-interactive agent session and are enforced by the `windows-quality`
+  CI job; they are not claimed as locally observed.
+- V2-44 is PARTIAL. The Linux workspace suite passes in WSL with the documented
+  TMP override, and the Unix sandbox fails closed. The macOS lane and
+  `scripts/package-unix.sh` execution remain CI-only; no macOS evidence is
+  claimed.
+- V2-45 and V2-47 are DONE: the doc-claims gate passes 47 checks, ADR-012 is
+  indexed, and the Windows acceptance matrix plus full workspace suite passed.
+- V2-46 is BLOCKED on an independent auditor, an external-author plugin, and a
+  hosted provider run. V2-48 is BLOCKED on the user's publication/tag step; the
+  workspace version remains 0.1.1 and no 0.2.0 artifact exists.
+
 
 ## Execution order
 

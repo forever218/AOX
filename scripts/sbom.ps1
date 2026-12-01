@@ -1,6 +1,8 @@
 param(
     [string]$Output = "dist/aox-sbom.cdx.json",
-    [string]$Notices = "dist/THIRD-PARTY-NOTICES.txt"
+    [string]$Notices = "dist/THIRD-PARTY-NOTICES.txt",
+    [string]$Commit = $env:AOX_BUILD_COMMIT,
+    [string]$Target = $env:AOX_BUILD_TARGET
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,19 +58,32 @@ foreach ($Package in ($Metadata.packages | Sort-Object name, version)) {
     $NoticeLines += "$($Package.name) $($Package.version) | $License | $Source"
 }
 
+$Properties = @()
+if (-not [string]::IsNullOrWhiteSpace($Commit)) {
+    $Properties += [ordered]@{ name = "aox:build:commit"; value = $Commit }
+}
+if (-not [string]::IsNullOrWhiteSpace($Target)) {
+    $Properties += [ordered]@{ name = "aox:build:target"; value = $Target }
+}
+
+$BomMetadata = [ordered]@{
+    tools = @(@{ vendor = "AOX"; name = "aox-sbom"; version = "1" })
+    component = [ordered]@{
+        type = "application"
+        name = "aox"
+        version = $Version
+        purl = "pkg:cargo/aox@$Version"
+    }
+}
+if ($Properties.Count -gt 0) {
+    $BomMetadata.properties = $Properties
+}
+
 $Bom = [ordered]@{
     bomFormat = "CycloneDX"
     specVersion = "1.5"
     version = 1
-    metadata = [ordered]@{
-        tools = @(@{ vendor = "AOX"; name = "aox-sbom"; version = "1" })
-        component = [ordered]@{
-            type = "application"
-            name = "aox"
-            version = $Version
-            purl = "pkg:cargo/aox@$Version"
-        }
-    }
+    metadata = $BomMetadata
     components = $Components
 }
 
@@ -84,7 +99,19 @@ foreach ($Path in @($OutputPath, $NoticesPath)) {
 $Utf8 = [System.Text.UTF8Encoding]::new($false)
 $Json = $Bom | ConvertTo-Json -Depth 12
 [System.IO.File]::WriteAllText($OutputPath, $Json, $Utf8)
-$NoticeText = "AOX $Version third-party notices`nThis file lists cargo dependencies and their declared licenses.`n`n" + ($NoticeLines -join "`n")
+
+$BuildParts = @()
+if (-not [string]::IsNullOrWhiteSpace($Target)) {
+    $BuildParts += "target $Target"
+}
+if (-not [string]::IsNullOrWhiteSpace($Commit)) {
+    $BuildParts += "commit $Commit"
+}
+$NoticeText = "AOX $Version third-party notices`n"
+if ($BuildParts.Count -gt 0) {
+    $NoticeText += "Build: $($BuildParts -join ', ')`n"
+}
+$NoticeText += "This file lists cargo dependencies and their declared licenses.`n`n" + ($NoticeLines -join "`n")
 [System.IO.File]::WriteAllText($NoticesPath, $NoticeText + "`n", $Utf8)
 Write-Host "SBOM:    $OutputPath"
 Write-Host "Notices: $NoticesPath"

@@ -1,8 +1,10 @@
 # AOX Architecture
 
-This is the implementation-level architecture of the current Windows-only
+This is the implementation-level architecture of the current Windows-first
 build (P0-P5 complete, P6 skipped, P7 hardening complete, P8 automation
-adapters and plugin security implemented; P8-04 remote sessions are skipped). The phase plan,
+adapters and plugin security implemented; P8-04 remote sessions are skipped).
+Unix targets compile and test with an explicitly fail-closed sandbox but have
+no confinement backend and are not a release surface. The phase plan,
 reference audit, and intentional divergences live in
 [`docs/aox-implementation`](aox-implementation/README.md). Chinese summaries
 are in [`docs/zh-CN/architecture.md`](zh-CN/architecture.md) and
@@ -995,10 +997,11 @@ HTTP MCP support; SSE-only MCP transport is not advertised. Sessions return the
 available permission modes, and `session/set_mode`/`session/set_config_option`
 apply a mode at runtime. The SDK adapter implements `session/query` as prompt,
 wait, and final assistant text; it streams every session event, including Plugin
-task notifications. ACP does not surface user/Plugin updates. Both adapters
+task notifications. ACP also forwards user and Plugin updates. Both adapters
 bridge `ask_user` (ACP via the `session/request_user_question` extension, the
 SDK via `user-questions/request` after the client opts in with
-`userQuestions`), and both share working-directory trust rules.
+`userQuestions`), and both support a working-directory change at a turn
+boundary with the same trust rules.
 
 `aox-acp` is a separate binary, not a subcommand of `aox`. It speaks
 newline-delimited JSON-RPC 2.0 over stdio using ACP v1. The controller sends

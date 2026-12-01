@@ -1,5 +1,6 @@
 param(
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$SkipBootSmoke
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,10 +38,24 @@ $Commit = if (-not [string]::IsNullOrWhiteSpace($env:AOX_BUILD_COMMIT)) {
 $env:AOX_BUILD_COMMIT = $Commit
 $env:AOX_BUILD_TARGET = $HostTriple
 
+# The packaged executable set is exact: every shipped binary is listed here and
+# test-only fixture binaries are rejected below.
+$BinarySpecs = @(
+    @{ Crate = "aox-tui"; Source = "target\release\aox.exe"; Name = "aox.exe" },
+    @{ Crate = "aox-sandbox-win"; Source = "target\release\aox-sandbox-win.exe"; Name = "aox-sandbox-win.exe" },
+    @{ Crate = "aox-acp"; Source = "target\release\aox-acp.exe"; Name = "aox-acp.exe" },
+    @{ Crate = "aox-sdk"; Source = "target\release\aox-sdk.exe"; Name = "aox-sdk.exe" }
+)
+$BinaryNames = @($BinarySpecs | ForEach-Object { $_.Name })
+
 if (-not $SkipBuild) {
     Push-Location $Root
     try {
-        & cargo build --release --locked -p aox-tui -p aox-acp -p aox-sdk -p aox-sandbox-win
+        $CargoArgs = @("build", "--release", "--locked")
+        foreach ($Spec in $BinarySpecs) {
+            $CargoArgs += @("-p", $Spec.Crate)
+        }
+        & cargo @CargoArgs
         if ($LASTEXITCODE -ne 0) {
             throw "product release build failed with exit code $LASTEXITCODE"
         }
@@ -49,11 +64,8 @@ if (-not $SkipBuild) {
     }
 }
 
-$Binary = Join-Path $Root "target\release\aox.exe"
-$Helper = Join-Path $Root "target\release\aox-sandbox-win.exe"
-$Acp = Join-Path $Root "target\release\aox-acp.exe"
-$Sdk = Join-Path $Root "target/release/aox-sdk.exe"
-foreach ($Path in @($Binary, $Helper, $Acp, $Sdk)) {
+foreach ($Spec in $BinarySpecs) {
+    $Path = Join-Path $Root $Spec.Source
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "Missing release binary: $Path"
     }
@@ -70,16 +82,22 @@ if (Test-Path -LiteralPath $Stage) {
 }
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
-Copy-Item -LiteralPath $Binary -Destination (Join-Path $Stage "aox.exe")
-Copy-Item -LiteralPath $Helper -Destination (Join-Path $Stage "aox-sandbox-win.exe")
-Copy-Item -LiteralPath $Acp -Destination (Join-Path $Stage "aox-acp.exe")
-Copy-Item -LiteralPath $Sdk -Destination (Join-Path $Stage "aox-sdk.exe")
+foreach ($Spec in $BinarySpecs) {
+    Copy-Item -LiteralPath (Join-Path $Root $Spec.Source) -Destination (Join-Path $Stage $Spec.Name)
+}
 Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root "AGENTS.md") -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root "SECURITY.md") -Destination $Stage
+Copy-Item -LiteralPath (Join-Path $Root "CHANGELOG.md") -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root "examples\config.toml") -Destination (Join-Path $Stage "config.example.toml")
 Copy-Item -LiteralPath (Join-Path $Root "docs") -Destination $Stage -Recurse
+
+$Unexpected = Get-ChildItem -LiteralPath $Stage -Filter *.exe |
+    Where-Object { $_.Name -notin $BinaryNames }
+if ($Unexpected) {
+    throw "Unexpected binary in package: $($Unexpected.Name -join ', ')"
+}
 
 $Built = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 @(
@@ -90,30 +108,51 @@ $Built = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     "helper: aox-sandbox-win.exe"
     "acp: aox-acp.exe"
     "sdk: aox-sdk.exe"
+    "signing: unsigned (no Authenticode certificate)"
 ) | Set-Content -Encoding ASCII (Join-Path $Stage "BUILD-INFO.txt")
 
 & (Join-Path $PSScriptRoot "sbom.ps1") `
     -Output (Join-Path $Stage "aox-sbom.cdx.json") `
     -Notices (Join-Path $Stage "THIRD-PARTY-NOTICES.txt")
 
-$VersionOutput = & (Join-Path $Stage "aox.exe") --version
+[string]$VersionOutput = & (Join-Path $Stage "aox.exe") --version
 if ($LASTEXITCODE -ne 0) {
     throw "Packaged aox.exe --version failed"
+}
+$VersionOutput = $VersionOutput.Trim()
+if ($VersionOutput -notmatch [regex]::Escape("aox $Version ")) {
+    throw "Packaged aox.exe --version does not report version $Version`: $VersionOutput"
 }
 if ($Commit -ne "unknown" -and $VersionOutput -notmatch [regex]::Escape($Commit)) {
     throw "Packaged aox.exe --version does not name commit $Commit"
 }
-$AcpVersion = & (Join-Path $Stage "aox-acp.exe") --version
+[string]$AcpVersion = & (Join-Path $Stage "aox-acp.exe") --version
 if ($LASTEXITCODE -ne 0) {
     throw "Packaged aox-acp.exe --version failed"
 }
-$SdkVersion = & (Join-Path $Stage "aox-sdk.exe") --version
+if ($AcpVersion.Trim() -ne "aox-acp $Version") {
+    throw "Packaged aox-acp.exe --version does not report version $Version`: $AcpVersion"
+}
+[string]$SdkVersion = & (Join-Path $Stage "aox-sdk.exe") --version
 if ($LASTEXITCODE -ne 0) {
     throw "Packaged aox-sdk.exe --version failed"
 }
+if ($SdkVersion.Trim() -ne "aox-sdk $Version") {
+    throw "Packaged aox-sdk.exe --version does not report version $Version`: $SdkVersion"
+}
 Write-Host "Packaged version: $VersionOutput"
-Write-Host "Packaged ACP:    $AcpVersion"
-Write-Host "Packaged SDK:    $SdkVersion"
+Write-Host "Packaged ACP:    $($AcpVersion.Trim())"
+Write-Host "Packaged SDK:    $($SdkVersion.Trim())"
+
+if (-not $SkipBootSmoke) {
+    $Smoke = Join-Path $PSScriptRoot "terminal-smoke.ps1"
+    if (-not (Test-Path -LiteralPath $Smoke -PathType Leaf)) {
+        throw "Missing boot smoke script: $Smoke"
+    }
+    & $Smoke -WaitSeconds 5 -MaxRSSMB 60
+    Write-Host "Packaged TUI boot smoke passed"
+}
+
 Start-Sleep -Milliseconds 500
 
 $Zip = Join-Path $Dist "$PackageName.zip"
@@ -139,12 +178,22 @@ if (-not (Test-Path -LiteralPath $Zip)) {
 
 $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Zip).Hash.ToLowerInvariant()
 $HashLine = "$Hash  $([System.IO.Path]::GetFileName($Zip))"
-$HashLine | Set-Content -Encoding ASCII (Join-Path $Dist "$PackageName.zip.sha256")
+[System.IO.File]::WriteAllText((Join-Path $Dist "$PackageName.zip.sha256"), "$HashLine`n", [System.Text.ASCIIEncoding]::new())
 
-Copy-Item -LiteralPath (Join-Path $Stage "aox-sbom.cdx.json") -Destination (Join-Path $Dist "$PackageName.sbom.cdx.json")
-Copy-Item -LiteralPath (Join-Path $Stage "THIRD-PARTY-NOTICES.txt") -Destination (Join-Path $Dist "$PackageName.THIRD-PARTY-NOTICES.txt")
+$SbomAsset = Join-Path $Dist "$PackageName.sbom.cdx.json"
+$NoticesAsset = Join-Path $Dist "$PackageName.THIRD-PARTY-NOTICES.txt"
+Copy-Item -LiteralPath (Join-Path $Stage "aox-sbom.cdx.json") -Destination $SbomAsset
+Copy-Item -LiteralPath (Join-Path $Stage "THIRD-PARTY-NOTICES.txt") -Destination $NoticesAsset
+
+$Sums = foreach ($Asset in @($Zip, $SbomAsset, $NoticesAsset)) {
+    $AssetHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Asset).Hash.ToLowerInvariant()
+    "$AssetHash  $([System.IO.Path]::GetFileName($Asset))"
+}
+$SumText = ($Sums -join "`n") + "`n"
+[System.IO.File]::WriteAllText((Join-Path $Dist "SHA256SUMS"), $SumText, [System.Text.ASCIIEncoding]::new())
 
 $ZipInfo = Get-Item -LiteralPath $Zip
 Write-Host ("Package: {0}" -f $Zip)
 Write-Host ("Size:    {0} bytes" -f $ZipInfo.Length)
 Write-Host ("SHA256:  {0}" -f $Hash)
+Write-Host ("Sums:    {0}" -f (Join-Path $Dist "SHA256SUMS"))

@@ -37,19 +37,30 @@ Set-Content -Path $config -Value $configText -Encoding ASCII
 
 function Measure-Aox {
     param([string[]]$Arguments)
-    $process = Start-Process -FilePath $exe -ArgumentList $Arguments `
-        -WorkingDirectory $Workspace -WindowStyle Hidden -PassThru
-    Start-Sleep -Seconds $WaitSeconds
-    if ($process.HasExited) {
-        throw "aox exited early with code $($process.ExitCode)"
+    # Start in a new native console. Start-Process alone can inherit a
+    # non-interactive handle, making the TUI refuse to start.
+    $start = Join-Path $root "start.cmd"
+    $quoted = $Arguments | ForEach-Object {
+        if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
     }
-    $rss = [math]::Round($process.WorkingSet64 / 1MB, 1)
-    Stop-Process -Id $process.Id -Force
-    $process.WaitForExit()
+    $command = "@echo off`r`nstart `"`" /min `"$exe`" $($quoted -join ' ')`r`n"
+    Set-Content -LiteralPath $start -Encoding ASCII -Value $command
+    Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$start`"" -WindowStyle Hidden | Out-Null
+    Start-Sleep -Seconds $WaitSeconds
+    $process = Get-CimInstance Win32_Process -Filter "Name = 'aox.exe'" |
+        Where-Object { $_.CommandLine -like "*$config*" } |
+        Select-Object -First 1
+    if (-not $process) {
+        throw "aox is not running after $WaitSeconds s; it likely refused the non-interactive console"
+    }
+    $native = Get-Process -Id $process.ProcessId
+    $rss = [math]::Round($native.WorkingSet64 / 1MB, 1)
+    Stop-Process -Id $native.Id -Force
+    $native.WaitForExit()
     return $rss
 }
 
-$idle = Measure-Aox @('--config', $config)
+$idle = Measure-Aox @('--config', $config, '--trust-project')
 if (-not (Get-ChildItem -Path $root -Directory)) {
     throw "no session was created; the workspace is not trusted. Run aox --trust-project once in $Workspace first"
 }
@@ -60,7 +71,7 @@ if (-not $line) {
     throw "seed failed: $seed"
 }
 $session = $line -replace '^session=', ''
-$active = Measure-Aox @('--config', $config, '--session', $session)
+$active = Measure-Aox @('--config', $config, '--session', $session, '--trust-project')
 
 $result = [ordered]@{
     format = 1

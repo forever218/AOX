@@ -278,6 +278,76 @@ fn path_policy_checks_the_resolved_symlink_target() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_path_cases_are_distinct_on_a_case_sensitive_filesystem() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(workspace.join(".git")).unwrap();
+    std::fs::write(workspace.join(".git/config"), "x").unwrap();
+    let policy = PathPolicy::new(&workspace);
+    assert!(matches!(
+        policy.check_write(&workspace.join(".git/config"), &workspace),
+        SafetyVerdict::Deny(_)
+    ));
+    std::fs::write(temp.path().join("case-probe"), "").unwrap();
+    // A case-insensitive volume (the APFS default) resolves both spellings to
+    // the same file, so only the protected-name check above applies.
+    if !temp.path().join("CASE-PROBE").exists() {
+        assert_eq!(
+            policy.check_write(&workspace.join(".GIT/config"), &workspace),
+            SafetyVerdict::Allow,
+            ".GIT is a distinct name on a case-sensitive filesystem"
+        );
+        assert!(matches!(
+            policy.check_write(&temp.path().join("WORKSPACE/file"), &workspace),
+            SafetyVerdict::Ask(_)
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlinks_resolve_before_the_policy_decision() {
+    let workspace = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let protected = workspace.path().join(".git");
+    std::fs::create_dir(&protected).unwrap();
+    std::fs::write(protected.join("config"), "x").unwrap();
+    std::fs::write(workspace.path().join("inside.txt"), "x").unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(protected.join("config"), workspace.path().join("git-link"))
+        .unwrap();
+    std::os::unix::fs::symlink(
+        workspace.path().join("inside.txt"),
+        workspace.path().join("inside-link"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        workspace.path().join("outside-link"),
+    )
+    .unwrap();
+    let policy = PathPolicy::new(workspace.path());
+    assert!(matches!(
+        policy.check_read(&workspace.path().join("git-link"), workspace.path()),
+        SafetyVerdict::AskProtected(_)
+    ));
+    assert!(matches!(
+        policy.check_write(&workspace.path().join("git-link"), workspace.path()),
+        SafetyVerdict::Deny(_)
+    ));
+    assert_eq!(
+        policy.check_read(&workspace.path().join("inside-link"), workspace.path()),
+        SafetyVerdict::Allow
+    );
+    assert!(matches!(
+        policy.check_write(&workspace.path().join("outside-link"), workspace.path()),
+        SafetyVerdict::Ask(_)
+    ));
+}
+
 #[test]
 fn path_policy_rejects_unc_and_expansion() {
     let workspace = TempDir::new().unwrap();
@@ -334,6 +404,57 @@ fn shell_read_only_allowlist_is_flag_aware() {
     ));
     assert!(matches!(
         ShellPolicy.check("git status && ls", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("rm -rf /", cwd, cwd),
+        SafetyVerdict::Deny(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_shell_policy_reuses_the_read_only_semantics() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "x").unwrap();
+    let cwd = workspace.path();
+    assert_eq!(ShellPolicy.check("ls", cwd, cwd), SafetyVerdict::Allow);
+    assert_eq!(ShellPolicy.check("ls -la", cwd, cwd), SafetyVerdict::Allow);
+    assert_eq!(
+        ShellPolicy.check("cat 'note.txt'", cwd, cwd),
+        SafetyVerdict::Allow
+    );
+    // POSIX backslash escaping is a shell-level escape, not a path separator.
+    assert_eq!(
+        ShellPolicy.check("cat note\\.txt", cwd, cwd),
+        SafetyVerdict::Allow
+    );
+    assert!(matches!(
+        ShellPolicy.check("cat ../outside.txt", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("cat /etc/hosts", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("ls; pwd", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("ls | wc", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("ls > out", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("$(pwd)", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("FOO=1 ls", cwd, cwd),
         SafetyVerdict::Ask(_)
     ));
     assert!(matches!(

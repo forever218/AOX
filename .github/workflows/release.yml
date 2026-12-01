@@ -5,13 +5,79 @@ on:
     tags:
       - "v*"
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
   id-token: write
   attestations: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
+  gates:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      - name: Licenses and advisories
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  windows-gates:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build helper and test fixtures
+        run: cargo build --workspace --locked
+      - name: Test with the Windows helper
+        shell: pwsh
+        env:
+          AOX_SANDBOX_WIN: ${{ github.workspace }}\target\debug\aox-sandbox-win.exe
+        run: |
+          $log = "target/windows-test.log"
+          cargo test --workspace --locked 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+              $tail = (Get-Content $log -Tail 30) -join " | "
+              Write-Output "::error::$tail"
+              exit 1
+          }
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
   windows-release:
+    needs: [gates, windows-gates]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,28 +87,180 @@ jobs:
         with:
           toolchain: 1.90.0
       - uses: Swatinem/rust-cache@v2
-      - name: Build, package, SBOM and checksum
+      - name: Verify tag, version, changelog, and main ancestry
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+              throw "tag $env:GITHUB_REF_NAME does not match workspace version $version"
+          }
+          $tagType = (& git cat-file -t $env:GITHUB_REF_NAME 2>$null)
+          if ($LASTEXITCODE -ne 0) {
+              throw "tag $env:GITHUB_REF_NAME is not available"
+          }
+          if ($tagType.Trim() -ne "tag") {
+              throw "release tags must be annotated (git tag -a)"
+          }
+          & git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) {
+              throw "tag commit is not contained in origin/main"
+          }
+          $entry = Select-String -Path CHANGELOG.md -Pattern "^## \[$([regex]::Escape($version))\]" | Select-Object -First 1
+          if (-not $entry) {
+              throw "CHANGELOG.md has no entry for $version"
+          }
+          if ($entry.Line -match "TBD|proposed") {
+              throw "finalize the CHANGELOG date for $version before tagging"
+          }
+          Write-Host "Tag check passed: $env:GITHUB_REF_NAME at $env:GITHUB_SHA"
+      - name: Build, package, SBOM, checksum, and TUI boot smoke
         shell: pwsh
         env:
           AOX_BUILD_COMMIT: ${{ github.sha }}
         run: ./scripts/package.ps1
-      - name: Verify packaged version names the commit
+      - name: Verify packaged artifact
         shell: pwsh
         run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
           if (-not $zip) { throw "package zip was not created" }
+          $expected = (Get-Content "$($zip.FullName).sha256").Split(" ")[0]
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip.FullName).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "package checksum mismatch" }
           $stage = Join-Path $env:RUNNER_TEMP "aox-release-smoke"
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $stage
           $root = Get-ChildItem $stage -Directory | Select-Object -First 1
-          $version = & (Join-Path $root.FullName "aox.exe") --version
+          if (-not $root) { throw "package has no top-level directory" }
+          foreach ($name in @("aox.exe", "aox-sandbox-win.exe", "aox-acp.exe", "aox-sdk.exe", "aox-sbom.cdx.json", "THIRD-PARTY-NOTICES.txt", "BUILD-INFO.txt")) {
+              if (-not (Test-Path (Join-Path $root.FullName $name))) { throw "missing $name" }
+          }
+          [string]$aoxVersion = & (Join-Path $root.FullName "aox.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "packaged aox --version failed" }
-          if ($version -notmatch [regex]::Escape($env:GITHUB_SHA.Substring(0, 12))) {
-            throw "packaged version does not name commit: $version"
+          $aoxVersion = $aoxVersion.Trim()
+          if ($aoxVersion -notmatch [regex]::Escape("aox $version ")) { throw "packaged aox version is not $version`: $aoxVersion" }
+          if ($aoxVersion -notmatch [regex]::Escape($env:GITHUB_SHA)) { throw "packaged aox version does not name commit: $aoxVersion" }
+          [string]$acpVersion = & (Join-Path $root.FullName "aox-acp.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "packaged aox-acp --version failed" }
+          if ($acpVersion.Trim() -ne "aox-acp $version") { throw "packaged aox-acp version is not $version`: $acpVersion" }
+          [string]$sdkVersion = & (Join-Path $root.FullName "aox-sdk.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "packaged aox-sdk --version failed" }
+          if ($sdkVersion.Trim() -ne "aox-sdk $version") { throw "packaged aox-sdk version is not $version`: $sdkVersion" }
+          $buildInfo = Get-Content (Join-Path $root.FullName "BUILD-INFO.txt") -Raw
+          if ($buildInfo -notmatch "commit: $env:GITHUB_SHA") { throw "BUILD-INFO.txt does not name the tag commit" }
+          if ($buildInfo -notmatch "signing: unsigned") { throw "BUILD-INFO.txt must record unsigned signing status" }
+          $sbom = Get-Content (Join-Path $root.FullName "aox-sbom.cdx.json") -Raw | ConvertFrom-Json
+          if ($sbom.bomFormat -ne "CycloneDX" -or $sbom.specVersion -ne "1.5") { throw "SBOM is not CycloneDX 1.5" }
+          if (@($sbom.components).Count -eq 0) { throw "SBOM has no components" }
+          $notices = Get-Content (Join-Path $root.FullName "THIRD-PARTY-NOTICES.txt") -Raw
+          if ($notices -notmatch "third-party notices") { throw "third-party notices are empty" }
+          Write-Host "Packaged artifact verified: $($zip.Name)"
+      - name: Assemble release notes, provenance statement, and checksums
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          if (-not $zip) { throw "package zip was not created" }
+          $name = [System.IO.Path]::GetFileNameWithoutExtension($zip.Name)
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip.FullName).Hash.ToLowerInvariant()
+          $target = (& rustc -vV | Select-String '^host: ').ToString().Substring(6).Trim()
+          $commit12 = $env:GITHUB_SHA.Substring(0, 12)
+
+          $lines = @(Get-Content -LiteralPath CHANGELOG.md)
+          $escaped = [regex]::Escape($version)
+          $start = -1
+          for ($index = 0; $index -lt $lines.Count; $index++) {
+              if ($lines[$index] -match "^## \[$escaped\]") {
+                  $start = $index
+                  break
+              }
           }
-          foreach ($name in @("aox-sbom.cdx.json", "THIRD-PARTY-NOTICES.txt", "BUILD-INFO.txt")) {
-            if (-not (Test-Path (Join-Path $root.FullName $name))) { throw "missing $name" }
+          if ($start -lt 0) { throw "CHANGELOG.md has no entry for $version" }
+          $end = $lines.Count
+          for ($index = $start + 1; $index -lt $lines.Count; $index++) {
+              if ($lines[$index] -match '^## \[') {
+                  $end = $index
+                  break
+              }
           }
+          $section = if ($end -gt $start + 1) { $lines[($start + 1)..($end - 1)] } else { @() }
+
+          $notes = @(
+              "# AOX $version",
+              "",
+              "Tag ``$env:GITHUB_REF_NAME`` at commit ``$env:GITHUB_SHA``.",
+              ""
+          ) + $section + @(
+              "",
+              "## Verification",
+              "",
+              "- ``SHA256SUMS`` lists the SHA-256 of every attached asset; ``$($zip.Name).sha256`` is the archive checksum in ``sha256sum`` format.",
+              "- After unpacking, ``aox.exe --version`` must name commit ``$commit12``.",
+              "- Keep ``aox-sandbox-win.exe`` next to ``aox.exe``; Windows shell execution fails closed without it.",
+              "- The attached ``*.sbom.cdx.json`` (also packed as ``aox-sbom.cdx.json``) is CycloneDX 1.5; ``THIRD-PARTY-NOTICES.txt`` lists dependency licenses.",
+              "- ``$name.provenance.intoto.json`` is an unsigned SLSA-style statement bound to the archive SHA-256.",
+              "- The workflow created a GitHub build-provenance attestation; verify it with ``gh attestation verify $($zip.Name) -R $env:GITHUB_REPOSITORY``.",
+              "",
+              "## Signing and reproducibility",
+              "",
+              "The ZIP and binaries are unsigned: Windows Authenticode signing is not configured. Verify the checksums, SBOM, and GitHub attestation instead.",
+              "The ZIP is not bit-for-bit reproducible because archive timestamps and BUILD-INFO.txt vary. Rebuild the same commit with Rust 1.90.0 for $target and compare per-binary SHA-256 values; see docs/release.md."
+          )
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path "dist" "RELEASE-NOTES.md"), ($notes -join "`n") + "`n", $utf8)
+
+          $statement = [ordered]@{
+              "_type" = "https://in-toto.io/Statement/v1"
+              subject = @([ordered]@{ name = $zip.Name; digest = [ordered]@{ sha256 = $hash } })
+              predicateType = "https://slsa.dev/provenance/v1"
+              predicate = [ordered]@{
+                  buildDefinition = [ordered]@{
+                      buildType = "https://github.com/${{ github.repository }}/blob/${{ github.sha }}/docs/release.md"
+                      externalParameters = [ordered]@{
+                          tag = $env:GITHUB_REF_NAME
+                          version = $version
+                          target = $target
+                          command = "scripts/package.ps1"
+                      }
+                      internalParameters = [ordered]@{
+                          cargoLocked = $true
+                          rustToolchain = "1.90.0"
+                          signing = "unsigned-authenticode"
+                      }
+                      resolvedDependencies = @(
+                          [ordered]@{
+                              uri = "git+https://github.com/${{ github.repository }}@${{ github.sha }}"
+                              digest = [ordered]@{ gitCommit = $env:GITHUB_SHA }
+                          }
+                      )
+                  }
+                  runDetails = [ordered]@{
+                      builder = [ordered]@{ id = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" }
+                      metadata = [ordered]@{
+                          invocationId = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}"
+                      }
+                  }
+              }
+          }
+          $statementPath = Join-Path "dist" "$name.provenance.intoto.json"
+          [System.IO.File]::WriteAllText($statementPath, (($statement | ConvertTo-Json -Depth 12) + "`n"), $utf8)
+
+          $assets = Get-ChildItem -LiteralPath "dist" -File |
+              Where-Object { $_.Name -ne "SHA256SUMS" -and $_.Extension -ne ".sha256" } |
+              Sort-Object Name
+          $sums = foreach ($asset in $assets) {
+              $assetHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset.FullName).Hash.ToLowerInvariant()
+              "$assetHash  $($asset.Name)"
+          }
+          $sumText = ($sums -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path "dist" "SHA256SUMS"), $sumText, [System.Text.ASCIIEncoding]::new())
+          foreach ($line in Get-Content -LiteralPath (Join-Path "dist" "SHA256SUMS")) {
+              $parts = $line -split "  ", 2
+              if ($parts.Count -ne 2) { throw "invalid SHA256SUMS line: $line" }
+              $check = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path "dist" $parts[1])).Hash.ToLowerInvariant()
+              if ($check -ne $parts[0]) { throw "SHA256SUMS mismatch: $($parts[1])" }
+          }
+          Write-Host "Release metadata written for $name"
       - name: Attest release provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -52,6 +270,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $files = Get-ChildItem dist | ForEach-Object { $_.FullName }
+          & gh release view $env:GITHUB_REF_NAME 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+              throw "release $env:GITHUB_REF_NAME already exists; refusing to overwrite"
+          }
+          $files = @(Get-ChildItem -LiteralPath dist -File | ForEach-Object { $_.FullName })
           if ($files.Count -eq 0) { throw "no release assets" }
-          gh release create $env:GITHUB_REF_NAME @files --generate-notes --verify-tag
+          & gh release create $env:GITHUB_REF_NAME @files --verify-tag --title "AOX $env:GITHUB_REF_NAME" --notes-file (Join-Path "dist" "RELEASE-NOTES.md")
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }

@@ -14,10 +14,10 @@ Node/Python 运行时、没有 Web 服务。v1 的目标是同时吸收 Claude C
 当前明确不做：
 
 - P6 的 egui GUI（骨架保留，不在 v1 关键路径）。
-- Linux/macOS 的 OS 沙箱后端。
+- Linux/macOS 的 OS 沙箱后端；Unix 默认 provider 明确 fail-closed。
 - 远程会话、跨进程 teammate、通用动态插件宿主；自动权限分类器已在 V2 接入 auto 模式。
-- MCP 仅支持本地 stdio；HTTP/SSE、OAuth 与重连尚未实现。
-- `ask_user` 工具、图片/部分上下文卸载、会话记忆参与压缩。
+- SSE-only MCP 传输；Streamable HTTP、WebSocket、OAuth、重连和 elicitation 已实现。
+- 部分上下文卸载与会话记忆参与压缩。
 
 ## 2. 分层与 crate 方向
 
@@ -683,7 +683,8 @@ SSE 响应。重定向被禁用，URL 中禁止凭据，header/token 不进入 `
 401/403 映射为 `MCP_AUTH`；已带 session 的 404 视为会话过期。安全的
 list/initialize 请求按指数退避重试网络与 5xx 错误，工具调用从不重试。
 GET SSE 流按退避重连并转发通知；`tools/list_changed` 会原子替换管理器中的
-工具快照。完整的交互式 OAuth 与 WebSocket 传输未实现。
+工具快照。交互式 OAuth（PKCE/DCR/refresh/step-up）和 WebSocket 传输已实现；
+仅 SSE 的旧传输未实现。
 
 支持 prompts 的服务器会获得 `prompt` 工具：可列出 prompt 及其必填参数，并把
 选中的 prompt 渲染为带角色的内容块。支持 resources 的服务器获得列表、读取和
@@ -732,18 +733,19 @@ manifest v2 增加 `api_version` 协商，以及 commands、skills、agents、ho
 LSP 和 prompt 段的相对路径贡献；每种 contribution 都需要对应的 capability
 与 grant，纯贡献插件不需要可执行入口。`/plugin` 面板列出插件的校验状态、
 声明/授予面、贡献数量和 MCP 服务器状态；安装、启用、禁用、卸载和刷新都调用
-同一个登记 API，安装后默认保持禁用。没有 CLI 子命令、`[plugins]` 配置节、
-市场、签名或进程内加载。详见 [p8-plugin-host.md](../p8-plugin-host.md)。P8-06 的离线分类器
+同一个登记 API，安装后默认保持禁用。本地市场、精确版本回滚、摘要校验和
+孤儿版本收集已实现；没有 CLI 子命令、远程注册表协议或进程内加载。详见 [p8-plugin-host.md](../p8-plugin-host.md)。P8-06 的离线分类器
 评估见 [p8-classifier.md](../p8-classifier.md)，它尚未接入策略引擎。
 
 `aox-acp` 只声明实际执行的 prompt 能力：接受文本、图片和嵌入文件链接，
-不支持音频与 HTTP/SSE MCP。会话返回可用权限模式，
+不支持音频；声明 `loadSession`、列表/恢复/关闭能力和 Streamable HTTP MCP，
+不声明仅 SSE 传输。会话返回可用权限模式，
 `session/set_mode`/`session/set_config_option` 可在运行时切换模式。SDK 适配器
-实现 `session/query`（提交、等待、返回最后一条 assistant 文本），并流式发送
-所有会话事件，包括 Plugin 任务通知。ACP 不转发 user/Plugin 更新。两个适配器
-都桥接 `ask_user`（ACP 使用 `session/request_user_question` 扩展，SDK 在客户端
-声明 `userQuestions` 后使用 `user-questions/request`），都不支持运行中 cwd
-修改。
+实现 `session/query`（提交、等待、返回最后一条 assistant 文本）、commands 与
+host hooks，并流式发送所有会话事件，包括 Plugin 任务通知。ACP 也转发 user 和
+Plugin 更新。两个适配器都桥接 `ask_user`（ACP 使用
+`session/request_user_question` 扩展，SDK 在客户端声明 `userQuestions` 后使用
+`user-questions/request`），并支持在回合边界切换工作目录。
 
 ## 10. ACP 自动化适配器
 

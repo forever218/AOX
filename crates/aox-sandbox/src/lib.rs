@@ -308,6 +308,9 @@ impl SandboxProvider for LocalSandbox {
     }
 }
 
+/// Explicit fail-closed provider. Unix builds select it as the default until a
+/// seatbelt or bubblewrap backend exists: every mode, including
+/// danger-full-access, is refused instead of running unconfined.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UnavailableSandbox;
 
@@ -590,6 +593,10 @@ pub fn discover_helper() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
+/// The host sandbox provider. Windows resolves the restricted-token helper.
+/// Unix intentionally selects [`UnavailableSandbox`] instead of falling back
+/// to unconfined execution, so every shell, job, and stdio spawn fails closed
+/// until a real OS backend is implemented (see `docs/cross-platform.md`).
 #[must_use]
 pub fn default_provider() -> Arc<dyn SandboxProvider> {
     #[cfg(windows)]
@@ -598,7 +605,7 @@ pub fn default_provider() -> Arc<dyn SandboxProvider> {
     }
     #[cfg(not(windows))]
     {
-        Arc::new(LocalSandbox)
+        Arc::new(UnavailableSandbox)
     }
 }
 
@@ -847,6 +854,34 @@ mod tests {
             .unwrap();
         assert_eq!(wrapped.argv, ["powershell.exe"]);
         assert_eq!(wrapped.enforcement, Enforcement::Full);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    #[test]
+    fn the_unix_default_provider_fails_closed() {
+        let sandbox = default_provider();
+        assert_eq!(sandbox.name(), "unavailable");
+        assert!(!sandbox.available());
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::DangerFullAccess,
+        ] {
+            let policy = SandboxPolicy::new(mode, ".");
+            assert_eq!(
+                sandbox.confine(&["echo".to_string()], &policy),
+                Err(SandboxError::Unavailable),
+                "{mode:?} must fail closed on Unix"
+            );
+            assert_eq!(
+                sandbox.confine_stdio(&["echo".to_string()], &policy),
+                Err(SandboxError::Unavailable)
+            );
+        }
     }
 }
 

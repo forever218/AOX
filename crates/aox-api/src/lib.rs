@@ -3502,8 +3502,10 @@ impl CoreHandle {
         if self.resume_state != aox_session::ResumeState::InterruptedTurn {
             return Ok(None);
         }
-        // Fresh input or a running turn supersedes an automatic continuation.
-        if self.status() != AgentStatus::Idle || !self.inbox.view().next_turn.is_empty() {
+        // A running turn or fresh queued input supersedes an automatic
+        // continuation. Maintenance (startup indexing, post-turn memory
+        // updates) is not a turn and may still accept the continuation.
+        if self.status() == AgentStatus::Running || !self.inbox.view().next_turn.is_empty() {
             return Ok(None);
         }
         if self

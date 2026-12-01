@@ -1,6 +1,7 @@
 //! Release benchmark harness for AOX. Not shipped with the product package.
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -21,8 +22,14 @@ use tokio_util::sync::CancellationToken;
 const SESSION_EVENTS: usize = 10_000;
 const APPEND_EVENTS: usize = 1_000;
 const TAIL_EVENTS: usize = 1_000;
-const ROUNDS: usize = 5;
+const DEFAULT_ROUNDS: usize = 9;
+const MAX_ROUNDS: usize = 101;
 const RELATIVE_FLOOR_MS: f64 = 1.0;
+const CACHED_DERIVE_BUDGET_MS: f64 = 5.0;
+const STARTUP_BUDGET_MS: f64 = 30.0;
+const SESSION_OPEN_BUDGET_MS: f64 = 150.0;
+const APPEND_BUDGET_MS: f64 = 80.0;
+const TOOL_SCHEDULE_BUDGET_MS: f64 = 1.0;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -93,64 +100,196 @@ fn main() {
     }
 }
 
+struct Measurement {
+    p50_ms: f64,
+    stats: Value,
+}
+
 fn run_report() -> Value {
     let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let startup = measure(ROUNDS, || {
+    let rounds = bench_rounds();
+    let startup = measure(rounds, || {
         startup_once().map(|duration| duration.as_secs_f64() * 1_000.0)
     });
-    let derive = measure(ROUNDS, || {
+    let derive = measure(rounds, || {
         derive_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
-    let open = measure(ROUNDS, || {
+    let open = measure(rounds, || {
         open_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
-    let append = measure(ROUNDS, || {
+    let append = measure(rounds, || {
         append_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
-    let cached_append = measure(ROUNDS, || {
+    let cached_append = measure(rounds, || {
         cached_append_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
-    let cached_append_messages = measure(ROUNDS, || {
+    let cached_append_messages = measure(rounds, || {
         cached_append_messages_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
-    let context_estimate = measure(ROUNDS, || {
+    let context_estimate = measure(rounds, || {
         context_estimate_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
-    let tool = measure(ROUNDS, || {
+    let tool = measure(rounds, || {
         tool_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
-    let request_assembly = measure(ROUNDS, || {
+    let request_assembly = measure(rounds, || {
         request_assembly_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
 
+    let mut metrics = serde_json::Map::new();
+    let mut stats = serde_json::Map::new();
+    for (name, measurement) in [
+        ("startup_version_ms", startup),
+        ("derive_10k_ms", derive),
+        ("cached_append_10k_ms", cached_append),
+        ("surface_append_messages_10k_ms", cached_append_messages),
+        ("context_estimate_10k_ms", context_estimate),
+        ("session_open_10k_ms", open),
+        ("append_1k_ms", append),
+        ("tool_schedule_ms", tool),
+        ("request_assembly_10k_ms", request_assembly),
+    ] {
+        record_measurement(&mut metrics, &mut stats, name, measurement);
+    }
+
     json!({
-        "format": 1,
+        "format": 2,
         "generated_at_unix_ms": SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_millis()),
         "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
-        "metrics": {
-            "startup_version_ms": startup,
-            "derive_10k_ms": derive,
-            "cached_append_10k_ms": cached_append,
-            "surface_append_messages_10k_ms": cached_append_messages,
-            "context_estimate_10k_ms": context_estimate,
-            "session_open_10k_ms": open,
-            "append_1k_ms": append,
-            "tool_schedule_ms": tool,
-            "request_assembly_10k_ms": request_assembly,
-        },
+        "rounds": rounds,
+        "host": host_info(),
+        "metrics": Value::Object(metrics),
+        "stats": Value::Object(stats),
     })
 }
 
-fn measure(mut rounds: usize, mut action: impl FnMut() -> Option<f64>) -> Option<f64> {
+fn record_measurement(
+    metrics: &mut serde_json::Map<String, Value>,
+    stats: &mut serde_json::Map<String, Value>,
+    name: &str,
+    measurement: Option<Measurement>,
+) {
+    match measurement {
+        Some(measurement) => {
+            metrics.insert(name.to_string(), json!(measurement.p50_ms));
+            stats.insert(name.to_string(), measurement.stats);
+        }
+        None => {
+            metrics.insert(name.to_string(), Value::Null);
+            stats.insert(name.to_string(), Value::Null);
+        }
+    }
+}
+
+fn measure(mut rounds: usize, mut action: impl FnMut() -> Option<f64>) -> Option<Measurement> {
     rounds = rounds.max(1);
     let mut values = Vec::with_capacity(rounds);
     for _ in 0..rounds {
         values.push(action()?);
     }
-    values.sort_by(f64::total_cmp);
-    Some(values[values.len() / 2])
+    let stats = summarize(&values);
+    let p50_ms = stats
+        .get("p50_ms")
+        .and_then(Value::as_f64)
+        .expect("summarize records p50");
+    Some(Measurement { p50_ms, stats })
+}
+
+fn summarize(values: &[f64]) -> Value {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    if sorted.is_empty() {
+        return json!({
+            "samples": 0,
+            "p50_ms": Value::Null,
+            "p95_ms": Value::Null,
+            "p99_ms": Value::Null,
+            "min_ms": Value::Null,
+            "max_ms": Value::Null,
+            "values_ms": &sorted,
+        });
+    }
+    let p50 = percentile(&sorted, 50.0);
+    let p95 = percentile(&sorted, 95.0);
+    let p99 = percentile(&sorted, 99.0);
+    let min = sorted[0];
+    let max = sorted[sorted.len() - 1];
+    let samples = sorted.len();
+    json!({
+        "samples": samples,
+        "p50_ms": p50,
+        "p95_ms": p95,
+        "p99_ms": p99,
+        "min_ms": min,
+        "max_ms": max,
+        "values_ms": &sorted,
+    })
+}
+
+/// Nearest-rank percentile over sorted samples. With the default nine rounds,
+/// p95 and p99 resolve to the maximum sample; use `AOX_BENCH_ROUNDS` for a
+/// finer upper tail.
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    let rank = (p / 100.0 * sorted.len() as f64).ceil() as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+fn bench_rounds() -> usize {
+    std::env::var("AOX_BENCH_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_ROUNDS)
+        .clamp(1, MAX_ROUNDS)
+}
+
+fn host_info() -> Value {
+    json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "os_family": std::env::var("OS").ok(),
+        "os_version": os_version(),
+        "cpu": std::env::var("PROCESSOR_IDENTIFIER").ok(),
+        "logical_cpus": std::env::var("NUMBER_OF_PROCESSORS")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok()),
+        "toolchain": rustc_version(),
+    })
+}
+
+fn os_version() -> Option<String> {
+    if std::env::consts::OS != "windows" {
+        return None;
+    }
+    let output = Command::new("cmd").args(["/C", "ver"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+fn rustc_version() -> Value {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+    let output = match Command::new(rustc).arg("-vV").output() {
+        Ok(output) if output.status.success() => output,
+        _ => return Value::Null,
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut version = None;
+    let mut host = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("rustc ") {
+            version = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("host: ") {
+            host = Some(value.trim().to_string());
+        }
+    }
+    json!({"rustc": version, "host": host})
 }
 
 fn seed_context(root: &Path, tokens: u64) -> Result<aox_types::SessionId, String> {
@@ -437,9 +576,24 @@ fn check_baseline(path: &Path, current: &Value) -> Result<(), String> {
         let Some(current) = metrics.get(name).and_then(Value::as_f64) else {
             return Err(format!("current report has no {name}"));
         };
-        if current > 5.0 {
+        if current > CACHED_DERIVE_BUDGET_MS {
             return Err(format!(
-                "{name}: {current:.3} ms exceeds the 5 ms cached-derive budget"
+                "{name}: {current:.3} ms exceeds the {CACHED_DERIVE_BUDGET_MS:.1} ms cached-derive budget"
+            ));
+        }
+    }
+    for (name, budget) in [
+        ("startup_version_ms", STARTUP_BUDGET_MS),
+        ("session_open_10k_ms", SESSION_OPEN_BUDGET_MS),
+        ("append_1k_ms", APPEND_BUDGET_MS),
+        ("tool_schedule_ms", TOOL_SCHEDULE_BUDGET_MS),
+    ] {
+        let Some(current) = metrics.get(name).and_then(Value::as_f64) else {
+            return Err(format!("current report has no {name}"));
+        };
+        if current > budget {
+            return Err(format!(
+                "{name}: {current:.3} ms exceeds the {budget:.1} ms budget"
             ));
         }
     }
@@ -489,6 +643,10 @@ mod tests {
         metrics.insert("context_estimate_10k_ms".to_string(), json!(0.03));
         metrics.insert("request_assembly_10k_ms".to_string(), json!(0.1));
         metrics.insert("derive_10k_ms".to_string(), json!(1.0));
+        metrics.insert("startup_version_ms".to_string(), json!(8.0));
+        metrics.insert("session_open_10k_ms".to_string(), json!(40.0));
+        metrics.insert("append_1k_ms".to_string(), json!(2.0));
+        metrics.insert("tool_schedule_ms".to_string(), json!(0.01));
         if let Some(extra) = extra.as_object() {
             for (name, value) in extra {
                 metrics.insert(name.clone(), value.clone());
@@ -515,7 +673,33 @@ mod tests {
 
     #[test]
     fn relative_checks_reject_millisecond_regressions() {
-        let result = check(report(json!({})), report(json!({"derive_10k_ms": 3.0})));
+        let result = check(report(json!({})), report(json!({"derive_10k_ms": 100.0})));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn absolute_budgets_reject_slow_startup() {
+        let result = check(
+            report(json!({})),
+            report(json!({"startup_version_ms": 31.0})),
+        );
+        assert!(result.unwrap_err().contains("startup_version_ms"));
+    }
+
+    #[test]
+    fn absolute_budgets_accept_values_within_budget() {
+        let result = check(
+            report(json!({})),
+            report(json!({"session_open_10k_ms": 40.5, "append_1k_ms": 2.5})),
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn percentiles_use_nearest_rank() {
+        let values = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(percentile(&values, 50.0), 3.0);
+        assert_eq!(percentile(&values, 95.0), 5.0);
+        assert_eq!(percentile(&values, 99.0), 5.0);
     }
 }

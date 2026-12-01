@@ -1,25 +1,28 @@
 # Binary Size Snapshot
 
-Date: 2026-11-27 (P8-05b/P8-06; bloat analysis from the P8-05 build)
+Date: 2026-12-01 (V2); bloat analysis remains from the P8-05 build
 Target: `x86_64-pc-windows-msvc`
-Release profile: `lto = "thin"`, `codegen-units = 1`, `strip = true`,
-`panic = "unwind"`
+Release profile: `lto = "thin"`, `codegen-units = 1`, `opt-level = "z"`,
+`strip = true`, `panic = "unwind"`
 
 ## Shipped binaries
 
 | File | Size | Budget |
 |---|---:|---:|
-| `aox.exe` | 12,558,848 bytes (12.0 MiB) | 20 MB |
-| `aox-acp.exe` | 12,110,848 bytes (11.6 MiB) | not budgeted |
-| `aox-sdk.exe` | 12,125,184 bytes (11.6 MiB) | not budgeted |
-| `aox-sandbox-win.exe` | 318,976 bytes | not budgeted |
+| `aox.exe` | 15,343,104 bytes (14.6 MiB) | 20 MB |
+| `aox-acp.exe` | 14,440,960 bytes (13.8 MiB) | 20 MB |
+| `aox-sdk.exe` | 14,587,904 bytes (13.9 MiB) | 20 MB |
+| `aox-sandbox-win.exe` | 305,152 bytes | 5 MB |
 
 `aox-mcp-fixture.exe`, `aox-mcp-adversary.exe`, and
 `aox-sandbox-stdio-fixture.exe` are test-only binaries and are not shipped. The
 plugin fixture and helper test binaries are also test-only. The ACP and SDK
-binaries embed the same core as `aox` and are not size-gated. The shipped sizes
-were re-measured after P8-05b/P8-06; the bloat/llvm-lines sections below retain
-the P8-05 analysis build because those tools are not installed here.
+binaries embed the same core as `aox`; `scripts/check-size.ps1` keeps 20 MB
+ceilings on both and a 5 MB ceiling on the helper. V2 code and dependencies
+pushed the binaries above 20 MB under the previous profile; adding
+`opt-level = "z"` brought the 2026-12-01 build back under the gate without
+changing behavior. The bloat/llvm-lines sections below retain the P8-05
+analysis build because those tools are not installed here.
 
 ## cargo bloat
 

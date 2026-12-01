@@ -15,7 +15,7 @@ P0 (foundation), P1 (mock engine), P2 (tools and safety), P3 (real providers
 and context), P4 (the TUI product surface), and P5 (memory and subagents) are
 implemented. The P6 GUI is skipped by user decision; P7 Windows hardening is
 complete apart from the open items in the checklist. P8 ecosystem work includes
-a local stdio MCP client, ACP v1 and SDK JSON-RPC automation adapters, the
+a local MCP client for stdio, Streamable HTTP, and WebSocket servers, ACP v1 and SDK JSON-RPC automation adapters, the
 P8-05 MCP security model, the P8-05b data-only plugin host, and the P8-06
 offline classifier evaluation. P8-04 remote sessions are skipped. Every
 subsystem follows the reference-first rule in [AGENTS.md](AGENTS.md): preserve
@@ -111,8 +111,8 @@ fixed-budget mutation runner passed 100,000 iterations per target; libFuzzer
 targets remain the CI path where LLVM/ASan is available.
 
 P8 has started with the ecosystem pieces that do not depend on a remote
-service. `crates/aox-mcp` connects local stdio MCP servers and registers their
-tools as `mcp__<server>__<tool>`, plus per-server resource list/read tools. MCP
+service. `crates/aox-mcp` connects stdio, Streamable HTTP, and WebSocket MCP
+servers and registers their tools as `mcp__<server>__<tool>`, plus per-server resource list/read tools. MCP
 tools enter the normal deny-first policy pipeline; `mcp__<server>` and
 `mcp__<server>__*` rules are supported. Servers receive an allowlisted
 environment plus explicit config values, and their process trees are terminated
@@ -124,7 +124,9 @@ parent secrets; it may add deny rules. A server defaults to a restricted-token
 a private temp, memory/process-limited kill-on-close Job Object, and direct
 stdio forwarding; missing helpers, batch launchers, and cwd escapes fail closed
 with no unsandboxed fallback. The sandbox is write confinement, not read/network
-isolation. HTTP/SSE, OAuth, reconnect, and prompt UI are deferred. See
+isolation. Streamable HTTP and WebSocket transports, OAuth/PKCE with refresh
+and step-up, prompt/resource tools, on-demand loading, and reconnect/backoff
+are shipped. See
 [the P8 plugin security model](docs/p8-plugin-security.md) and the mechanism
 choice in [ADR-011](docs/adr/0011-dynamic-plugins.md): out-of-process JSON-RPC,
 not WASM. The offline corpus is `crates/aox-mcp/tests/corpus/p8-05-v1.json`.
@@ -153,7 +155,9 @@ approval requests back to the ACP client with allow-once, always-allow, and
 reject choices. One prompt runs per session, stdout is protocol-only, and
 project configuration is loaded only after workspace trust. Prompt images and
 `session/set_config_option` are supported; ACP-supplied MCP servers must use
-absolute stdio commands.
+absolute stdio commands or a Streamable HTTP URL. `session/load`, paginated
+`session/list`, HTTP MCP capability advertisement, and attached user questions
+are supported.
 
 The separate `aox-sdk` binary speaks a newline-delimited JSON-RPC 2.0 protocol
 shaped after the DSH SDK: `initialize` with a provider/model route,
@@ -247,7 +251,9 @@ The script builds the release workspace, stages `aox.exe`, `aox-sandbox-win.exe`
 `dist/aox-<version>-<host>.zip` and its SHA-256 file. Keep the helper next to
 `aox.exe`; Windows shell execution fails closed without it. `aox-acp.exe` and `aox-sdk.exe` are
 started directly by their automation controllers, not as subcommands.
-Cross-platform packaging remains P7 work.
+Windows packaging is the release surface. `scripts/package-unix.sh` produces an
+unsigned Unix tarball for the compile/test targets; Unix has no confinement
+backend and the default sandbox fails closed.
 
 ## Layout
 
@@ -269,7 +275,7 @@ Cross-platform packaging remains P7 work.
 | `crates/aox-policy` | Rules, modes, path/shell safety, approvals |
 | `crates/aox-sandbox` | Sandbox contracts and fail-closed provider |
 | `crates/aox-sandbox-win` | Windows restricted-token shell/MCP helper |
-| `crates/aox-mcp` | MCP stdio client, tools, resources, and sandbox modes |
+| `crates/aox-mcp` | MCP stdio/HTTP/WebSocket client, tools, resources, OAuth, and sandbox modes |
 | `crates/aox-plugin` | Data-only plugin manifest, registry, grants, and host |
 | `crates/aox-adapter` | Shared adapter config and JSON-RPC framing |
 | `crates/aox-acp` | ACP v1 automation server binary |

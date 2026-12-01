@@ -5,6 +5,8 @@ use aox_sandbox::{
     ConfinedArgv, Enforcement, LocalSandbox, NetworkPolicy, ReadPolicy, SandboxDimension,
     SandboxError, SandboxExecutionPolicy, SandboxMode, SandboxProvider,
 };
+#[cfg(unix)]
+use aox_tools::CancellationToken;
 use aox_tools::{Tool, ToolContext, ToolPipeline, ToolRegistry};
 use aox_tools_builtin::{
     register_builtins, register_read_only_builtins, EditFileTool, GlobTool, GrepTool, ListDirTool,
@@ -465,6 +467,142 @@ fn shell_nonzero_exit_is_an_error_with_exit_code() {
     .unwrap();
     assert!(result.is_error);
     assert!(result.text.contains("Exit code 1"), "{}", result.text);
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct RecordingArgvSandbox {
+    argv: Mutex<Option<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl SandboxProvider for RecordingArgvSandbox {
+    fn name(&self) -> &str {
+        "recording-argv"
+    }
+
+    fn confine(
+        &self,
+        argv: &[String],
+        _policy: &SandboxExecutionPolicy,
+    ) -> Result<ConfinedArgv, SandboxError> {
+        *self.argv.lock().unwrap() = Some(argv.to_vec());
+        Ok(ConfinedArgv {
+            argv: vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()],
+            enforcement: Enforcement::Full,
+            unenforced: Vec::new(),
+            denial_signatures: Vec::new(),
+            runner_failure_rules: Vec::new(),
+        })
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_shell_uses_sh_c_and_reports_the_provider() {
+    let dir = TempDir::new().unwrap();
+    let sandbox = Arc::new(RecordingArgvSandbox::default());
+    let tool = ShellTool::new(sandbox.clone());
+    let result = run(&tool, json!({"command": "printf ok"}), context(&dir)).unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    let argv = sandbox.argv.lock().unwrap().clone().expect("argv captured");
+    assert_eq!(argv, ["sh", "-c", "printf ok"]);
+    let meta = result.meta.expect("meta");
+    assert_eq!(meta["sandbox"], "recording-argv");
+    assert_eq!(meta["exit_code"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_shell_captures_stdout_and_exit_zero() {
+    let dir = TempDir::new().unwrap();
+    let tool = ShellTool::new(Arc::new(LocalSandbox));
+    let result = run(
+        &tool,
+        json!({"command": "printf 'alpha\\nbeta\\n'"}),
+        context(&dir).with_sandbox_mode(SandboxMode::DangerFullAccess),
+    )
+    .unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(result.text, "alpha\nbeta\n");
+    let meta = result.meta.expect("meta");
+    assert_eq!(meta["exit_code"], 0);
+    assert_eq!(meta["outcome"], "Allowed");
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_shell_reports_stderr_and_a_nonzero_exit() {
+    let dir = TempDir::new().unwrap();
+    let tool = ShellTool::new(Arc::new(LocalSandbox));
+    let result = run(
+        &tool,
+        json!({"command": "printf 'warn\\n' >&2; exit 7"}),
+        context(&dir).with_sandbox_mode(SandboxMode::DangerFullAccess),
+    )
+    .unwrap();
+    assert!(result.is_error);
+    assert!(result.text.contains("[stderr]"), "{}", result.text);
+    assert!(result.text.contains("warn"), "{}", result.text);
+    assert!(result.text.contains("Exit code 7"), "{}", result.text);
+    let meta = result.meta.expect("meta");
+    assert_eq!(meta["exit_code"], 7);
+    assert_eq!(meta["outcome"], "Unknown");
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_shell_treats_grep_exit_one_as_no_matches() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "alpha\n").unwrap();
+    let tool = ShellTool::new(Arc::new(LocalSandbox));
+    let result = run(
+        &tool,
+        json!({"command": "grep needle notes.txt"}),
+        context(&dir).with_sandbox_mode(SandboxMode::DangerFullAccess),
+    )
+    .unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    assert!(result.text.contains("No matches found"), "{}", result.text);
+    assert_eq!(result.meta.expect("meta")["exit_code"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_shell_honors_the_timeout() {
+    let dir = TempDir::new().unwrap();
+    let tool = ShellTool::new(Arc::new(LocalSandbox));
+    let result = run(
+        &tool,
+        json!({"command": "sleep 10", "timeout_ms": 100}),
+        context(&dir).with_sandbox_mode(SandboxMode::DangerFullAccess),
+    )
+    .unwrap();
+    assert!(result.is_error);
+    assert!(
+        result.text.contains("timed out after 100ms"),
+        "{}",
+        result.text
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_shell_honors_cancellation() {
+    let dir = TempDir::new().unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let tool = ShellTool::new(Arc::new(LocalSandbox));
+    let result = run(
+        &tool,
+        json!({"command": "sleep 10"}),
+        context(&dir)
+            .with_sandbox_mode(SandboxMode::DangerFullAccess)
+            .with_cancel(cancel),
+    )
+    .unwrap();
+    assert!(result.is_error);
+    assert!(result.text.contains("cancelled"), "{}", result.text);
 }
 
 #[test]

@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
 
 jobs:
   gates:
@@ -39,21 +42,60 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - name: Coverage threshold
+      - name: Coverage with JSON report
         shell: bash
         run: |
           set -o pipefail
+          mkdir -p target
           cargo llvm-cov --version
-          cargo llvm-cov --workspace --locked --lcov --output-path lcov.info --fail-under-lines 60 2>&1 | tee coverage.log
+          cargo llvm-cov --workspace --locked --json --output-path target/coverage.json 2>&1 | tee coverage.log
           status=${PIPESTATUS[0]}
           if [ $status -ne 0 ]; then
             echo "::error::$(tail -30 coverage.log | paste -sd '|' -)"
             exit $status
           fi
+          cargo llvm-cov report --lcov --output-path lcov.info
+      - name: Per-crate coverage policy
+        run: bash scripts/check-coverage.sh target/coverage.json
       - uses: actions/upload-artifact@v4
         with:
-          name: coverage-lcov
-          path: lcov.info
+          name: coverage-report
+          path: |
+            target/coverage.json
+            lcov.info
+
+  coverage-branch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Branch coverage policy
+        shell: bash
+        env:
+          AOX_COVERAGE_REQUIRE_BRANCH: "1"
+          # V2 has no measured branch baseline; this job reports branch data
+          # only. The stable `coverage` job enforces the line gates.
+          AOX_COVERAGE_WARN_ONLY: "1"
+        run: |
+          set -o pipefail
+          mkdir -p target
+          cargo llvm-cov --workspace --locked --branch --json --output-path target/coverage-branch.json 2>&1 | tee coverage-branch.log
+          status=${PIPESTATUS[0]}
+          if [ $status -ne 0 ]; then
+            echo "::error::$(tail -30 coverage-branch.log | paste -sd '|' -)"
+            exit $status
+          fi
+          bash scripts/check-coverage.sh target/coverage-branch.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-branch-report
+          path: target/coverage-branch.json
 
   fuzz:
     runs-on: ubuntu-latest
@@ -73,6 +115,25 @@ jobs:
             echo "::error::$(tail -30 fuzz.log | paste -sd '|' -)"
             exit $status
           fi
+
+  asan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      # LeakSanitizer is disabled because test harnesses keep process-wide
+      # state; AddressSanitizer still catches memory errors in these crates.
+      - name: AddressSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=0
+        run: >-
+          cargo test -Zbuild-std --locked
+          --target x86_64-unknown-linux-gnu
+          -p aox-session-jsonl -p aox-policy -p aox-sandbox
 
   third-party-mcp:
     runs-on: ubuntu-latest
@@ -119,7 +180,41 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
       - name: Soak render loop
-        run: cargo test -p aox-tui --test soak -- --ignored
+        run: cargo test -p aox-tui --test soak render_soak_keeps_drawing_without_panicking -- --ignored
+
+  windows-coverage:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Build workspace and test fixtures
+        run: cargo build --workspace --locked
+      - name: Windows line coverage
+        shell: bash
+        env:
+          AOX_SANDBOX_WIN: ${{ github.workspace }}\target\debug\aox-sandbox-win.exe
+        run: |
+          set -o pipefail
+          mkdir -p target
+          cargo llvm-cov --version
+          cargo llvm-cov --workspace --locked --json --output-path target/coverage-windows.json 2>&1 | tee coverage-windows.log
+          status=${PIPESTATUS[0]}
+          if [ $status -ne 0 ]; then
+            echo "::error::$(tail -30 coverage-windows.log | paste -sd '|' -)"
+            exit $status
+          fi
+          bash scripts/check-coverage.sh target/coverage-windows.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-windows-report
+          path: target/coverage-windows.json
 
   windows-quality:
     runs-on: windows-latest
@@ -140,39 +235,24 @@ jobs:
             Write-Output "::error::$tail"
             exit 1
           }
-      - name: Benchmark regression
+      - name: Performance budgets
         shell: pwsh
         env:
           AOX_BENCH_TOLERANCE: "2.5"
         run: |
-          $log = "target/benchmark.log"
-          cargo run --release --locked -p aox-bench -- --output target/bench.json --check benchmarks/baseline.json 2>&1 | Tee-Object -FilePath $log
-          if ($LASTEXITCODE -ne 0) {
-            $tail = (Get-Content $log -Tail 30) -join " | "
-            Write-Output "::error::$tail"
-            exit 1
-          }
-      - name: Console/ConPTY smoke and idle RSS
-        shell: pwsh
-        run: ./scripts/terminal-smoke.ps1 -MaxRSSMB 60 -OutputPath target/terminal-smoke.json
-      - name: Binary size budgets
-        shell: pwsh
-        run: |
-          $log = "target/size.log"
-          try {
-            & ./scripts/check-size.ps1 -OutputPath target/size.json 2>&1 | Tee-Object -FilePath $log
-          } catch {
-            $tail = if (Test-Path $log) { (Get-Content $log -Tail 40) -join " | " } else { "" }
-            Write-Output "::error::$($_.Exception.Message) $tail"
-            exit 1
-          }
+          ./scripts/perf-report.ps1 -SkipBuild -Tolerance 1.25 -TrustWorkspace `
+            -OutputPath target/perf-report.json `
+            -MarkdownPath target/perf-report.md
       - uses: actions/upload-artifact@v4
         with:
           name: windows-quality-artifacts
           path: |
-            target/bench.json
-            target/terminal-smoke.json
-            target/size.json
+            target/perf-report.json
+            target/perf-report.md
+            target/perf-bench.json
+            target/perf-rss.json
+            target/perf-size.json
+            target/perf-terminal-smoke.json
 
   windows-package:
     runs-on: windows-latest
@@ -218,9 +298,71 @@ jobs:
           & (Join-Path $root.FullName "aox-sdk.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "packaged aox-sdk --version failed" }
 
+  soak-headless:
+    # The 8h budget exceeds the six-hour cap of GitHub-hosted runners, so the
+    # scheduled run needs a runner labelled aox-soak with at least 10h free.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, windows, aox-soak]
+    timeout-minutes: 540
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Headless 8h soak
+        shell: pwsh
+        env:
+          AOX_SOAK_LONG: "1"
+          AOX_SOAK_HEADLESS_SECS: "28800"
+        run: |
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          $log = "target/soak-headless.log"
+          cargo test --release --locked -p aox-tui --test soak headless_soak_stays_within_budget -- --ignored --nocapture 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content $log -Tail 40) -join " | "
+            Write-Output "::error::$tail"
+            exit 1
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-headless
+          path: target/soak-headless.log
+
+  soak-tui:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - name: TUI 1h soak
+        shell: pwsh
+        env:
+          AOX_SOAK_LONG: "1"
+          AOX_SOAK_TUI_SECS: "3600"
+        run: |
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          $log = "target/soak-tui.log"
+          cargo test --release --locked -p aox-tui --test soak tui_soak_stays_within_budget -- --ignored --nocapture 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content $log -Tail 40) -join " | "
+            Write-Output "::error::$tail"
+            exit 1
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-tui
+          path: target/soak-tui.log
+
   windows-checks-passed:
-    needs: [windows-gates, windows-quality, windows-package]
+    needs: [windows-gates, windows-quality, windows-package, windows-coverage]
     runs-on: ubuntu-latest
     steps:
-      - name: Require Windows gates and package
-        run: echo "Windows gates, quality, and package passed"
+      - name: Require Windows gates, coverage, quality, and package
+        run: echo "Windows gates, coverage, quality, and package passed"

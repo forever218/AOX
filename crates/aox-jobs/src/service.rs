@@ -167,6 +167,13 @@ impl JobService {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(unix)]
+        {
+            // The job owns its process group so termination reaches children
+            // that inherit the output pipes.
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -583,6 +590,17 @@ fn reaper_loop(
             break exit;
         }
     };
+    #[cfg(unix)]
+    {
+        let pid = child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(Child::id);
+        if let Some(pid) = pid {
+            kill_group(pid);
+        }
+    }
     // The pipe reaches EOF once the last writer exits; joining before
     // settlement keeps the final bytes in the ring and the spill file.
     for reader in readers {
@@ -684,7 +702,22 @@ fn terminate(child: &mut Child) {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
+    #[cfg(unix)]
+    kill_group(child.id());
     let _ = child.kill();
+}
+
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    // Jobs are spawned with process_group(0), so the negative pid addresses
+    // the whole tree. A sweep after the direct child exits catches children
+    // forked in the race just before the first signal.
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn not_found(id: JobId) -> JobError {
