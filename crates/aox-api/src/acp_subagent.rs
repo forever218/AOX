@@ -32,10 +32,12 @@ const MAX_PROMPT_CHARS: usize = 16_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>;
+
 struct AcpProcess {
     child: Child,
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>,
+    pending: PendingMap,
     next_id: AtomicU64,
     text: Arc<Mutex<String>>,
     reader: tokio::task::JoinHandle<()>,
@@ -71,8 +73,7 @@ impl AcpProcess {
             .ok_or_else(|| "the ACP agent has no stdout".to_string())?;
         let stderr_pipe = child.stderr.take();
         let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let text = Arc::new(Mutex::new(String::new()));
         let permission = config.permission;
         let reader_stdin = stdin.clone();
@@ -303,6 +304,7 @@ impl AcpSubagentProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_run(
         &self,
         child_id: SessionId,

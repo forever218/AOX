@@ -23,6 +23,24 @@ impl Theme {
         match std::env::var("AOX_THEME").ok().as_deref() {
             Some("light") => Self::Light,
             Some("mono") => Self::Mono,
+            Some("auto") => Self::from_colorfgbg(std::env::var("COLORFGBG").ok().as_deref()),
+            _ => Self::Dark,
+        }
+    }
+
+    /// Chooses light or dark from the terminal's `COLORFGBG` hint. A light
+    /// background uses an ANSI index of 7 or above; anything else is dark.
+    #[must_use]
+    pub fn from_colorfgbg(value: Option<&str>) -> Self {
+        let Some(value) = value else {
+            return Self::Dark;
+        };
+        let background = value
+            .split(';')
+            .next_back()
+            .and_then(|value| value.trim().parse::<u8>().ok());
+        match background {
+            Some(index) if index >= 7 => Self::Light,
             _ => Self::Dark,
         }
     }
@@ -72,5 +90,13 @@ mod tests {
         assert_eq!(Theme::Light.map(Color::White), Color::Black);
         assert_eq!(Theme::Light.map(Color::LightYellow), Color::Yellow);
         assert_eq!(Theme::Dark.map(Color::White), Color::White);
+    }
+
+    #[test]
+    fn colorfgbg_selects_light_or_dark() {
+        assert_eq!(Theme::from_colorfgbg(Some("0;15")), Theme::Light);
+        assert_eq!(Theme::from_colorfgbg(Some("15;0")), Theme::Dark);
+        assert_eq!(Theme::from_colorfgbg(Some("7;7")), Theme::Light);
+        assert_eq!(Theme::from_colorfgbg(None), Theme::Dark);
     }
 }

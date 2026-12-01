@@ -267,6 +267,36 @@ fn snapshot_help_palette_settings_diagnostics() {
 }
 
 #[test]
+fn snapshot_search_and_mention_surfaces() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut search_app = app();
+    search_app.messages = std::sync::Arc::new(vec![
+        Message::user("message alpha"),
+        Message::user("other text"),
+    ]);
+    let _ = draw(&mut search_app, 90, 26);
+    search_app.handle_action(Action::SearchOpen);
+    for character in "message".chars() {
+        search_app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+    }
+    insta::assert_snapshot!("search_overlay", draw(&mut search_app, 90, 26));
+
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join("src")).unwrap();
+    std::fs::write(temp.path().join("src/app.rs"), "").unwrap();
+    let mut mention_app = app();
+    mention_app.working_directory = temp.path().display().to_string();
+    mention_app.diagnostics.workspace = temp.path().display().to_string();
+    for character in "@app".chars() {
+        mention_app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+    }
+    mention_app.working_directory = "workspace".to_string();
+    mention_app.diagnostics.workspace = "workspace".to_string();
+    insta::assert_snapshot!("mention_overlay", draw(&mut mention_app, 90, 26));
+}
+
+#[test]
 fn snapshot_recovery_banner() {
     let mut app = app();
     app.recovery = RecoveryReport {

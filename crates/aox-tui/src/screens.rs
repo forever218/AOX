@@ -73,6 +73,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         render_schedules(frame, area, app);
     } else if app.error_details {
         render_error_details(frame, area, app);
+    } else if app.search.is_some() {
+        render_search(frame, area, app);
+    } else if app.mention.is_some() {
+        render_mention(frame, area, app);
     } else if app.info_panel.is_some() {
         render_info_panel(frame, area, app);
     } else if app.help_open {
@@ -215,13 +219,65 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     } else {
         app.scroll_top
     };
-    let visible = if total == 0 {
+    let mut visible = if total == 0 {
         vec![Line::from(app.i18n.text("transcript-empty"))]
     } else {
         visible_lines(committed, &live, scroll, view_height, total)
     };
+    if let Some(search) = &app.search {
+        for (offset, line) in visible.iter_mut().enumerate() {
+            let index = scroll + offset;
+            if search.matches.contains(&index) {
+                line.style = Style::default().bg(Color::DarkGray);
+            }
+        }
+    }
+    if !app.selection.is_empty() {
+        for (offset, line) in visible.iter_mut().enumerate() {
+            let row = area.y.saturating_add(1).saturating_add(offset as u16);
+            if app.selection.contains(row) {
+                line.style = Style::default().bg(Color::Blue);
+            }
+        }
+    }
     let transcript = Paragraph::new(Text::from(visible)).block(Block::bordered());
     frame.render_widget(transcript, area);
+    if let Some(prompt) = app.sticky_prompt() {
+        let width = usize::from(area.width.saturating_sub(2));
+        let sticky = Paragraph::new(Line::from(truncate_display(&format!("> {prompt}"), width)))
+            .style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        frame.render_widget(
+            sticky,
+            Rect {
+                x: area.x.saturating_add(1),
+                y: area.y.saturating_add(1),
+                width: area.width.saturating_sub(2),
+                height: 1,
+            },
+        );
+    }
+    if app.unseen > 0 {
+        let pill = Paragraph::new(Line::from(format!(
+            "↓ {}",
+            app.i18n
+                .text_args("transcript-new", &[("count", &app.unseen.to_string())])
+        )))
+        .alignment(Alignment::Right)
+        .style(Style::default().fg(Color::Black).bg(Color::Yellow));
+        frame.render_widget(
+            pill,
+            Rect {
+                x: area.x.saturating_add(1),
+                y: area.bottom().saturating_sub(2),
+                width: area.width.saturating_sub(2),
+                height: 1,
+            },
+        );
+    }
 }
 
 fn visible_lines(
@@ -824,8 +880,11 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &App, layout: &Compos
         .take(visible)
         .map(|row| Line::from(row.clone()))
         .collect::<Vec<_>>();
-    let composer = Paragraph::new(Text::from(lines))
-        .block(Block::bordered().title(app.i18n.text("composer-placeholder")));
+    let mut title = app.i18n.text("composer-placeholder");
+    for chip in crate::input::image_chips(&app.input).iter().take(3) {
+        title.push_str(&format!(" [image: {chip}]"));
+    }
+    let composer = Paragraph::new(Text::from(lines)).block(Block::bordered().title(title));
     frame.render_widget(composer, area);
 }
 
@@ -2436,6 +2495,76 @@ fn render_error_details(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .block(Block::bordered().title(app.i18n.text("error-details-title")))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
+}
+
+fn render_search(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(search) = &app.search else {
+        return;
+    };
+    let popup = bottom_rect(area, 4);
+    frame.render_widget(Clear, popup);
+    let position = app.i18n.text_args(
+        "search-position",
+        &[
+            ("current", &(search.index.saturating_add(1)).to_string()),
+            ("total", &search.matches.len().to_string()),
+        ],
+    );
+    let lines = vec![
+        Line::from(format!(
+            "/{}_{}",
+            search.query,
+            if search.editing { "" } else { "  " }
+        )),
+        Line::from(position),
+        Line::from(Span::styled(
+            app.i18n.text("search-hint"),
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(Block::bordered().title(app.i18n.text("search-title"))),
+        popup,
+    );
+}
+
+fn render_mention(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(mention) = &app.mention else {
+        return;
+    };
+    let height = (mention.candidates.len() as u16 + 3).min(12);
+    let popup = bottom_rect(area, height);
+    frame.render_widget(Clear, popup);
+    let width = usize::from(popup.width.saturating_sub(4)).max(8);
+    let mut lines = mention
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let marker = if index == mention.selected { ">" } else { " " };
+            Line::from(truncate_display(&format!("{marker} @{path}"), width))
+        })
+        .collect::<Vec<_>>();
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("mention-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(Block::bordered().title(app.i18n.text("mention-title"))),
+        popup,
+    );
+}
+
+fn bottom_rect(area: Rect, height: u16) -> Rect {
+    let height = height.min(area.height);
+    Rect {
+        x: area.x.saturating_add(2),
+        y: area.bottom().saturating_sub(height.saturating_add(4)),
+        width: area.width.saturating_sub(4),
+        height,
+    }
 }
 
 fn render_info_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {

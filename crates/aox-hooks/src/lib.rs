@@ -475,6 +475,7 @@ impl HookRegistry {
     }
 }
 
+#[derive(Default)]
 struct HookOutcome {
     decision: Option<HookDecisionKind>,
     reason: Option<String>,
@@ -482,19 +483,6 @@ struct HookOutcome {
     additional_context: Option<String>,
     updated_input: Option<Value>,
     watch_paths: Vec<PathBuf>,
-}
-
-impl Default for HookOutcome {
-    fn default() -> Self {
-        Self {
-            decision: None,
-            reason: None,
-            output: None,
-            additional_context: None,
-            updated_input: None,
-            watch_paths: Vec::new(),
-        }
-    }
 }
 
 enum Executor<'a> {

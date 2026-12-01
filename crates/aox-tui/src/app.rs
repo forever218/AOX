@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
 use aox_api::{
     AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
     DeliverableView, DiagnosticsView, GoalCommand, GoalView, MarketPluginView, McpServerView,
@@ -16,7 +18,10 @@ use tokio::sync::broadcast::Receiver;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::commands::{Builtin, CommandRegistry, Panel, ParsedCommand};
-use crate::keymap::Action;
+use crate::input::{self, Pasted};
+use crate::keybindings::{Context as KeyContext, KeyBindings, Resolved};
+use crate::keymap::{map_key_with_question_mode, Action};
+use crate::mouse::Selection;
 use crate::theme::Theme;
 
 pub(crate) struct TranscriptCache {
@@ -58,6 +63,32 @@ pub enum QueuePriority {
     #[default]
     Next,
     Later,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VimMode {
+    #[default]
+    Insert,
+    Normal,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SearchState {
+    pub query: String,
+    /// Committed transcript line indices with a match.
+    pub matches: Vec<usize>,
+    pub index: usize,
+    /// Keys edit the query until Enter; then `n`/`N` navigate.
+    pub editing: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MentionState {
+    start: usize,
+    cursor: usize,
+    pub query: String,
+    pub candidates: Vec<String>,
+    pub selected: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -196,6 +227,19 @@ pub struct App {
     pub info_panel: Option<InfoPanel>,
     pub later_count: usize,
     later_queue: Vec<Message>,
+    pub keybindings: KeyBindings,
+    pending_chord: Option<String>,
+    pub vim_enabled: bool,
+    pub vim_mode: VimMode,
+    vim_pending: Option<char>,
+    pub kill_ring: Vec<String>,
+    history_search: Option<(String, usize)>,
+    pub search: Option<SearchState>,
+    pub unseen: usize,
+    last_message_count: usize,
+    pub selection: Selection,
+    pub mention: Option<MentionState>,
+    pub pasted: Pasted,
     pub queue_open: bool,
     pub queue: QueueView,
     pub queue_selected: usize,
@@ -308,6 +352,20 @@ impl App {
             info_panel: None,
             later_count: 0,
             later_queue: Vec::new(),
+            keybindings: KeyBindings::load_default(),
+            pending_chord: None,
+            vim_enabled: KeyBindings::load_default().vim
+                || std::env::var("AOX_VIM").is_ok_and(|value| value == "1" || value == "true"),
+            vim_mode: VimMode::Insert,
+            vim_pending: None,
+            kill_ring: Vec::new(),
+            history_search: None,
+            search: None,
+            unseen: 0,
+            last_message_count: 0,
+            selection: Selection::default(),
+            mention: None,
+            pasted: Pasted::default(),
             queue_open: false,
             queue: QueueView::default(),
             queue_selected: 0,
@@ -568,8 +626,16 @@ impl App {
             Action::CursorEnd => self.cursor_end(),
             Action::HistoryPrev => self.history_prev(),
             Action::HistoryNext => self.history_next(),
+            Action::HistorySearch => self.history_search_next(),
+            Action::KillLine => self.kill_line(),
+            Action::Yank => self.yank(),
+            Action::SearchOpen => self.start_search(),
             Action::Newline => self.insert_text("\n"),
-            Action::Paste(text) => self.insert_text(&text),
+            Action::Paste(text) => {
+                let folded = self.pasted.fold(&text);
+                self.insert_text(&folded);
+                self.refresh_mention();
+            }
             Action::Char(character) => {
                 let mut buffer = [0u8; 4];
                 self.insert_text(character.encode_utf8(&mut buffer));
@@ -699,6 +765,7 @@ impl App {
                         .min(self.transcript_max_scroll);
                     if self.scroll_top >= self.transcript_max_scroll {
                         self.follow_tail = true;
+                        self.unseen = 0;
                     }
                 }
             }
@@ -708,6 +775,406 @@ impl App {
 
     pub fn submit(&mut self) {
         self.submit_with_priority(QueuePriority::Next);
+    }
+
+    /// Routes one terminal key through custom bindings, search, mention,
+    /// Vim, and the built-in map in that order.
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        self.keybindings.reload_if_changed();
+        let context = self.key_context();
+        match self
+            .keybindings
+            .resolve(context, key, self.pending_chord.as_deref())
+        {
+            Resolved::Pending(sequence) => {
+                self.pending_chord = Some(sequence);
+                return;
+            }
+            Resolved::Action(action) => {
+                self.pending_chord = None;
+                self.handle_action(action);
+                return;
+            }
+            Resolved::None => self.pending_chord = None,
+        }
+        if self.search.is_some() {
+            self.handle_search_key(key);
+            return;
+        }
+        if self.mention.is_some() {
+            self.handle_mention_key(key);
+            return;
+        }
+        let composer = self.composer_active();
+        if composer
+            && self.vim_enabled
+            && self.vim_mode == VimMode::Insert
+            && key.code == KeyCode::Esc
+        {
+            self.vim_mode = VimMode::Normal;
+            self.vim_pending = None;
+            return;
+        }
+        if composer && self.vim_enabled && self.vim_mode == VimMode::Normal {
+            self.handle_vim_key(key);
+            return;
+        }
+        self.handle_action(map_key_with_question_mode(
+            key,
+            self.help_open,
+            self.pending_approval.is_some(),
+            self.picker.is_some(),
+            self.pending_question.is_some(),
+            self.question_free_text(),
+        ));
+    }
+
+    fn key_context(&self) -> KeyContext {
+        if self.search.is_some() {
+            KeyContext::Search
+        } else if self.mention.is_some() {
+            KeyContext::Mention
+        } else if self.palette.is_some() {
+            KeyContext::Palette
+        } else if self.queue_open {
+            KeyContext::Queue
+        } else if self.vim_enabled && self.vim_mode == VimMode::Normal && self.composer_active() {
+            KeyContext::VimNormal
+        } else if self.composer_active() {
+            KeyContext::Composer
+        } else {
+            KeyContext::Global
+        }
+    }
+
+    #[must_use]
+    pub fn accepts_mouse(&self) -> bool {
+        self.composer_active() && self.search.is_none() && self.mention.is_none()
+    }
+
+    /// Completes a mouse selection against the rendered transcript. The
+    /// transcript starts at screen row 1 below the header.
+    pub fn finish_selection(&mut self) -> Option<String> {
+        let lines = self.transcript_cache.as_ref().map(|cache| &cache.lines)?;
+        self.selection.take_text(lines, 1)
+    }
+
+    fn composer_active(&self) -> bool {
+        self.pending_approval.is_none()
+            && self.pending_question.is_none()
+            && self.directory_picker.is_none()
+            && self.picker.is_none()
+            && self.palette.is_none()
+            && self.info_panel.is_none()
+            && !self.help_open
+            && !self.queue_open
+            && !self.settings_open
+            && !self.diagnostics_open
+            && !self.tasks_open
+            && !self.jobs_open
+            && !self.schedule_open
+            && !self.plugins_open
+            && !self.mcp_open
+            && !self.discover_open
+            && !self.error_details
+    }
+
+    pub fn start_search(&mut self) {
+        self.search = Some(SearchState {
+            editing: true,
+            ..SearchState::default()
+        });
+    }
+
+    fn update_search(&mut self) {
+        let Some(query) = self
+            .search
+            .as_ref()
+            .map(|search| search.query.clone())
+            .filter(|query| !query.is_empty())
+        else {
+            if let Some(search) = &mut self.search {
+                search.matches.clear();
+                search.index = 0;
+            }
+            return;
+        };
+        let lower = query.to_lowercase();
+        let matches = self
+            .transcript_cache
+            .as_ref()
+            .map(|cache| {
+                cache
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| line_text(line).to_lowercase().contains(&lower))
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Some(search) = &mut self.search {
+            search.matches = matches;
+            search.index = search.index.min(search.matches.len().saturating_sub(1));
+        }
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        let editing = self.search.as_ref().is_some_and(|search| search.editing);
+        if editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.search = None;
+                    return;
+                }
+                KeyCode::Enter => {
+                    if let Some(search) = &mut self.search {
+                        search.editing = false;
+                    }
+                    self.jump_search(0);
+                    return;
+                }
+                KeyCode::Backspace => {
+                    if let Some(search) = &mut self.search {
+                        search.query.pop();
+                    }
+                }
+                KeyCode::Char(character)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    if let Some(search) = &mut self.search {
+                        search.query.push(character);
+                    }
+                }
+                _ => return,
+            }
+            self.update_search();
+            return;
+        }
+        match key.code {
+            KeyCode::Char('n') => self.jump_search(1),
+            KeyCode::Char('N') => self.jump_search(-1),
+            KeyCode::Esc => self.search = None,
+            KeyCode::Char('/') => {
+                if let Some(search) = &mut self.search {
+                    search.editing = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn jump_search(&mut self, direction: i32) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.matches.is_empty() {
+            return;
+        }
+        let length = search.matches.len() as i32;
+        let next = (search.index as i32 + direction).rem_euclid(length) as usize;
+        search.index = next;
+        let line = search.matches[next];
+        self.follow_tail = false;
+        self.scroll_top = line.saturating_sub(2);
+    }
+
+    fn refresh_mention(&mut self) {
+        let Some((start, query)) = input::mention_query(&self.input, self.cursor) else {
+            self.mention = None;
+            return;
+        };
+        let root = if self.working_directory.is_empty() {
+            self.diagnostics.workspace.clone()
+        } else {
+            self.working_directory.clone()
+        };
+        let candidates = input::mention_candidates(Path::new(&root), &query);
+        if candidates.is_empty() {
+            self.mention = None;
+            return;
+        }
+        let selected = self
+            .mention
+            .as_ref()
+            .filter(|mention| mention.start == start && mention.query == query)
+            .map_or(0, |mention| mention.selected.min(candidates.len() - 1));
+        self.mention = Some(MentionState {
+            start,
+            cursor: self.cursor,
+            query,
+            candidates,
+            selected,
+        });
+    }
+
+    fn handle_mention_key(&mut self, key: KeyEvent) {
+        let count = self
+            .mention
+            .as_ref()
+            .map_or(0, |mention| mention.candidates.len());
+        match key.code {
+            KeyCode::Esc => self.mention = None,
+            KeyCode::Up => {
+                if let Some(mention) = &mut self.mention {
+                    mention.selected = mention.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(mention) = &mut self.mention {
+                    mention.selected = (mention.selected + 1).min(count.saturating_sub(1));
+                }
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                if let Some(mention) = self.mention.take() {
+                    if let Some(path) = mention.candidates.get(mention.selected) {
+                        self.input = input::replace_mention(
+                            &self.input,
+                            mention.start,
+                            mention.cursor,
+                            path,
+                        );
+                        self.cursor = mention.start + path.chars().count() + 2;
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                self.backspace();
+                self.refresh_mention();
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.insert_text(&character.to_string());
+                self.refresh_mention();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_vim_key(&mut self, key: KeyEvent) {
+        let character = match key.code {
+            KeyCode::Char(character) => Some(character),
+            _ => None,
+        };
+        if let Some(pending) = self.vim_pending.take() {
+            if pending == 'd' && character == Some('d') {
+                self.kill_line();
+                return;
+            }
+            if pending == 'y' && character == Some('y') {
+                self.kill_line();
+                return;
+            }
+        }
+        if key.code == KeyCode::Esc {
+            self.vim_pending = None;
+            return;
+        }
+        match character {
+            Some('h') => self.move_left(),
+            Some('l') => self.move_right(),
+            Some('0') => self.cursor_home(),
+            Some('$') => self.cursor_end(),
+            Some('i') => self.vim_mode = VimMode::Insert,
+            Some('a') => {
+                self.move_right();
+                self.vim_mode = VimMode::Insert;
+            }
+            Some('A') => {
+                self.cursor_end();
+                self.vim_mode = VimMode::Insert;
+            }
+            Some('x') => self.delete(),
+            Some('d') | Some('y') => self.vim_pending = character,
+            Some('p') => self.yank(),
+            Some('u') => {
+                self.kill_ring.pop();
+            }
+            _ => {}
+        }
+    }
+
+    fn kill_line(&mut self) {
+        let start = self.input[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let end = self.input[self.cursor..]
+            .find('\n')
+            .map_or(self.input.len(), |index| self.cursor + index);
+        if start == end {
+            return;
+        }
+        let killed = self.input[start..end].to_string();
+        self.input.replace_range(start..end, "");
+        self.cursor = start;
+        self.kill_ring.push(killed);
+        self.refresh_mention();
+    }
+
+    fn yank(&mut self) {
+        let Some(text) = self.kill_ring.last().cloned() else {
+            return;
+        };
+        self.input.insert_str(self.cursor, &text);
+        self.cursor += text.len();
+        self.refresh_mention();
+    }
+
+    fn history_search_next(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let query = self
+            .history_search
+            .as_ref()
+            .map(|(query, _)| query.clone())
+            .unwrap_or_else(|| self.input.clone());
+        let start = self
+            .history_search
+            .as_ref()
+            .map_or(0, |(_, index)| index + 1);
+        let lower = query.to_lowercase();
+        let matches = self
+            .history
+            .iter()
+            .rev()
+            .filter(|entry| entry.to_lowercase().contains(&lower))
+            .collect::<Vec<_>>();
+        if matches.is_empty() {
+            return;
+        }
+        let index = start % matches.len();
+        self.input = matches[index].clone();
+        self.cursor = self.input.len();
+        self.history_search = Some((query, index));
+        self.refresh_mention();
+    }
+
+    fn note_message_count(&mut self) {
+        let count = self.messages.len();
+        if count > self.last_message_count && !self.follow_tail {
+            self.unseen = self.unseen.saturating_add(count - self.last_message_count);
+        }
+        if self.follow_tail {
+            self.unseen = 0;
+        }
+        self.last_message_count = count;
+    }
+
+    /// The latest user prompt, shown while the transcript is scrolled up.
+    #[must_use]
+    pub fn sticky_prompt(&self) -> Option<String> {
+        if self.follow_tail {
+            return None;
+        }
+        self.messages
+            .iter()
+            .find(|message| message.role == MessageRole::User)
+            .map(|message| message.text())
+            .map(|text| text.lines().next().unwrap_or_default().to_string())
     }
 
     pub fn submit_with_priority(&mut self, priority: QueuePriority) {
@@ -813,6 +1280,9 @@ impl App {
             }
             ParsedCommand::None => {}
         }
+        let message_text = self.pasted.expand(&message_text);
+        self.pasted.clear();
+        self.mention = None;
         self.submit_message_text(&input, &message_text, priority);
     }
 
@@ -822,6 +1292,7 @@ impl App {
             return;
         };
         self.follow_tail = true;
+        self.unseen = 0;
         self.scroll_top = 0;
         let workspace = if self.diagnostics.workspace.is_empty() {
             std::env::current_dir().unwrap_or_default()
@@ -899,6 +1370,7 @@ impl App {
         self.input.insert_str(self.cursor, &text);
         self.cursor += text.len();
         self.history_index = None;
+        self.refresh_mention();
     }
 
     fn backspace(&mut self) {
@@ -912,6 +1384,7 @@ impl App {
         self.input.drain(previous..self.cursor);
         self.cursor = previous;
         self.history_index = None;
+        self.refresh_mention();
     }
 
     fn delete(&mut self) {
@@ -924,6 +1397,7 @@ impl App {
             .map_or(self.input.len(), |(index, _)| self.cursor + index);
         self.input.drain(self.cursor..next);
         self.history_index = None;
+        self.refresh_mention();
     }
 
     fn move_left(&mut self) {
@@ -934,6 +1408,7 @@ impl App {
             .grapheme_indices(true)
             .next_back()
             .map_or(0, |(index, _)| index);
+        self.refresh_mention();
     }
 
     fn move_right(&mut self) {
@@ -944,6 +1419,7 @@ impl App {
             .grapheme_indices(true)
             .nth(1)
             .map_or(self.input.len(), |(index, _)| self.cursor + index);
+        self.refresh_mention();
     }
 
     fn cursor_home(&mut self) {
@@ -991,6 +1467,7 @@ impl App {
     fn set_input(&mut self, input: String) {
         self.input = input;
         self.cursor = self.input.len();
+        self.refresh_mention();
     }
 
     pub fn drain_events(&mut self) -> bool {
@@ -1056,6 +1533,7 @@ impl App {
             CoreEvent::Conversation(view) => {
                 let had_approval = self.pending_approval.is_some();
                 self.messages = view.messages;
+                self.note_message_count();
                 self.status = view.status;
                 // An event notice (session memory, lag) has no conversation
                 // snapshot of its own; keep it until the next user action.
@@ -3210,6 +3688,13 @@ fn parse_directory_args(args: &str) -> (bool, &str) {
         return (true, rest.trim());
     }
     (false, input)
+}
+
+fn line_text(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
 }
 
 fn sanitize_text(text: &str) -> String {

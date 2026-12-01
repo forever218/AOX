@@ -20,6 +20,10 @@ pub enum Action {
     CursorEnd,
     HistoryPrev,
     HistoryNext,
+    HistorySearch,
+    KillLine,
+    Yank,
+    SearchOpen,
     Newline,
     Paste(String),
     Char(char),
@@ -174,6 +178,10 @@ pub fn map_key_with_question_mode(
         KeyCode::Char('j') if ctrl && !alt && !help_open => Action::Newline,
         KeyCode::Char('p') if ctrl && !alt && !help_open => Action::HistoryPrev,
         KeyCode::Char('n') if ctrl && !alt && !help_open => Action::HistoryNext,
+        KeyCode::Char('r') if ctrl && !alt && !help_open => Action::HistorySearch,
+        KeyCode::Char('y') if ctrl && !alt && !help_open => Action::Yank,
+        KeyCode::Char('u') if ctrl && !alt && !help_open => Action::KillLine,
+        KeyCode::Char('f') if ctrl && !alt && !help_open => Action::SearchOpen,
         KeyCode::Enter if !help_open && (key.modifiers.contains(KeyModifiers::SHIFT) || alt) => {
             Action::Newline
         }

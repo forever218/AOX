@@ -787,7 +787,16 @@ input is queued by priority: Ctrl+Enter steers the running turn (`now`), Enter
 queues the next turn (`next`), and F8 holds input client-side (`later`) until
 the core is idle with no queued message. `/context`, `/cost`, `/diff`,
 `/export`, `/theme`, `/keybindings`, and `/doctor` open read-only panels; the
-composer also executes `/name args` directly. The approval modal defaults to deny; Ctrl+C cancels the
+composer also executes `/name args` directly. Interaction depth: mouse capture
+selects transcript rows and copies through OSC 52; Ctrl+F searches the rendered
+transcript and n/N wrap through matches; a sticky first prompt and an unseen
+pill appear while scrolled up. `~/.config/aox/keybindings.json` maps contexts
+and chords to actions and hot-reloads on its modification stamp. Vim mode
+(Esc, h/l/0/$, i/a/A, x, dd/yy, p) shares a kill ring with Ctrl+U/Ctrl+Y, and
+Ctrl+R searches history. Large pastes fold into bounded placeholders, `@file`
+tokens offer fuzzy completions, and image `@` tokens render as composer chips.
+`AOX_THEME=auto` selects light or dark from `COLORFGBG`. Search, mention, and
+info panels use a bottom modal layer. The approval modal defaults to deny; Ctrl+C cancels the
 turn. Rendering is dirty-driven, token
 deltas are coalesced per frame, and the terminal is restored on every exit
 path.

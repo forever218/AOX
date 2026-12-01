@@ -611,7 +611,14 @@ F2 会话列表、F3 诊断、F4 设置、F5 任务、Ctrl+K 命令面板。F3 �
 运行期间也会立即执行。prompt 输入按优先级排队：Ctrl+Enter 立即插入当前轮
 （now），Enter 排到下一轮（next），F8 在客户端暂存（later），待核心空闲且
 无排队消息时再提交。`/context`、`/cost`、`/diff`、`/export`、`/theme`、
-`/keybindings`、`/doctor` 打开只读面板；composer 也直接执行 `/name args`。审批弹窗
+`/keybindings`、`/doctor` 打开只读面板；composer 也直接执行 `/name args`。
+交互深度：鼠标捕获可选择 transcript 行并通过 OSC 52 复制；Ctrl+F 搜索已渲染的
+transcript，n/N 循环跳转；滚动离开底部时显示粘性首条 prompt 与新消息计数。
+`~/.config/aox/keybindings.json` 按上下文和组合键映射动作，并按修改时间热加载。
+Vim 模式（Esc、h/l/0/$、i/a/A、x、dd/yy、p）与 Ctrl+U/Ctrl+Y 共享 kill ring，
+Ctrl+R 搜索历史。大段粘贴折叠为有界占位符，`@file` 提供模糊补全，图片 `@`
+token 在 composer 标题显示 chip。`AOX_THEME=auto` 依据 `COLORFGBG` 选择明暗。
+搜索、mention 与信息面板使用底部模态层。审批弹窗
 默认焦点是拒绝，`y` 允许一次，`a` 始终允许并显示会话规则预览，
 `n`/Esc 拒绝，Ctrl+C 取消整个 turn。终端在正常退出、错误和 panic 路径
 都会恢复；渲染是脏驱动并合并流式增量。

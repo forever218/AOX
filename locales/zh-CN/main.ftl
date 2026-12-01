@@ -407,6 +407,12 @@ theme-dark = 深色
 theme-light = 浅色
 theme-mono = 单色
 help-priority = Ctrl+Enter 立即插入当前轮 · F8 稍后排队
+search-title = 搜索
+search-position = 第 { $current } / { $total } 个
+search-hint = 输入搜索 · Enter 确认 · n/N 下一个/上一个 · / 编辑 · Esc 关闭
+mention-title = 文件
+mention-hint = 上下选择 · Enter 或 Tab 插入 · Esc 关闭
+transcript-new = { $count } 条新消息
 
 tool-diff-expand = Ctrl+E 展开全部 diff
 tool-diff-truncated = diff 已截断

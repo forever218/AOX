@@ -407,6 +407,12 @@ theme-dark = dark
 theme-light = light
 theme-mono = mono
 help-priority = Ctrl+Enter steers now · F8 queues for later
+search-title = Search
+search-position = { $current } of { $total }
+search-hint = Type to search · Enter accepts · n/N next/previous · / edit · Esc close
+mention-title = Files
+mention-hint = Up/Down select · Enter or Tab inserts · Esc closes
+transcript-new = { $count } new
 
 tool-diff-expand = Ctrl+E expands all diff lines
 tool-diff-truncated = diff truncated

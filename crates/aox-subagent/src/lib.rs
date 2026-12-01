@@ -779,6 +779,7 @@ fn prune_records(records: &mut HashMap<SessionId, TaskRecord>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_child(
     mut child: ChildSession,
     prompt: String,

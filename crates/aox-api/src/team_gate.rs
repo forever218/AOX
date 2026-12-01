@@ -24,6 +24,43 @@ impl TeamApprovalGate {
     }
 }
 
+impl aox_agent::ApprovalGate for TeamApprovalGate {
+    fn request<'a>(
+        &'a self,
+        request: &'a ApprovalRequest,
+        cancel: &'a CancellationToken,
+    ) -> ApprovalFuture<'a> {
+        Box::pin(async move {
+            let Ok(message_id) =
+                self.team
+                    .request_permission(&self.requester, &request.tool_name, &request.reason)
+            else {
+                return ApprovalOutcome::Unavailable;
+            };
+            let deadline = Instant::now() + self.timeout;
+            loop {
+                if let Some(allowed) = self.team.permission_decision(message_id) {
+                    return if allowed {
+                        ApprovalOutcome::AllowedOnce
+                    } else {
+                        ApprovalOutcome::Rejected
+                    };
+                }
+                if cancel.is_cancelled() {
+                    return ApprovalOutcome::Cancelled;
+                }
+                if Instant::now() >= deadline {
+                    return ApprovalOutcome::Rejected;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => return ApprovalOutcome::Cancelled,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,42 +106,5 @@ mod tests {
         });
         let outcome = gate.request(&request, &cancel).await;
         assert_eq!(outcome, ApprovalOutcome::Cancelled);
-    }
-}
-
-impl aox_agent::ApprovalGate for TeamApprovalGate {
-    fn request<'a>(
-        &'a self,
-        request: &'a ApprovalRequest,
-        cancel: &'a CancellationToken,
-    ) -> ApprovalFuture<'a> {
-        Box::pin(async move {
-            let Ok(message_id) =
-                self.team
-                    .request_permission(&self.requester, &request.tool_name, &request.reason)
-            else {
-                return ApprovalOutcome::Unavailable;
-            };
-            let deadline = Instant::now() + self.timeout;
-            loop {
-                if let Some(allowed) = self.team.permission_decision(message_id) {
-                    return if allowed {
-                        ApprovalOutcome::AllowedOnce
-                    } else {
-                        ApprovalOutcome::Rejected
-                    };
-                }
-                if cancel.is_cancelled() {
-                    return ApprovalOutcome::Cancelled;
-                }
-                if Instant::now() >= deadline {
-                    return ApprovalOutcome::Rejected;
-                }
-                tokio::select! {
-                    _ = cancel.cancelled() => return ApprovalOutcome::Cancelled,
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                }
-            }
-        })
     }
 }

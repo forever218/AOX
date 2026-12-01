@@ -5,9 +5,12 @@ pub mod app;
 pub mod attachments;
 pub mod commands;
 pub mod host;
+pub mod input;
+pub mod keybindings;
 pub mod keymap;
 pub mod launch;
 pub mod markdown;
+pub mod mouse;
 pub mod notifications;
 pub mod screens;
 pub mod startup;
@@ -21,8 +24,10 @@ use std::time::Duration;
 use anyhow::Result;
 use aox_api::{CoreHandle, ErrorCode, Notice};
 use aox_i18n::{I18n, Locale};
-use crossterm::event::{self, Event};
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{self, Event, MouseEventKind};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::execute;
 use crossterm::style::Print;
 use crossterm::terminal::{
@@ -33,7 +38,6 @@ use ratatui::Terminal;
 
 use crate::app::App;
 use crate::host::SessionHost;
-use crate::keymap::map_key_with_question_mode;
 use crate::launch::LaunchArgs;
 use crate::trust::TrustChoice;
 
@@ -305,14 +309,23 @@ fn event_loop(
                     error,
                 )
             })? {
-                Event::Key(key) => app.handle_action(map_key_with_question_mode(
-                    key,
-                    app.help_open,
-                    app.pending_approval.is_some(),
-                    app.picker.is_some(),
-                    app.pending_question.is_some(),
-                    app.question_free_text(),
-                )),
+                Event::Key(key) => app.handle_key(key),
+                Event::Mouse(mouse) if app.accepts_mouse() => match mouse.kind {
+                    MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                        app.selection.start(mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
+                        app.selection.drag(mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                        if let Some(text) = app.finish_selection() {
+                            let _ = execute!(stdout(), Print(crate::mouse::osc52(&text)));
+                        }
+                    }
+                    MouseEventKind::ScrollUp => app.handle_action(crate::keymap::Action::Up),
+                    MouseEventKind::ScrollDown => app.handle_action(crate::keymap::Action::Down),
+                    _ => {}
+                },
                 Event::Paste(text) => {
                     if app.pending_approval.is_none()
                         && app.pending_question.is_none()
@@ -336,7 +349,12 @@ impl TerminalGuard {
     fn enter() -> Result<Self> {
         RESTORED.store(false, Ordering::SeqCst);
         enable_raw_mode()?;
-        if let Err(error) = execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(error) = execute!(
+            stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
             let _ = disable_raw_mode();
             return Err(error.into());
         }
@@ -359,6 +377,11 @@ fn restore_terminal() {
     if RESTORED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = execute!(stdout(), LeaveAlternateScreen, DisableBracketedPaste);
+    let _ = execute!(
+        stdout(),
+        LeaveAlternateScreen,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
     let _ = disable_raw_mode();
 }

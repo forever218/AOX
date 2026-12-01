@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
 use aox_api::{
     AgentStatus, ApprovalId, ApprovalView, ContentBlock, ConversationView, CoreEvent, CoreHandle,
@@ -13,7 +14,7 @@ use aox_config::AoxConfig;
 use aox_i18n::{I18n, Locale};
 use aox_session::{NewSessionEvent, SessionEventData, SessionHandle, SessionHeader, SessionStore};
 use aox_session_jsonl::JsonlSessionStore;
-use aox_tui::app::App;
+use aox_tui::app::{App, VimMode};
 use aox_tui::keymap::{map_key, map_key_with_question, Action};
 use aox_tui::launch::LaunchArgs;
 use aox_tui::screens;
@@ -276,7 +277,8 @@ fn composer_keeps_the_last_rows_visible_on_a_short_terminal() {
         .map(|index| format!("l{index}"))
         .collect::<Vec<_>>()
         .join("\n");
-    app.handle_action(Action::Paste(input));
+    app.input = input;
+    app.cursor = app.input.len();
     for height in [12, 15] {
         let backend = TestBackend::new(80, height);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -303,7 +305,8 @@ fn composer_scrolls_more_than_eight_rows_to_the_cursor() {
             "
 ",
         );
-    app.handle_action(Action::Paste(input));
+    app.input = input;
+    app.cursor = app.input.len();
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -1943,6 +1946,112 @@ fn input_priorities_route_steer_next_and_later() {
     app.apply_event(CoreEvent::Status(AgentStatus::Idle));
     assert_eq!(app.later_count, 0);
     assert_eq!(core.queue().unwrap().next_turn.len(), 2);
+}
+
+#[test]
+fn search_jumps_between_matches_with_n_and_shift_n() {
+    let mut app = app();
+    app.messages = Arc::new(vec![
+        Message::user("alpha first"),
+        Message::user("middle"),
+        Message::user("alpha second"),
+    ]);
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    app.handle_action(Action::SearchOpen);
+    for character in "alpha".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+    }
+    let search = app.search.as_ref().unwrap();
+    assert_eq!(search.matches.len(), 2);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.search.as_ref().unwrap().index, 0);
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.search.as_ref().unwrap().index, 1);
+    app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE));
+    assert_eq!(app.search.as_ref().unwrap().index, 0);
+}
+
+#[test]
+fn vim_normal_mode_edits_and_uses_the_kill_ring() {
+    let mut app = app();
+    app.vim_enabled = true;
+    app.input = "hello".to_string();
+    app.cursor = app.input.len();
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.vim_mode, VimMode::Normal);
+    app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+    assert_eq!(app.cursor, 0);
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(app.input, "ello");
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(app.input, "");
+    assert_eq!(app.kill_ring.last().map(String::as_str), Some("ello"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.input, "ello");
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    assert_eq!(app.vim_mode, VimMode::Insert);
+}
+
+#[test]
+fn large_pastes_fold_and_keep_the_full_text() {
+    let mut app = app();
+    let text = (0..12)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.handle_action(Action::Paste(text.clone()));
+    assert!(app.input.starts_with("[paste #1: 12 lines]"));
+    assert_eq!(app.pasted.blocks().len(), 1);
+    assert_eq!(app.pasted.expand(&app.input), text);
+}
+
+#[test]
+fn mention_typeahead_selects_a_workspace_file() {
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join("src")).unwrap();
+    std::fs::write(temp.path().join("src/app.rs"), "").unwrap();
+    std::fs::write(temp.path().join("README.md"), "").unwrap();
+    let mut app = app();
+    app.diagnostics.workspace = temp.path().display().to_string();
+    app.working_directory = temp.path().display().to_string();
+    for character in "@app".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+    }
+    let mention = app.mention.as_ref().expect("mention popup");
+    assert!(mention.candidates.iter().any(|path| path == "src/app.rs"));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.input, "@src/app.rs ");
+}
+
+#[test]
+fn scrolled_output_shows_a_new_message_pill_and_sticky_prompt() {
+    let mut app = app();
+    let messages = (0..40)
+        .map(|index| Message::user(format!("message {index}")))
+        .collect::<Vec<_>>();
+    app.messages = Arc::new(messages.clone());
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    app.handle_action(Action::Up);
+    let mut more = messages;
+    more.push(Message::user("new newest"));
+    app.apply_event(CoreEvent::Conversation(conversation(more)));
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    assert!(app.unseen > 0);
+    assert_eq!(app.sticky_prompt().as_deref(), Some("message 0"));
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("message 0"));
+    assert!(text.contains("new"));
 }
 
 #[test]

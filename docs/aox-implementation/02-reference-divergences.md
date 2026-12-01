@@ -3007,3 +3007,40 @@ spawns and resumes an out-of-process child.
 
 Reason: V2-34 requires a durable board and mailbox across resume and two
 processes, transactional claims, a coordinator preset, and permission relay.
+
+## D-100 The TUI adds mouse, search, Vim, and configurable input
+
+- CC's terminal UI supports mouse selection with OSC 52 copy, transcript
+  search, a sticky prompt, configurable keybindings with contexts and chords,
+  Vim editing, a kill ring, paste folding, `@file` completion, automatic
+  light/dark, and bottom modal surfaces. AOX implements the same interactions
+  over its ratatui transcript and composer.
+- Mouse capture selects committed transcript rows and columns; releasing copies
+  the selected text through an OSC 52 sequence (base64) and ignores terminals
+  that do not support it. Selection highlighting is a row-level background
+  overlay. Wheel-up/down reuses transcript scrolling. Search covers committed
+  rendered lines only, not the in-flight stream; Enter accepts the query, n/N
+  wrap through matches, `/` edits it, and Esc closes. The sticky prompt is the
+  first user message and the unseen pill counts messages that arrived while
+  the transcript was scrolled up; returning to the tail clears both.
+- `~/.config/aox/keybindings.json` maps `context:keys` to action names.
+  Contexts are global, composer, transcript, search, vim-normal, vim-insert,
+  mention, palette, and queue. A space-separated `keys` value is a chord that
+  waits for its second key. The file reloads when its modification stamp
+  changes; unknown actions and malformed files are ignored, and unmatched keys
+  fall through to the built-in map. Vim mode is enabled by the file's `vim`
+  flag or `AOX_VIM=1`: Esc enters normal mode; h/l/0/$, i/a/A, x, dd/yy, and p
+  operate on the composer; `u` pops the kill ring rather than undoing edits.
+  Ctrl+U kills the current line, Ctrl+Y yanks, and Ctrl+R cycles matching
+  history entries.
+- Pastes over 500 characters or 6 lines fold to `[paste #N: L lines]` with the
+  full text (bounded at 100k characters) expanded at submit. Image `@` tokens
+  render up to three chips in the composer title; clipboard image import is not
+  implemented. `@query` completion walks the workspace (depth 6, 2,000 files,
+  skipping `.git`, `target`, `node_modules`, `.aox`, `dist`, `build`), ranks by
+  a case-insensitive subsequence score, and replaces the token with
+  `@path ` on Enter/Tab. Search, mention, and info panels render in a
+  bottom-anchored modal layer, covered by snapshots.
+
+Reason: V2-35 requires each listed interaction, hot-reloading keybindings,
+tested Vim and kill-ring behavior, n/N search jumps, and golden coverage.
