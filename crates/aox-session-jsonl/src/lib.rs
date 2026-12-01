@@ -578,6 +578,7 @@ fn compute_summary(dir: &Path, header: &SessionHeader) -> SessionSummary {
         format_version: header.version,
         delegation_depth: header.delegation_depth,
         interpretable,
+        model: aox_session::session_model_selection(&events),
     }
 }
 

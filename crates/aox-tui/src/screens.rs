@@ -28,6 +28,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
+        Constraint::Length(1),
         Constraint::Length(composer.height() + 2),
         Constraint::Length(3),
     ])
@@ -42,8 +43,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     } else {
         render_transcript(frame, chunks[1], app);
     }
-    render_composer(frame, chunks[2], app, &composer);
-    render_footer(frame, chunks[3], app);
+    render_context_bar(frame, chunks[2], app);
+    render_composer(frame, chunks[3], app, &composer);
+    render_footer(frame, chunks[4], app);
     if app.pending_approval.is_some() {
         render_approval(frame, area, app);
     } else if app.pending_question.is_some() {
@@ -87,7 +89,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     } else if app.help_open {
         render_help(frame, area, app);
     } else {
-        place_cursor(frame, chunks[2], &composer);
+        place_cursor(frame, chunks[3], &composer);
     }
     crate::theme::apply(app.theme, frame.buffer_mut());
 }
@@ -155,23 +157,84 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     if let Some(usage) = app.usage_text() {
         parts.push(usage);
     }
-    let chip = model_chip(app);
-    let chip_width = chip
-        .as_ref()
-        .map_or(0, |(text, _)| text.chars().count() as u16 + 2)
-        .min(area.width.saturating_sub(12));
-    let chunks =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(chip_width)]).split(area);
     let header = Paragraph::new(format!(" {} ", parts.join(" | ")))
         .style(Style::default().fg(Color::Cyan))
         .alignment(Alignment::Left);
-    frame.render_widget(header, chunks[0]);
-    if let Some((text, style)) = chip {
-        let text = truncate_display(&text, usize::from(chip_width.saturating_sub(2)));
-        let widget =
-            Paragraph::new(Span::styled(format!(" {text} "), style)).alignment(Alignment::Center);
-        frame.render_widget(widget, chunks[1]);
-        app.push_hit(chunks[1], crate::hits::HitAction::OpenModelPicker);
+    frame.render_widget(header, area);
+}
+
+fn render_context_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let interactive = app.composer_active();
+    let mut left_width = 0u16;
+    if let Some((text, style)) = model_chip(app) {
+        let text = format!(" {} ", truncate_display(&text, 48));
+        let width = (text.chars().count() as u16).min(area.width.saturating_sub(20));
+        let rect = Rect::new(area.x, area.y, width, 1);
+        frame.render_widget(Paragraph::new(Span::styled(text, style)), rect);
+        if interactive {
+            app.push_hit(rect, crate::hits::HitAction::OpenModelPicker);
+        }
+        left_width = width.saturating_add(1);
+    }
+    let running = matches!(
+        app.status,
+        aox_api::AgentStatus::Running | aox_api::AgentStatus::Maintenance
+    );
+    let action_text = if running {
+        app.i18n.text("context-stop")
+    } else {
+        app.i18n.text("context-send")
+    };
+    let action_width = (action_text.chars().count() as u16 + 2).min(area.width / 3);
+    let action_rect = Rect::new(
+        area.right().saturating_sub(action_width),
+        area.y,
+        action_width,
+        1,
+    );
+    let action_style = if running {
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::Red)
+            .add_modifier(Modifier::BOLD)
+    } else if app.input.trim().is_empty() {
+        Style::default().fg(Color::DarkGray)
+    } else {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Green)
+            .add_modifier(Modifier::BOLD)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(format!(" {} ", action_text), action_style))
+            .alignment(Alignment::Center),
+        action_rect,
+    );
+    if interactive {
+        if running {
+            app.push_hit(action_rect, crate::hits::HitAction::Stop);
+        } else if !app.input.trim().is_empty() {
+            app.push_hit(action_rect, crate::hits::HitAction::Send);
+        }
+    }
+    let mode = app.diagnostics.permission_mode.clone();
+    if !mode.is_empty() {
+        let text = format!(" {mode} ");
+        let width = (text.chars().count() as u16)
+            .min(area.width.saturating_sub(left_width + action_width + 2));
+        if width > 0 {
+            let rect = Rect::new(area.x.saturating_add(left_width), area.y, width, 1);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate_display(&text, usize::from(width)),
+                    Style::default().fg(Color::Gray),
+                )),
+                rect,
+            );
+            if interactive {
+                app.push_hit(rect, crate::hits::HitAction::OpenSettings);
+            }
+        }
     }
 }
 
@@ -340,6 +403,10 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             }
         }
     }
+    app.transcript_view = Some(crate::app::TranscriptView {
+        lines: visible.clone(),
+        top_row: area.y.saturating_add(1),
+    });
     let transcript = Paragraph::new(Text::from(visible)).block(Block::bordered());
     frame.render_widget(transcript, area);
     if let Some(prompt) = app.sticky_prompt() {
@@ -1336,13 +1403,14 @@ fn approval_input(approval: &aox_api::ApprovalView) -> String {
     serde_json::to_string_pretty(&approval.input).unwrap_or_default()
 }
 
-fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let Some(picker) = &app.picker else {
         return;
     };
     let popup = centered_rect(80, 70, area);
     frame.render_widget(Clear, popup);
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut row_hits: Vec<(usize, usize)> = Vec::new();
     let untitled = app.i18n.text("sessions-untitled");
     if picker.confirming_prune {
         lines.push(Line::from(app.i18n.text("sessions-prune-title")));
@@ -1407,8 +1475,18 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 } else {
                     String::new()
                 };
-                lines.push(Line::from(format!(
-                    "{marker}{title}  [{}]  {}  {}  {}{current}",
+                let model = summary.model.as_ref().map_or_else(String::new, |model| {
+                    format!(
+                        "  {}",
+                        truncate_display(
+                            &format!("{}/{}", model.provider_kind, model.model_key),
+                            24
+                        )
+                    )
+                });
+                row_hits.push((lines.len(), index));
+                let row = format!(
+                    "{marker}{title}  [{}]  {}  {}  {}{model}{current}",
                     short_id(summary.id),
                     summary.cwd,
                     app.i18n.text_args(
@@ -1416,6 +1494,10 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &App) {
                         &[("count", &summary.message_count.to_string())]
                     ),
                     format_timestamp(summary.updated_at)
+                );
+                lines.push(Line::from(truncate_display(
+                    &row,
+                    usize::from(popup.width.saturating_sub(3)),
                 )));
             }
         }
@@ -1434,6 +1516,20 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .block(Block::bordered().title(app.i18n.text(title)))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
+    if !picker.confirming_prune {
+        for (line_index, session_index) in row_hits {
+            let row = popup.y.saturating_add(1 + line_index as u16);
+            if row < popup.y.saturating_add(popup.height.saturating_sub(1)) {
+                let rect = Rect::new(
+                    popup.x.saturating_add(1),
+                    row,
+                    popup.width.saturating_sub(2),
+                    1,
+                );
+                app.push_hit(rect, crate::hits::HitAction::PickSession(session_index));
+            }
+        }
+    }
 }
 
 fn render_directory_picker(frame: &mut Frame<'_>, area: Rect, app: &App) {

@@ -289,6 +289,34 @@ pub struct ModelSelectionRecord {
     pub reasoning_effort: Option<String>,
 }
 
+impl ModelSelectionRecord {
+    /// Synthesizes a record from a request header. Logs written before route
+    /// records existed use the legacy `provider`/`model` pair as identity.
+    #[must_use]
+    pub fn from_header(header: &RequestHeader) -> Self {
+        header.route.as_ref().map_or_else(
+            || Self {
+                provider_id: header.provider.clone(),
+                provider_kind: header.provider.clone(),
+                model_key: header.model.clone(),
+                upstream_model: header.model.clone(),
+                reasoning_effort: header
+                    .params
+                    .get("reasoning_effort")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            },
+            |route| Self {
+                provider_id: route.provider_id.clone(),
+                provider_kind: route.provider_kind.clone(),
+                model_key: route.model_key.clone(),
+                upstream_model: route.upstream_model.clone(),
+                reasoning_effort: route.reasoning_effort.clone(),
+            },
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SelectionReason {

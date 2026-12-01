@@ -38,6 +38,18 @@ pub use store::{
 };
 pub use surface::{SurfaceIntent, SurfaceOp};
 
+/// The latest durable route, falling back to the latest request header.
+#[must_use]
+pub fn session_model_selection(events: &[SessionEvent]) -> Option<ModelSelectionRecord> {
+    events.iter().rev().find_map(|event| match &event.data {
+        SessionEventData::ModelSelectionChanged { to, .. } => Some(to.clone()),
+        SessionEventData::RequestHeader { header, .. } => {
+            Some(ModelSelectionRecord::from_header(header))
+        }
+        _ => None,
+    })
+}
+
 /// Returns the latest durable working directory, falling back to the origin.
 #[must_use]
 pub fn session_working_directory(header: &SessionHeader, events: &[SessionEvent]) -> String {

@@ -87,6 +87,11 @@ palette-compact = Compact session
 palette-help = Help
 palette-cancel = Cancel running turn
 palette-quit = Quit
+context-send = Send
+context-stop = Stop
+
+
+
 providers-title = Providers
 providers-empty = No providers configured
 providers-credential = Credential

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use aox_types::{ErrorCode, EventSeq, SessionId};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{NewSessionEvent, SessionEvent};
+use crate::event::{ModelSelectionRecord, NewSessionEvent, SessionEvent};
 
 /// v2 adds runtime-state events (`WorkingDirectoryChanged`,
 /// `PermissionModeChanged`, `PolicyDecided`) that a v1 reader cannot decode.
@@ -83,6 +83,9 @@ pub struct SessionSummary {
     /// False when this build cannot decode or derive the stored log.
     #[serde(default)]
     pub interpretable: bool,
+    /// The durable route, or the latest request route for older logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelectionRecord>,
 }
 
 impl SessionSummary {

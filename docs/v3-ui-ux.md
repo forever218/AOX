@@ -1100,6 +1100,10 @@ Migration and compatibility:
     session. Adding, editing, and removing provider definitions plus
     default/fallback config writes stay staged until the comment-preserving
     config mutation API lands; until then those edits remain in the TOML file.
+  - V3a-05 ships the context bar (model and permission chips, Send/Stop), the
+    session rail model badge with click-to-open rows, and selection copy taken
+    from the rows actually drawn, including scroll and live stream. Transcript
+    card action bars and effort/attachment chips remain staged.
 - Shared provider-management API (do not implement this in the TUI):
   `CoreHandle::provider_catalog()`, `mutate_provider(ProviderMutation)`,
   `test_provider(id)`, `set_credential(provider, secret)`,

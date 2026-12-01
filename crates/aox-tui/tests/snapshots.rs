@@ -207,6 +207,13 @@ fn snapshot_picker_and_prune() {
             format_version: aox_session::CURRENT_FORMAT_VERSION,
             delegation_depth: 0,
             interpretable: true,
+            model: Some(aox_session::ModelSelectionRecord {
+                provider_id: "work".to_string(),
+                provider_kind: "anthropic".to_string(),
+                model_key: "sonnet".to_string(),
+                upstream_model: "claude-sonnet-5-5".to_string(),
+                reasoning_effort: Some("high".to_string()),
+            }),
         },
         SessionSummary {
             id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
@@ -221,6 +228,7 @@ fn snapshot_picker_and_prune() {
             format_version: aox_session::CURRENT_FORMAT_VERSION,
             delegation_depth: 0,
             interpretable: true,
+            model: None,
         },
     ];
     app.picker = Some(aox_tui::app::SessionPicker::default());

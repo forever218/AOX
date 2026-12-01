@@ -26,6 +26,13 @@ use crate::model_picker::ModelPicker;
 use crate::mouse::Selection;
 use crate::theme::Theme;
 
+/// The transcript rows drawn in the last frame, with the screen row their
+/// first line occupied.
+pub struct TranscriptView {
+    pub lines: Vec<Line<'static>>,
+    pub top_row: u16,
+}
+
 pub(crate) struct TranscriptCache {
     pub width: u16,
     pub lines: Vec<Line<'static>>,
@@ -294,6 +301,7 @@ pub struct App {
         )>,
     >,
     pub hits: Vec<HitRegion>,
+    pub transcript_view: Option<TranscriptView>,
     press: Option<(u16, u16)>,
     pending_click: Option<HitAction>,
     core: Option<CoreHandle>,
@@ -432,6 +440,7 @@ impl App {
             provider_tests: BTreeMap::new(),
             provider_test_rx: None,
             hits: Vec::new(),
+            transcript_view: None,
             press: None,
             pending_click: None,
             core: None,
@@ -966,6 +975,21 @@ impl App {
                 self.provider_selected = index;
                 self.provider_edit = None;
             }
+            HitAction::PickSession(index) => {
+                let selected = self.picker.as_ref().map(|picker| picker.selected);
+                if selected == Some(index) {
+                    self.picker_choose();
+                } else if let Some(picker) = &mut self.picker {
+                    picker.selected = index;
+                }
+            }
+            HitAction::Send => {
+                if !self.input.trim().is_empty() {
+                    self.submit();
+                }
+            }
+            HitAction::Stop => self.cancel_turn(),
+            HitAction::OpenSettings => self.handle_action(Action::SettingsOpen),
         }
     }
 
@@ -1264,14 +1288,14 @@ impl App {
         self.dirty = true;
     }
 
-    /// Completes a mouse selection against the rendered transcript. The
-    /// transcript starts at screen row 1 below the header.
+    /// Completes a mouse selection against exactly the rows last drawn,
+    /// including the scroll offset and live stream lines.
     pub fn finish_selection(&mut self) -> Option<String> {
-        let lines = self.transcript_cache.as_ref().map(|cache| &cache.lines)?;
-        self.selection.take_text(lines, 1)
+        let view = self.transcript_view.as_ref()?;
+        self.selection.take_text(&view.lines, view.top_row)
     }
 
-    fn composer_active(&self) -> bool {
+    pub fn composer_active(&self) -> bool {
         self.pending_approval.is_none()
             && self.pending_question.is_none()
             && self.directory_picker.is_none()

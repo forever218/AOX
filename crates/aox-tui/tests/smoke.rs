@@ -2430,3 +2430,148 @@ max_output_tokens = 8192
     assert!(!text.contains("panel-secret"), "{text}");
     core.shutdown().unwrap();
 }
+
+#[test]
+fn transcript_selection_copies_the_rows_that_were_drawn() {
+    fn line_text(line: &ratatui::text::Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    let mut app = app();
+    app.messages = std::sync::Arc::new(vec![
+        Message::user("first message"),
+        Message::user("second message"),
+        Message::user("third message"),
+    ]);
+    let backend = TestBackend::new(60, 12);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let first = app.transcript_view.as_ref().unwrap().lines[0].clone();
+    let top = app.transcript_view.as_ref().unwrap().top_row;
+    app.selection.start(0, top);
+    app.selection.drag(200, top);
+    let copied = app.finish_selection().expect("copy");
+    assert_eq!(copied, line_text(&first).trim());
+
+    app.follow_tail = false;
+    app.scroll_top = 2;
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let scrolled = app.transcript_view.as_ref().unwrap().lines[0].clone();
+    let top = app.transcript_view.as_ref().unwrap().top_row;
+    app.selection.start(0, top);
+    app.selection.drag(200, top);
+    let copied = app.finish_selection().expect("copy");
+    assert_eq!(copied, line_text(&scrolled).trim());
+
+    app.follow_tail = true;
+    app.stream_text = "live stream tail".to_string();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let view = app.transcript_view.as_ref().unwrap();
+    let last = view.lines.last().unwrap().clone();
+    let row = view.top_row + (view.lines.len() as u16 - 1);
+    app.selection.start(0, row);
+    app.selection.drag(200, row);
+    let copied = app.finish_selection().expect("copy");
+    assert!(copied.contains("live stream tail"), "{copied}");
+    assert_eq!(copied, line_text(&last).trim());
+}
+
+#[test]
+fn the_context_bar_send_button_submits_the_composer() {
+    let core = CoreHandle::mock().unwrap();
+    let mut app = app().with_core(core.clone());
+    app.input = "click to send".to_string();
+    app.cursor = app.input.len();
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let send = app
+        .hits
+        .iter()
+        .find(|hit| hit.action == aox_tui::hits::HitAction::Send)
+        .cloned()
+        .expect("send hit");
+    app.mouse_down(send.rect.x + 1, send.rect.y);
+    app.mouse_up(send.rect.x + 1, send.rect.y);
+    assert!(app.input.is_empty());
+    assert_eq!(core.queue().map_or(0, |queue| queue.len()), 1);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn session_rows_show_the_model_badge_and_open_on_click() {
+    let first: SessionId = "00000000-0000-0000-0000-000000000001".parse().unwrap();
+    let second: SessionId = "00000000-0000-0000-0000-000000000002".parse().unwrap();
+    let mut app = app();
+    app.sessions = vec![
+        aox_api::SessionSummary {
+            id: first,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_500_000,
+            cwd: "E:/alpha".to_string(),
+            parent: None,
+            title: Some("fix the parser".to_string()),
+            message_count: 12,
+            bytes: 4_096,
+            origin: aox_api::SessionOrigin::User,
+            format_version: aox_session::CURRENT_FORMAT_VERSION,
+            delegation_depth: 0,
+            interpretable: true,
+            model: Some(aox_session::ModelSelectionRecord {
+                provider_id: "work".to_string(),
+                provider_kind: "anthropic".to_string(),
+                model_key: "sonnet".to_string(),
+                upstream_model: "claude-sonnet-5-5".to_string(),
+                reasoning_effort: None,
+            }),
+        },
+        aox_api::SessionSummary {
+            id: second,
+            created_at: 1_699_000_000_000,
+            updated_at: 1_699_000_500_000,
+            cwd: "E:/beta".to_string(),
+            parent: None,
+            title: Some("add a test".to_string()),
+            message_count: 4,
+            bytes: 1_024,
+            origin: aox_api::SessionOrigin::User,
+            format_version: aox_session::CURRENT_FORMAT_VERSION,
+            delegation_depth: 0,
+            interpretable: true,
+            model: None,
+        },
+    ];
+    app.picker = Some(aox_tui::app::SessionPicker::default());
+    let backend = TestBackend::new(120, 28);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("anthropic/sonnet"), "{text}");
+
+    let hit = app
+        .hits
+        .iter()
+        .find(|hit| hit.action == aox_tui::hits::HitAction::PickSession(1))
+        .cloned()
+        .expect("session hit");
+    app.mouse_down(hit.rect.x + 2, hit.rect.y);
+    app.mouse_up(hit.rect.x + 2, hit.rect.y);
+    assert_eq!(app.picker.as_ref().unwrap().selected, 1);
+    assert!(app.switch_to.is_none());
+    app.mouse_down(hit.rect.x + 2, hit.rect.y);
+    app.mouse_up(hit.rect.x + 2, hit.rect.y);
+    assert_eq!(app.switch_to, Some(Some(second)));
+}

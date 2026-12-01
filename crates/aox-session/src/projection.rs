@@ -749,29 +749,6 @@ impl ModelSelectionProjection {
     }
 }
 
-fn record_from_header(header: &RequestHeader) -> ModelSelectionRecord {
-    header.route.as_ref().map_or_else(
-        || ModelSelectionRecord {
-            provider_id: header.provider.clone(),
-            provider_kind: header.provider.clone(),
-            model_key: header.model.clone(),
-            upstream_model: header.model.clone(),
-            reasoning_effort: header
-                .params
-                .get("reasoning_effort")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        },
-        |route| ModelSelectionRecord {
-            provider_id: route.provider_id.clone(),
-            provider_kind: route.provider_kind.clone(),
-            model_key: route.model_key.clone(),
-            upstream_model: route.upstream_model.clone(),
-            reasoning_effort: route.reasoning_effort.clone(),
-        },
-    )
-}
-
 fn route_matches(route: &ModelRoute, record: &ModelSelectionRecord) -> bool {
     route.provider_id == record.provider_id
         && route.model_key == record.model_key
@@ -798,7 +775,7 @@ impl Projection for ModelSelectionProjection {
                 self.selected_applied = false;
             }
             SessionEventData::RequestHeader { header, .. } => {
-                self.last_header = Some((event.seq, record_from_header(header)));
+                self.last_header = Some((event.seq, ModelSelectionRecord::from_header(header)));
                 if let (Some(route), Some((selected_seq, record))) =
                     (header.route.as_ref(), self.selected.as_ref())
                 {

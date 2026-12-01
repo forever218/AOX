@@ -87,6 +87,11 @@ palette-compact = 压缩会话
 palette-help = 帮助
 palette-cancel = 取消当前回合
 palette-quit = 退出
+context-send = 发送
+context-stop = 停止
+
+
+
 providers-title = 提供方
 providers-empty = 尚未配置提供方
 providers-credential = 凭据

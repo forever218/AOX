@@ -8,6 +8,10 @@ pub enum HitAction {
     OpenModelPicker,
     PickModel(usize),
     PickProvider(usize),
+    PickSession(usize),
+    Send,
+    Stop,
+    OpenSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
