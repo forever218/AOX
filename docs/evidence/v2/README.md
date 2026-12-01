@@ -1,10 +1,11 @@
 # V2 Evidence
 
-Status 2026-12-01: scaffold only. No V2 evidence has been collected. Every
-track is `BLOCKED` or `NOT DONE`; see
+Status 2026-12-01: local gate evidence exists at
+[gates/2026-12-01-18a655d5bbdf/README.md](gates/2026-12-01-18a655d5bbdf/README.md).
+The external audit, external-author plugin, hosted-provider, and release tracks
+remain `BLOCKED` or `NOT DONE`; see
 [../../real-world-verification.md](../../real-world-verification.md). This
-README defines how evidence is named, redacted, stored, and re-run. It is not
-evidence itself.
+README defines how evidence is named, redacted, stored, and re-run.
 
 ## Purpose and truth rule
 
