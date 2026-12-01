@@ -241,6 +241,8 @@ pub struct AgentConfig {
     /// Network confinement requested for tool calls; see `sandbox_read`.
     pub sandbox_network: NetworkPolicy,
     pub hooks: Vec<aox_hooks::HookConfig>,
+    /// Host-provided prompt hook execution; unset uses the session model.
+    pub hook_prompt_runner: Option<Arc<dyn aox_hooks::PromptHookRunner>>,
     /// Absolute memory directory when memory capture is enabled.
     pub memory: Option<String>,
 }
@@ -268,6 +270,7 @@ impl Default for AgentConfig {
             sandbox_read: ReadPolicy::Unrestricted,
             sandbox_network: NetworkPolicy::Unconfined,
             hooks: Vec::new(),
+            hook_prompt_runner: None,
             memory: None,
         }
     }
@@ -722,6 +725,16 @@ struct ModelPromptHookRunner {
     model: String,
 }
 
+impl std::fmt::Debug for ModelPromptHookRunner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModelPromptHookRunner")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
 impl aox_hooks::PromptHookRunner for ModelPromptHookRunner {
     fn run(&self, model: Option<&str>, condition: &str, payload: &Value) -> Result<Value, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -992,13 +1005,15 @@ impl Agent {
         policy: Arc<dyn Policy>,
         config: AgentConfig,
     ) -> Self {
-        let hooks = aox_hooks::HookRegistry::new(config.hooks.clone()).with_prompt_runner(
+        let prompt_hook_runner = config.hook_prompt_runner.clone().unwrap_or_else(|| {
             Arc::new(ModelPromptHookRunner {
                 adapter: llm.clone(),
                 provider: config.provider.clone(),
                 model: config.model.clone(),
-            }),
-        );
+            })
+        });
+        let hooks = aox_hooks::HookRegistry::new(config.hooks.clone())
+            .with_prompt_runner(prompt_hook_runner);
         Self {
             llm,
             tools,

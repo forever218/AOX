@@ -10,6 +10,7 @@ description = "Ratatui TUI and the aox binary"
 aox-api.workspace = true
 aox-attachment.workspace = true
 aox-config.workspace = true
+aox-commands.workspace = true
 aox-i18n.workspace = true
 aox-skills.workspace = true
 aox-types.workspace = true

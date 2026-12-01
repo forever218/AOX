@@ -887,6 +887,7 @@ async fn handle_request(
         "authenticate" => Ok(json!({})),
         "session/new" => session_new(shared, params).await,
         "session/list" => session_list(shared, params).await,
+        "session/load" => session_load(shared, params).await,
         "session/resume" => session_resume(shared, params).await,
         "session/close" => session_close(shared, params).await,
         "session/prompt" => session_prompt(shared, params).await,
@@ -937,13 +938,19 @@ fn initialize_result() -> Value {
     json!({
         "protocolVersion": 1,
         "agentCapabilities": {
-            "loadSession": false,
+            "loadSession": true,
             "promptCapabilities": {
                 "image": true,
                 "audio": false,
                 "embeddedContext": true
             },
-            "mcpCapabilities": {"http": false, "sse": false}
+            "mcpCapabilities": {"http": true, "sse": false},
+            "sessionCapabilities": {
+                "close": {},
+                "list": {},
+                "resume": {},
+                "load": {}
+            }
         },
         "authMethods": []
     })
@@ -1107,6 +1114,18 @@ fn apply_additional_directories(core: &CoreHandle, roots: &[PathBuf]) -> Result<
     Ok(())
 }
 
+async fn session_load(shared: &Arc<Shared>, mut params: Value) -> Result<Value, RpcError> {
+    if params.get("sessionId").and_then(Value::as_str).is_none() {
+        return Err(RpcError::invalid_input("sessionId is required"));
+    }
+    if let Some(object) = params.as_object_mut() {
+        object
+            .entry("continueInterrupted".to_string())
+            .or_insert_with(|| json!(false));
+    }
+    session_resume(shared, params).await
+}
+
 async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
     let additional = additional_directories(&params)?;
     let continue_interrupted = continue_interrupted(&params)?;
@@ -1184,26 +1203,124 @@ async fn session_list(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcE
         Some(cwd) => canonical_cwd(cwd)?,
         None => shared.loader.process_cwd.clone(),
     };
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => SESSION_LIST_PAGE_SIZE,
+        Some(value) => value
+            .as_u64()
+            .filter(|limit| (1..=MAX_SESSION_LIST_LIMIT as u64).contains(limit))
+            .map(|limit| limit as usize)
+            .ok_or_else(|| RpcError::invalid_input("limit must be an integer between 1 and 100"))?,
+    };
+    let cursor = match params.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(decode_session_list_cursor(value)?),
+        Some(_) => return Err(RpcError::invalid_input("cursor must be a string")),
+    };
     let (config, _) = shared.loader.load(&cwd).map_err(|error| {
         RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error.to_string()))
     })?;
     let root = shared.loader.session_root(&config, &cwd);
-    let sessions = list_sessions(&root)
+    let mut sessions = list_sessions(&root)
         .map_err(|error| RpcError::notice_internal(&error.notice()))?
         .into_iter()
         .filter(|summary| {
             summary.origin != SessionOrigin::Subagent && summary.delegation_depth == 0
         })
+        .collect::<Vec<_>>();
+    sessions.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+    });
+    let remaining = sessions
+        .into_iter()
+        .filter(|summary| {
+            cursor.as_ref().is_none_or(|cursor| {
+                let id = summary.id.to_string();
+                summary.created_at < cursor.created_at
+                    || (summary.created_at == cursor.created_at && id > cursor.id)
+            })
+        })
+        .collect::<Vec<_>>();
+    let page = remaining.iter().take(limit).collect::<Vec<_>>();
+    let next_cursor = (remaining.len() > page.len()).then(|| {
+        let last = page.last().expect("a non-empty page");
+        encode_session_list_cursor(&SessionListCursor {
+            created_at: last.created_at,
+            id: last.id.to_string(),
+        })
+    });
+    let sessions = page
+        .iter()
         .map(|summary| {
             json!({
                 "sessionId": summary.id.to_string(),
                 "cwd": summary.cwd,
                 "title": summary.title,
                 "updatedAt": summary.updated_at,
+                "createdAt": summary.created_at,
             })
         })
         .collect::<Vec<_>>();
-    Ok(json!({"sessions": sessions}))
+    let mut response = json!({"sessions": sessions});
+    if let Some(cursor) = next_cursor {
+        response["nextCursor"] = json!(cursor);
+    }
+    Ok(response)
+}
+
+const SESSION_LIST_PAGE_SIZE: usize = 100;
+const MAX_SESSION_LIST_LIMIT: usize = 100;
+
+#[derive(Clone, Debug)]
+struct SessionListCursor {
+    created_at: i64,
+    id: String,
+}
+
+fn decode_session_list_cursor(value: &str) -> Result<SessionListCursor, RpcError> {
+    use base64::Engine as _;
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(RpcError::invalid_input("session/list cursor is invalid"));
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(value)
+        .map_err(|_| RpcError::invalid_input("session/list cursor is invalid"))?;
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| RpcError::invalid_input("session/list cursor is invalid"))?;
+    let array = parsed
+        .as_array()
+        .filter(|array| array.len() == 2)
+        .ok_or_else(|| RpcError::invalid_input("session/list cursor is invalid"))?;
+    let created_at = array[0]
+        .as_i64()
+        .filter(|created_at| *created_at >= 0)
+        .ok_or_else(|| RpcError::invalid_input("session/list cursor is invalid"))?;
+    let id = array[1]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| RpcError::invalid_input("session/list cursor is invalid"))?;
+    let cursor = SessionListCursor {
+        created_at,
+        id: id.to_string(),
+    };
+    if encode_session_list_cursor(&cursor) != value {
+        return Err(RpcError::invalid_input("session/list cursor is invalid"));
+    }
+    Ok(cursor)
+}
+
+fn encode_session_list_cursor(cursor: &SessionListCursor) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!([cursor.created_at, cursor.id]))
+            .unwrap_or_else(|_| b"[]".to_vec()),
+    )
 }
 
 async fn session_close(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {

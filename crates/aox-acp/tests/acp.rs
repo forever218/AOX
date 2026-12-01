@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 struct Client {
     child: Child,
@@ -211,7 +213,11 @@ async fn acp_runs_a_prompt_and_lists_and_resumes_sessions() {
 
     let initialize = client.call("initialize", json!({})).await.unwrap();
     assert_eq!(initialize["protocolVersion"], 1);
-    assert_eq!(initialize["agentCapabilities"]["loadSession"], false);
+    assert_eq!(initialize["agentCapabilities"]["loadSession"], true);
+    assert_eq!(
+        initialize["agentCapabilities"]["mcpCapabilities"]["http"],
+        true
+    );
     assert_eq!(
         initialize["agentCapabilities"]["promptCapabilities"]["image"],
         true
@@ -818,5 +824,166 @@ async fn acp_permission_round_trip_executes_the_tool() {
         .call("session/close", json!({"sessionId": session}))
         .await
         .unwrap();
+    client.wait().await;
+}
+
+#[tokio::test]
+async fn acp_paginates_session_list_and_loads_a_session() {
+    let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let home_text = home.path().to_string_lossy().to_string();
+    let mut client = Client::start_with_env(
+        &workspace,
+        &config,
+        &[("HOME", &home_text), ("USERPROFILE", &home_text)],
+    )
+    .await;
+    client.call("initialize", json!({})).await.unwrap();
+
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let new = client
+            .call(
+                "session/new",
+                json!({"cwd": workspace.path(), "mcpServers": []}),
+            )
+            .await
+            .unwrap();
+        sessions.push(new["sessionId"].as_str().unwrap().to_string());
+    }
+
+    let first = client
+        .call("session/list", json!({"cwd": workspace.path(), "limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(first["sessions"].as_array().unwrap().len(), 1);
+    let cursor = first["nextCursor"]
+        .as_str()
+        .expect("a second page")
+        .to_string();
+    let second = client
+        .call(
+            "session/list",
+            json!({"cwd": workspace.path(), "limit": 1, "cursor": cursor}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second["sessions"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        first["sessions"][0]["sessionId"],
+        second["sessions"][0]["sessionId"]
+    );
+    let error = client
+        .call(
+            "session/list",
+            json!({"cwd": workspace.path(), "cursor": "not-a-cursor!"}),
+        )
+        .await
+        .expect_err("a malformed cursor");
+    assert!(error["message"].as_str().unwrap().contains("cursor"));
+
+    for session in &sessions {
+        client
+            .call("session/close", json!({"sessionId": session}))
+            .await
+            .unwrap();
+    }
+    let loaded = client
+        .call(
+            "session/load",
+            json!({"sessionId": sessions[0], "cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(loaded["sessionId"], sessions[0]);
+    let prompt = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": sessions[0],
+                "prompt": [{"type": "text", "text": "loaded"}]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prompt["stopReason"], "end_turn");
+    client.wait().await;
+}
+
+struct McpResponder;
+
+impl wiremock::Respond for McpResponder {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        let id = body.get("id").cloned().unwrap_or(Value::Null);
+        match body.get("method").and_then(Value::as_str) {
+            Some("initialize") => ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture", "version": "1"}
+                }
+            })),
+            Some("tools/list") => ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"tools": []}
+            })),
+            Some("notifications/initialized") => ResponseTemplate::new(202),
+            _ => ResponseTemplate::new(404),
+        }
+    }
+}
+
+#[tokio::test]
+async fn acp_mounts_a_client_http_mcp_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(McpResponder)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(405))
+        .mount(&server)
+        .await;
+
+    let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let home_text = home.path().to_string_lossy().to_string();
+    let mut client = Client::start_with_env(
+        &workspace,
+        &config,
+        &[("HOME", &home_text), ("USERPROFILE", &home_text)],
+    )
+    .await;
+    client.call("initialize", json!({})).await.unwrap();
+    let new = client
+        .call(
+            "session/new",
+            json!({
+                "cwd": workspace.path(),
+                "mcpServers": [{
+                    "name": "remote",
+                    "type": "http",
+                    "url": format!("{}/mcp", server.uri())
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!new["sessionId"].as_str().unwrap().is_empty());
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().any(|request| {
+        serde_json::from_slice::<Value>(&request.body)
+            .ok()
+            .and_then(|body| body.get("method").cloned())
+            == Some(json!("initialize"))
+    }));
     client.wait().await;
 }

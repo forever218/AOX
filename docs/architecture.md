@@ -20,7 +20,7 @@ Dependency direction:
 ```text
 aox-types
   -> aox-session -> aox-session-jsonl
-  -> aox-config, aox-i18n, aox-credentials
+  -> aox-config, aox-i18n, aox-credentials, aox-commands
   -> aox-llm -> aox-llm-openai, aox-llm-anthropic
   -> aox-prompt, aox-compact, aox-memory
   -> aox-policy, aox-sandbox, aox-tools -> aox-tools-builtin
@@ -971,31 +971,40 @@ the policy engine.
 ## ACP automation adapter
 
 `aox-acp` advertises the prompt capabilities it actually enforces: text,
-images, and embedded file links are accepted, while audio and HTTP/SSE MCP are
-not. Sessions return the available permission modes, and
-`session/set_mode`/`session/set_config_option` apply a mode at runtime. The SDK
-adapter implements `session/query` as prompt, wait, and final assistant text; it
-streams every session event, including Plugin task notifications. ACP does not
-surface user/Plugin updates. Both adapters bridge `ask_user` (ACP via the
-`session/request_user_question` extension, the SDK via `user-questions/request`
-after the client opts in with `userQuestions`), and neither implements a live
-working-directory change.
+images, and embedded file links are accepted, while audio is not. It also
+advertises `loadSession`, list/resume/close session capabilities, and Streamable
+HTTP MCP support; SSE-only MCP transport is not advertised. Sessions return the
+available permission modes, and `session/set_mode`/`session/set_config_option`
+apply a mode at runtime. The SDK adapter implements `session/query` as prompt,
+wait, and final assistant text; it streams every session event, including Plugin
+task notifications. ACP does not surface user/Plugin updates. Both adapters
+bridge `ask_user` (ACP via the `session/request_user_question` extension, the
+SDK via `user-questions/request` after the client opts in with
+`userQuestions`), and both share working-directory trust rules.
 
 `aox-acp` is a separate binary, not a subcommand of `aox`. It speaks
 newline-delimited JSON-RPC 2.0 over stdio using ACP v1. The controller sends
-`initialize`, `session/new`/`session/resume`, `session/prompt`,
-`session/cancel`, and `session/close`; the adapter sends `session/update`
-notifications for committed assistant messages, reasoning, and tool-call
-lifecycle, and `session/request_permission` requests with allow-once,
-always-allow, and reject choices.
+`initialize`, `session/new`/`session/load`/`session/resume`, `session/list`,
+`session/prompt`, `session/cancel`, and `session/close`; the adapter sends
+`session/update` notifications for committed assistant messages, reasoning, and
+tool-call lifecycle, and `session/request_permission` requests with allow-once,
+always-allow, and reject choices. `session/list` returns newest-first summaries
+ordered by creation time and session id, accepts an opaque canonical cursor and
+an optional `limit` (1–100, default 100), and emits `nextCursor` only when
+another page exists. `session/load` opens a persisted session without
+continuing an interrupted turn; `session/resume` keeps its explicit
+`continueInterrupted` behavior.
 
 Each session owns a `CoreHandle`. One prompt runs at a time per session; the
 event pump serializes updates and the prompt response follows the final
 committed update. A session prompt is text plus resource-link references;
 images and `session/set_config_option` are accepted. Session list/resume/close
-are AOX extensions over the standard automation surface. Project configuration
-is loaded only for a trusted workspace; `--trust-project` names the process
-directory, and ACP-supplied MCP servers must use absolute stdio commands.
+are automation extensions over the standard surface. Project configuration is
+loaded only for a trusted workspace; `--trust-project` names the process
+directory. ACP-supplied MCP servers may use absolute stdio commands or a
+Streamable HTTP URL with headers; HTTP servers validate URL, transport, and
+header constraints through the same MCP config path as user-configured
+servers.
 stdout carries only protocol frames; diagnostics go to stderr.
 
 ## SDK automation adapter
@@ -1011,7 +1020,17 @@ the session sequence is stable. `session/resume` reopens a persisted session;
 root.
 
 Every newly committed `SessionEvent` is forwarded as `session.event`, and
-whole-agent transitions are sent as `session.status`. When approval handling is
+whole-agent transitions are sent as `session.status`. The `initialize` response
+advertises command, host-hook, and reload capabilities. `commands/list` exposes
+the SDK-safe subset of the shared `aox-commands` registry (prompt commands,
+user-invocable skills, plan, goal, compact, and cancel); `commands/dispatch`
+executes plan and goal changes without a model turn and submits prompt/skill
+commands as ordinary user messages with their tool and model metadata applied.
+`commands/reload` re-discovers user and trusted project commands; `plugins/reload`
+re-reads the plugin registry, refreshes commands, and upserts digest-verified
+plugin MCP servers. When the client opts in with `hostHooks`, prompt hooks are
+forwarded as `hook/prompt` requests with the condition and payload, and the
+client's JSON response drives the hook decision. When approval handling is
 enabled, the adapter sends `approval/request` with the tool, call id, and reason,
 accepting only allowed-once, rejected, or cancelled; with approvals disabled,
 asks fail closed as rejected. Unknown SDK session names lazily create a root
@@ -1021,11 +1040,11 @@ session must belong to the initialized workspace. Project configuration still
 loads only after workspace trust, and `--trust-project` names the process
 directory.
 
-The SDK surface is deliberately smaller than DSH: working-directory changes
-are absent; user questions use the opt-in `userQuestions` capability;
-`session/query` and subagent notifications are implemented; `timeZone`, `reasoningEffort`, and `capabilities` are validated but
-not applied; images require non-empty accompanying text; and an
-approval grants only one operation. stdout is protocol-only.
+The SDK surface is deliberately smaller than DSH: user questions use the opt-in
+`userQuestions` capability; `session/query` and subagent notifications are
+implemented; `timeZone` is validated but not applied; images require non-empty
+accompanying text; and an approval grants only one operation. stdout is
+protocol-only.
 `crates/aox-adapter` holds the shared newline framing, config loader, and MCP
 config validation used by both adapters.
 

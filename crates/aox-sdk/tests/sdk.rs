@@ -122,6 +122,43 @@ impl Client {
         }
     }
 
+    async fn call_with_hook(
+        &mut self,
+        method: &str,
+        params: Value,
+        answer: Value,
+    ) -> Result<Value, Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(15), self.readline())
+                .await
+                .expect("SDK response timed out");
+            let value: Value = serde_json::from_str(&line).expect("SDK emitted a non-JSON line");
+            if value.get("method").is_some() {
+                if value.get("method").and_then(Value::as_str) == Some("hook/prompt") {
+                    self.server_requests.push(value.clone());
+                    let request_id = value.get("id").cloned().unwrap_or(Value::Null);
+                    self.send(
+                        json!({"jsonrpc": "2.0", "id": request_id, "result": answer.clone()}),
+                    )
+                    .await;
+                } else {
+                    self.notifications.push(value);
+                }
+                continue;
+            }
+            if value.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = value.get("error") {
+                    return Err(error.clone());
+                }
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+
     async fn readline(&mut self) -> String {
         let mut line = String::new();
         let read = self.stdout.read_line(&mut line).await.unwrap();
@@ -670,4 +707,135 @@ async fn sdk_changes_the_working_directory() {
         .unwrap();
     assert_eq!(read["cwd"], changed["cwd"]);
     client.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_lists_dispatches_and_reloads_native_commands() {
+    let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let home_text = home.path().to_string_lossy().to_string();
+    let mut client = Client::start_with_env(
+        &workspace,
+        &config,
+        &[("HOME", &home_text), ("USERPROFILE", &home_text)],
+    )
+    .await;
+    initialize(&mut client, &workspace).await;
+
+    let listed = client.call("commands/list", json!({})).await.unwrap();
+    let names = listed["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|command| command["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"plan"));
+    assert!(names.contains(&"goal"));
+    assert!(names.contains(&"review"));
+    assert!(!names.contains(&"cost"));
+
+    let id = session_id();
+    let result = client
+        .call(
+            "commands/dispatch",
+            json!({"sessionId": id, "name": "plan", "arguments": "off"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["kind"], "native");
+    assert_eq!(result["command"], "plan");
+    assert!(!client.notifications.iter().any(|value| {
+        value
+            .get("params")
+            .and_then(|params| params.get("event"))
+            .and_then(|event| event.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.contains("message"))
+    }));
+
+    let command_dir = home.path().join(".config/aox/commands");
+    std::fs::create_dir_all(&command_dir).unwrap();
+    std::fs::write(
+        command_dir.join("extra.md"),
+        "---\ndescription: Extra command\n---\nRun $ARGUMENTS.\n",
+    )
+    .unwrap();
+    let reloaded = client
+        .call("commands/reload", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(reloaded["commands"].as_u64().unwrap() > 0);
+    let listed = client
+        .call("commands/list", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(listed["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|command| command["name"] == "extra"));
+}
+
+#[tokio::test]
+async fn sdk_forwards_prompt_hooks_to_the_host() {
+    let workspace = TempDir::new().unwrap();
+    let root = workspace.path().join("sessions");
+    let config = workspace.path().join("aox.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[provider]\nname = \"mock\"\nmodel = \"mock-1\"\n\n[session]\nroot = \"{}\"\n\n[[hooks]]\nevent = \"user_prompt_submit\"\n\n[hooks.prompt]\nprompt = \"Should this proceed?\"\n",
+            root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let mut client = Client::start(&workspace, &config).await;
+    client
+        .call(
+            "initialize",
+            json!({
+                "cwd": workspace.path(),
+                "provider": "mock",
+                "model": "mock-1",
+                "hostHooks": true
+            }),
+        )
+        .await
+        .unwrap();
+    let result = client
+        .call_with_hook(
+            "session/query",
+            json!({
+                "sessionId": session_id(),
+                "contentBlocks": [{"type": "text", "text": "hooked"}]
+            }),
+            json!({"ok": true}),
+        )
+        .await
+        .unwrap();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Mock reply: hooked"));
+    assert!(client
+        .server_requests
+        .iter()
+        .any(|request| request["method"] == "hook/prompt"));
+}
+
+#[tokio::test]
+async fn sdk_reloads_the_plugin_catalog() {
+    let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let home_text = home.path().to_string_lossy().to_string();
+    let mut client = Client::start_with_env(
+        &workspace,
+        &config,
+        &[("HOME", &home_text), ("USERPROFILE", &home_text)],
+    )
+    .await;
+    initialize(&mut client, &workspace).await;
+    let result = client.call("plugins/reload", json!({})).await.unwrap();
+    assert_eq!(result["plugins"], json!([]));
+    assert_eq!(result["servers"], 0);
 }

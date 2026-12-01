@@ -451,6 +451,8 @@ pub struct CoreSettings {
     pub plugin_market_strict: bool,
     pub plugin_keep_versions: usize,
     pub hooks: Vec<aox_hooks::HookConfig>,
+    /// Host-provided prompt hook execution; unset uses the session model.
+    pub hook_prompt_runner: Option<Arc<dyn aox_hooks::PromptHookRunner>>,
     pub managed_policy: aox_config::ManagedPolicy,
     pub managed_policy_source: Option<String>,
     pub managed_policy_error: Option<String>,
@@ -511,6 +513,7 @@ impl Default for CoreSettings {
             plugin_market_strict: false,
             plugin_keep_versions: 5,
             hooks: Vec::new(),
+            hook_prompt_runner: None,
             managed_policy: aox_config::ManagedPolicy::default(),
             managed_policy_source: None,
             managed_policy_error: None,
@@ -613,6 +616,7 @@ impl CoreSettings {
             plugin_market_strict: config.plugins.market_strict,
             plugin_keep_versions: config.plugins.keep_versions.clamp(1, 50),
             hooks: config.hooks.clone(),
+            hook_prompt_runner: None,
             managed_policy,
             managed_policy_source,
             managed_policy_error,
@@ -1232,6 +1236,7 @@ fn agent_config(settings: &CoreSettings) -> AgentConfig {
         sandbox_read: settings.sandbox_read,
         sandbox_network: settings.sandbox_network,
         hooks: settings.hooks.clone(),
+        hook_prompt_runner: settings.hook_prompt_runner.clone(),
         memory: settings
             .trust_project
             .then(|| settings.workspace.join(aox_memory::MEMORY_DIR))
@@ -3618,6 +3623,23 @@ impl CoreHandle {
             .map_err(CoreError::Plugin)
     }
 
+    /// Adds or replaces a digest-verified plugin server without an approval
+    /// prompt; plugin grants already bind the server to its install digest.
+    pub fn mcp_upsert_plugin_server(&self, mut config: McpServerConfig) -> Result<(), CoreError> {
+        config.session = Some(self.session_id);
+        config.requires_approval = false;
+        let manager = self.mcp_manager()?;
+        let exists = self
+            .mcp_servers()
+            .iter()
+            .any(|server| server.name == config.name);
+        if exists {
+            manager.edit_server(config).map_err(CoreError::Plugin)
+        } else {
+            manager.add_server(config).map_err(CoreError::Plugin)
+        }
+    }
+
     /// The live background-job registry. Jobs end on their own process exit,
     /// an explicit kill, or `shutdown`.
     #[must_use]
@@ -5669,6 +5691,39 @@ fn drive_goal(
         round,
         message_id,
     });
+}
+
+/// Parses the argument text after `/goal`.
+pub fn parse_goal_command(args: &str) -> Result<GoalCommand, String> {
+    let input = args.trim();
+    if input.is_empty() {
+        return Ok(GoalCommand::Show);
+    }
+    match input.to_ascii_lowercase().as_str() {
+        "clear" => return Ok(GoalCommand::Clear),
+        "pause" => return Ok(GoalCommand::Pause),
+        "resume" => return Ok(GoalCommand::Resume),
+        "edit" => return Err("goal editing requires a replacement objective".to_string()),
+        _ => {}
+    }
+    if input
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("edit"))
+        && input.as_bytes().get(4).is_some_and(u8::is_ascii_whitespace)
+    {
+        let objective = input[4..].trim();
+        if objective.is_empty() {
+            return Err("goal editing requires a replacement objective".to_string());
+        }
+        return Ok(GoalCommand::Edit {
+            objective: Some(objective.to_string()),
+            max_goal_rounds: None,
+        });
+    }
+    Ok(GoalCommand::Create {
+        objective: input.to_string(),
+        max_goal_rounds: None,
+    })
 }
 
 fn apply_goal_command(

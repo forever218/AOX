@@ -29,6 +29,7 @@ Node/Python 运行时、没有 Web 服务。v1 的目标是同时吸收 Claude C
 | 会话 | `aox-session`、`aox-session-jsonl` | 事件模型、surface、派生、JSONL 持久化、恢复 |
 | 配置与本地化 | `aox-config`、`aox-i18n` | 类型化配置、来源优先级、Fluent 语言包 |
 | 凭据 | `aox-credentials` | 凭据引用、DPAPI/属主文件存储、加密 record |
+| 命令 | `aox-commands` | 类型化命令注册表、prompt/skill 发现与别名 |
 | 模型层 | `aox-llm`、`aox-llm-openai`、`aox-llm-anthropic` | 流协议、装配器、重试、两家适配器 |
 | 上下文 | `aox-prompt`、`aox-compact`、`aox-memory` | 提示词分段、压缩、项目指令与记忆 |
 | 执行 | `aox-agent`、`aox-tools`、`aox-tools-builtin` | turn/step 循环、工具管线、内置工具 |
@@ -738,17 +739,23 @@ LSP 和 prompt 段的相对路径贡献；每种 contribution 都需要对应的
 
 `aox-acp` 是独立二进制，不是 `aox` 的子命令。它通过 stdio 使用 ACP v1
 的换行分隔 JSON-RPC 2.0。控制器发送 `initialize`、`session/new`/
-`session/resume`、`session/prompt`、`session/cancel` 和 `session/close`；
-适配器发送 `session/update`（已提交的助手消息、推理、工具调用生命周期）
-以及 `session/request_permission`（允许一次、始终允许、拒绝）。
+`session/load`/`session/resume`、`session/list`、`session/prompt`、
+`session/cancel` 和 `session/close`；适配器发送 `session/update`（已提交的
+助手消息、推理、工具调用生命周期）以及 `session/request_permission`
+（允许一次、始终允许、拒绝）。`session/list` 按创建时间和会话 ID 从新到旧
+返回摘要，接受不透明规范游标和可选 `limit`（1–100，默认 100），仅在还有
+下一页时返回 `nextCursor`。`session/load` 打开已持久化会话且不继续中断的
+回合；`session/resume` 保留显式的 `continueInterrupted` 行为。
 
 每个会话持有一个 `CoreHandle`。每个会话同一时间只允许一个 prompt；
 事件泵串行发送更新，prompt 响应在最后一条已提交更新之后发出。prompt
 支持文本和 resource link；图片与 `session/set_config_option` 均受支持。
-`session/list`/`resume`/`close` 是 AOX 在标准自动化面之上的扩展。项目
-配置只在工作区受信任时加载；`--trust-project` 只信任进程目录；
-ACP 提供的 MCP 服务器必须使用绝对 stdio 命令。stdout 只包含协议帧，
-诊断写入 stderr。
+`session/list`/`load`/`resume`/`close` 是自动化扩展。项目配置只在工作区
+受信任时加载；`--trust-project` 只信任进程目录。ACP 提供的 MCP 服务器
+可以使用绝对 stdio 命令，也可以使用带 header 的 Streamable HTTP URL；
+HTTP 服务器与用户配置走同一套 URL、传输和 header 校验。initialize 声明
+`loadSession`、列表/恢复/关闭能力和 HTTP MCP 支持，不声明仅 SSE 的传输。
+stdout 只包含协议帧，诊断写入 stderr。
 
 ## 11. SDK 自动化适配器
 
@@ -761,7 +768,15 @@ ACP 提供的 MCP 服务器必须使用绝对 stdio 命令。stdout 只包含协
 工作区；`shutdown` 关闭全部根会话。
 
 每条新提交的 `SessionEvent` 以 `session.event` 转发，整体状态变化以
-`session.status` 转发。启用审批时，适配器发送带工具名、调用 ID 和原因的
+`session.status` 转发。`initialize` 响应声明 command、host hook 和 reload
+能力。`commands/list` 暴露共享 `aox-commands` 注册表中适合 SDK 的子集
+（prompt 命令、可调用 skill、plan、goal、compact、cancel）；
+`commands/dispatch` 在不产生模型回合的情况下执行 plan 和 goal 变更，
+prompt/skill 命令则按普通用户消息提交并应用其工具与模型元数据。
+`commands/reload` 重新发现用户命令和受信任项目命令；`plugins/reload`
+重新读取插件注册表、刷新命令，并 upsert 经过摘要校验的插件 MCP 服务器。
+客户端用 `hostHooks` 选择加入后，prompt hook 以 `hook/prompt` 请求转发
+condition 和 payload，由客户端的 JSON 响应决定 hook 结果。启用审批时，适配器发送带工具名、调用 ID 和原因的
 `approval/request`，只接受 allowed-once、rejected 或 cancelled；未启用时
 所有 ask 按拒绝 fail-closed。未知 SDK 会话名会惰性创建根会话；UUID 名称
 直接作为持久会话 ID，其他名称派生稳定的 UUIDv5，因此进程重启后仍可
@@ -770,10 +785,9 @@ ACP 提供的 MCP 服务器必须使用绝对 stdio 命令。stdout 只包含协
 原点之外的目录要求 `trust: true` 或既有信任。项目配置仍只在信任后
 加载，`--trust-project` 只信任进程目录。
 
-SDK 面比 DSH 小：不支持运行中 cwd 修改；结构化用户提问通过可选的
-`userQuestions` 能力提供；`session/query` 与子代理通知已实现；`timeZone`、`reasoningEffort`、`capabilities`
-只校验不生效；图片必须附带非空文本；审批只授予单次操作。stdout 只包含
-协议帧。`aox-adapter` 提供两个适配器共用的换行分帧、配置加载与 MCP
+SDK 面比 DSH 小：结构化用户提问通过可选的 `userQuestions` 能力提供；
+`session/query` 与子代理通知已实现；`timeZone` 只校验不生效；图片必须
+附带非空文本；审批只授予单次操作。stdout 只包含协议帧。`aox-adapter` 提供两个适配器共用的换行分帧、配置加载与 MCP
 配置校验。
 
 ## 12. 配置与发布

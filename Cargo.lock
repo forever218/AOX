@@ -163,6 +163,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aox-commands"
+version = "0.1.1"
+dependencies = [
+ "aox-skills",
+ "tempfile",
+]
+
+[[package]]
 name = "aox-compact"
 version = "0.1.1"
 dependencies = [
@@ -444,6 +452,9 @@ dependencies = [
  "aox-adapter",
  "aox-api",
  "aox-attachment",
+ "aox-commands",
+ "aox-hooks",
+ "aox-plugin",
  "aox-session",
  "aox-session-jsonl",
  "aox-types",
@@ -580,6 +591,7 @@ dependencies = [
  "aox-agent",
  "aox-api",
  "aox-attachment",
+ "aox-commands",
  "aox-config",
  "aox-i18n",
  "aox-llm",

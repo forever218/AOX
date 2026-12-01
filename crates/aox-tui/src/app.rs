@@ -5,8 +5,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use aox_api::{
     AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
-    DeliverableView, DiagnosticsView, GoalCommand, GoalView, MarketPluginView, McpServerView,
-    Message, MessageRole, Notice, PluginView, ProjectionSnapshot, PrunePreview, QuestionOutcome,
+    DeliverableView, DiagnosticsView, GoalView, MarketPluginView, McpServerView, Message,
+    MessageRole, Notice, PluginView, ProjectionSnapshot, PrunePreview, QuestionOutcome,
     QuestionView, QueueEntry, QueueView, RecoveryReport, SessionId, SessionSummary, StreamDelta,
     SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCardView, TurnEndReason, UserAnswer,
     UserAnswerBatch, WorkspaceChangesSummary,
@@ -2016,7 +2016,7 @@ impl App {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
-        let command = match parse_goal_args(args) {
+        let command = match aox_api::parse_goal_command(args) {
             Ok(command) => command,
             Err(message) => {
                 self.error = Some(Notice::new(aox_api::ErrorCode::InvalidInput, message));
@@ -3645,38 +3645,6 @@ impl App {
         };
         Some(text)
     }
-}
-
-fn parse_goal_args(args: &str) -> Result<aox_api::GoalCommand, String> {
-    let input = args.trim();
-    if input.is_empty() {
-        return Ok(GoalCommand::Show);
-    }
-    match input.to_ascii_lowercase().as_str() {
-        "clear" => return Ok(GoalCommand::Clear),
-        "pause" => return Ok(GoalCommand::Pause),
-        "resume" => return Ok(GoalCommand::Resume),
-        "edit" => return Err("goal editing requires a replacement objective".to_string()),
-        _ => {}
-    }
-    if input
-        .get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("edit"))
-        && input.as_bytes().get(4).is_some_and(u8::is_ascii_whitespace)
-    {
-        let objective = input[4..].trim();
-        if objective.is_empty() {
-            return Err("goal editing requires a replacement objective".to_string());
-        }
-        return Ok(GoalCommand::Edit {
-            objective: Some(objective.to_string()),
-            max_goal_rounds: None,
-        });
-    }
-    Ok(GoalCommand::Create {
-        objective: input.to_string(),
-        max_goal_rounds: None,
-    })
 }
 
 fn parse_directory_args(args: &str) -> (bool, &str) {

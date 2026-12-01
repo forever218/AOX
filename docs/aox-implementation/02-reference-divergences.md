@@ -3074,3 +3074,31 @@ tested Vim and kill-ring behavior, n/N search jumps, and golden coverage.
 Reason: V2-36 requires a secure Windows backend, the four-layer precedence,
 OAuth token persistence, and diagnostics redaction without introducing a
 second credential format or leaking values into logs.
+
+## D-102 ACP and SDK expose shared commands, host hooks, and live reloads
+
+- DSH's ACP bridge advertises HTTP MCP and list/resume/close session
+  capabilities, while its SDK server routes a native command set through
+  `session/query` and carries richer command timing. AOX mounts ACP client HTTP
+  MCP servers through the shared MCP config path, advertises `loadSession`, adds
+  `session/load`, and paginates `session/list` with a canonical opaque cursor;
+  `limit` is an AOX extension bounded at 100.
+- AOX moves the typed slash-command registry into `aox-commands`, shared by the
+  TUI and SDK. The SDK lists only commands it can execute without a host UI and
+  dispatches plan/goal/compact/cancel natively; prompt and skill commands are
+  submitted as ordinary user messages after applying their tool grants and
+  model/effort metadata. TUI-only panels and session-management built-ins stay
+  out of the SDK catalog.
+- When the SDK client opts in with `hostHooks`, prompt hooks become
+  `hook/prompt` reverse requests. The synchronous hook runner blocks one hook
+  worker while the async transport loop answers the request; a timeout or a
+  closed client fails the hook closed. Command reload re-discovers user and
+  trusted project commands. Plugin reload re-reads the registry, refreshes
+  commands, and upserts digest-verified plugin MCP servers without an approval
+  prompt; there is still no in-process plugin runtime.
+- Both adapters share `aox-adapter` config validation and `CoreSettings`, so
+  policy, sandbox, trust, and MCP handling stay on one path.
+
+Reason: V2-37 requires ACP HTTP MCP mounting, pagination, `loadSession`, SDK
+command list/dispatch without a model turn, host hooks, and live reloads while
+keeping the no-CLI, no-plugin-runtime surface.

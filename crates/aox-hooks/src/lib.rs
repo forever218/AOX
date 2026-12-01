@@ -174,7 +174,7 @@ pub struct AsyncHookResult {
 
 /// Runs a prompt hook through the host model. Implementations are synchronous
 /// because the registry executes inside a blocking task.
-pub trait PromptHookRunner: Send + Sync {
+pub trait PromptHookRunner: Send + Sync + std::fmt::Debug {
     /// Returns the hook's JSON response, normally `{"ok": bool, "reason": ...}`.
     /// `model` is the hook's optional override.
     fn run(&self, model: Option<&str>, condition: &str, payload: &Value) -> Result<Value, String>;
@@ -986,6 +986,7 @@ mod tests {
 
     #[test]
     fn prompt_hooks_map_ok_to_allow_and_not_ok_to_deny() {
+        #[derive(Debug)]
         struct FakeRunner {
             response: Value,
             seen: Mutex<Option<String>>,

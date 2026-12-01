@@ -8,10 +8,11 @@ use aox_adapter::{
     notification, parse_line, request, result, Incoming, Loader, RpcError, METHOD_NOT_FOUND,
 };
 use aox_api::{
-    provider_adapter, AgentStatus, ApprovalId, ApprovalOutcome, CoreError, CoreEvent, CoreHandle,
-    CoreSettings, ErrorCode, Message, MessageId, MessageRole, MessageSource, Notice,
+    provider_adapter, AbortReason, AgentStatus, ApprovalId, ApprovalOutcome, CoreError, CoreEvent,
+    CoreHandle, CoreSettings, ErrorCode, Message, MessageId, MessageRole, MessageSource, Notice,
     PermissionMode, SessionEventData, SessionId, SubagentTaskStatus,
 };
+use aox_commands::{Builtin, CommandRegistry, ParsedCommand};
 use aox_session_jsonl::JsonlSessionStore;
 use aox_types::{
     supported_image_mime, ContentBlock, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQUEST,
@@ -26,6 +27,8 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const QUIET_CHECK: Duration = Duration::from_millis(25);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+type HostPending = Arc<Mutex<HashMap<u64, std::sync::mpsc::SyncSender<Result<Value, RpcError>>>>>;
 
 pub struct Options {
     pub config: Option<PathBuf>,
@@ -50,7 +53,8 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         creating: tokio::sync::Mutex::new(()),
         sessions: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
-        next_request: AtomicU64::new(1),
+        next_request: Arc::new(AtomicU64::new(1)),
+        host_pending: Arc::new(Mutex::new(HashMap::new())),
         shutting_down: AtomicBool::new(false),
         closed: CancellationToken::new(),
     });
@@ -116,6 +120,15 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                     .remove(&id);
                 if let Some(sender) = sender {
                     let _ = sender.send(result);
+                    continue;
+                }
+                let host = shared
+                    .host_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&id);
+                if let Some(sender) = host {
+                    let _ = sender.send(result);
                 }
             }
         }
@@ -179,7 +192,9 @@ struct Shared {
     creating: tokio::sync::Mutex<()>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>,
-    next_request: AtomicU64,
+    /// Responses to synchronous host hook requests from a blocking task.
+    host_pending: HostPending,
+    next_request: Arc<AtomicU64>,
     shutting_down: AtomicBool,
     closed: CancellationToken,
 }
@@ -238,6 +253,15 @@ impl Shared {
         for (_, sender) in pending {
             let _ = sender.send(Err(RpcError::internal_error("SDK connection closed")));
         }
+        let host = std::mem::take(
+            &mut *self
+                .host_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for (_, sender) in host {
+            let _ = sender.send(Err(RpcError::internal_error("SDK connection closed")));
+        }
     }
 
     fn factory(&self) -> Result<Factory, RpcError> {
@@ -263,6 +287,7 @@ impl Shared {
 struct Session {
     id: String,
     core: CoreHandle,
+    commands: Mutex<CommandRegistry>,
     state: Arc<Mutex<SessionState>>,
     notify: Arc<Notify>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -310,9 +335,18 @@ impl Session {
         }));
         let notify = Arc::new(Notify::new());
         let closed = CancellationToken::new();
+        let include_project = shared
+            .factory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|factory| factory.settings.trust_project);
+        let commands =
+            CommandRegistry::discover(Path::new(&core.working_directory()), include_project);
         let session = Arc::new(Self {
             id: id.clone(),
             core: core.clone(),
+            commands: Mutex::new(commands),
             state: state.clone(),
             notify: notify.clone(),
             pump: Mutex::new(None),
@@ -750,6 +784,10 @@ async fn handle_request(
         "session/working-directory/get" => working_directory(shared, params).await,
         "session/working-directory/set" => set_working_directory(shared, params).await,
         "session/query" => session_query(shared, params).await,
+        "commands/list" => commands_list(shared, params).await,
+        "commands/dispatch" => commands_dispatch(shared, params).await,
+        "commands/reload" => commands_reload(shared, params).await,
+        "plugins/reload" => plugins_reload(shared, params).await,
         "shutdown" => {
             shared.shutting_down.store(true, Ordering::SeqCst);
             close_all(shared).await;
@@ -791,6 +829,11 @@ async fn initialize(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcErr
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(RpcError::invalid_input("userQuestions must be a boolean")),
+    };
+    let host_hooks = match params.get("hostHooks") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(RpcError::invalid_input("hostHooks must be a boolean")),
     };
     let max_tokens = match params.get("maxTokens") {
         None | Some(Value::Null) => None,
@@ -839,6 +882,13 @@ async fn initialize(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcErr
     if let Some(effort) = reasoning_effort {
         settings.reasoning_effort = Some(effort);
     }
+    if host_hooks {
+        settings.hook_prompt_runner = Some(Arc::new(HostPromptHookRunner {
+            writer: shared.writer.clone(),
+            next_request: shared.next_request.clone(),
+            pending: shared.host_pending.clone(),
+        }));
+    }
     provider_adapter(&settings).map_err(|error| {
         RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error.to_string()))
     })?;
@@ -858,6 +908,11 @@ async fn initialize(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcErr
         "serverInfo": {
             "name": "aox-sdk-runtime",
             "version": env!("CARGO_PKG_VERSION")
+        },
+        "capabilities": {
+            "commands": true,
+            "hostHooks": true,
+            "reload": true
         }
     }))
 }
@@ -1325,6 +1380,253 @@ fn parse_permission_mode(value: &str) -> Result<PermissionMode, RpcError> {
     }
 }
 
+async fn commands_list(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let commands = if let Some(id) = params.get("sessionId").and_then(Value::as_str) {
+        let session = shared
+            .session(id)
+            .ok_or_else(|| RpcError::invalid_input("unknown session"))?;
+        let registry = session
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .commands()
+            .iter()
+            .filter(|command| crate::commands::sdk_command(command))
+            .map(crate::commands::describe)
+            .collect::<Vec<_>>()
+    } else {
+        let registry = CommandRegistry::discover(&factory.cwd, factory.settings.trust_project);
+        registry
+            .commands()
+            .iter()
+            .filter(|command| crate::commands::sdk_command(command))
+            .map(crate::commands::describe)
+            .collect::<Vec<_>>()
+    };
+    Ok(json!({"commands": commands}))
+}
+
+async fn commands_reload(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let id = session_id(&params)?;
+    let session = shared
+        .session(&id)
+        .ok_or_else(|| RpcError::invalid_input("unknown session"))?;
+    let registry = CommandRegistry::discover(
+        Path::new(&session.core.working_directory()),
+        factory.settings.trust_project,
+    );
+    let count = registry.commands().len();
+    *session
+        .commands
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = registry;
+    Ok(json!({"commands": count}))
+}
+
+async fn commands_dispatch(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let session_id = session_id(&params)?;
+    let name = required_string(&params, "name")?;
+    let arguments = params
+        .get("arguments")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let session = get_or_create_session(shared, &factory, &session_id).await?;
+    let input = if arguments.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {arguments}")
+    };
+    let parsed = session
+        .commands
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .parse(&input);
+    match parsed {
+        ParsedCommand::Plan(args) => {
+            let args = args.trim();
+            if args.eq_ignore_ascii_case("off") {
+                let mode = session.core.leave_plan_mode();
+                return Ok(json!({
+                    "kind": "native",
+                    "command": "plan",
+                    "permissionMode": mode.as_str()
+                }));
+            }
+            session.core.set_permission_mode(PermissionMode::Plan);
+            if args.is_empty() {
+                return Ok(json!({
+                    "kind": "native",
+                    "command": "plan",
+                    "permissionMode": "plan"
+                }));
+            }
+            let message_id = session.prompt(Message::user(args)).await?;
+            Ok(json!({"kind": "prompt", "messageId": message_id.to_string()}))
+        }
+        ParsedCommand::Goal(args) => {
+            let command = aox_api::parse_goal_command(&args).map_err(RpcError::invalid_input)?;
+            let goal = session
+                .core
+                .goal_command(command)
+                .map_err(|error| RpcError::invalid_input(error.to_string()))?;
+            Ok(json!({"kind": "native", "command": "goal", "goal": goal}))
+        }
+        ParsedCommand::Prompt(prompt) => {
+            if !prompt.allowed_tools.is_empty() {
+                session
+                    .core
+                    .grant_tools(&prompt.allowed_tools)
+                    .map_err(|error| RpcError::core_failure(&error))?;
+            }
+            if prompt.model.is_some() || prompt.effort.is_some() {
+                session
+                    .core
+                    .set_model_override(prompt.model.clone(), prompt.effort.clone())
+                    .map_err(|error| RpcError::core_failure(&error))?;
+            }
+            let message_id = session.prompt(Message::user(prompt.text)).await?;
+            Ok(json!({"kind": "prompt", "messageId": message_id.to_string()}))
+        }
+        ParsedCommand::Skill {
+            name,
+            text,
+            allowed_tools,
+        } => {
+            session
+                .core
+                .grant_tools(&allowed_tools)
+                .map_err(|error| RpcError::core_failure(&error))?;
+            session
+                .core
+                .record_skill(&name, &text)
+                .map_err(|error| RpcError::core_failure(&error))?;
+            let message_id = session.prompt(Message::user(text)).await?;
+            Ok(json!({"kind": "prompt", "messageId": message_id.to_string()}))
+        }
+        ParsedCommand::Builtin(Builtin::Compact) => {
+            session
+                .core
+                .compact()
+                .map_err(|error| RpcError::core_failure(&error))?;
+            Ok(json!({"kind": "native", "command": "compact"}))
+        }
+        ParsedCommand::Builtin(Builtin::Cancel) => {
+            session
+                .core
+                .cancel(AbortReason::UserCancel, false)
+                .map_err(|error| RpcError::core_failure(&error))?;
+            Ok(json!({"kind": "native", "command": "cancel"}))
+        }
+        _ => Err(RpcError::invalid_input(format!(
+            "command is not available over the SDK: /{name}"
+        ))),
+    }
+}
+
+async fn plugins_reload(shared: &Arc<Shared>, _params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let mut errors = Vec::new();
+    let mut plugins = Vec::new();
+    let mut servers = Vec::new();
+    if let Some(registry) = aox_plugin::default_plugin_registry() {
+        match registry.list() {
+            Ok(installed) => {
+                for plugin in installed {
+                    plugins.push(json!({
+                        "id": plugin.id,
+                        "version": plugin.version,
+                        "enabled": plugin.enabled
+                    }));
+                }
+            }
+            Err(error) => errors.push(error.to_string()),
+        }
+        match registry.server_configs() {
+            Ok(configs) => servers = configs,
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    let sessions = shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    for session in &sessions {
+        let registry = CommandRegistry::discover(
+            Path::new(&session.core.working_directory()),
+            factory.settings.trust_project,
+        );
+        *session
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = registry;
+        for server in &servers {
+            if let Err(error) = session.core.mcp_upsert_plugin_server(server.clone()) {
+                errors.push(format!("{}: {error}", server.name));
+            }
+        }
+    }
+    Ok(json!({"plugins": plugins, "servers": servers.len(), "errors": errors}))
+}
+
+struct HostPromptHookRunner {
+    writer: mpsc::Sender<Value>,
+    next_request: Arc<AtomicU64>,
+    pending: HostPending,
+}
+
+impl std::fmt::Debug for HostPromptHookRunner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostPromptHookRunner")
+            .finish_non_exhaustive()
+    }
+}
+
+impl aox_hooks::PromptHookRunner for HostPromptHookRunner {
+    fn run(&self, model: Option<&str>, condition: &str, payload: &Value) -> Result<Value, String> {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, sender);
+        let frame = request(
+            id,
+            "hook/prompt",
+            json!({
+                "model": model,
+                "condition": condition,
+                "payload": payload
+            }),
+        );
+        if self.writer.blocking_send(frame).is_err() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&id);
+            return Err("SDK output is closed".to_string());
+        }
+        let result = receiver.recv_timeout(Duration::from_secs(30));
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        match result {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(error.message),
+            Err(_) => Err("host hook response timed out".to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1404,7 +1706,8 @@ mod tests {
             creating: tokio::sync::Mutex::new(()),
             sessions: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
-            next_request: AtomicU64::new(1),
+            next_request: Arc::new(AtomicU64::new(1)),
+            host_pending: Arc::new(Mutex::new(HashMap::new())),
             shutting_down: AtomicBool::new(false),
             closed: CancellationToken::new(),
         });
