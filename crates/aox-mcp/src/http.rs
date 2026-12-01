@@ -47,12 +47,11 @@ impl HttpTransport {
         })?;
         let token = match &config.auth_token_env {
             Some(variable) => {
-                let value = std::env::var(variable).map_err(|_| {
-                    TransportError::Auth(format!("environment variable {variable} is not set"))
-                })?;
+                let value =
+                    crate::credentials::resolve_variable(variable).map_err(TransportError::Auth)?;
                 if value.trim().is_empty() {
                     return Err(TransportError::Auth(format!(
-                        "environment variable {variable} is empty"
+                        "credential {variable} is empty"
                     )));
                 }
                 Some(value.trim().to_string())
@@ -61,7 +60,8 @@ impl HttpTransport {
         };
         let mut headers = std::collections::BTreeMap::new();
         for (name, value) in &config.headers {
-            let value = crate::config::expand_templates(value).map_err(TransportError::Auth)?;
+            let value =
+                crate::credentials::expand_templates(value).map_err(TransportError::Auth)?;
             headers.insert(name.clone(), value);
         }
         let client = Client::builder()

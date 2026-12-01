@@ -9,6 +9,7 @@ description = "Typed configuration and source precedence"
 [dependencies]
 aox-types.workspace = true
 aox-hooks.workspace = true
+aox-credentials.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

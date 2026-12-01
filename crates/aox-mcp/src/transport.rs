@@ -358,7 +358,7 @@ fn apply_environment(command: &mut Command, config: &ServerConfig) -> Result<(),
         }
     }
     for (key, value) in &config.env {
-        let value = crate::config::expand_templates(value).map_err(TransportError::Auth)?;
+        let value = crate::credentials::expand_templates(value).map_err(TransportError::Auth)?;
         command.env(key, value);
     }
     command

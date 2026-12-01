@@ -417,6 +417,7 @@ pub struct CoreSettings {
     pub context_window_explicit: bool,
     pub reasoning_effort: Option<String>,
     pub provider_headers: BTreeMap<String, String>,
+    pub credentials: Option<aox_credentials::SharedCredentials>,
     pub request_timeout_ms: Option<u64>,
     pub idle_timeout_ms: u64,
     pub fallback_model: Option<String>,
@@ -480,6 +481,7 @@ impl Default for CoreSettings {
             context_window_explicit: true,
             reasoning_effort: agent.reasoning_effort,
             provider_headers: BTreeMap::new(),
+            credentials: None,
             request_timeout_ms: None,
             idle_timeout_ms: agent.idle_timeout.as_millis() as u64,
             fallback_model: agent.fallback_model,
@@ -545,6 +547,8 @@ impl CoreSettings {
                 workspace.join(path)
             }
         });
+        let credentials = aox_credentials::default_provider();
+        let (lsp_servers, lsp_errors) = lsp_servers_from_config(config, credentials.as_ref());
         let mut settings = Self {
             workspace,
             permission_mode: if config.permissions.mode == PermissionMode::Auto
@@ -576,6 +580,7 @@ impl CoreSettings {
             context_window_explicit: config.provider.context_window.is_some(),
             reasoning_effort: config.agent.reasoning_effort.clone(),
             provider_headers: config.provider.headers.clone(),
+            credentials: Some(credentials),
             request_timeout_ms: config.provider.request_timeout_ms,
             idle_timeout_ms: config.agent.idle_timeout_ms,
             fallback_model: config.agent.fallback_model.clone(),
@@ -595,7 +600,7 @@ impl CoreSettings {
             session_id: None,
             mcp_servers: mcp_servers_from_config(config),
             mcp_approval_store: None,
-            lsp_servers: lsp_servers_from_config(config),
+            lsp_servers,
             subagent_enabled: config.subagent.enabled,
             subagent_max_depth: config.subagent.max_depth.clamp(1, 4),
             subagent_max_active: config.subagent.max_active.clamp(1, 16),
@@ -603,7 +608,7 @@ impl CoreSettings {
             subagent_prompt: config.subagent.prompt.clone(),
             subagent_acp: config.subagent.acp.clone(),
             team: None,
-            plugin_errors: Vec::new(),
+            plugin_errors: lsp_errors,
             plugin_market_index,
             plugin_market_strict: config.plugins.market_strict,
             plugin_keep_versions: config.plugins.keep_versions.clamp(1, 50),
@@ -614,7 +619,11 @@ impl CoreSettings {
             ..Self::default()
         };
         if config.mcp.enabled {
-            settings.plugin_errors = append_enabled_plugin_servers(&mut settings.mcp_servers);
+            settings
+                .plugin_errors
+                .append(&mut append_enabled_plugin_servers(
+                    &mut settings.mcp_servers,
+                ));
         }
         settings
     }
@@ -886,28 +895,46 @@ fn plugin_view_by_id(
         .ok_or_else(|| CoreError::Plugin(format!("plugin {id} disappeared from the registry")))
 }
 
-fn lsp_servers_from_config(config: &AoxConfig) -> Vec<aox_lsp::LspServerConfig> {
+fn lsp_servers_from_config(
+    config: &AoxConfig,
+    credentials: &dyn aox_credentials::CredentialProvider,
+) -> (Vec<aox_lsp::LspServerConfig>, Vec<String>) {
     if !config.lsp.enabled {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    config
-        .lsp
-        .servers
-        .iter()
-        .map(|(name, server)| {
-            let mut runtime = aox_lsp::LspServerConfig::new(name.clone(), server.command.clone());
-            runtime.args = server.args.clone();
-            runtime.env = server.env.clone();
-            runtime.extensions = server
-                .extensions
-                .iter()
-                .map(|(extension, language)| (extension.to_ascii_lowercase(), language.clone()))
-                .collect();
-            runtime.root = server.root.as_ref().map(PathBuf::from);
-            runtime.request_timeout_ms = server.request_timeout_ms;
-            runtime
-        })
-        .collect()
+    let mut servers = Vec::new();
+    let mut errors = Vec::new();
+    for (name, server) in &config.lsp.servers {
+        let mut env = BTreeMap::new();
+        let mut failed = false;
+        for (key, value) in &server.env {
+            match aox_config::expand_credential_references(value, credentials) {
+                Ok(value) => {
+                    env.insert(key.clone(), value);
+                }
+                Err(error) => {
+                    errors.push(format!("lsp server {name}: {error}"));
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed {
+            continue;
+        }
+        let mut runtime = aox_lsp::LspServerConfig::new(name.clone(), server.command.clone());
+        runtime.args = server.args.clone();
+        runtime.env = env;
+        runtime.extensions = server
+            .extensions
+            .iter()
+            .map(|(extension, language)| (extension.to_ascii_lowercase(), language.clone()))
+            .collect();
+        runtime.root = server.root.as_ref().map(PathBuf::from);
+        runtime.request_timeout_ms = server.request_timeout_ms;
+        servers.push(runtime);
+    }
+    (servers, errors)
 }
 
 fn mcp_servers_from_config(config: &AoxConfig) -> Vec<McpServerConfig> {
@@ -1239,7 +1266,19 @@ fn credential_present(settings: &CoreSettings) -> bool {
             "anthropic" => Some("ANTHROPIC_API_KEY"),
             _ => None,
         });
-    name.is_some_and(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    let Some(name) = name else {
+        return false;
+    };
+    if let Some(credentials) = settings.credentials.as_deref() {
+        if let Ok(reference) = aox_credentials::CredentialRef::new(name) {
+            return credentials
+                .resolve(&reference)
+                .ok()
+                .flatten()
+                .is_some_and(|resolved| !resolved.value.is_empty());
+        }
+    }
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
 fn managed_rules(policy: &aox_config::ManagedPolicy) -> Result<Vec<PermissionRule>, CoreError> {
@@ -1383,11 +1422,17 @@ pub fn prune_selected(
 }
 
 pub fn provider_adapter(settings: &CoreSettings) -> Result<Arc<dyn LlmAdapter>, CoreError> {
+    let credentials = settings
+        .credentials
+        .clone()
+        .unwrap_or_else(aox_credentials::default_provider);
+    let headers = expand_provider_headers(&settings.provider_headers, credentials.as_ref())?;
     let primary = adapter_for(
         &settings.provider,
         settings.base_url.as_deref(),
         settings.api_key_env.as_deref(),
-        settings.provider_headers.clone(),
+        credentials.as_ref(),
+        headers,
         settings.request_timeout_ms,
     )?;
     let fallback_provider = settings
@@ -1405,6 +1450,7 @@ pub fn provider_adapter(settings: &CoreSettings) -> Result<Arc<dyn LlmAdapter>, 
         provider,
         settings.fallback_base_url.as_deref(),
         settings.fallback_api_key_env.as_deref(),
+        credentials.as_ref(),
         BTreeMap::new(),
         settings.request_timeout_ms,
     )?;
@@ -1418,13 +1464,14 @@ fn adapter_for(
     provider: &str,
     base_url: Option<&str>,
     api_key_env: Option<&str>,
+    credentials: &dyn aox_credentials::CredentialProvider,
     headers: BTreeMap<String, String>,
     request_timeout_ms: Option<u64>,
 ) -> Result<Arc<dyn LlmAdapter>, CoreError> {
     match provider {
         "mock" => Ok(Arc::new(MockAdapter::echo())),
         "openai" | "openai-compatible" => {
-            let key = api_key_value(api_key_env, "OPENAI_API_KEY")?;
+            let key = api_key_value(credentials, api_key_env, "OPENAI_API_KEY")?;
             let mut config = OpenAiConfig::new(key).with_headers(headers);
             if let Some(timeout) = request_timeout_ms {
                 config = config.with_request_timeout(std::time::Duration::from_millis(timeout));
@@ -1437,7 +1484,7 @@ fn adapter_for(
             Ok(Arc::new(adapter))
         }
         "anthropic" => {
-            let key = api_key_value(api_key_env, "ANTHROPIC_API_KEY")?;
+            let key = api_key_value(credentials, api_key_env, "ANTHROPIC_API_KEY")?;
             let mut config = AnthropicConfig::new(key).with_headers(headers);
             if let Some(timeout) = request_timeout_ms {
                 config = config.with_request_timeout(std::time::Duration::from_millis(timeout));
@@ -1453,17 +1500,51 @@ fn adapter_for(
     }
 }
 
-fn api_key_value(api_key_env: Option<&str>, default_env: &str) -> Result<String, CoreError> {
+fn api_key_value(
+    credentials: &dyn aox_credentials::CredentialProvider,
+    api_key_env: Option<&str>,
+    default_env: &str,
+) -> Result<String, CoreError> {
     if api_key_env == Some("") {
         return Ok(String::new());
     }
-    let env = api_key_env.unwrap_or(default_env);
-    match std::env::var(env) {
+    let variable = api_key_env.unwrap_or(default_env);
+    if let Ok(reference) = aox_credentials::CredentialRef::new(variable) {
+        match credentials.resolve(&reference) {
+            Ok(Some(resolved)) => {
+                let value = resolved.value.expose().trim();
+                if !value.is_empty() {
+                    return Ok(value.to_string());
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(CoreError::Config(format!(
+                    "credential store lookup failed: {error}"
+                )));
+            }
+        }
+    }
+    match std::env::var(variable) {
         Ok(key) if !key.trim().is_empty() => Ok(key.trim().to_string()),
         _ => Err(CoreError::Config(format!(
-            "environment variable {env} is not set"
+            "credential {variable} is not set"
         ))),
     }
+}
+
+fn expand_provider_headers(
+    headers: &BTreeMap<String, String>,
+    credentials: &dyn aox_credentials::CredentialProvider,
+) -> Result<BTreeMap<String, String>, CoreError> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            aox_config::expand_credential_references(value, credentials)
+                .map(|value| (name.clone(), value))
+                .map_err(|error| CoreError::Config(format!("provider header {name}: {error}")))
+        })
+        .collect()
 }
 
 /// Dispatches a request to the adapter registered for its provider.

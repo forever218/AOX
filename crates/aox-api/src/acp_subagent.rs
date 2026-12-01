@@ -59,7 +59,14 @@ impl AcpProcess {
                 command.env_remove(&name);
             }
         }
-        command.envs(&config.env);
+        let credentials = aox_credentials::default_provider();
+        let mut env = std::collections::BTreeMap::new();
+        for (name, value) in &config.env {
+            let value = aox_config::expand_credential_references(value, credentials.as_ref())
+                .map_err(|error| format!("ACP environment value {name}: {error}"))?;
+            env.insert(name.clone(), value);
+        }
+        command.envs(&env);
         let mut child = command
             .spawn()
             .map_err(|error| format!("failed to start the ACP agent: {error}"))?;

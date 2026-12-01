@@ -3044,3 +3044,33 @@ processes, transactional claims, a coordinator preset, and permission relay.
 
 Reason: V2-35 requires each listed interaction, hot-reloading keybindings,
 tested Vim and kill-ring behavior, n/N search jumps, and golden coverage.
+
+## D-101 The local credential store encrypts with DPAPI and resolves references at consumption
+
+- DSH's local provider keeps a private YAML file readable only by the OS user,
+  snapshots the launch environment once, and resolves a reference per operation
+  through the store, the launch environment, the project `.env`, and the
+  harness-home `.env`. Its records live in the same file and the only record
+  write path is a serialized read-modify-write.
+- AOX keeps the same reference grammar, precedence, description fields,
+  empty-is-absent rule, masking rule, record address space, and serialized
+  `modify_record` mutation. The document is JSON encrypted with Windows DPAPI at
+  user scope (application entropy included) at
+  `~/.config/aox/credentials.bin`; non-Windows hosts use an owner-only file mode
+  instead. MCP OAuth grants are `mcp-oauth/<server>` records in this document,
+  and the legacy plaintext store is imported once and removed.
+- References are resolved when a consumer is constructed rather than on every
+  model request: provider headers and keys at provider construction, MCP
+  environment/header/auth values at connection start, and OAuth secrets at flow
+  start. A rotation therefore reaches the next connection or provider rebuild,
+  not the very next request within one running adapter. The environment layer
+  is read live rather than from a launch snapshot, so a variable exported after
+  startup is visible without restart; `.env` files are read when the store is
+  created.
+- `CredentialInfo` follows DSH's view: configured, source, writable, and an
+  optional masked stored preview. Errors, record Debug, diagnostics, and the
+  diagnostics export name references and sources only.
+
+Reason: V2-36 requires a secure Windows backend, the four-layer precedence,
+OAuth token persistence, and diagnostics redaction without introducing a
+second credential format or leaking values into logs.

@@ -822,6 +822,16 @@ pub struct ConfigSources {
     pub launch: BTreeMap<String, String>,
 }
 
+/// Expands every `${credential:NAME}` placeholder in one configuration value.
+/// A missing reference fails the whole value closed; errors name the
+/// reference and never its value.
+pub fn expand_credential_references(
+    value: &str,
+    credentials: &dyn aox_credentials::CredentialProvider,
+) -> Result<String, String> {
+    aox_credentials::expand_references(value, credentials).map_err(|error| error.to_string())
+}
+
 impl AoxConfig {
     pub fn load(
         sources: &ConfigSources,
@@ -1254,6 +1264,22 @@ fn interpolate(
             });
         };
         let name = &tail[..end];
+        if let Some(reference) = name.strip_prefix("credential:") {
+            // Credential references stay in the value until a consumer
+            // resolves them, so a config file never holds the secret.
+            if aox_credentials::CredentialRef::new(reference.to_string()).is_err() {
+                return Err(ConfigError {
+                    origin: source,
+                    key: path.display().to_string(),
+                    message: format!("invalid credential reference {reference}"),
+                });
+            }
+            out.push_str("${credential:");
+            out.push_str(reference);
+            out.push('}');
+            rest = &tail[end + 1..];
+            continue;
+        }
         if source == ConfigSource::Project && !project_env_allowed(name) {
             return Err(ConfigError {
                 origin: source,

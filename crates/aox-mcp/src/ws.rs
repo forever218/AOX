@@ -24,12 +24,11 @@ impl WsTransport {
             .into_client_request()
             .map_err(|error| TransportError::Network(error.to_string()))?;
         if let Some(variable) = &config.auth_token_env {
-            let token = std::env::var(variable).map_err(|_| {
-                TransportError::Auth(format!("environment variable {variable} is not set"))
-            })?;
+            let token =
+                crate::credentials::resolve_variable(variable).map_err(TransportError::Auth)?;
             if token.trim().is_empty() {
                 return Err(TransportError::Auth(format!(
-                    "environment variable {variable} is empty"
+                    "credential {variable} is empty"
                 )));
             }
             let value = HeaderValue::from_str(&format!("Bearer {token}"))
@@ -44,7 +43,8 @@ impl WsTransport {
                 name.as_bytes(),
             )
             .map_err(|_| TransportError::Network("invalid WebSocket header name".to_string()))?;
-            let value = crate::config::expand_templates(value).map_err(TransportError::Auth)?;
+            let value =
+                crate::credentials::expand_templates(value).map_err(TransportError::Auth)?;
             let value = HeaderValue::from_str(&value).map_err(|_| {
                 TransportError::Network("invalid WebSocket header value".to_string())
             })?;

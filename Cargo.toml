@@ -18,6 +18,7 @@ aox-jobs = { path = "crates/aox-jobs" }
 aox-schedule = { path = "crates/aox-schedule" }
 aox-attachment = { path = "crates/aox-attachment" }
 aox-config = { path = "crates/aox-config" }
+aox-credentials = { path = "crates/aox-credentials" }
 aox-i18n = { path = "crates/aox-i18n" }
 aox-llm = { path = "crates/aox-llm" }
 aox-llm-openai = { path = "crates/aox-llm-openai" }

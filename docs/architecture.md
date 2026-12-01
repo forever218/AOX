@@ -20,7 +20,7 @@ Dependency direction:
 ```text
 aox-types
   -> aox-session -> aox-session-jsonl
-  -> aox-config, aox-i18n
+  -> aox-config, aox-i18n, aox-credentials
   -> aox-llm -> aox-llm-openai, aox-llm-anthropic
   -> aox-prompt, aox-compact, aox-memory
   -> aox-policy, aox-sandbox, aox-tools -> aox-tools-builtin
@@ -800,6 +800,43 @@ info panels use a bottom modal layer. The approval modal defaults to deny; Ctrl+
 turn. Rendering is dirty-driven, token
 deltas are coalesced per frame, and the terminal is restored on every exit
 path.
+
+## Credentials and secret references
+
+`aox-credentials` owns credential values; configuration only names them.
+A `CredentialRef` is a POSIX-style environment-variable name, and a
+`${credential:NAME}` placeholder may appear in provider headers, MCP header and
+environment values, LSP environment values, and ACP environment values. The
+parser validates the name, resolves it on every operation, and fails the whole
+value closed when the reference is missing or malformed. Provider API keys,
+the MCP bearer-token variable, and the OAuth client-secret variable resolve
+through the same reference layers instead of reading the process environment
+directly. `CredentialInfo` exposes only `configured`, `source`, `writable`, and
+a bounded masked preview; values, records, errors, and exports never contain a
+secret.
+
+Resolution order is fixed: the stored value wins, then the process environment,
+then `<workspace>/.env`, then `<home>/.config/aox/.env`. Stored values reject
+empty strings, and an empty fallback is treated as absent rather than as a
+configured secret. The store re-reads its file on every operation, so an
+external edit is visible without restarting the process. A corrupt or
+unreadable store fails mutations and resolution closed instead of silently
+falling back.
+
+The local store lives at `~/.config/aox/credentials.bin` (override with
+`AOX_CREDENTIALS_FILE`). On Windows the JSON document is encrypted with DPAPI
+at user scope and an application entropy value, so another user or machine
+cannot decrypt it. Other platforms rely on an owner-only file; this is a
+documented platform limitation. Writes take an exclusive sidecar lock,
+serialize the document, and replace the file atomically.
+
+Credential records use the `<owner>/<id>` address space for plugin-held grants.
+The only write path is a serialized `modify_record` callback, which makes token
+refreshes safe across processes. MCP OAuth grants are stored as
+`mcp-oauth/<server>` grant records; a legacy plaintext `mcp-oauth.json` is
+imported once and removed after every grant is committed. Diagnostics report
+credential presence through the same layers but never include the store path
+or a value.
 
 ## Errors and diagnostics
 

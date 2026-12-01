@@ -2,12 +2,11 @@
 //! and a loopback callback. Tokens are stored beside the MCP approval store.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use fs2::FileExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -18,12 +17,11 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use aox_credentials::{CredentialKey, CredentialRecord, RecordKind};
+
 use crate::config::OAuthConfig;
 use crate::transport::TokenSource;
 
-const STORE_VERSION: u32 = 1;
-const STORE_FILE: &str = "mcp-oauth.json";
-const STORE_LOCK: &str = "mcp-oauth.lock";
 const MAX_OAUTH_BODY: usize = 256 * 1024;
 const MAX_CALLBACK_REQUEST: usize = 16 * 1024;
 const EXPIRY_SKEW_SECONDS: i64 = 60;
@@ -102,140 +100,128 @@ impl std::fmt::Debug for OAuthGrant {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoreFile {
-    #[serde(default = "store_version")]
+struct LegacyStoreFile {
+    #[serde(default)]
     version: u32,
     #[serde(default)]
     servers: BTreeMap<String, OAuthGrant>,
 }
 
-fn store_version() -> u32 {
-    STORE_VERSION
-}
+const LEGACY_STORE_VERSION: u32 = 1;
+const LEGACY_STORE_FILE: &str = "mcp-oauth.json";
 
-#[derive(Clone, Debug)]
+/// Grants are stored as `mcp-oauth/<server>` records in the local credential
+/// store, so the file is protected by the same backend as other secrets.
+#[derive(Clone)]
 pub struct OAuthStore {
-    path: PathBuf,
+    provider: aox_credentials::SharedCredentials,
 }
 
 impl OAuthStore {
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            provider: std::sync::Arc::new(aox_credentials::LocalCredentialStore::new(path)),
+        }
     }
 
     #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn with_provider(provider: aox_credentials::SharedCredentials) -> Self {
+        Self { provider }
+    }
+
+    fn key(server: &str) -> Result<CredentialKey, OAuthError> {
+        CredentialKey::new("mcp-oauth", server)
+            .map_err(|error| OAuthError::Store(error.to_string()))
     }
 
     pub(crate) fn read(&self, server: &str) -> Result<Option<OAuthGrant>, OAuthError> {
-        let file = self.read_file()?;
-        Ok(file.servers.get(server).cloned())
+        let key = Self::key(server)?;
+        let Some(record) = self
+            .provider
+            .read_record(&key)
+            .map_err(|error| OAuthError::Store(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if record.kind != RecordKind::Grant {
+            return Err(OAuthError::Store(
+                "the stored OAuth record is not a grant".to_string(),
+            ));
+        }
+        let payload = record.payload.ok_or_else(|| {
+            OAuthError::Store("the stored OAuth record has no payload".to_string())
+        })?;
+        serde_json::from_value(payload)
+            .map(Some)
+            .map_err(|_| OAuthError::Store("the stored OAuth grant is invalid".to_string()))
     }
 
     pub(crate) fn save(&self, server: &str, grant: &OAuthGrant) -> Result<(), OAuthError> {
-        self.with_file(|file| {
-            file.servers.insert(server.to_string(), grant.clone());
-            Ok(())
-        })
+        let key = Self::key(server)?;
+        let payload =
+            serde_json::to_value(grant).map_err(|error| OAuthError::Store(error.to_string()))?;
+        let record = CredentialRecord::grant(payload);
+        self.provider
+            .modify_record(&key, &mut |_| Ok(Some(record.clone())))
+            .map(|_| ())
+            .map_err(|error| OAuthError::Store(error.to_string()))
+    }
+
+    /// Reports whether a stored grant exists without returning its values.
+    pub fn has_grant(&self, server: &str) -> Result<bool, OAuthError> {
+        Ok(self.read(server)?.is_some())
     }
 
     #[cfg(test)]
     pub(crate) fn clear(&self, server: &str) -> Result<(), OAuthError> {
-        self.with_file(|file| {
-            file.servers.remove(server);
-            Ok(())
-        })
-    }
-
-    fn with_file<T>(
-        &self,
-        action: impl FnOnce(&mut StoreFile) -> Result<T, OAuthError>,
-    ) -> Result<T, OAuthError> {
-        let Some(directory) = self.path.parent() else {
-            return Err(OAuthError::Store("OAuth store has no parent".to_string()));
-        };
-        std::fs::create_dir_all(directory).map_err(|error| OAuthError::Store(error.to_string()))?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(directory.join(STORE_LOCK))
-            .map_err(|error| OAuthError::Store(error.to_string()))?;
-        lock.lock_exclusive()
-            .map_err(|error| OAuthError::Store(error.to_string()))?;
-        let mut file = self.read_file()?;
-        let result = action(&mut file)?;
-        self.write_file(&file)?;
-        let _ = FileExt::unlock(&lock);
-        Ok(result)
-    }
-
-    fn read_file(&self) -> Result<StoreFile, OAuthError> {
-        if !self.path.exists() {
-            return Ok(StoreFile {
-                version: STORE_VERSION,
-                servers: BTreeMap::new(),
-            });
-        }
-        let text = std::fs::read_to_string(&self.path)
-            .map_err(|error| OAuthError::Store(error.to_string()))?;
-        let file: StoreFile =
-            serde_json::from_str(&text).map_err(|error| OAuthError::Store(error.to_string()))?;
-        if file.version != STORE_VERSION {
-            return Err(OAuthError::Store(format!(
-                "unsupported OAuth store version {}",
-                file.version
-            )));
-        }
-        Ok(file)
-    }
-
-    fn write_file(&self, file: &StoreFile) -> Result<(), OAuthError> {
-        let data = serde_json::to_vec_pretty(file)
-            .map_err(|error| OAuthError::Store(error.to_string()))?;
-        let temporary = self.path.with_extension("tmp");
-        std::fs::write(&temporary, &data).map_err(|error| OAuthError::Store(error.to_string()))?;
-        restrict_file(&temporary)?;
-        std::fs::rename(&temporary, &self.path).or_else(|_| {
-            std::fs::write(&self.path, &data)
-                .map_err(|error| OAuthError::Store(error.to_string()))?;
-            let _ = std::fs::remove_file(&temporary);
-            Ok(())
-        })?;
-        Ok(())
+        let key = Self::key(server)?;
+        self.provider
+            .delete_record(&key)
+            .map_err(|error| OAuthError::Store(error.to_string()))
     }
 }
 
-#[cfg(unix)]
-fn restrict_file(path: &Path) -> Result<(), OAuthError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|error| OAuthError::Store(error.to_string()))
-}
-
-#[cfg(not(unix))]
-fn restrict_file(_path: &Path) -> Result<(), OAuthError> {
-    // Windows ACLs inherit from the user profile; V2-36 moves this into the
-    // credential store with an explicit secure backend.
-    Ok(())
+impl std::fmt::Debug for OAuthStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthStore")
+            .field("provider", &self.provider)
+            .finish()
+    }
 }
 
 #[must_use]
 pub fn default_oauth_store() -> Option<OAuthStore> {
-    for variable in ["USERPROFILE", "HOME"] {
-        let Some(home) = std::env::var_os(variable) else {
-            continue;
-        };
-        return Some(OAuthStore::new(
-            PathBuf::from(home)
-                .join(".config")
-                .join("aox")
-                .join(STORE_FILE),
-        ));
+    let path = aox_credentials::default_path()?;
+    let store = OAuthStore::new(path);
+    if let Some(home) = aox_credentials::default_home() {
+        migrate_legacy_store(
+            &store,
+            &home.join(".config").join("aox").join(LEGACY_STORE_FILE),
+        );
     }
-    None
+    Some(store)
+}
+
+/// Imports grants from the pre-credential plaintext store and removes that
+/// file once every grant is committed.
+fn migrate_legacy_store(store: &OAuthStore, path: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(file) = serde_json::from_str::<LegacyStoreFile>(&text) else {
+        return;
+    };
+    if file.version != LEGACY_STORE_VERSION {
+        return;
+    }
+    for (server, grant) in &file.servers {
+        if store.save(server, grant).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 /// Passive token source for the HTTP transport. It never opens a browser;
@@ -586,10 +572,8 @@ async fn run_flow_inner(
     {
         let secret = match &config.client_secret_env {
             Some(variable) => Some(
-                std::env::var(variable)
-                    .map_err(|_| {
-                        OAuthError::Invalid(format!("environment variable {variable} is not set"))
-                    })?
+                crate::credentials::resolve_variable(variable)
+                    .map_err(OAuthError::Invalid)?
                     .trim()
                     .to_string(),
             ),
@@ -1194,11 +1178,8 @@ mod tests {
         assert!(challenge_scopes("Bearer realm=\"mcp\"").is_empty());
     }
 
-    #[test]
-    fn the_store_round_trips_and_rejects_a_future_version() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let store = OAuthStore::new(temp.path().join("oauth.json"));
-        let grant = OAuthGrant {
+    fn grant(access_token: &str) -> OAuthGrant {
+        OAuthGrant {
             server_url: "https://example.com/mcp".to_string(),
             issuer: "https://example.com".to_string(),
             client_id: "client".to_string(),
@@ -1208,20 +1189,59 @@ mod tests {
             authorization_endpoint: "https://example.com/auth".to_string(),
             token_endpoint: "https://example.com/token".to_string(),
             registration_endpoint: None,
-            access_token: "access".to_string(),
+            access_token: access_token.to_string(),
             refresh_token: Some("refresh".to_string()),
             expires_at: Some(1),
-        };
-        store.save("server", &grant).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_store_round_trips_and_rejects_a_corrupt_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("credentials.bin");
+        {
+            let store = OAuthStore::new(&path);
+            store.save("server", &grant("access")).unwrap();
+            assert_eq!(
+                store.read("server").unwrap().unwrap().access_token,
+                "access"
+            );
+        }
+        let reopened = OAuthStore::new(&path);
         assert_eq!(
-            store.read("server").unwrap().unwrap().access_token,
+            reopened.read("server").unwrap().unwrap().access_token,
             "access"
         );
-        store.clear("server").unwrap();
-        assert!(store.read("server").unwrap().is_none());
+        if cfg!(windows) {
+            let raw = std::fs::read(&path).unwrap();
+            assert!(!raw.windows(6).any(|window| window == b"access"));
+        }
+        reopened.clear("server").unwrap();
+        assert!(reopened.read("server").unwrap().is_none());
 
-        std::fs::write(store.path(), r#"{"version":99,"servers":{}}"#).unwrap();
-        assert!(matches!(store.read("server"), Err(OAuthError::Store(_))));
+        std::fs::write(&path, b"not a credential store").unwrap();
+        assert!(matches!(
+            OAuthStore::new(&path).read("server"),
+            Err(OAuthError::Store(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_plaintext_grants_migrate_into_the_credential_store() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let legacy = temp.path().join("mcp-oauth.json");
+        let document = serde_json::json!({
+            "version": 1,
+            "servers": {"fixture": serde_json::to_value(grant("legacy-access")).unwrap()}
+        });
+        std::fs::write(&legacy, document.to_string()).unwrap();
+        let store = OAuthStore::new(temp.path().join("credentials.bin"));
+        migrate_legacy_store(&store, &legacy);
+        assert!(!legacy.exists());
+        assert_eq!(
+            store.read("fixture").unwrap().unwrap().access_token,
+            "legacy-access"
+        );
     }
 }
 

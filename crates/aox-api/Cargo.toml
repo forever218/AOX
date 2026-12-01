@@ -14,6 +14,7 @@ aox-schedule.workspace = true
 aox-attachment.workspace = true
 aox-prompt.workspace = true
 aox-config.workspace = true
+aox-credentials.workspace = true
 aox-memory.workspace = true
 aox-subagent.workspace = true
 aox-session.workspace = true

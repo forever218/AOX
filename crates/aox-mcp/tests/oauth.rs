@@ -49,7 +49,7 @@ async fn oauth_pkce_registration_authorizes_and_reconnects() {
     Mock::given(method("POST"))
         .and(path("/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "access_token": "one",
+            "access_token": "fixture-access-token",
             "refresh_token": "refresh",
             "expires_in": 3600,
             "scope": "read"
@@ -88,18 +88,18 @@ async fn oauth_pkce_registration_authorizes_and_reconnects() {
 
     Mock::given(method("POST"))
         .and(path("/mcp"))
-        .and(header("authorization", "Bearer one"))
+        .and(header("authorization", "Bearer fixture-access-token"))
         .respond_with(McpResponder)
         .mount(&server)
         .await;
 
     let temp = tempfile::TempDir::new().unwrap();
-    let store = temp.path().join("oauth.json");
+    let store_path = temp.path().join("oauth.json");
     let config = ServerConfig::new("fixture", "")
         .with_url(format!("{base}/mcp"))
         .with_oauth(OAuthConfig {
             scopes: vec!["read".to_string()],
-            store_path: Some(store.clone()),
+            store_path: Some(store_path.clone()),
             ..OAuthConfig::default()
         });
     let manager =
@@ -162,12 +162,14 @@ async fn oauth_pkce_registration_authorizes_and_reconnects() {
         .any(|tool| tool.spec().schema.name.contains("echo")));
     assert!(!manager.tools().is_empty());
 
-    let grant: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
-    assert_eq!(
-        grant["servers"]["fixture"]["access_token"],
-        serde_json::Value::String("one".to_string())
-    );
+    let store = aox_mcp::OAuthStore::new(&store_path);
+    assert!(store.has_grant("fixture").unwrap());
+    let raw = std::fs::read(&store_path).unwrap();
+    if cfg!(windows) {
+        assert!(!raw
+            .windows(b"fixture-access-token".len())
+            .any(|window| window == b"fixture-access-token"));
+    }
     let requests = server.received_requests().await.unwrap();
     let registration = requests
         .iter()

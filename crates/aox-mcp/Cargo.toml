@@ -10,6 +10,7 @@ description = "MCP stdio client and tool adapter for AOX"
 aox-sandbox.workspace = true
 aox-tools.workspace = true
 aox-types.workspace = true
+aox-credentials.workspace = true
 base64.workspace = true
 fs2.workspace = true
 futures-util.workspace = true

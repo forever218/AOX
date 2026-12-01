@@ -4,6 +4,7 @@
 mod approval;
 mod client;
 mod config;
+mod credentials;
 mod http;
 mod manager;
 mod oauth;

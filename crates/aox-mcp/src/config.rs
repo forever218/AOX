@@ -554,52 +554,9 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-/// Expand `${credential:NAME}` placeholders from the process environment.
-/// Missing values fail closed, and resolved values never enter a diagnostic.
-pub(crate) fn expand_templates(input: &str) -> Result<String, String> {
-    let mut output = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("${credential:") {
-        output.push_str(&rest[..start]);
-        let after = &rest[start + "${credential:".len()..];
-        let Some(end) = after.find('}') else {
-            return Err("unterminated credential template".to_string());
-        };
-        let name = &after[..end];
-        if name.is_empty()
-            || name.len() > 128
-            || name
-                .chars()
-                .any(|character| character.is_control() || character.is_whitespace())
-        {
-            return Err("invalid credential template name".to_string());
-        }
-        let value = std::env::var(name).map_err(|_| format!("credential {name} is not set"))?;
-        if value.contains('\0') {
-            return Err(format!("credential {name} contains NUL"));
-        }
-        output.push_str(&value);
-        rest = &after[end + 1..];
-    }
-    output.push_str(rest);
-    Ok(output)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn credential_templates_expand_and_fail_closed() {
-        std::env::set_var("AOX_MCP_TEMPLATE_TEST", "secret");
-        assert_eq!(
-            expand_templates("x ${credential:AOX_MCP_TEMPLATE_TEST} y").unwrap(),
-            "x secret y"
-        );
-        assert!(expand_templates("${credential:AOX_MCP_MISSING_TEST_XYZ}").is_err());
-        assert!(expand_templates("${credential:}").is_err());
-        std::env::remove_var("AOX_MCP_TEMPLATE_TEST");
-    }
 
     #[test]
     fn oauth_requires_a_url_and_conflicts_with_static_auth() {

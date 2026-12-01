@@ -98,6 +98,7 @@ dependencies = [
  "aox-attachment",
  "aox-compact",
  "aox-config",
+ "aox-credentials",
  "aox-goal",
  "aox-hooks",
  "aox-jobs",
@@ -175,6 +176,7 @@ dependencies = [
 name = "aox-config"
 version = "0.1.1"
 dependencies = [
+ "aox-credentials",
  "aox-hooks",
  "aox-types",
  "schemars",
@@ -183,6 +185,18 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml",
+]
+
+[[package]]
+name = "aox-credentials"
+version = "0.1.1"
+dependencies = [
+ "fs2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "windows-dpapi",
 ]
 
 [[package]]
@@ -308,6 +322,7 @@ version = "0.1.1"
 dependencies = [
  "aox-agent",
  "aox-attachment",
+ "aox-credentials",
  "aox-llm",
  "aox-policy",
  "aox-sandbox",
@@ -3534,6 +3549,17 @@ dependencies = [
  "windows-link",
  "windows-result",
  "windows-strings",
+]
+
+[[package]]
+name = "windows-dpapi"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2981752d6f11bdcab4db52be8ad5c0e6a6d4d6d566764b3058cc1ee473e6479e"
+dependencies = [
+ "anyhow",
+ "log",
+ "winapi",
 ]
 
 [[package]]

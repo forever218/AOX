@@ -28,6 +28,7 @@ Node/Python 运行时、没有 Web 服务。v1 的目标是同时吸收 Claude C
 | 基础类型 | `aox-types` | ID、消息、内容块、错误、权限结果 |
 | 会话 | `aox-session`、`aox-session-jsonl` | 事件模型、surface、派生、JSONL 持久化、恢复 |
 | 配置与本地化 | `aox-config`、`aox-i18n` | 类型化配置、来源优先级、Fluent 语言包 |
+| 凭据 | `aox-credentials` | 凭据引用、DPAPI/属主文件存储、加密 record |
 | 模型层 | `aox-llm`、`aox-llm-openai`、`aox-llm-anthropic` | 流协议、装配器、重试、两家适配器 |
 | 上下文 | `aox-prompt`、`aox-compact`、`aox-memory` | 提示词分段、压缩、项目指令与记忆 |
 | 执行 | `aox-agent`、`aox-tools`、`aox-tools-builtin` | turn/step 循环、工具管线、内置工具 |
@@ -639,6 +640,31 @@ JSON-RPC error data 中报告 `{code, messageKey, detail}`，而格式错误的�
 本地化消息和脱敏后的 detail。持久化的 `ToolErrorInfo.code` 与回合结束码
 保持字符串以兼容旧日志；生产者只能提供 `ErrorCode`，读取端对其他构建写入
 的未知值做回退。完整的代码到消息映射见 [errors.md](errors.md)。
+
+## 凭据与密钥引用
+
+`aox-credentials` 持有凭据值，配置只写名字。`CredentialRef` 是 POSIX 风格的
+环境变量名；provider header、MCP header 与环境值、LSP 环境值以及 ACP 环境值
+都可以包含 `${credential:NAME}` 占位符。解析器校验名称，每次操作都重新解析，
+引用缺失或格式错误时整个值失败关闭。provider API key、MCP bearer token 变量
+和 OAuth client secret 变量都通过同一组引用层解析，而不是直接读取进程环境。
+`CredentialInfo` 只暴露 `configured`、`source`、`writable` 和有界掩码预览；
+值、record、错误和导出中都不会出现密钥。
+
+解析顺序固定：已存储值优先，其次是进程环境，然后是 `<workspace>/.env`，最后是
+`<home>/.config/aox/.env`。存储值拒绝空字符串，空的回退值视为未配置而不是密钥。
+存储在每次操作时重新读取文件，因此外部编辑无需重启即可生效。存储损坏或不可读时，
+解析和写入都失败关闭，不会静默回退。
+
+本地存储位于 `~/.config/aox/credentials.bin`（可用 `AOX_CREDENTIALS_FILE` 覆盖）。
+Windows 上 JSON 文档使用用户作用域的 DPAPI 和应用程序熵加密，其他用户或机器
+无法解密；其他平台依赖仅属主可读的文件，这是已记录的平台限制。写入持有独占
+sidecar 锁，序列化文档后原子替换文件。
+
+凭据 record 使用 `<owner>/<id>` 地址空间保存插件持有的授权。唯一写入路径是
+串行的 `modify_record` 回调，因此跨进程 token 刷新是安全的。MCP OAuth 授权保存为
+`mcp-oauth/<server>` grant record；旧的明文 `mcp-oauth.json` 会在所有授权成功
+导入后被删除。诊断通过同样的层报告凭据是否存在，但不会包含存储路径或值。
 
 ## 9. MCP 与外部进程
 
