@@ -2575,3 +2575,35 @@ fn session_rows_show_the_model_badge_and_open_on_click() {
     app.mouse_up(hit.rect.x + 2, hit.rect.y);
     assert_eq!(app.switch_to, Some(Some(second)));
 }
+
+#[test]
+fn the_palette_lists_actions_and_help_documents_the_model_shortcut() {
+    use aox_tui::keymap::Action;
+    let mut app = app();
+    app.handle_action(Action::PaletteOpen);
+    app.palette.as_mut().unwrap().filter = "model".to_string();
+    let items = app.filtered_palette();
+    assert!(items
+        .iter()
+        .any(|(_, action)| *action == Action::OpenModelPicker));
+
+    app.palette = Some(aox_tui::app::PaletteState {
+        selected: 0,
+        filter: "providers".to_string(),
+    });
+    let items = app.filtered_palette();
+    assert!(items
+        .iter()
+        .any(|(_, action)| *action == Action::RunCommand("providers".to_string())));
+
+    app.palette = None;
+    app.help_open = true;
+    let backend = TestBackend::new(100, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Alt+M"), "{text}");
+    assert!(text.contains("providers"), "{text}");
+}

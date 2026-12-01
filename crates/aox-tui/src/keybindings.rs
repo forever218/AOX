@@ -62,6 +62,7 @@ struct BindingFile {
 #[derive(Clone, Debug, Default)]
 pub struct KeyBindings {
     bindings: BTreeMap<String, Action>,
+    conflicts: Vec<String>,
     pub vim: bool,
     path: Option<PathBuf>,
     stamp: Option<SystemTime>,
@@ -108,6 +109,7 @@ impl KeyBindings {
 
     fn reload(&mut self) {
         self.bindings.clear();
+        self.conflicts.clear();
         self.vim = false;
         let Some(path) = &self.path else {
             return;
@@ -122,12 +124,14 @@ impl KeyBindings {
             return;
         };
         self.vim = file.vim;
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for binding in file.bindings {
             let context = binding.context.trim().to_ascii_lowercase();
             if context.is_empty() || binding.keys.trim().is_empty() {
                 continue;
             }
-            let Some(action) = action_from_name(binding.action.trim()) else {
+            let action_name = binding.action.trim().to_string();
+            let Some(action) = action_from_name(&action_name) else {
                 continue;
             };
             let keys = binding
@@ -135,8 +139,24 @@ impl KeyBindings {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.bindings.insert(format!("{context}:{keys}"), action);
+            let key = format!("{context}:{keys}");
+            if let Some(previous) = seen.get(&key) {
+                if previous != &action_name {
+                    self.conflicts
+                        .push(format!("{key}: {previous} and {action_name}"));
+                }
+            } else {
+                seen.insert(key.clone(), action_name);
+            }
+            self.bindings.insert(key, action);
         }
+    }
+
+    /// User bindings that assign the same context and keys to different
+    /// actions. The last entry wins, matching the loader.
+    #[must_use]
+    pub fn conflicts(&self) -> &[String] {
+        &self.conflicts
     }
 
     #[must_use]
@@ -260,6 +280,32 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn conflicting_bindings_are_reported_and_the_last_wins() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("keybindings.json");
+        std::fs::write(
+            &path,
+            r#"{"bindings": [
+                {"context": "global", "keys": "f9", "action": "model_picker"},
+                {"context": "global", "keys": "f9", "action": "compact"}
+            ]}"#,
+        )
+        .unwrap();
+        let bindings = KeyBindings::load(&path);
+        assert_eq!(bindings.conflicts().len(), 1);
+        assert!(bindings.conflicts()[0].contains("model_picker"));
+        assert!(bindings.conflicts()[0].contains("compact"));
+        assert_eq!(
+            bindings.resolve(
+                Context::Global,
+                key(KeyCode::F(9), KeyModifiers::NONE),
+                None
+            ),
+            Resolved::Action(Action::CompactSession)
+        );
     }
 
     #[test]

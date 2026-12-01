@@ -1,6 +1,7 @@
 //! Ratatui TUI shell and the `aox` binary.
 #![forbid(unsafe_code)]
 
+pub mod actions;
 pub mod app;
 pub mod attachments;
 pub mod commands;

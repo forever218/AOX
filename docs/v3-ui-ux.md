@@ -1104,6 +1104,11 @@ Migration and compatibility:
     session rail model badge with click-to-open rows, and selection copy taken
     from the rows actually drawn, including scroll and live stream. Transcript
     card action bars and effort/attachment chips remain staged.
+  - V3a-06 merges non-command actions into the palette, documents the model
+    picker and provider manager in help, and reports user keybinding conflicts.
+    Footer and help text remain curated descriptors rather than being generated
+    from keybindings; the full descriptor-to-render pipeline moves with the
+    V3b-01 kernel.
 - Shared provider-management API (do not implement this in the TUI):
   `CoreHandle::provider_catalog()`, `mutate_provider(ProviderMutation)`,
   `test_provider(id)`, `set_credential(provider, secret)`,

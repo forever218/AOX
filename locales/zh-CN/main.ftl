@@ -87,6 +87,15 @@ palette-compact = 压缩会话
 palette-help = 帮助
 palette-cancel = 取消当前回合
 palette-quit = 退出
+action-model-picker = 模型选择器
+action-providers = 提供方
+action-search = 搜索记录
+action-diff = 展开或收起差异
+action-queue = 排队输入
+help-model-picker = Alt+M / F9 打开模型选择器
+help-providers = /providers 管理提供方与凭据
+help-conflicts = 快捷键冲突
+
 context-send = 发送
 context-stop = 停止
 

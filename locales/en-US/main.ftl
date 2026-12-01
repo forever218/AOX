@@ -87,6 +87,15 @@ palette-compact = Compact session
 palette-help = Help
 palette-cancel = Cancel running turn
 palette-quit = Quit
+action-model-picker = Model picker
+action-providers = Providers
+action-search = Search transcript
+action-diff = Toggle diff
+action-queue = Queued input
+help-model-picker = Alt+M / F9 opens the model picker
+help-providers = /providers manages providers and credentials
+help-conflicts = Keybinding conflicts
+
 context-send = Send
 context-stop = Stop
 

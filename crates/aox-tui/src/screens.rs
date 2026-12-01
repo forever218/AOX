@@ -14,7 +14,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
-use crate::keymap::Action;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.reset_hits();
@@ -1607,8 +1606,8 @@ fn render_palette(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let marker = if index == palette.selected { ">" } else { " " };
         lines.push(Line::from(Span::styled(format!("{marker} {label}"), style)));
     }
-    if let Some((_, Action::RunCommand(name))) = items.get(palette.selected) {
-        if let Some(hint) = app.command_hint(name) {
+    if let Some((_, action)) = items.get(palette.selected) {
+        if let Some(hint) = app.hint_for(action) {
             lines.push(Line::from(Span::styled(
                 truncate_display(&hint, usize::from(popup.width.saturating_sub(4))),
                 Style::default().fg(Color::Gray),
@@ -3087,7 +3086,7 @@ fn render_info_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
 fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let popup = centered_rect(64, 60, area);
     frame.render_widget(Clear, popup);
-    let lines = vec![
+    let mut lines = vec![
         Line::from(app.i18n.text("help-title")),
         Line::from(app.i18n.text("help-submit")),
         Line::from(app.i18n.text("help-priority")),
@@ -3104,7 +3103,22 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(app.i18n.text("help-palette")),
         Line::from(app.i18n.text("help-close")),
         Line::from(app.i18n.text("help-quit")),
+        Line::from(app.i18n.text("help-model-picker")),
+        Line::from(app.i18n.text("help-providers")),
     ];
+    let conflicts = app.keybindings.conflicts();
+    if !conflicts.is_empty() {
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("help-conflicts"),
+            Style::default().fg(Color::Yellow),
+        )));
+        for conflict in conflicts.iter().take(4) {
+            lines.push(Line::from(Span::styled(
+                truncate_display(conflict, usize::from(popup.width.saturating_sub(4))),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
     let help = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("help-title")))
         .wrap(Wrap { trim: true });

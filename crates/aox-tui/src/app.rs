@@ -2115,7 +2115,8 @@ impl App {
 
     fn palette_items(&self) -> Vec<(String, Action)> {
         let running = matches!(self.status, AgentStatus::Running | AgentStatus::Maintenance);
-        self.commands
+        let mut items = self
+            .commands
             .visible_commands(running)
             .into_iter()
             .map(|command| {
@@ -2124,7 +2125,11 @@ impl App {
                     Action::RunCommand(command.name.clone()),
                 )
             })
-            .collect()
+            .collect::<Vec<_>>();
+        for action in crate::actions::ui_actions() {
+            items.push((self.i18n.text(action.label_key), action.action.clone()));
+        }
+        items
     }
 
     /// Palette detail line: description plus the command's argument hint.
@@ -2135,6 +2140,18 @@ impl App {
             Some(hint) => format!("{}  {hint}", command.description),
             None => command.description.clone(),
         })
+    }
+
+    /// Detail line for a palette entry, command or action.
+    #[must_use]
+    pub fn hint_for(&self, action: &Action) -> Option<String> {
+        if let Action::RunCommand(name) = action {
+            return self.command_hint(name);
+        }
+        crate::actions::ui_actions()
+            .iter()
+            .find(|entry| entry.action == *action)
+            .map(|entry| format!("{}  {}", self.i18n.text(entry.label_key), entry.shortcut))
     }
 
     pub fn filtered_palette(&self) -> Vec<(String, Action)> {
