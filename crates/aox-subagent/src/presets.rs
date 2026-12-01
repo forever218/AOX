@@ -137,7 +137,7 @@ impl AgentCatalog {
 }
 
 fn builtin_names() -> &'static [&'static str] {
-    &["explore", "review", "plan"]
+    &["explore", "review", "plan", "coordinator"]
 }
 
 fn builtin_presets() -> Vec<AgentPreset> {
@@ -178,6 +178,23 @@ fn builtin_presets() -> Vec<AgentPreset> {
             prompt: "You are a planning subagent. Investigate the code and its constraints, \
                      then return an ordered plan naming the files to change and the risks to \
                      verify. Do not attempt edits."
+                .to_string(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: None,
+            permission_mode: None,
+            max_steps: None,
+            workspace_write: false,
+            shell_prefixes: Vec::new(),
+        },
+        AgentPreset {
+            name: "coordinator".to_string(),
+            description: "Split work into team tasks and route it to owners".to_string(),
+            prompt: "You are a team coordinator. Break the objective into small, verifiable \
+                     tasks with explicit dependencies, add them to the shared team board, \
+                     assign each task to one owner, and keep the board current. Use team \
+                     messages for handoffs and permission requests. Do not mark a task \
+                     complete unless its owner reported a verified result."
                 .to_string(),
             tools: None,
             disallowed_tools: Vec::new(),
@@ -384,6 +401,7 @@ mod tests {
         assert!(catalog.get("explore").is_some());
         assert!(catalog.get("review").is_some());
         assert!(catalog.get("plan").is_some());
+        assert!(catalog.get("coordinator").is_some());
         let audit = catalog.get("audit").expect("project preset");
         assert_eq!(audit.description, "Audit \"the module\"");
         assert_eq!(audit.model.as_deref(), Some("claude-sonnet-5-5"));

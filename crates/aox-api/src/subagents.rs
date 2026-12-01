@@ -207,10 +207,11 @@ impl LocalChildFactory {
         if wants_shell {
             registry.register(Arc::new(ShellTool::new(self.providers.sandbox.clone())));
         }
+        let child_owner = handle.header().id.to_string();
         if let Some(team) = &self.team {
             registry.register(Arc::new(aox_team::TeamTool::new(
                 team.clone(),
-                handle.header().id.to_string(),
+                child_owner.clone(),
             )));
         }
         if let Some(preset) = preset {
@@ -329,6 +330,12 @@ impl LocalChildFactory {
             .with_context_providers(self.providers.prompt.context_registry());
         if let Some(source) = &self.context_source {
             agent = agent.with_context_source(source.clone());
+        }
+        if let Some(team) = &self.team {
+            agent = agent.with_approval_gate(Arc::new(crate::team_gate::TeamApprovalGate::new(
+                team.clone(),
+                child_owner.clone(),
+            )));
         }
         if let Some(dir) = &session_dir {
             agent = agent.with_spill_root(dir.join("artifacts").join("tool-results"));

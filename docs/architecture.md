@@ -696,7 +696,14 @@ sessions carry non-surface `aox.subagent` metadata (preset and name), so the
 task registry can be rebuilt from the log after a restart. A shared `TeamHandle`
 gives the parent and every child one CAS-guarded task board (status, owner,
 dependencies, version) and per-owner mailbox through the `team` tool; only the
-owner may complete a task and dependencies must be completed first. `send_message`
+owner may complete a task and dependencies must be completed first. The board
+is a `team.json` sidecar in the session directory: every operation takes an
+exclusive file lock, reloads, mutates, and writes atomically, so resumed
+sessions and two processes share one board. A child whose policy asks for
+approval relays a permission request to the lead through the same board; the
+lead's `team` tool lists it and `approve`/`deny` answers it, and the child
+continues with that decision. The `coordinator` preset prompts a child to split
+work into dependent tasks and route them by owner. `send_message`
 resumes an idle child or forks it, while `list_agents`, `wait_agent`, and
 `interrupt_agent` operate on the durable catalog. All children are cancelled
 and joined at shutdown. `[subagent]` configures

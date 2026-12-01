@@ -2975,3 +2975,35 @@ filtering, immediate panels, and now/next/later queueing.
 Reason: V2-33 requires object-rooted output schemas, capability checks before
 start, a per-child cwd and policy profile, and a registered ACP provider that
 spawns and resumes an out-of-process child.
+
+## D-99 The team board is a file-locked sidecar with a permission relay
+
+- CC and DSH keep team coordination in their agent runtimes. AOX keeps the
+  existing CAS task board and mailbox model but moves `TeamHandle` from
+  in-memory-only to an optional durable `team.json` sidecar in the session
+  directory (the `open` constructor). Every operation opens `team.lock`, takes
+  an exclusive OS file lock, reloads the JSON board, mutates it, writes a
+  temporary file, replaces the board, and releases the lock. Claims and
+  dependency checks are therefore transactional across processes and survive
+  resume. A corrupt store fails mutations with `Store`; read-only views degrade
+  to empty rather than panicking.
+- Messages carry a kind (`message`, `permission_request`, `permission_decision`)
+  and an optional `in_reply_to`. `request_permission` addresses the lead
+  (`parent`); `answer_permission` accepts one decision from the addressed lead
+  and rejects a second answer. Children in a team context install
+  `TeamApprovalGate`, which forwards a policy approval ask to the board and
+  polls for the decision (100 ms) under the child's cancellation token; the
+  lead lists the request through `team inbox` and answers with `team approve`
+  or `team deny`. An unanswered request is rejected after 120 seconds. In-process
+  children without a team keep their previous behavior (an ask without a gate is
+  `ApprovalUnavailable`).
+- The built-in `coordinator` preset adds a routing prompt: split the objective
+  into dependent tasks, assign one owner, keep the board current, and never
+  complete a task without the owner's verified result. It does not add tools.
+- AOX uses a sidecar rather than a session-log projection because team children
+  write their own session logs and two processes can share one session
+  directory; one append-only board file with an OS lock keeps every mutation
+  ordered without a second mutable message store.
+
+Reason: V2-34 requires a durable board and mailbox across resume and two
+processes, transactional claims, a coordinator preset, and permission relay.

@@ -535,7 +535,12 @@ step 上限。声明 `write` 或 shell 前缀的预设可以增加工作区写�
 的任务。子会话带有非 surface 的 `aox.subagent` 元数据（预设与名称），因此
 重启后可以从日志重建任务目录。共享 `TeamHandle` 通过 `team` 工具为父级和
 所有子级提供同一份 CAS 任务板（状态、owner、依赖、版本）与按 owner 隔离的
-邮箱；只有 owner 能完成任务，且依赖必须先完成。`send_message` 可续跑空闲
+邮箱；只有 owner 能完成任务，且依赖必须先完成。任务板是会话目录中的
+`team.json` sidecar：每次操作获取排他文件锁、重新加载、修改并原子写回，
+因此恢复后的会话与两个进程共享同一份任务板。子代理策略需要审批时，通过
+同一任务板向 lead 发送权限请求；lead 的 `team` 工具列出请求并用
+`approve`/`deny` 作答，子代理按该决定继续。`coordinator` 预设提示子代理把
+目标拆成有依赖的任务并按 owner 分派。`send_message` 可续跑空闲
 子会话或先 fork；
 `list_agents`、`wait_agent`、`interrupt_agent` 操作同一份持久目录。所有子任务
 在核心关闭时取消并等待结束。`[subagent]` 可配置启用、

@@ -8,6 +8,7 @@ mod metrics;
 mod projections;
 mod runtime;
 mod subagents;
+mod team_gate;
 mod trace;
 pub mod trust;
 mod view;
@@ -2679,7 +2680,12 @@ impl CoreHandle {
             partition_mcp_approvals(&mut settings, session_cwd)
         };
         if settings.subagent_enabled && settings.team.is_none() {
-            settings.team = Some(aox_team::TeamHandle::new());
+            let team_path = handle
+                .path()
+                .parent()
+                .map(|directory| directory.join("team.json"))
+                .unwrap_or_else(|| PathBuf::from("team.json"));
+            settings.team = Some(aox_team::TeamHandle::open(team_path));
         }
         let Runtime {
             mut agent,

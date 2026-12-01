@@ -2,7 +2,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use fs2::FileExt;
 
 use aox_tools::{Tool, ToolCapabilities, ToolContext, ToolError, ToolSpec};
 use aox_types::{ErrorCode, ToolResult, ToolSchema};
@@ -48,6 +53,15 @@ pub struct TeamTask {
     pub version: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamMessageKind {
+    #[default]
+    Message,
+    PermissionRequest,
+    PermissionDecision,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TeamMessage {
     pub id: u64,
@@ -55,6 +69,10 @@ pub struct TeamMessage {
     pub to: String,
     pub body: String,
     pub read: bool,
+    #[serde(default)]
+    pub kind: TeamMessageKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -80,25 +98,101 @@ pub enum TeamError {
     Conflict(String, String),
     #[error("team attachment problem: {0}")]
     Overflow(String),
+    #[error("team store problem: {0}")]
+    Store(String),
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct TeamHandle {
     inner: Arc<Mutex<Board>>,
+    path: Option<Arc<PathBuf>>,
+    store_error: Arc<Mutex<Option<String>>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Board {
+    #[serde(default)]
     tasks: BTreeMap<String, TeamTask>,
+    #[serde(default)]
     messages: Vec<TeamMessage>,
+    #[serde(default)]
     next_message: u64,
+    #[serde(default)]
     version: u64,
+}
+
+enum BoardAccess<'a> {
+    Memory(std::sync::MutexGuard<'a, Board>),
+    Durable {
+        board: Board,
+        path: PathBuf,
+        _lock: File,
+        errors: Arc<Mutex<Option<String>>>,
+    },
+}
+
+impl Deref for BoardAccess<'_> {
+    type Target = Board;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Memory(board) => board,
+            Self::Durable { board, .. } => board,
+        }
+    }
+}
+
+impl DerefMut for BoardAccess<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Memory(board) => board,
+            Self::Durable { board, .. } => board,
+        }
+    }
+}
+
+impl Drop for BoardAccess<'_> {
+    fn drop(&mut self) {
+        if let Self::Durable {
+            board,
+            path,
+            errors,
+            ..
+        } = self
+        {
+            if let Err(error) = save_board(path, board) {
+                *errors
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+            }
+        }
+    }
 }
 
 impl TeamHandle {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Opens a durable board backed by `path`. Every operation takes an
+    /// exclusive file lock, reloads the board, and writes it back, so two
+    /// processes and resumed sessions share one board.
+    #[must_use]
+    pub fn open(path: impl Into<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Board::default())),
+            path: Some(Arc::new(path.into())),
+            store_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Consumes the last background save error, if any.
+    pub fn take_store_error(&self) -> Option<String> {
+        self.store_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     pub fn add(
@@ -115,7 +209,7 @@ impl TeamHandle {
                 "description must be at most 2000 characters".to_string(),
             ));
         }
-        let mut board = self.lock();
+        let mut board = self.lock()?;
         if board.tasks.contains_key(id) {
             return Err(TeamError::Conflict(
                 id.to_string(),
@@ -146,7 +240,7 @@ impl TeamHandle {
         dependencies: &[String],
         expected_version: u64,
     ) -> Result<TeamTask, TeamError> {
-        let mut board = self.lock();
+        let mut board = self.lock()?;
         let task = board
             .tasks
             .get(id)
@@ -180,7 +274,7 @@ impl TeamHandle {
         expected_version: u64,
     ) -> Result<TeamTask, TeamError> {
         validate_owner(owner)?;
-        let mut board = self.lock();
+        let mut board = self.lock()?;
         let task = board
             .tasks
             .get(id)
@@ -236,7 +330,7 @@ impl TeamHandle {
         owner: &str,
         expected_version: u64,
     ) -> Result<TeamTask, TeamError> {
-        let mut board = self.lock();
+        let mut board = self.lock()?;
         let task = board
             .tasks
             .get(id)
@@ -274,7 +368,7 @@ impl TeamHandle {
         owner: &str,
         expected_version: u64,
     ) -> Result<TeamTask, TeamError> {
-        let mut board = self.lock();
+        let mut board = self.lock()?;
         let task = board
             .tasks
             .get(id)
@@ -303,12 +397,17 @@ impl TeamHandle {
 
     #[must_use]
     pub fn tasks(&self) -> Vec<TeamTask> {
-        self.lock().tasks.values().cloned().collect()
+        let Ok(board) = self.lock() else {
+            return Vec::new();
+        };
+        board.tasks.values().cloned().collect()
     }
 
     #[must_use]
     pub fn projection(&self) -> BoardProjection {
-        let board = self.lock();
+        let Ok(board) = self.lock() else {
+            return BoardProjection::default();
+        };
         let mut unread = BTreeMap::new();
         for message in &board.messages {
             if !message.read {
@@ -326,30 +425,16 @@ impl TeamHandle {
         validate_owner(from)?;
         validate_owner(to)?;
         validate_text(body, MAX_BODY_CHARS, "body")?;
-        let mut board = self.lock();
-        if board.messages.len() >= MAX_MESSAGES {
-            if let Some(index) = board.messages.iter().position(|message| message.read) {
-                board.messages.remove(index);
-            } else {
-                return Err(TeamError::Overflow("mailbox is full".to_string()));
-            }
-        }
-        board.next_message = board.next_message.saturating_add(1);
-        let message = TeamMessage {
-            id: board.next_message,
-            from: from.to_string(),
-            to: to.to_string(),
-            body: body.to_string(),
-            read: false,
-        };
-        board.messages.push(message.clone());
-        board.version = board.version.saturating_add(1);
-        Ok(message)
+        let mut board = self.lock()?;
+        push_message(&mut board, from, to, body, TeamMessageKind::Message, None)
     }
 
     #[must_use]
     pub fn inbox(&self, owner: &str) -> Vec<TeamMessage> {
-        self.lock()
+        let Ok(board) = self.lock() else {
+            return Vec::new();
+        };
+        board
             .messages
             .iter()
             .filter(|message| message.to == owner && !message.read)
@@ -357,8 +442,92 @@ impl TeamHandle {
             .collect()
     }
 
+    /// Sends a permission request to the lead and returns the message id.
+    pub fn request_permission(
+        &self,
+        from: &str,
+        tool: &str,
+        reason: &str,
+    ) -> Result<u64, TeamError> {
+        validate_owner(from)?;
+        validate_text(tool, 128, "tool")?;
+        let body = serde_json::json!({"tool": tool, "reason": reason}).to_string();
+        let mut board = self.lock()?;
+        let message = push_message(
+            &mut board,
+            from,
+            "parent",
+            &body,
+            TeamMessageKind::PermissionRequest,
+            None,
+        )?;
+        Ok(message.id)
+    }
+
+    /// Answers an unanswered permission request addressed to `responder`.
+    pub fn answer_permission(
+        &self,
+        message_id: u64,
+        responder: &str,
+        allow: bool,
+    ) -> Result<(), TeamError> {
+        let mut board = self.lock()?;
+        let request = board
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+            .ok_or_else(|| TeamError::NotFound(message_id.to_string()))?;
+        if request.kind != TeamMessageKind::PermissionRequest {
+            return Err(TeamError::Conflict(
+                message_id.to_string(),
+                "message is not a permission request".to_string(),
+            ));
+        }
+        if request.to != responder {
+            return Err(TeamError::Conflict(
+                message_id.to_string(),
+                "permission request belongs to another agent".to_string(),
+            ));
+        }
+        if board.messages.iter().any(|message| {
+            message.kind == TeamMessageKind::PermissionDecision
+                && message.in_reply_to == Some(message_id)
+        }) {
+            return Err(TeamError::Conflict(
+                message_id.to_string(),
+                "permission request was already answered".to_string(),
+            ));
+        }
+        let requester = request.from.clone();
+        push_message(
+            &mut board,
+            responder,
+            &requester,
+            if allow { "allow" } else { "deny" },
+            TeamMessageKind::PermissionDecision,
+            Some(message_id),
+        )?;
+        Ok(())
+    }
+
+    /// The decision for a permission request, when the lead has answered.
+    #[must_use]
+    pub fn permission_decision(&self, request_id: u64) -> Option<bool> {
+        let Ok(board) = self.lock() else {
+            return None;
+        };
+        board
+            .messages
+            .iter()
+            .find(|message| {
+                message.kind == TeamMessageKind::PermissionDecision
+                    && message.in_reply_to == Some(request_id)
+            })
+            .map(|message| message.body == "allow")
+    }
+
     pub fn mark_read(&self, owner: &str, message_id: u64) -> Result<(), TeamError> {
-        let mut board = self.lock();
+        let mut board = self.lock()?;
         let message = board
             .messages
             .iter_mut()
@@ -375,11 +544,92 @@ impl TeamHandle {
         Ok(())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Board> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(&self) -> Result<BoardAccess<'_>, TeamError> {
+        let Some(path) = &self.path else {
+            return Ok(BoardAccess::Memory(
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ));
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| TeamError::Store(error.to_string()))?;
+        }
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .map_err(|error| TeamError::Store(error.to_string()))?;
+        lock.lock_exclusive()
+            .map_err(|error| TeamError::Store(error.to_string()))?;
+        let board = load_board(path)?;
+        Ok(BoardAccess::Durable {
+            board,
+            path: path.as_ref().clone(),
+            _lock: lock,
+            errors: self.store_error.clone(),
+        })
     }
+}
+
+fn push_message(
+    board: &mut Board,
+    from: &str,
+    to: &str,
+    body: &str,
+    kind: TeamMessageKind,
+    in_reply_to: Option<u64>,
+) -> Result<TeamMessage, TeamError> {
+    if board.messages.len() >= MAX_MESSAGES {
+        if let Some(index) = board.messages.iter().position(|message| message.read) {
+            board.messages.remove(index);
+        } else {
+            return Err(TeamError::Overflow("mailbox is full".to_string()));
+        }
+    }
+    board.next_message = board.next_message.saturating_add(1);
+    let message = TeamMessage {
+        id: board.next_message,
+        from: from.to_string(),
+        to: to.to_string(),
+        body: body.to_string(),
+        read: false,
+        kind,
+        in_reply_to,
+    };
+    board.messages.push(message.clone());
+    board.version = board.version.saturating_add(1);
+    Ok(message)
+}
+
+fn load_board(path: &Path) -> Result<Board, TeamError> {
+    let Ok(bytes) = fs::read(path) else {
+        return Ok(Board::default());
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|error| TeamError::Store(format!("team board is corrupt: {error}")))
+}
+
+fn save_board(path: &Path, board: &Board) -> Result<(), TeamError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| TeamError::Store(error.to_string()))?;
+    }
+    let bytes =
+        serde_json::to_vec_pretty(board).map_err(|error| TeamError::Store(error.to_string()))?;
+    let temp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::write(&temp, bytes).map_err(|error| TeamError::Store(error.to_string()))?;
+    if path.exists() {
+        fs::remove_file(path).map_err(|error| TeamError::Store(error.to_string()))?;
+    }
+    fs::rename(&temp, path).map_err(|error| TeamError::Store(error.to_string()))
 }
 
 fn validate_task_id(id: &str) -> Result<(), TeamError> {
@@ -483,7 +733,7 @@ impl Tool for TeamTool {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["list", "add", "set_dependencies", "claim", "complete", "release", "send", "inbox", "read"]
+                            "enum": ["list", "add", "set_dependencies", "claim", "complete", "release", "send", "inbox", "read", "approve", "deny"]
                         },
                         "id": {"type": "string"},
                         "subject": {"type": "string"},
@@ -613,8 +863,13 @@ impl Tool for TeamTool {
                         messages
                             .iter()
                             .map(|message| {
+                                let kind = match message.kind {
+                                    TeamMessageKind::Message => "",
+                                    TeamMessageKind::PermissionRequest => "[permission] ",
+                                    TeamMessageKind::PermissionDecision => "[decision] ",
+                                };
                                 format!(
-                                    "{} from={} {}\n{}",
+                                    "{} {kind}from={} {}\n{}",
                                     message.id, message.from, message.to, message.body
                                 )
                             })
@@ -622,6 +877,31 @@ impl Tool for TeamTool {
                             .join("\n\n")
                     };
                     ToolResult::text(context.call_id, text, false)
+                }
+                "approve" | "deny" => {
+                    let message_id =
+                        input
+                            .get("message_id")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| {
+                                ToolError::new("message_id is required")
+                                    .with_code(ErrorCode::InvalidArguments)
+                            })?;
+                    self.team
+                        .answer_permission(message_id, &self.owner, action == "approve")
+                        .map_err(tool_error)?;
+                    ToolResult::text(
+                        context.call_id,
+                        format!(
+                            "{} permission request {message_id}.",
+                            if action == "approve" {
+                                "Approved"
+                            } else {
+                                "Denied"
+                            }
+                        ),
+                        false,
+                    )
                 }
                 "read" => {
                     let message_id =
@@ -642,6 +922,11 @@ impl Tool for TeamTool {
                         .with_code(ErrorCode::InvalidArguments));
                 }
             };
+            if let Some(error) = self.team.take_store_error() {
+                return Err(
+                    ToolError::new(format!("team store: {error}")).with_code(ErrorCode::StoreError)
+                );
+            }
             Ok(result)
         })
     }
@@ -755,5 +1040,61 @@ mod tests {
         team.mark_read("b", message.id).unwrap();
         assert_eq!(team.inbox("b").len(), 1);
         assert!(team.mark_read("c", message.id).is_err());
+    }
+
+    #[test]
+    fn durable_boards_are_shared_by_two_handles_and_survive_reopen() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("team.json");
+        let first = TeamHandle::open(&path);
+        let second = TeamHandle::open(&path);
+        let task = first.add("build", "Build it", "", &[]).unwrap();
+        assert_eq!(second.tasks().len(), 1);
+        let claimed = second.claim("build", "worker", task.version).unwrap();
+        second.send("worker", "parent", "started").unwrap();
+        assert_eq!(first.inbox("parent").len(), 1);
+        drop(first);
+        drop(second);
+
+        let reopened = TeamHandle::open(&path);
+        assert_eq!(reopened.tasks().len(), 1);
+        assert_eq!(reopened.inbox("parent")[0].body, "started");
+        let completed = reopened
+            .complete("build", "worker", claimed.version)
+            .unwrap();
+        assert_eq!(completed.status, TeamTaskStatus::Completed);
+    }
+
+    #[test]
+    fn a_corrupt_board_fails_closed_for_mutations() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("team.json");
+        std::fs::write(&path, "not json").unwrap();
+        let team = TeamHandle::open(&path);
+        assert!(matches!(
+            team.add("build", "Build", "", &[]),
+            Err(TeamError::Store(_))
+        ));
+    }
+
+    #[test]
+    fn permission_requests_reach_the_lead_and_are_answered_once() {
+        let team = TeamHandle::new();
+        let request = team
+            .request_permission("child", "write_file", "needs workspace write")
+            .unwrap();
+        assert_eq!(team.permission_decision(request), None);
+        let inbox = team.inbox("parent");
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].kind, TeamMessageKind::PermissionRequest);
+        assert!(inbox[0].body.contains("write_file"));
+        team.answer_permission(request, "parent", true).unwrap();
+        assert_eq!(team.permission_decision(request), Some(true));
+        assert!(team.answer_permission(request, "parent", false).is_err());
+        assert!(team.answer_permission(request, "other", true).is_err());
+        let decision = &team.inbox("child")[0];
+        assert_eq!(decision.kind, TeamMessageKind::PermissionDecision);
+        assert_eq!(decision.in_reply_to, Some(request));
+        assert_eq!(decision.body, "allow");
     }
 }

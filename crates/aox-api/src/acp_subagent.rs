@@ -441,8 +441,7 @@ impl SubagentProvider for AcpSubagentProvider {
             let name = request
                 .name
                 .unwrap_or_else(|| format!("acp-{}", &uuid_like()[..8]));
-            let process =
-                AcpProcess::spawn(&self.config, &cwd).map_err(SubagentError::Agent)?;
+            let process = AcpProcess::spawn(&self.config, &cwd).map_err(SubagentError::Agent)?;
             let _ = process
                 .request(
                     "initialize",
