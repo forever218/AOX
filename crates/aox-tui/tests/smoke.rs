@@ -2340,6 +2340,7 @@ max_output_tokens = 8192
 
     let chip = app
         .hits
+        .regions()
         .iter()
         .find(|hit| hit.action == aox_tui::hits::HitAction::OpenModelPicker)
         .cloned()
@@ -2516,6 +2517,7 @@ fn the_context_bar_send_button_submits_the_composer() {
         .unwrap();
     let send = app
         .hits
+        .regions()
         .iter()
         .find(|hit| hit.action == aox_tui::hits::HitAction::Send)
         .cloned()
@@ -2581,6 +2583,7 @@ fn session_rows_show_the_model_badge_and_open_on_click() {
 
     let hit = app
         .hits
+        .regions()
         .iter()
         .find(|hit| hit.action == aox_tui::hits::HitAction::PickSession(1))
         .cloned()
@@ -2753,6 +2756,7 @@ max_output_tokens = 8192
         .unwrap();
     let send = app
         .hits
+        .regions()
         .iter()
         .find(|hit| hit.action == aox_tui::hits::HitAction::Send)
         .cloned()
@@ -2930,4 +2934,62 @@ fn render_and_input_share_the_overlay_stack_top() {
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(app.model_picker.is_none());
     assert!(app.info_panel.is_some());
+}
+
+#[test]
+fn a_click_is_dropped_when_the_hit_layout_changed() {
+    let core = CoreHandle::mock().unwrap();
+    let mut app = app().with_core(core.clone());
+    app.input = "stale click".to_string();
+    app.cursor = app.input.len();
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let send = app
+        .hits
+        .regions()
+        .iter()
+        .find(|hit| hit.action == aox_tui::hits::HitAction::Send)
+        .cloned()
+        .expect("send hit");
+    app.mouse_down(send.rect.x + 1, send.rect.y);
+    app.reset_hits();
+    app.push_hit(
+        ratatui::layout::Rect::new(2, 2, 4, 1),
+        aox_tui::hits::HitAction::Stop,
+    );
+    app.end_hits();
+    app.mouse_up(send.rect.x + 1, send.rect.y);
+    assert_eq!(app.input, "stale click");
+    assert_eq!(core.queue().map_or(0, |queue| queue.len()), 0);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn opening_and_closing_surfaces_restores_focus() {
+    fn active(app: &App) -> Option<String> {
+        app.focus().active().map(|id| id.as_str().to_string())
+    }
+
+    let mut app = app();
+    app.sync_surfaces();
+    assert_eq!(active(&app).as_deref(), Some("shell.composer"));
+
+    overlay_model_picker(&mut app);
+    app.sync_surfaces();
+    assert_eq!(active(&app).as_deref(), Some("model_picker.main"));
+
+    app.pending_approval = Some(overlay_approval());
+    app.sync_surfaces();
+    assert_eq!(active(&app).as_deref(), Some("approval.main"));
+
+    app.pending_approval = None;
+    app.sync_surfaces();
+    assert_eq!(active(&app).as_deref(), Some("model_picker.main"));
+
+    app.model_picker = None;
+    app.sync_surfaces();
+    assert_eq!(active(&app).as_deref(), Some("shell.composer"));
 }

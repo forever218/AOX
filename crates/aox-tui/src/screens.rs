@@ -72,6 +72,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         Some(Surface::Help) => render_help(frame, area, app),
         None => place_cursor(frame, chunks[3], &composer),
     }
+    app.end_hits();
     crate::theme::apply(app.theme, frame.buffer_mut());
 }
 

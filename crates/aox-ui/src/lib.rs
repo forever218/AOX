@@ -11,8 +11,10 @@
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod component;
 pub mod composer;
 pub mod controller;
+pub mod focus;
 pub mod host;
 pub mod intent;
 pub mod list;
@@ -25,8 +27,15 @@ pub mod surface;
 pub mod view;
 
 pub use action::{ActionDescriptor, ActionId, ActionPayload, ActionRef};
+pub use component::{
+    ButtonModel, DialogModel, TableColumn, TableModel, TabsModel, ToastLevel, ToastModel,
+};
 pub use composer::{ComposerState, SubmitPriority};
 pub use controller::{EventPoll, UiController};
+pub use focus::{
+    FocusChange, FocusError, FocusId, FocusManager, FocusRole, FocusScope, FocusScopeId,
+    FocusScopeKind, FocusTarget, RestorePolicy,
+};
 pub use host::{Attention, ComposerDraft, SessionsView, UiHost};
 pub use intent::{UiError, UiIntent, UiOutcome};
 pub use list::{ListId, ListModel};

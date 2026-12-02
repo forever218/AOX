@@ -16,14 +16,20 @@ use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::commands::{Builtin, CommandRegistry, Panel, ParsedCommand};
-use crate::hits::{hit_at, HitAction, HitRegion};
+use crate::hits::{HitAction, HitMap, HitRegion};
 use crate::input::{self, Pasted};
 use crate::keybindings::{Context as KeyContext, KeyBindings, Resolved};
 use crate::keymap::{map_key_with_question_mode, Action};
 use crate::model_picker::ModelPicker;
 use crate::mouse::Selection;
 use crate::theme::Theme;
-use aox_ui::{OverlayStack, Surface, UiController, UiIntent};
+use aox_ui::{
+    focus::{
+        scope_for_overlay, FocusId, FocusManager, FocusRole, FocusScope, FocusScopeKind,
+        FocusTarget,
+    },
+    OverlayStack, Surface, UiController, UiIntent,
+};
 
 /// The transcript rows drawn in the last frame, with the screen row their
 /// first line occupied.
@@ -279,6 +285,7 @@ pub struct App {
     pub model_selection: aox_api::SelectionView,
     pub model_picker: Option<ModelPicker>,
     pub overlays: OverlayStack,
+    focus: FocusManager,
     pub provider_selected: usize,
     pub provider_edit: Option<String>,
     pub provider_notice: Option<String>,
@@ -289,11 +296,12 @@ pub struct App {
             Result<aox_api::ProviderTestView, aox_api::ProviderError>,
         )>,
     >,
-    pub hits: Vec<HitRegion>,
+    pub hits: HitMap,
     pub ui: Option<UiController>,
     pub transcript_view: Option<TranscriptView>,
     press: Option<(u16, u16)>,
     pending_click: Option<HitAction>,
+    pressed_version: Option<u64>,
 }
 
 impl App {
@@ -412,16 +420,18 @@ impl App {
             model_selection: aox_api::SelectionView::default(),
             model_picker: None,
             overlays: OverlayStack::new(),
+            focus: initial_focus(),
             provider_selected: 0,
             provider_edit: None,
             provider_notice: None,
             provider_tests: BTreeMap::new(),
             provider_test_rx: None,
-            hits: Vec::new(),
+            hits: HitMap::default(),
             ui: None,
             transcript_view: None,
             press: None,
             pending_click: None,
+            pressed_version: None,
         }
     }
 
@@ -549,6 +559,39 @@ impl App {
             }
         }
         self.overlays = next;
+        self.sync_focus_scopes();
+    }
+
+    fn sync_focus_scopes(&mut self) {
+        let open = self.focus.scope_ids().to_vec();
+        for scope in open.iter().rev() {
+            let Some(id) = scope.as_str().strip_prefix("overlay:") else {
+                continue;
+            };
+            if !self.overlays.contains_id(id) {
+                self.focus.close_scope(scope);
+            }
+        }
+        for entry in self.overlays.iter() {
+            let scope_id = scope_for_overlay(&entry.id);
+            if self.focus.scope(&scope_id).is_some() {
+                continue;
+            }
+            let kind = match entry.kind {
+                aox_ui::OverlayKind::Modal => FocusScopeKind::Modal,
+                aox_ui::OverlayKind::Popup => FocusScopeKind::Popup,
+                aox_ui::OverlayKind::Panel => FocusScopeKind::Panel,
+            };
+            let target = FocusTarget::new(format!("{}.main", entry.id.as_str()), FocusRole::Pane);
+            let _ = self
+                .focus
+                .open_scope(FocusScope::new(scope_id, kind).with_targets(vec![target]));
+        }
+    }
+
+    #[must_use]
+    pub fn focus(&self) -> &FocusManager {
+        &self.focus
     }
 
     #[must_use]
@@ -971,23 +1014,27 @@ impl App {
     }
 
     pub fn reset_hits(&mut self) {
-        self.hits.clear();
+        self.hits.begin_frame();
+    }
+
+    pub fn end_hits(&mut self) {
+        self.hits.end_frame();
     }
 
     pub fn push_hit(&mut self, rect: ratatui::layout::Rect, action: HitAction) {
-        if rect.width > 0 && rect.height > 0 {
-            self.hits.push(HitRegion { rect, action });
-        }
+        self.hits.push(HitRegion { rect, action });
     }
 
     fn hit_at(&self, column: u16, row: u16) -> Option<HitAction> {
-        hit_at(&self.hits, column, row)
+        self.hits.hit_at(column, row)
     }
 
     pub fn mouse_down(&mut self, column: u16, row: u16) {
         self.press = Some((column, row));
+        self.pressed_version = None;
         if let Some(action) = self.hit_at(column, row) {
             self.pending_click = Some(action);
+            self.pressed_version = Some(self.hits.version());
             return;
         }
         if self.model_picker.is_none() && !self.surface_open(Surface::Providers) {
@@ -1000,6 +1047,7 @@ impl App {
             if let Some((x, y)) = self.press {
                 if x != column || y != row {
                     self.pending_click = None;
+                    self.pressed_version = None;
                     self.selection.start(x, y);
                     self.selection.drag(column, row);
                 }
@@ -1012,11 +1060,15 @@ impl App {
     pub fn mouse_up(&mut self, column: u16, row: u16) -> Option<String> {
         self.press = None;
         if let Some(action) = self.pending_click.take() {
-            if self.hit_at(column, row) == Some(action.clone()) {
+            let version = self.pressed_version.take();
+            if version == Some(self.hits.version())
+                && self.hit_at(column, row) == Some(action.clone())
+            {
                 self.run_hit(action);
             }
             return None;
         }
+        self.pressed_version = None;
         self.finish_selection()
     }
 
@@ -4405,6 +4457,17 @@ fn sanitize_text(text: &str) -> String {
         }
     }
     output
+}
+
+fn initial_focus() -> FocusManager {
+    let shell = FocusScope::new("shell", FocusScopeKind::Shell).with_targets(vec![
+        FocusTarget::new("shell.composer", FocusRole::Editor).with_order(0),
+        FocusTarget::new("shell.context.model", FocusRole::Chip).with_order(1),
+        FocusTarget::new("shell.context.send", FocusRole::Button).with_order(2),
+    ]);
+    let mut focus = FocusManager::new(shell);
+    let _ = focus.focus(&FocusId::new("shell.composer"));
+    focus
 }
 
 #[must_use]
