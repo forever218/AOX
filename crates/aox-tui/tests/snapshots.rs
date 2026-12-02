@@ -449,3 +449,13 @@ fn snapshot_model_picker_and_providers() {
     app.providers_open = true;
     insta::assert_snapshot!("providers", draw(&mut app, 100, 30));
 }
+
+#[test]
+fn snapshot_settings_with_core_options() {
+    let core = aox_api::CoreHandle::mock().unwrap();
+    let mut app = app().with_core(core.clone());
+    app.diagnostics.session_id = session_id();
+    app.handle_action(Action::SettingsOpen);
+    insta::assert_snapshot!("settings_core", draw(&mut app, 100, 32));
+    core.shutdown().unwrap();
+}

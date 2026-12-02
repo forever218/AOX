@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use aox_attachment::AttachmentStore;
@@ -208,6 +208,136 @@ impl AgentError {
             Self::Llm(error) => error.message.clone(),
             other => other.to_string(),
         }
+    }
+}
+
+/// Runtime-adjustable agent options. Changes apply at the next turn or step
+/// boundary; an in-flight request keeps the values it started with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentOptionsPatch {
+    pub max_steps: Option<u32>,
+    pub max_retries: Option<u32>,
+    pub idle_timeout_ms: Option<u64>,
+    pub compaction: Option<CompactionPolicy>,
+    pub prompt_override: Option<Option<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentOptionsView {
+    pub max_steps: u32,
+    pub max_retries: u32,
+    pub idle_timeout_ms: u64,
+    pub compaction: CompactionPolicy,
+    pub prompt_override: Option<String>,
+}
+
+struct RuntimeOptions {
+    max_steps: AtomicU32,
+    max_retries: AtomicU32,
+    idle_timeout_ms: AtomicU64,
+    compaction: RwLock<CompactionPolicy>,
+    prompt_override: RwLock<Option<String>>,
+}
+
+impl RuntimeOptions {
+    fn from_config(config: &AgentConfig) -> Self {
+        Self {
+            max_steps: AtomicU32::new(config.max_steps),
+            max_retries: AtomicU32::new(config.max_retries),
+            idle_timeout_ms: AtomicU64::new(config.idle_timeout.as_millis() as u64),
+            compaction: RwLock::new(config.compaction.clone()),
+            prompt_override: RwLock::new(config.system_prompt.clone()),
+        }
+    }
+
+    fn view(&self) -> AgentOptionsView {
+        AgentOptionsView {
+            max_steps: self.max_steps.load(Ordering::Relaxed),
+            max_retries: self.max_retries.load(Ordering::Relaxed),
+            idle_timeout_ms: self.idle_timeout_ms.load(Ordering::Relaxed),
+            compaction: self
+                .compaction
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            prompt_override: self
+                .prompt_override
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        }
+    }
+
+    fn apply(&self, patch: AgentOptionsPatch) -> Result<(), String> {
+        if let Some(steps) = patch.max_steps {
+            if !(1..=10_000).contains(&steps) {
+                return Err("max_steps must be between 1 and 10000".to_string());
+            }
+        }
+        if let Some(retries) = patch.max_retries {
+            if retries > 100 {
+                return Err("max_retries must be at most 100".to_string());
+            }
+        }
+        if let Some(compaction) = &patch.compaction {
+            if !(1..=99).contains(&compaction.retain_percent) {
+                return Err("compaction retain_percent must be between 1 and 99".to_string());
+            }
+            if compaction.max_summary_tokens == 0 {
+                return Err("compaction max_summary_tokens must be positive".to_string());
+            }
+            if compaction.trigger_tokens == Some(0) {
+                return Err("compaction trigger_tokens must be positive".to_string());
+            }
+        }
+        if let Some(steps) = patch.max_steps {
+            self.max_steps.store(steps, Ordering::Relaxed);
+        }
+        if let Some(retries) = patch.max_retries {
+            self.max_retries.store(retries, Ordering::Relaxed);
+        }
+        if let Some(timeout) = patch.idle_timeout_ms {
+            self.idle_timeout_ms.store(timeout, Ordering::Relaxed);
+        }
+        if let Some(compaction) = patch.compaction {
+            *self
+                .compaction
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = compaction;
+        }
+        if let Some(prompt) = patch.prompt_override {
+            *self
+                .prompt_override
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = prompt;
+        }
+        Ok(())
+    }
+
+    fn max_steps(&self) -> u32 {
+        self.max_steps.load(Ordering::Relaxed)
+    }
+
+    fn max_retries(&self) -> u32 {
+        self.max_retries.load(Ordering::Relaxed)
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.idle_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    fn compaction(&self) -> CompactionPolicy {
+        self.compaction
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn prompt_override(&self) -> Option<String> {
+        self.prompt_override
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -834,6 +964,7 @@ pub struct Agent {
     tools: ToolRegistry,
     policy: Arc<dyn Policy>,
     config: AgentConfig,
+    options: RuntimeOptions,
     model_override: Mutex<Option<String>>,
     effort_override: Mutex<Option<String>>,
     route_override: Mutex<Option<ActiveRoute>>,
@@ -1069,6 +1200,7 @@ impl Agent {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prompt_facts<'a>(
         &'a self,
         cwd: &'a str,
@@ -1077,6 +1209,8 @@ impl Agent {
         goal_tools: bool,
         job_tools: bool,
         schedule_tools: bool,
+        override_prompt: Option<&'a str>,
+        append_prompt: Option<&'a str>,
     ) -> PromptFacts<'a> {
         PromptFacts {
             workspace: cwd,
@@ -1085,8 +1219,8 @@ impl Agent {
             shell: if cfg!(windows) { "PowerShell" } else { "sh" },
             provider: &self.config.provider,
             model: &self.config.model,
-            override_prompt: self.config.system_prompt.as_deref(),
-            append_prompt: self.config.system_prompt_append.as_deref(),
+            override_prompt,
+            append_prompt,
             memory_dir: self.config.memory.as_deref(),
             permission_mode: mode,
             plan_tool,
@@ -1156,6 +1290,7 @@ impl Agent {
         let goal_tools = self.goal_tools_available(scope);
         let job_tools = self.job_tools_available(scope);
         let schedule_tools = self.schedule_tools_available(scope);
+        let prompt_override = self.options.prompt_override();
         let prompt = self.prompt_provider.system_prompt(&self.prompt_facts(
             &cwd,
             mode,
@@ -1163,6 +1298,8 @@ impl Agent {
             goal_tools,
             job_tools,
             schedule_tools,
+            prompt_override.as_deref(),
+            self.config.system_prompt_append.as_deref(),
         ));
         let boundary = prompt.cache_boundary;
         *system_prompt = (!prompt.text.is_empty()).then_some(prompt.text);
@@ -1198,11 +1335,13 @@ impl Agent {
         });
         let hooks = aox_hooks::HookRegistry::new(config.hooks.clone())
             .with_prompt_runner(prompt_hook_runner);
+        let options = RuntimeOptions::from_config(&config);
         Self {
             llm,
             tools,
             policy,
             config,
+            options,
             model_override: Mutex::new(None),
             effort_override: Mutex::new(None),
             route_override: Mutex::new(None),
@@ -1495,7 +1634,19 @@ impl Agent {
             .notifier()
     }
 
+    /// Snapshot of the runtime-adjustable options.
     #[must_use]
+    pub fn options(&self) -> AgentOptionsView {
+        self.options.view()
+    }
+
+    /// Applies runtime options. Values are validated before any field changes;
+    /// a running request keeps the values it started with.
+    pub fn update_options(&self, patch: AgentOptionsPatch) -> Result<AgentOptionsView, String> {
+        self.options.apply(patch)?;
+        Ok(self.options.view())
+    }
+
     pub fn config(&self) -> &AgentConfig {
         &self.config
     }
@@ -2016,6 +2167,7 @@ impl Agent {
         let goal_tools = self.goal_tools_available(&scope);
         let job_tools = self.job_tools_available(&scope);
         let schedule_tools = self.schedule_tools_available(&scope);
+        let prompt_override = self.options.prompt_override();
         let prompt = self.prompt_provider.system_prompt(&self.prompt_facts(
             &cwd,
             self.policy.mode().unwrap_or(PermissionMode::Auto),
@@ -2023,6 +2175,8 @@ impl Agent {
             goal_tools,
             job_tools,
             schedule_tools,
+            prompt_override.as_deref(),
+            self.config.system_prompt_append.as_deref(),
         ));
         let mut cache_boundary = prompt.cache_boundary;
         let mut system_prompt = (!prompt.text.is_empty()).then(|| prompt.text.clone());
@@ -2075,7 +2229,7 @@ impl Agent {
                 &mut active_route,
             )?;
             self.flush_hook_context(session, observer.as_ref(), &mut events)?;
-            if step.get() > self.config.max_steps {
+            if step.get() > self.options.max_steps() {
                 return self
                     .end_turn(
                         session,
@@ -2151,7 +2305,7 @@ impl Agent {
                     &tool_specs,
                 );
                 if self.compaction_provider.should_compact(
-                    &self.config.compaction,
+                    &self.options.compaction(),
                     estimate.tokens,
                     context_window,
                     u64::from(max_output_tokens),
@@ -2215,7 +2369,7 @@ impl Agent {
                 &tool_specs,
             );
             if self.compaction_provider.is_blocking(
-                &self.config.compaction,
+                &self.options.compaction(),
                 estimate.tokens,
                 context_window,
                 u64::from(max_output_tokens),
@@ -2337,7 +2491,9 @@ impl Agent {
                         &error,
                         AgentError::Llm(error) if error.code == ErrorCode::ContextWindowExceeded
                     );
-                    if self.compaction_provider.is_enabled(&self.config.compaction)
+                    if self
+                        .compaction_provider
+                        .is_enabled(&self.options.compaction())
                         && overflow
                         && !compaction_succeeded
                         && self.compaction_failures.load(Ordering::Relaxed)
@@ -2506,7 +2662,7 @@ impl Agent {
                 // user input is never delayed behind recovery attempts. The
                 // inbox is checked after the assistant append because an
                 // observer may queue a steer while the message is recorded.
-                if !self.step_inbox.is_empty() && step.get() < self.config.max_steps {
+                if !self.step_inbox.is_empty() && step.get() < self.options.max_steps() {
                     step_end(session, observer.as_ref(), &mut events, turn, step)?;
                     step = step.next();
                     continue;
@@ -2562,7 +2718,7 @@ impl Agent {
                         step_end(session, observer.as_ref(), &mut events, turn, step)?;
                         // A pending steer still deserves its step, matching the
                         // turn-end check on the no-tool-calls path.
-                        if !self.step_inbox.is_empty() && step.get() < self.config.max_steps {
+                        if !self.step_inbox.is_empty() && step.get() < self.options.max_steps() {
                             step = step.next();
                             continue;
                         }
@@ -2599,7 +2755,7 @@ impl Agent {
                 // A steer that arrived during the final model response keeps
                 // the turn open for one more step (DSH turn-ends check).
                 let pending_steer = !self.step_inbox.is_empty();
-                if pending_steer && step.get() < self.config.max_steps {
+                if pending_steer && step.get() < self.options.max_steps() {
                     step = step.next();
                     continue;
                 }
@@ -2989,7 +3145,7 @@ impl Agent {
                     )
                     .await;
             }
-            if step.get() >= self.config.max_steps {
+            if step.get() >= self.options.max_steps() {
                 return self
                     .end_turn(
                         session,
@@ -3027,6 +3183,7 @@ impl Agent {
         let goal_tools = self.goal_tools_available(&scope);
         let job_tools = self.job_tools_available(&scope);
         let schedule_tools = self.schedule_tools_available(&scope);
+        let prompt_override = self.options.prompt_override();
         let prompt = self.prompt_provider.system_prompt(&self.prompt_facts(
             &cwd,
             self.policy.mode().unwrap_or(PermissionMode::Auto),
@@ -3034,6 +3191,8 @@ impl Agent {
             goal_tools,
             job_tools,
             schedule_tools,
+            prompt_override.as_deref(),
+            self.config.system_prompt_append.as_deref(),
         ));
         let route = self.current_route();
         let max_output_tokens = route.max_output_tokens.max(1);
@@ -3134,7 +3293,7 @@ impl Agent {
             .tokens;
             if tokens
                 < self.compaction_provider.trigger_tokens(
-                    &self.config.compaction,
+                    &self.options.compaction(),
                     context_window,
                     u64::from(max_output_tokens),
                 )
@@ -3164,7 +3323,7 @@ impl Agent {
             }
         }
         let retain = self.compaction_provider.retain_tokens(
-            &self.config.compaction,
+            &self.options.compaction(),
             context_window,
             u64::from(max_output_tokens),
         );
@@ -3241,9 +3400,9 @@ impl Agent {
                 let mut request = summary_request(base, &prefix);
                 request.provider = summary_provider.clone();
                 request.model = model.clone();
-                request.max_output_tokens = self.config.compaction.max_summary_tokens.max(1);
+                request.max_output_tokens = self.options.compaction().max_summary_tokens.max(1);
                 let stream = self.llm.stream(&request, cancel.clone());
-                match collect_stream_with(stream, cancel, Some(self.config.idle_timeout), None)
+                match collect_stream_with(stream, cancel, Some(self.options.idle_timeout()), None)
                     .await
                 {
                     Ok(collected) => {
@@ -3286,7 +3445,7 @@ impl Agent {
                             break None;
                         }
                         let retry_same = error.error.class == ApiErrorClass::Retryable
-                            && attempt < self.config.max_retries;
+                            && attempt < self.options.max_retries();
                         let can_truncate = error.error.class == ApiErrorClass::Fallback
                             && error.error.code == ErrorCode::ContextWindowExceeded
                             && attempt < 3;
@@ -3295,7 +3454,7 @@ impl Agent {
                             .fallback_model
                             .as_ref()
                             .filter(|candidate| !candidate.is_empty() && **candidate != model);
-                        let exhausted = attempt >= self.config.max_retries;
+                        let exhausted = attempt >= self.options.max_retries();
                         let should_fallback = !fallback_used
                             && fallback.is_some()
                             && (error.error.class == ApiErrorClass::Fallback
@@ -3833,7 +3992,7 @@ impl Agent {
     fn fallback_pressure_ok(&self, request: &ModelRequest, model: &str) -> bool {
         let (context_window, max_output_tokens) = self.legacy_model_limits(model);
         !self.compaction_provider.is_blocking(
-            &self.config.compaction,
+            &self.options.compaction(),
             request_tokens(request),
             context_window,
             u64::from(max_output_tokens),
@@ -3842,7 +4001,7 @@ impl Agent {
 
     fn fallback_pressure_ok_route(&self, request: &ModelRequest, route: &ActiveRoute) -> bool {
         !self.compaction_provider.is_blocking(
-            &self.config.compaction,
+            &self.options.compaction(),
             request_tokens(request),
             route.context_window,
             u64::from(route.max_output_tokens.max(1)),
@@ -3901,7 +4060,7 @@ impl Agent {
         let mut saw_finish = false;
         loop {
             let idle = async {
-                match self.config.idle_timeout {
+                match self.options.idle_timeout() {
                     duration if !duration.is_zero() => tokio::time::sleep(duration).await,
                     _ => std::future::pending::<()>().await,
                 }
@@ -4070,7 +4229,7 @@ impl Agent {
                         .fallback_model
                         .as_ref()
                         .filter(|model| !model.is_empty() && **model != request.model);
-                    let exhausted = attempt >= self.config.max_retries;
+                    let exhausted = attempt >= self.options.max_retries();
                     let should_fallback = !fallback_used
                         && fallback.is_some()
                         && (failure.error.class == ApiErrorClass::Fallback

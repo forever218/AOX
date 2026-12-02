@@ -222,6 +222,7 @@ pub struct App {
     pub settings_selected: usize,
     pub settings_edit: Option<String>,
     pub settings_notice: Option<String>,
+    pub settings_view: Option<aox_api::SettingsView>,
     pub diagnostics_open: bool,
     pub tasks_open: bool,
     pub jobs_open: bool,
@@ -364,6 +365,7 @@ impl App {
             settings_selected: 0,
             settings_edit: None,
             settings_notice: None,
+            settings_view: None,
             diagnostics_open: false,
             tasks_open: false,
             jobs_open: false,
@@ -720,16 +722,7 @@ impl App {
                 self.help_open = false;
                 self.palette = Some(PaletteState::default());
             }
-            Action::SettingsOpen => {
-                self.help_open = false;
-                self.settings_open = true;
-                self.settings_selected = 0;
-                self.settings_edit = None;
-                self.settings_notice = None;
-                self.diagnostics_open = false;
-                self.jobs_open = false;
-                self.schedule_open = false;
-            }
+            Action::SettingsOpen => self.open_settings(),
             Action::DiagnosticsOpen => {
                 self.help_open = false;
                 self.diagnostics_open = true;
@@ -2525,9 +2518,18 @@ impl App {
                 self.open_sessions();
             }
             Builtin::Model => self.open_model_picker(),
-            Builtin::Settings | Builtin::Permissions => {
-                self.help_open = false;
-                self.settings_open = true;
+            Builtin::Settings => self.open_settings(),
+            Builtin::Permissions => {
+                self.open_settings();
+                if let Some(view) = &self.settings_view {
+                    if let Some(index) = view
+                        .settings
+                        .iter()
+                        .position(|setting| setting.key == "permissions.mode")
+                    {
+                        self.settings_selected = index + 2;
+                    }
+                }
             }
             Builtin::Plan => self.plan_command(""),
             Builtin::Goal => self.run_goal_command(""),
@@ -2799,6 +2801,39 @@ impl App {
         }
     }
 
+    pub fn open_settings(&mut self) {
+        self.help_open = false;
+        self.settings_open = true;
+        self.settings_selected = 0;
+        self.settings_edit = None;
+        self.settings_notice = None;
+        self.diagnostics_open = false;
+        self.jobs_open = false;
+        self.schedule_open = false;
+        self.refresh_settings();
+    }
+
+    fn refresh_settings(&mut self) {
+        self.settings_view = self.ui.as_ref().and_then(UiController::settings_view);
+        let count = self.settings_row_count();
+        self.settings_selected = self.settings_selected.min(count.saturating_sub(1));
+    }
+
+    #[must_use]
+    pub fn settings_row_count(&self) -> usize {
+        2 + self
+            .settings_view
+            .as_ref()
+            .map_or(0, |view| view.settings.len())
+    }
+
+    #[must_use]
+    pub fn settings_option(&self, index: usize) -> Option<&aox_api::SettingView> {
+        index
+            .checked_sub(2)
+            .and_then(|index| self.settings_view.as_ref()?.settings.get(index))
+    }
+
     fn handle_settings_action(&mut self, action: Action) {
         if let Some(input) = &mut self.settings_edit {
             match action {
@@ -2820,15 +2855,11 @@ impl App {
         }
         match action {
             Action::Up => self.settings_selected = self.settings_selected.saturating_sub(1),
-            Action::Down => self.settings_selected = (self.settings_selected + 1).min(3),
-            Action::Submit => {
-                self.settings_edit = Some(match self.settings_selected {
-                    0 => self.diagnostics.provider.clone(),
-                    1 => self.diagnostics.model.clone(),
-                    2 => self.diagnostics.api_key_env.clone().unwrap_or_default(),
-                    _ => self.diagnostics.permission_mode.clone(),
-                });
+            Action::Down => {
+                self.settings_selected =
+                    (self.settings_selected + 1).min(self.settings_row_count().saturating_sub(1));
             }
+            Action::Submit => self.activate_settings_row(),
             Action::Char('l') | Action::Char('L') => self.toggle_locale_and_save(),
             Action::Char('r') | Action::Char('R') => self.revoke_workspace_trust(),
             Action::Escape | Action::CloseHelp => self.settings_open = false,
@@ -2841,61 +2872,103 @@ impl App {
         }
     }
 
+    fn activate_settings_row(&mut self) {
+        match self.settings_selected {
+            0 => {
+                self.settings_open = false;
+                self.open_model_picker();
+            }
+            1 => {
+                self.settings_open = false;
+                self.open_providers();
+            }
+            index => {
+                let Some(setting) = self.settings_option(index).cloned() else {
+                    return;
+                };
+                match setting.kind {
+                    aox_config::options::SettingKind::Bool => {
+                        let enabled = matches!(setting.value, aox_api::SettingValue::Bool(true));
+                        self.apply_setting(&setting.key, aox_api::SettingValue::Bool(!enabled));
+                    }
+                    aox_config::options::SettingKind::Enum => {
+                        let current = match &setting.value {
+                            aox_api::SettingValue::Enum(value) => value.clone(),
+                            _ => setting.choices.first().cloned().unwrap_or_default(),
+                        };
+                        let next = setting
+                            .choices
+                            .iter()
+                            .position(|choice| choice == &current)
+                            .map_or(0, |position| (position + 1) % setting.choices.len());
+                        if let Some(choice) = setting.choices.get(next).cloned() {
+                            self.apply_setting(&setting.key, aox_api::SettingValue::Enum(choice));
+                        }
+                    }
+                    _ => {
+                        self.settings_edit = Some(setting_value_label(&setting.value));
+                        self.settings_notice = None;
+                    }
+                }
+            }
+        }
+    }
+
     fn apply_settings_edit(&mut self) {
-        let Some(value) = self.settings_edit.clone() else {
+        let Some(input) = self.settings_edit.take() else {
             return;
         };
-        let value = value.trim().to_string();
-        let mut patch = aox_config::UserSettingsPatch::default();
-        match self.settings_selected {
-            0 => patch.provider = Some(value.clone()),
-            1 => patch.model = Some(value.clone()),
-            2 => patch.api_key_env = Some(value.clone()),
-            _ => match aox_api::PermissionMode::parse(&value) {
-                Some(mode) => patch.permission_mode = Some(mode),
-                None => {
-                    self.error = Some(Notice::new(
-                        aox_api::ErrorCode::InvalidInput,
-                        "unknown permission mode",
-                    ));
+        let Some(setting) = self.settings_option(self.settings_selected).cloned() else {
+            return;
+        };
+        let value = match setting.kind {
+            aox_config::options::SettingKind::Integer => match input.trim().parse::<i64>() {
+                Ok(value) => aox_api::SettingValue::Integer(value),
+                Err(_) => {
+                    self.settings_notice = Some("expected an integer".to_string());
+                    self.settings_edit = Some(input);
                     return;
                 }
             },
-        }
-        let Some(path) = aox_config::default_user_config_path() else {
-            self.error = Some(Notice::new(
-                aox_api::ErrorCode::CoreConfig,
-                "no home directory for the user config",
-            ));
-            return;
-        };
-        match aox_config::update_user_config(&path, &patch) {
-            Ok(()) => {
-                self.settings_edit = None;
-                match self.settings_selected {
-                    0 => self.diagnostics.provider = value,
-                    1 => self.diagnostics.model = value,
-                    2 => {
-                        self.diagnostics.api_key_env = (!value.is_empty()).then_some(value);
-                    }
-                    _ => {
-                        if let Some(mode) = patch.permission_mode {
-                            self.diagnostics.permission_mode = mode.as_str().to_string();
-                            if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
-                                core.set_permission_mode(mode);
-                            }
-                        }
-                    }
+            aox_config::options::SettingKind::Bool => match parse_bool(&input) {
+                Some(value) => aox_api::SettingValue::Bool(value),
+                None => {
+                    self.settings_notice = Some("expected on or off".to_string());
+                    self.settings_edit = Some(input);
+                    return;
                 }
+            },
+            aox_config::options::SettingKind::Enum => {
+                let input = input.trim().to_string();
+                if !setting.choices.iter().any(|choice| choice == &input) {
+                    self.settings_notice = Some("unknown choice".to_string());
+                    self.settings_edit = Some(input);
+                    return;
+                }
+                aox_api::SettingValue::Enum(input)
+            }
+            aox_config::options::SettingKind::Text => aox_api::SettingValue::Text(input),
+        };
+        self.settings_edit = None;
+        self.apply_setting(&setting.key, value);
+    }
+
+    fn apply_setting(&mut self, key: &str, value: aox_api::SettingValue) {
+        let result = self.ui.as_ref().map_or_else(
+            || Err(aox_api::SettingsError::Closed),
+            |ui| ui.update_setting(key, value),
+        );
+        match result {
+            Ok(view) => {
+                self.settings_view = Some(view);
                 self.settings_notice = Some(self.i18n.text("settings-saved"));
+                self.settings_edit = None;
             }
             Err(error) => {
-                self.error = Some(Notice::new(
-                    aox_api::ErrorCode::CoreConfig,
-                    error.to_string(),
-                ));
+                self.settings_notice = Some(error.to_string());
             }
         }
+        self.dirty = true;
     }
 
     fn toggle_locale_and_save(&mut self) {
@@ -4274,6 +4347,33 @@ fn sanitize_text(text: &str) -> String {
         }
     }
     output
+}
+
+#[must_use]
+pub(crate) fn setting_value_label(value: &aox_api::SettingValue) -> String {
+    match value {
+        aox_api::SettingValue::Bool(true) => "on".to_string(),
+        aox_api::SettingValue::Bool(false) => "off".to_string(),
+        aox_api::SettingValue::Integer(value) => value.to_string(),
+        aox_api::SettingValue::Text(value) => {
+            let line = value.lines().next().unwrap_or_default();
+            let mut text = line.chars().take(48).collect::<String>();
+            if line.chars().count() > 48 {
+                text.push('…');
+            }
+            text
+        }
+        aox_api::SettingValue::Enum(value) => value.clone(),
+        aox_api::SettingValue::Null => "-".to_string(),
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Some(true),
+        "false" | "off" | "no" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 fn sanitize_filter(text: &str) -> String {

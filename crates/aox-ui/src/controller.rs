@@ -131,6 +131,24 @@ impl UiController {
         &self.notices
     }
 
+    /// Runtime-adjustable core options, when a core is attached.
+    #[must_use]
+    pub fn settings_view(&self) -> Option<aox_api::SettingsView> {
+        self.core.as_ref().map(CoreHandle::settings_view)
+    }
+
+    /// Updates one core option through the controller.
+    pub fn update_setting(
+        &self,
+        key: &str,
+        value: aox_api::SettingValue,
+    ) -> Result<aox_api::SettingsView, aox_api::SettingsError> {
+        self.core.as_ref().map_or_else(
+            || Err(aox_api::SettingsError::Closed),
+            |core| core.update_setting(key, value),
+        )
+    }
+
     /// Cheap catalog and selection reads for surfaces that only need those
     /// fields; `snapshot()` captures the whole session.
     #[must_use]

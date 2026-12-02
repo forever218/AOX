@@ -1907,27 +1907,93 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let popup = centered_rect(80, 70, area);
+    let popup = centered_rect(84, 76, area);
     frame.render_widget(Clear, popup);
     let trust = app.i18n.text(if app.diagnostics.workspace_trusted {
         "trust-trusted"
     } else {
         "trust-untrusted"
     });
-    let rows = [
-        ("settings-provider", app.diagnostics.provider.clone()),
-        ("settings-model", app.diagnostics.model.clone()),
-        (
-            "settings-api-key-env",
-            app.diagnostics
-                .api_key_env
-                .clone()
-                .unwrap_or_else(|| "-".to_string()),
-        ),
-        (
-            "settings-permission",
-            app.diagnostics.permission_mode.clone(),
-        ),
+    let mut lines = Vec::new();
+    let model = app
+        .model_selection
+        .selected
+        .as_ref()
+        .map(|record| format!("{}/{}", record.provider_kind, record.model_key))
+        .or_else(|| {
+            app.catalog
+                .as_ref()
+                .and_then(|catalog| catalog.default.as_ref())
+                .map(|default| format!("{}/{}", default.provider, default.model))
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| format!("{}/{}", app.diagnostics.provider, app.diagnostics.model));
+    let providers = app
+        .catalog
+        .as_ref()
+        .map_or(0, |catalog| catalog.providers.len());
+    lines.push(settings_row(app, 0, "settings-model-route", &model));
+    lines.push(settings_row(
+        app,
+        1,
+        "settings-providers",
+        &providers.to_string(),
+    ));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("settings-core-options"),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if let Some(view) = &app.settings_view {
+        for (offset, setting) in view.settings.iter().enumerate() {
+            let index = offset + 2;
+            let marker = if index == app.settings_selected {
+                "> "
+            } else {
+                "  "
+            };
+            let hot = match setting.hot {
+                aox_config::options::SettingHot::Live => "settings-live",
+                aox_config::options::SettingHot::Restart => "settings-restart",
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!("{}: ", app.i18n.text(&setting.label_key)),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    crate::app::setting_value_label(&setting.value),
+                    Style::default(),
+                ),
+                Span::styled(
+                    format!("  [{}]", app.i18n.text(hot)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+        }
+        if let Some(setting) = app.settings_option(app.settings_selected) {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                truncate_display(
+                    &app.i18n.text(&setting.description_key),
+                    usize::from(popup.width.saturating_sub(4)),
+                ),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            app.i18n.text("settings-unavailable"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(""));
+    for (label, value) in [
         (
             "settings-base-url",
             app.diagnostics
@@ -1938,34 +2004,16 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ("settings-workspace", app.diagnostics.workspace.clone()),
         ("settings-sandbox", app.diagnostics.sandbox_mode.clone()),
         ("settings-trust", trust),
-    ];
-    let mut lines = Vec::new();
-    for (index, (label, value)) in rows.iter().enumerate() {
-        let marker = if index == app.settings_selected && index < 4 {
-            "> "
-        } else {
-            "  "
-        };
-        lines.push(Line::from(vec![
-            Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
-            Span::styled(
-                format!("{}: ", app.i18n.text(label)),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(value.clone(), Style::default()),
-        ]));
+    ] {
+        lines.push(Line::from(format!("{}: {}", app.i18n.text(label), value)));
     }
     lines.push(Line::from(""));
     if let Some(input) = &app.settings_edit {
-        let label = match app.settings_selected {
-            0 => "settings-provider",
-            1 => "settings-model",
-            2 => "settings-api-key-env",
-            _ => "settings-permission",
-        };
-        lines.push(Line::from(format!("{}: {input}_", app.i18n.text(label))));
+        let label = app.settings_option(app.settings_selected).map_or_else(
+            || app.i18n.text("settings-model-route"),
+            |setting| app.i18n.text(&setting.label_key),
+        );
+        lines.push(Line::from(format!("{label}: {input}_")));
         lines.push(Line::from(Span::styled(
             app.i18n.text("settings-edit-hint"),
             Style::default().fg(Color::DarkGray),
@@ -1990,6 +2038,24 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .block(Block::bordered().title(app.i18n.text("settings-title")))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
+}
+
+fn settings_row(app: &App, index: usize, label: &str, value: &str) -> Line<'static> {
+    let marker = if index == app.settings_selected {
+        "> "
+    } else {
+        "  "
+    };
+    Line::from(vec![
+        Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+        Span::styled(
+            format!("{}: ", app.i18n.text(label)),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(value.to_string(), Style::default()),
+    ])
 }
 
 fn auto_decision_line(app: &App) -> Line<'static> {

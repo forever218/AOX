@@ -3548,3 +3548,46 @@ async fn a_blocked_turn_fires_a_notification_hook() {
         SessionEventData::Custom { payload, .. } if payload["event"] == "notification"
     )));
 }
+
+#[tokio::test]
+async fn runtime_options_apply_on_the_next_turn() {
+    use aox_agent::AgentOptionsPatch;
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Arc::new(RecordingAdapter {
+            inner: MockAdapter::echo(),
+            requests: requests.clone(),
+        }),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        AgentConfig::default(),
+    );
+    let initial = agent.options();
+    assert_eq!(initial.max_steps, 8);
+    let updated = agent
+        .update_options(AgentOptionsPatch {
+            max_steps: Some(2),
+            max_retries: Some(1),
+            prompt_override: Some(Some("CUSTOM PROMPT SENTINEL".to_string())),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(updated.max_steps, 2);
+    assert_eq!(updated.max_retries, 1);
+    let invalid = agent.update_options(AgentOptionsPatch {
+        max_steps: Some(0),
+        ..Default::default()
+    });
+    assert!(invalid.is_err());
+    assert_eq!(agent.options().max_steps, 2);
+
+    let mut session = MemorySession::new(".");
+    agent
+        .run_turn(&mut session, "hi", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let requests = requests.lock().unwrap();
+    let system = requests[0].system.as_deref().unwrap_or_default();
+    assert!(system.contains("CUSTOM PROMPT SENTINEL"), "{system}");
+}

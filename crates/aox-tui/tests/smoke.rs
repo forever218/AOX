@@ -1863,19 +1863,37 @@ fn aox_subagent_name() -> String {
 }
 
 #[test]
-fn settings_panel_edits_provider_and_permission_fields() {
+fn settings_panel_edits_core_options_live() {
+    let core = CoreHandle::mock().unwrap();
+    let mut app = app().with_core(core.clone());
+    app.handle_action(Action::SettingsOpen);
+    assert!(app.settings_open);
+    let view = app.settings_view.as_ref().expect("settings view");
+    let index = view
+        .settings
+        .iter()
+        .position(|setting| setting.key == "agent.max_steps")
+        .unwrap();
+    app.settings_selected = index + 2;
+    app.handle_action(Action::Submit);
+    assert!(app.settings_edit.is_some());
+    app.settings_edit = Some(String::new());
+    app.handle_action(Action::Char('3'));
+    app.handle_action(Action::Submit);
+    assert!(app.settings_edit.is_none());
+    assert_eq!(core.agent_options().max_steps, 3);
+    assert!(app.settings_notice.is_some());
+    app.handle_action(Action::Escape);
+    assert!(!app.settings_open);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn settings_panel_opens_without_a_core() {
     let mut app = app();
     app.handle_action(Action::SettingsOpen);
     assert!(app.settings_open);
-    app.handle_action(Action::Submit);
-    assert!(app.settings_edit.is_some());
-    app.handle_action(Action::Escape);
-    assert!(app.settings_edit.is_none());
-    app.handle_action(Action::Down);
-    app.handle_action(Action::Down);
-    app.handle_action(Action::Submit);
-    assert_eq!(app.settings_edit.as_deref(), Some(""));
-    app.handle_action(Action::Escape);
+    assert!(app.settings_view.is_none());
     app.handle_action(Action::Escape);
     assert!(!app.settings_open);
 }

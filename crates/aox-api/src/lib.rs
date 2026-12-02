@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex};
 
 pub use acp_subagent::AcpSubagentProvider;
 use aox_agent::{
-    Agent, AgentConfig, AgentError, AgentSession, ApprovalFuture, ApprovalGate, EventObserver,
-    Inbox, MemorySession, SessionAppender, StepInbox,
+    Agent, AgentConfig, AgentError, AgentOptionsPatch, AgentOptionsView, AgentSession,
+    ApprovalFuture, ApprovalGate, EventObserver, Inbox, MemorySession, SessionAppender, StepInbox,
 };
 use aox_attachment::AttachmentStore;
 use aox_config::AoxConfig;
@@ -345,6 +345,51 @@ pub struct SelectionView {
     /// sending requires a new selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded: Option<String>,
+}
+
+/// One runtime-adjustable core option value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SettingValue {
+    Bool(bool),
+    Integer(i64),
+    Text(String),
+    Enum(String),
+    Null,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingView {
+    pub key: String,
+    pub group: String,
+    pub label_key: String,
+    pub description_key: String,
+    pub kind: aox_config::options::SettingKind,
+    pub hot: aox_config::options::SettingHot,
+    pub value: SettingValue,
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+    pub advanced: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SettingsView {
+    pub settings: Vec<SettingView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsError {
+    #[error("unknown setting: {0}")]
+    UnknownKey(String),
+    #[error("invalid value for {key}: {message}")]
+    Invalid { key: String, message: String },
+    #[error("the core is closed")]
+    Closed,
+    #[error("the settings command timed out")]
+    Timeout,
 }
 
 /// Outcome of an explicit provider connectivity test.
@@ -1918,6 +1963,71 @@ impl LlmAdapter for CatalogAdapter {
     }
 }
 
+fn setting_value(key: &str, options: &AgentOptionsView, mode: PermissionMode) -> SettingValue {
+    match key {
+        "agent.max_steps" => SettingValue::Integer(i64::from(options.max_steps)),
+        "agent.max_retries" => SettingValue::Integer(i64::from(options.max_retries)),
+        "agent.idle_timeout_ms" => {
+            SettingValue::Integer(options.idle_timeout_ms.min(i64::MAX as u64) as i64)
+        }
+        "agent.system_prompt" => options
+            .prompt_override
+            .clone()
+            .map_or(SettingValue::Null, SettingValue::Text),
+        "compaction.enabled" => SettingValue::Bool(options.compaction.enabled),
+        "compaction.trigger_tokens" => options
+            .compaction
+            .trigger_tokens
+            .map_or(SettingValue::Null, |tokens| {
+                SettingValue::Integer(tokens.min(i64::MAX as u64) as i64)
+            }),
+        "compaction.retain_percent" => {
+            SettingValue::Integer(i64::from(options.compaction.retain_percent))
+        }
+        "compaction.max_summary_tokens" => {
+            SettingValue::Integer(i64::from(options.compaction.max_summary_tokens))
+        }
+        "permissions.mode" => SettingValue::Enum(mode.as_str().to_string()),
+        _ => SettingValue::Null,
+    }
+}
+
+fn integer(
+    descriptor: &aox_config::options::SettingDescriptor,
+    key: &str,
+    value: &SettingValue,
+) -> Result<i64, SettingsError> {
+    let SettingValue::Integer(value) = value else {
+        return Err(invalid(key, "expected an integer"));
+    };
+    if descriptor.min.is_some_and(|min| *value < min) {
+        return Err(invalid(key, "value is below the minimum"));
+    }
+    if descriptor.max.is_some_and(|max| *value > max) {
+        return Err(invalid(key, "value is above the maximum"));
+    }
+    Ok(*value)
+}
+
+fn invalid(key: &str, message: impl Into<String>) -> SettingsError {
+    SettingsError::Invalid {
+        key: key.to_string(),
+        message: message.into(),
+    }
+}
+
+fn update_agent_options(
+    agent: &Agent,
+    shared: &Arc<Mutex<AgentOptionsView>>,
+    patch: AgentOptionsPatch,
+) -> Result<AgentOptionsView, String> {
+    let view = agent.update_options(patch)?;
+    *shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = view.clone();
+    Ok(view)
+}
+
 fn selection_route(
     runtime: &SelectionRuntime,
     selection: &ModelSelection,
@@ -3069,6 +3179,10 @@ enum Command {
         scope: SelectionScope,
         reply: std::sync::mpsc::SyncSender<Result<SelectionView, SelectionError>>,
     },
+    UpdateAgentOptions {
+        patch: AgentOptionsPatch,
+        reply: std::sync::mpsc::SyncSender<Result<AgentOptionsView, String>>,
+    },
     Goal {
         command: GoalCommand,
         reply: std::sync::mpsc::SyncSender<Result<Option<GoalView>, GoalError>>,
@@ -3133,6 +3247,7 @@ pub struct CoreHandle {
     continuation_queued: Arc<std::sync::atomic::AtomicBool>,
     diagnostics: DiagnosticsView,
     provider_catalog: Arc<Mutex<Option<ProviderCatalogView>>>,
+    agent_options: Arc<Mutex<AgentOptionsView>>,
     selection: Arc<Mutex<SelectionRuntime>>,
     pending_selection: Arc<Mutex<Option<ModelSelectionRecord>>>,
     runtime_state: Arc<Mutex<RuntimeContext>>,
@@ -3888,6 +4003,8 @@ impl CoreHandle {
         let goal_round_driver = Arc::new(AtomicBool::new(true));
         let thread_driver = goal_round_driver.clone();
         let thread_selection = selection.clone();
+        let agent_options = Arc::new(Mutex::new(agent.options()));
+        let thread_agent_options = agent_options.clone();
         let handle_view = view.clone();
         let pending_selection = Arc::new(Mutex::new(None));
         let thread_pending_selection = pending_selection.clone();
@@ -3956,6 +4073,7 @@ impl CoreHandle {
                             question_gate: thread_question_gate,
                             goal: thread_goal,
                             goal_round_driver: thread_driver,
+                            agent_options: thread_agent_options,
                             selection: thread_selection,
                             pending_selection: thread_pending_selection,
                         },
@@ -3994,6 +4112,7 @@ impl CoreHandle {
             continuation_queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             diagnostics: DiagnosticsView::default(),
             provider_catalog: Arc::new(Mutex::new(None)),
+            agent_options,
             selection,
             pending_selection,
             runtime_state,
@@ -4073,6 +4192,145 @@ impl CoreHandle {
     #[must_use]
     pub fn initial_tool_cards(&self) -> std::sync::Arc<Vec<ToolCardView>> {
         self.initial_tool_cards.clone()
+    }
+
+    /// The current runtime-adjustable agent options.
+    #[must_use]
+    pub fn agent_options(&self) -> AgentOptionsView {
+        self.agent_options
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Applies runtime options. A running request keeps the values it started
+    /// with; the next step or turn sees the update.
+    pub fn update_agent_options(
+        &self,
+        patch: AgentOptionsPatch,
+    ) -> Result<AgentOptionsView, String> {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.commands
+            .send(Command::UpdateAgentOptions { patch, reply })
+            .map_err(|_| "the core is closed".to_string())?;
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the options command timed out".to_string())?
+    }
+
+    /// Every runtime-adjustable option with its current value and metadata.
+    #[must_use]
+    pub fn settings_view(&self) -> SettingsView {
+        let options = self.agent_options();
+        let mode = self
+            .runtime_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .permission_mode;
+        let settings = aox_config::options::SETTINGS
+            .iter()
+            .map(|descriptor| SettingView {
+                key: descriptor.key.to_string(),
+                group: descriptor.group.to_string(),
+                label_key: descriptor.label_key.to_string(),
+                description_key: descriptor.description_key.to_string(),
+                kind: descriptor.kind,
+                hot: descriptor.hot,
+                value: setting_value(descriptor.key, &options, mode),
+                choices: descriptor
+                    .choices
+                    .iter()
+                    .map(|choice| (*choice).to_string())
+                    .collect(),
+                min: descriptor.min,
+                max: descriptor.max,
+                advanced: descriptor.advanced,
+            })
+            .collect();
+        SettingsView { settings }
+    }
+
+    /// Updates one option by key. Values are checked against the descriptor
+    /// and the runtime; invalid values change nothing.
+    pub fn update_setting(
+        &self,
+        key: &str,
+        value: SettingValue,
+    ) -> Result<SettingsView, SettingsError> {
+        let descriptor = aox_config::options::setting(key)
+            .ok_or_else(|| SettingsError::UnknownKey(key.to_string()))?;
+        if key == "permissions.mode" {
+            let SettingValue::Enum(value) = value else {
+                return Err(invalid(key, "expected an enum value"));
+            };
+            let mode = PermissionMode::parse(&value)
+                .ok_or_else(|| invalid(key, "unknown permission mode"))?;
+            self.set_permission_mode(mode);
+            return Ok(self.settings_view());
+        }
+        let options = self.agent_options();
+        let mut patch = AgentOptionsPatch::default();
+        match key {
+            "agent.max_steps" => {
+                patch.max_steps = Some(
+                    u32::try_from(integer(descriptor, key, &value)?)
+                        .map_err(|_| invalid(key, "value is out of range"))?,
+                );
+            }
+            "agent.max_retries" => {
+                patch.max_retries = Some(
+                    u32::try_from(integer(descriptor, key, &value)?)
+                        .map_err(|_| invalid(key, "value is out of range"))?,
+                );
+            }
+            "agent.idle_timeout_ms" => {
+                let timeout = integer(descriptor, key, &value)?;
+                patch.idle_timeout_ms = Some(timeout.max(0) as u64);
+            }
+            "agent.system_prompt" => {
+                patch.prompt_override = Some(match value {
+                    SettingValue::Text(text) if !text.trim().is_empty() => Some(text),
+                    SettingValue::Text(_) | SettingValue::Null => None,
+                    _ => return Err(invalid(key, "expected text")),
+                });
+            }
+            "compaction.enabled" => {
+                let SettingValue::Bool(enabled) = value else {
+                    return Err(invalid(key, "expected a boolean"));
+                };
+                let mut compaction = options.compaction;
+                compaction.enabled = enabled;
+                patch.compaction = Some(compaction);
+            }
+            "compaction.trigger_tokens" => {
+                let mut compaction = options.compaction;
+                compaction.trigger_tokens = match value {
+                    SettingValue::Integer(tokens) if tokens > 0 => Some(tokens as u64),
+                    SettingValue::Null => None,
+                    _ => return Err(invalid(key, "expected a positive integer or null")),
+                };
+                patch.compaction = Some(compaction);
+            }
+            "compaction.retain_percent" => {
+                let mut compaction = options.compaction;
+                compaction.retain_percent = u8::try_from(integer(descriptor, key, &value)?)
+                    .map_err(|_| invalid(key, "value is out of range"))?;
+                patch.compaction = Some(compaction);
+            }
+            "compaction.max_summary_tokens" => {
+                let mut compaction = options.compaction;
+                compaction.max_summary_tokens = u32::try_from(integer(descriptor, key, &value)?)
+                    .map_err(|_| invalid(key, "value is out of range"))?;
+                patch.compaction = Some(compaction);
+            }
+            _ => return Err(SettingsError::UnknownKey(key.to_string())),
+        }
+        self.update_agent_options(patch)
+            .map_err(|message| SettingsError::Invalid {
+                key: key.to_string(),
+                message,
+            })?;
+        Ok(self.settings_view())
     }
 
     /// Switches this session's model through the configured catalog. The
@@ -5674,6 +5932,7 @@ struct CoreLoop {
     question_gate: Arc<CoreQuestionGate>,
     goal: Arc<GoalService>,
     goal_round_driver: Arc<AtomicBool>,
+    agent_options: Arc<Mutex<AgentOptionsView>>,
     selection: Arc<Mutex<SelectionRuntime>>,
     pending_selection: Arc<Mutex<Option<ModelSelectionRecord>>>,
 }
@@ -5698,6 +5957,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         question_gate,
         goal,
         goal_round_driver,
+        agent_options,
         selection,
         pending_selection,
     } = core;
@@ -5719,6 +5979,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         inbox: &inbox,
         subagents: subagents.as_ref(),
         goal: &goal,
+        agent_options: &agent_options,
         selection: &selection,
         pending_selection: &pending_selection,
     };
@@ -5766,6 +6027,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             source,
                             scope,
                         );
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::UpdateAgentOptions { patch, reply }) => {
+                        let result = update_agent_options(&agent, &agent_options, patch);
                         let _ = reply.send(result);
                     }
                     Some(Command::SetPermissionMode(mode)) => {
@@ -5972,6 +6237,11 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                 source,
                                 scope,
                             );
+                            let _ = reply.send(result);
+                            continue;
+                        }
+                        Some(Command::UpdateAgentOptions { patch, reply }) => {
+                            let result = update_agent_options(&agent, &agent_options, patch);
                             let _ = reply.send(result);
                             continue;
                         }
@@ -6187,6 +6457,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                 let result = queue_running_selection(
                                     &agent, &io, selection, source, scope,
                                 );
+                                let _ = reply.send(result);
+                            }
+                            Some(Command::UpdateAgentOptions { patch, reply }) => {
+                                let result = update_agent_options(&agent, &agent_options, patch);
                                 let _ = reply.send(result);
                             }
                             Some(Command::SetPermissionMode(mode)) => {
@@ -6593,6 +6867,7 @@ struct CoreIO<'a> {
     inbox: &'a Arc<InboxWriter>,
     subagents: Option<&'a Arc<InProcessSubagentProvider>>,
     goal: &'a Arc<GoalService>,
+    agent_options: &'a Arc<Mutex<AgentOptionsView>>,
     selection: &'a Arc<Mutex<SelectionRuntime>>,
     pending_selection: &'a Arc<Mutex<Option<ModelSelectionRecord>>>,
 }
@@ -6613,6 +6888,10 @@ fn drain_idle_commands(
                 activity.clear_limit();
             }
             Ok(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
+            Ok(Command::UpdateAgentOptions { patch, reply }) => {
+                let result = update_agent_options(agent, io.agent_options, patch);
+                let _ = reply.send(result);
+            }
             Ok(Command::SetPermissionMode(mode)) => {
                 apply_permission_mode(session, agent, io, mode);
             }

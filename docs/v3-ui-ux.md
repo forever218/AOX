@@ -1171,6 +1171,39 @@ Migration and compatibility:
   `ReadOnly` errors before it can resolve approvals. A shared `CoreHandle` gives
   both frontends equal authority and is not an acceptable substitute.
 
+### 5.8 Core options registry and hot reload
+
+Exposing agent internals for observation and fine-tuning is a project tenet.
+The core publishes a typed option registry instead of leaving behavior knobs
+only in TOML:
+
+- `aox-config::options` owns stable descriptors: key, group, i18n label and
+  description keys, kind (bool/integer/text/enum), hot-reload class, choices,
+  ranges, and whether the option is advanced. Descriptor keys are the API
+  contract; UIs never invent their own list.
+- `CoreHandle::settings_view()` returns the descriptors with current values;
+  `CoreHandle::update_setting(key, value)` validates against the descriptor and
+  the runtime and applies the change. `SettingError` is typed.
+- Hot classes: `Live` means the next step or turn picks the value up; `Restart`
+  means a new session or process is required. V3 currently ships live
+  `agent.max_steps`, `agent.max_retries`, `agent.idle_timeout_ms`,
+  `agent.system_prompt`, the four compaction knobs, and `permissions.mode`.
+  Model route and effort stay on the model picker; working directories,
+  credentials, catalog, jobs, schedules, MCP, and plugins already have live
+  commands.
+- The settings surface is registry-driven: rows come from `settings_view`, and
+  Enter applies an edit through `update_setting`. The legacy provider/model/
+  API-key text editor is removed; the model row opens the picker and the
+  providers row opens the credential manager.
+- Runtime options are interior-mutable in the agent (`max_steps`,
+  `max_retries`, `idle_timeout`, compaction policy, prompt override). An
+  in-flight model request keeps the values it started with; validation happens
+  before any field changes.
+- Persistence stays a separate step: config writes must be comment-preserving
+  and revisioned (planned `toml_edit`-based writer), with runtime updates
+  optionally saved to the user config. Until then, edits are runtime-only and
+  a restart restores the configured values.
+
 ## 6. Surface-by-surface design
 
 ### 6.1 Context bar
@@ -1741,6 +1774,7 @@ transitional read accessor until the remaining surfaces migrate in V3b-02/03.
 | V3b-04 | Theme/i18n/accessibility/performance: tokens, dark/light/mono/high-contrast, Fluent closure, plain mode, CJK/IME, transcript caching, latency | V3b-02 | Token-only styling; key parity/pseudo-locale; focus/contrast tests; budgets |
 | V3b-05 | SDK/ACP parity: model list/select/default methods, ACP config ids, notifications, legacy mapping | V3a-02 | Old initialize clients still work; ACP set_mode unchanged; typed errors |
 | V3b-06 | Future-GUI contract: headless adapter, `UiSnapshot`/`SurfaceView` fixture, dependency gates, single-interactive-frontend policy | V3b-01, V3a-02 | `aox-gui` depends only on `aox-ui`/`aox-api`; parity tests; no TUI imports |
+| V3b-07 | Core options registry and hot reload: descriptor metadata, `SettingsView`/`update_setting`, live agent options, prompt/compaction editing, registry-driven settings surface, comment-preserving persistence | V3b-01 | UI lists every exposed option with source/hot class; live edits apply at the next step; invalid values are rejected; restart-only options say so; saved values survive a restart |
 
 ### 10.3 Explicitly deferred
 

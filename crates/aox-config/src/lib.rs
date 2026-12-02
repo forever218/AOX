@@ -6,6 +6,8 @@ use aox_types::PermissionMode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod options;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AoxConfig {
