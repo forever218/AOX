@@ -40,6 +40,10 @@ impl Loader {
         settings.trust_project = trusted;
         settings.launch_cwd = Some(cwd.to_path_buf());
         settings.trust_store = self.trust_store.clone();
+        settings.user_config_path = self
+            .config_path
+            .clone()
+            .or_else(aox_config::default_user_config_path);
         settings
     }
 

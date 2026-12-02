@@ -662,6 +662,7 @@ fn user_settings_patch_preserves_unknown_keys_and_updates_fields() {
             permission_mode: Some(aox_types::PermissionMode::Plan),
             locale: Some("zh-CN".to_string()),
             notifications: Some(aox_config::NotificationMode::All),
+            ..aox_config::UserSettingsPatch::default()
         },
     )
     .unwrap();
@@ -736,4 +737,48 @@ fn ui_theme_and_plain_default_and_load() {
     .unwrap();
     assert_eq!(config.ui.theme, aox_config::UiTheme::HighContrast);
     assert!(config.ui.plain);
+}
+
+#[test]
+fn user_config_updates_preserve_comments_and_unknown_keys() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "# keep this comment\n[provider]\nname = \"mock\" # inline note\nmodel = \"mock-1\"\n\n[ui]\nlocale = \"en-US\"\n\n[extra]\nkeep = true\n",
+    )
+    .unwrap();
+    aox_config::update_user_config(
+        &path,
+        &aox_config::UserSettingsPatch {
+            default_route: Some(Some(aox_config::RouteSelectionConfig {
+                provider: "local".to_string(),
+                model: "fast".to_string(),
+                reasoning_effort: Some("low".to_string()),
+            })),
+            theme: Some(aox_config::UiTheme::HighContrast),
+            ..aox_config::UserSettingsPatch::default()
+        },
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# keep this comment"));
+    assert!(text.contains("# inline note"));
+    assert!(text.contains("keep = true"));
+    assert!(text.contains("[provider.default]"));
+    assert!(text.contains("provider = \"local\""));
+    assert!(text.contains("reasoning_effort = \"low\""));
+    assert!(text.contains("theme = \"high_contrast\""));
+
+    aox_config::update_user_config(
+        &path,
+        &aox_config::UserSettingsPatch {
+            default_route: Some(None),
+            ..aox_config::UserSettingsPatch::default()
+        },
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("[provider.default]"));
+    assert!(text.contains("keep = true"));
 }

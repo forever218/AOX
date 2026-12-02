@@ -440,6 +440,8 @@ pub enum SelectionError {
     DefaultScopeUnavailable,
     #[error("the session log could not be read: {0}")]
     Session(String),
+    #[error("the user configuration could not be persisted: {0}")]
+    Config(String),
     #[error("the selection command timed out")]
     Timeout,
     #[error("the core is closed")]
@@ -458,6 +460,7 @@ impl SelectionError {
             Self::UnsupportedContent => ErrorCode::UnsupportedContent,
             Self::ContextExceeded { .. } => ErrorCode::ContextWindowExceeded,
             Self::Session(_) => ErrorCode::SessionDerive,
+            Self::Config(_) => ErrorCode::CoreConfig,
             Self::Timeout => ErrorCode::Timeout,
             Self::Closed => ErrorCode::CoreClosed,
         }
@@ -471,6 +474,7 @@ struct SelectionRuntime {
     credentials: Option<aox_credentials::SharedCredentials>,
     configured_effort: Option<String>,
     degraded: Option<String>,
+    user_config_path: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -601,6 +605,9 @@ pub struct CoreSettings {
     pub trust_project: bool,
     pub trust_store: Option<TrustStore>,
     pub launch_cwd: Option<PathBuf>,
+    /// File written by default-scope selection changes; `None` falls back to
+    /// the platform user config path.
+    pub user_config_path: Option<PathBuf>,
     pub mcp_servers: Vec<McpServerConfig>,
     pub mcp_approval_store: Option<aox_mcp::McpApprovalStore>,
     pub lsp_servers: Vec<aox_lsp::LspServerConfig>,
@@ -678,6 +685,7 @@ impl Default for CoreSettings {
             trust_project: false,
             trust_store: None,
             launch_cwd: None,
+            user_config_path: None,
             mcp_servers: Vec::new(),
             mcp_approval_store: None,
             lsp_servers: Vec::new(),
@@ -710,6 +718,18 @@ impl Default for CoreSettings {
 }
 
 impl CoreSettings {
+    /// Applies a catalog selection to the legacy route fields. Returns false
+    /// when named providers are not configured or the selection is unknown.
+    pub fn apply_catalog_selection(
+        &mut self,
+        selection: &aox_config::RouteSelectionConfig,
+    ) -> bool {
+        let Some(plan) = self.provider_plan.clone() else {
+            return false;
+        };
+        apply_catalog_route(self, &plan, selection)
+    }
+
     #[must_use]
     pub fn from_config(config: &AoxConfig, workspace: PathBuf) -> Self {
         let mut allow = config.permissions.allow.clone();
@@ -840,11 +860,30 @@ impl CoreSettings {
 /// means a named default works with the existing adapter path in the meantime.
 fn apply_catalog_default(settings: &mut CoreSettings, plan: &aox_config::CatalogPlan) {
     settings.provider_plan = Some(plan.clone());
-    let Some(provider) = plan.providers.get(&plan.default.provider) else {
-        return;
+    apply_catalog_route(settings, plan, &plan.default);
+    if let Some(fallback) = &plan.fallback {
+        let fallback_route =
+            crate::catalog::route_for(plan, fallback, settings.reasoning_effort.as_deref());
+        if let Some(fallback_route) = &fallback_route {
+            settings.fallback_model = Some(fallback_route.upstream_model.clone());
+            settings.fallback_provider = Some(fallback_route.provider_id.clone());
+        }
+        settings.fallback_route = fallback_route;
+    }
+}
+
+/// Points the legacy single-route runtime fields at one catalog selection.
+/// Returns false when the provider or model is not in the plan.
+fn apply_catalog_route(
+    settings: &mut CoreSettings,
+    plan: &aox_config::CatalogPlan,
+    selection: &aox_config::RouteSelectionConfig,
+) -> bool {
+    let Some(provider) = plan.providers.get(&selection.provider) else {
+        return false;
     };
-    let Some(model) = provider.models.get(&plan.default.model) else {
-        return;
+    let Some(model) = provider.models.get(&selection.model) else {
+        return false;
     };
     settings.provider = provider.kind.clone();
     settings.model = model.model.clone();
@@ -856,7 +895,7 @@ fn apply_catalog_default(settings: &mut CoreSettings, plan: &aox_config::Catalog
     settings.provider_headers = provider.headers.clone();
     settings.request_timeout_ms = provider.request_timeout_ms;
     let mut route =
-        crate::catalog::route_for(plan, &plan.default, settings.reasoning_effort.as_deref());
+        crate::catalog::route_for(plan, selection, settings.reasoning_effort.as_deref());
     if let Some(route) = route.as_mut() {
         if settings.context_window_explicit {
             route.context_window = settings.context_window;
@@ -871,15 +910,7 @@ fn apply_catalog_default(settings: &mut CoreSettings, plan: &aox_config::Catalog
         settings.reasoning_effort = route.reasoning_effort.clone();
     }
     settings.route = route;
-    if let Some(fallback) = &plan.fallback {
-        let fallback_route =
-            crate::catalog::route_for(plan, fallback, settings.reasoning_effort.as_deref());
-        if let Some(fallback_route) = &fallback_route {
-            settings.fallback_model = Some(fallback_route.upstream_model.clone());
-            settings.fallback_provider = Some(fallback_route.provider_id.clone());
-        }
-        settings.fallback_route = fallback_route;
-    }
+    true
 }
 
 /// Appends enabled, validated plugin servers to a core MCP list.
@@ -1494,6 +1525,7 @@ fn selection_runtime(settings: &CoreSettings) -> Arc<Mutex<SelectionRuntime>> {
         ),
         configured_effort: settings.reasoning_effort.clone(),
         degraded: None,
+        user_config_path: settings.user_config_path.clone(),
     }))
 }
 
@@ -2220,6 +2252,48 @@ fn apply_idle_selection(
         io.pending_selection,
         io.selection,
     ))
+}
+
+fn apply_default_selection(
+    io: &CoreIO<'_>,
+    selection: ModelSelection,
+) -> Result<aox_config::RouteSelectionConfig, SelectionError> {
+    let (route, configured_path) = {
+        let runtime = io
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            selection_route(&runtime, &selection)?,
+            runtime.user_config_path.clone(),
+        )
+    };
+    let persisted = aox_config::RouteSelectionConfig {
+        provider: selection.provider.clone(),
+        model: selection.model.clone(),
+        reasoning_effort: route.reasoning_effort.clone(),
+    };
+    let path = configured_path
+        .or_else(aox_config::default_user_config_path)
+        .ok_or_else(|| {
+            SelectionError::Config("the user configuration path is unavailable".to_string())
+        })?;
+    aox_config::update_user_config(
+        &path,
+        &aox_config::UserSettingsPatch {
+            default_route: Some(Some(persisted.clone())),
+            ..aox_config::UserSettingsPatch::default()
+        },
+    )
+    .map_err(|error| SelectionError::Config(error.to_string()))?;
+    let mut runtime = io
+        .selection
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(plan) = runtime.plan.as_mut() {
+        plan.default = persisted.clone();
+    }
+    Ok(persisted)
 }
 
 fn queue_running_selection(
@@ -3178,6 +3252,11 @@ enum Command {
         source: SelectionSource,
         scope: SelectionScope,
         reply: std::sync::mpsc::SyncSender<Result<SelectionView, SelectionError>>,
+    },
+    SetDefaultModel {
+        selection: ModelSelection,
+        reply:
+            std::sync::mpsc::SyncSender<Result<aox_config::RouteSelectionConfig, SelectionError>>,
     },
     UpdateAgentOptions {
         patch: AgentOptionsPatch,
@@ -4354,6 +4433,26 @@ impl CoreHandle {
                 scope: SelectionScope::Session,
                 reply,
             })
+            .map_err(|_| SelectionError::Closed)?;
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| SelectionError::Timeout)?
+    }
+
+    /// Persists a catalog selection as the default for future sessions. The
+    /// current session route is unchanged.
+    pub fn set_default_selection(
+        &self,
+        selection: ModelSelection,
+    ) -> Result<aox_config::RouteSelectionConfig, SelectionError> {
+        if self.read_only {
+            return Err(SelectionError::Session(
+                "the session is read-only".to_string(),
+            ));
+        }
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.commands
+            .send(Command::SetDefaultModel { selection, reply })
             .map_err(|_| SelectionError::Closed)?;
         answer
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -6019,15 +6118,23 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         scope,
                         reply,
                     }) => {
-                        let result = apply_idle_selection(
-                            &mut *session,
-                            &agent,
-                            &io,
-                            selection,
-                            source,
-                            scope,
-                        );
+                        let result = if scope == SelectionScope::Default {
+                            apply_default_selection(&io, selection)
+                                .map(|_| read_selection_view(io.projections, io.pending_selection, io.selection))
+                        } else {
+                            apply_idle_selection(
+                                &mut *session,
+                                &agent,
+                                &io,
+                                selection,
+                                source,
+                                scope,
+                            )
+                        };
                         let _ = reply.send(result);
+                    }
+                    Some(Command::SetDefaultModel { selection, reply }) => {
+                        let _ = reply.send(apply_default_selection(&io, selection));
                     }
                     Some(Command::UpdateAgentOptions { patch, reply }) => {
                         let result = update_agent_options(&agent, &agent_options, patch);
@@ -6229,15 +6336,29 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             scope,
                             reply,
                         }) => {
-                            let result = apply_idle_selection(
-                                &mut *session,
-                                &agent,
-                                &io,
-                                selection,
-                                source,
-                                scope,
-                            );
+                            let result = if scope == SelectionScope::Default {
+                                apply_default_selection(&io, selection).map(|_| {
+                                    read_selection_view(
+                                        io.projections,
+                                        io.pending_selection,
+                                        io.selection,
+                                    )
+                                })
+                            } else {
+                                apply_idle_selection(
+                                    &mut *session,
+                                    &agent,
+                                    &io,
+                                    selection,
+                                    source,
+                                    scope,
+                                )
+                            };
                             let _ = reply.send(result);
+                            continue;
+                        }
+                        Some(Command::SetDefaultModel { selection, reply }) => {
+                            let _ = reply.send(apply_default_selection(&io, selection));
                             continue;
                         }
                         Some(Command::UpdateAgentOptions { patch, reply }) => {
@@ -6454,10 +6575,23 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                 scope,
                                 reply,
                             }) => {
-                                let result = queue_running_selection(
-                                    &agent, &io, selection, source, scope,
-                                );
+                                let result = if scope == SelectionScope::Default {
+                                    apply_default_selection(&io, selection).map(|_| {
+                                        read_selection_view(
+                                            io.projections,
+                                            io.pending_selection,
+                                            io.selection,
+                                        )
+                                    })
+                                } else {
+                                    queue_running_selection(
+                                        &agent, &io, selection, source, scope,
+                                    )
+                                };
                                 let _ = reply.send(result);
+                            }
+                            Some(Command::SetDefaultModel { selection, reply }) => {
+                                let _ = reply.send(apply_default_selection(&io, selection));
                             }
                             Some(Command::UpdateAgentOptions { patch, reply }) => {
                                 let result = update_agent_options(&agent, &agent_options, patch);
@@ -6912,8 +7046,17 @@ fn drain_idle_commands(
                 scope,
                 reply,
             }) => {
-                let result = apply_idle_selection(session, agent, io, selection, source, scope);
+                let result = if scope == SelectionScope::Default {
+                    apply_default_selection(io, selection).map(|_| {
+                        read_selection_view(io.projections, io.pending_selection, io.selection)
+                    })
+                } else {
+                    apply_idle_selection(session, agent, io, selection, source, scope)
+                };
                 let _ = reply.send(result);
+            }
+            Ok(Command::SetDefaultModel { selection, reply }) => {
+                let _ = reply.send(apply_default_selection(io, selection));
             }
             Ok(Command::Goal { command, reply }) => {
                 let result = apply_goal_command(session, io.goal, io, command);

@@ -987,3 +987,78 @@ async fn acp_mounts_a_client_http_mcp_server() {
     }));
     client.wait().await;
 }
+
+#[tokio::test]
+async fn acp_config_options_switch_model_and_effort() {
+    let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let config = config(&workspace);
+    let home_text = home.path().to_string_lossy().to_string();
+    let mut client = Client::start_with_env(
+        &workspace,
+        &config,
+        &[("HOME", &home_text), ("USERPROFILE", &home_text)],
+    )
+    .await;
+    client.call("initialize", json!({})).await.unwrap();
+    let new = client
+        .call(
+            "session/new",
+            json!({"cwd": workspace.path(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    let session = new["sessionId"].as_str().unwrap().to_string();
+    let options = new["configOptions"].as_array().unwrap();
+    let model = options
+        .iter()
+        .find(|option| option["id"] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], "legacy-mock/mock-1");
+    assert!(model["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value["value"] == "legacy-mock/mock-1"));
+    assert!(options
+        .iter()
+        .any(|option| option["id"] == "reasoning_effort"));
+
+    let selected = client
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId": session,
+                "configId": "model",
+                "value": "legacy-mock/mock-1"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        selected["selection"]["selected"]["provider_id"],
+        "legacy-mock"
+    );
+
+    let effort = client
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId": session,
+                "configId": "reasoning_effort",
+                "value": "low"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(effort["configId"], "reasoning_effort");
+
+    let mode = client
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": session, "modeId": "plan"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mode["modeId"], "plan");
+}

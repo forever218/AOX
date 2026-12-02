@@ -1786,6 +1786,20 @@ the empty transcript is a first-run checklist. Remaining divergence: queue
 removal stays immediate (it only discards unsent input), and a failed turn is
 retried by sending again rather than by an inline retry button.
 
+V3b-05 implementation note: the SDK exposes `models/list`, `models/select`
+(session or default scope), `models/default/set`, `session/model/get`, and a
+`session/model/changed` notification; initialize advertises the capability and
+returns the catalog, while `provider`/`model` still work and map to a unique
+named route (ambiguous kinds/models are typed `MODEL_NOT_FOUND`). Default
+selection writes `[provider.default]` through a comment-preserving TOML editor
+and validates credentials/effort through the same catalog path as the TUI.
+ACP `session/new` and `session/resume` advertise `configOptions` for `model`
+(`provider/model` or `{provider, model, effort}`) and `reasoning_effort`;
+`session/set_config_option` dispatches on `configId` while the old `modeId`
+alias still changes the permission mode, and `session/set_mode` is unchanged.
+Divergences: SDK model selection requires an open session (or exactly one), and
+a selected route stays `pending` until the next request actually uses it.
+
 V3b-04 implementation note: widget sources paint semantic `theme::token`
 values only; a source gate rejects raw ANSI names outside `theme.rs`. Themes
 are dark, light, mono, and high-contrast, resolved from `[ui] theme` and

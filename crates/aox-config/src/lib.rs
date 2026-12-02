@@ -1180,33 +1180,34 @@ pub struct UserSettingsPatch {
     pub permission_mode: Option<PermissionMode>,
     pub locale: Option<String>,
     pub notifications: Option<NotificationMode>,
+    /// `Some(Some(route))` writes `[provider.default]`; `Some(None)` removes it.
+    pub default_route: Option<Option<RouteSelectionConfig>>,
+    pub theme: Option<UiTheme>,
+    pub plain: Option<bool>,
 }
 
-/// Rewrites selected keys in a TOML config file. Unknown keys are preserved,
-/// comments are not; the file is replaced atomically.
+/// Rewrites selected keys in a TOML config file. Comments, ordering, and
+/// unknown keys are preserved; the file is replaced atomically.
 pub fn update_user_config(
     path: &std::path::Path,
     patch: &UserSettingsPatch,
 ) -> Result<(), ConfigError> {
-    let mut root = if path.exists() {
+    let mut document = if path.exists() {
         let text = fs::read_to_string(path).map_err(|error| ConfigError {
             origin: ConfigSource::User,
             key: "config".to_string(),
             message: error.to_string(),
         })?;
-        toml::from_str::<toml::Value>(&text).map_err(|error| ConfigError {
-            origin: ConfigSource::User,
-            key: "config".to_string(),
-            message: error.to_string(),
-        })?
+        text.parse::<toml_edit::DocumentMut>()
+            .map_err(|error| ConfigError {
+                origin: ConfigSource::User,
+                key: "config".to_string(),
+                message: error.to_string(),
+            })?
     } else {
-        toml::Value::Table(toml::map::Map::new())
+        toml_edit::DocumentMut::new()
     };
-    let table = root.as_table_mut().ok_or_else(|| ConfigError {
-        origin: ConfigSource::User,
-        key: "config".to_string(),
-        message: "configuration root must be a table".to_string(),
-    })?;
+    let table = document.as_table_mut();
     if let Some(provider) = &patch.provider {
         if provider.trim().is_empty() {
             return Err(ConfigError {
@@ -1215,10 +1216,10 @@ pub fn update_user_config(
                 message: "provider must not be empty".to_string(),
             });
         }
-        set_toml(
+        set_item(
             table,
             &["provider", "name"],
-            toml::Value::String(provider.clone()),
+            toml_edit::value(provider.clone()),
         );
     }
     if let Some(model) = &patch.model {
@@ -1229,41 +1230,32 @@ pub fn update_user_config(
                 message: "model must not be empty".to_string(),
             });
         }
-        set_toml(
+        set_item(
             table,
             &["provider", "model"],
-            toml::Value::String(model.clone()),
+            toml_edit::value(model.clone()),
         );
     }
     if let Some(variable) = &patch.api_key_env {
         if variable.is_empty() {
-            if let Some(provider) = table
-                .get_mut("provider")
-                .and_then(toml::Value::as_table_mut)
-            {
-                provider.remove("api_key_env");
-            }
+            remove_item(table, &["provider", "api_key_env"]);
         } else {
-            set_toml(
+            set_item(
                 table,
                 &["provider", "api_key_env"],
-                toml::Value::String(variable.clone()),
+                toml_edit::value(variable.clone()),
             );
         }
     }
     if let Some(mode) = patch.permission_mode {
-        set_toml(
+        set_item(
             table,
             &["permissions", "mode"],
-            toml::Value::String(mode.as_str().to_string()),
+            toml_edit::value(mode.as_str()),
         );
     }
     if let Some(locale) = &patch.locale {
-        set_toml(
-            table,
-            &["ui", "locale"],
-            toml::Value::String(locale.clone()),
-        );
+        set_item(table, &["ui", "locale"], toml_edit::value(locale.clone()));
     }
     if let Some(notifications) = patch.notifications {
         let value = match notifications {
@@ -1273,17 +1265,33 @@ pub fn update_user_config(
             NotificationMode::Title => "title",
             NotificationMode::All => "all",
         };
-        set_toml(
-            table,
-            &["ui", "notifications"],
-            toml::Value::String(value.to_string()),
-        );
+        set_item(table, &["ui", "notifications"], toml_edit::value(value));
     }
-    let text = toml::to_string_pretty(&root).map_err(|error| ConfigError {
-        origin: ConfigSource::User,
-        key: "config".to_string(),
-        message: error.to_string(),
-    })?;
+    if let Some(route) = &patch.default_route {
+        match route {
+            Some(route) => {
+                let mut route_table = toml_edit::Table::new();
+                route_table.insert("provider", toml_edit::value(route.provider.clone()));
+                route_table.insert("model", toml_edit::value(route.model.clone()));
+                if let Some(effort) = &route.reasoning_effort {
+                    route_table.insert("reasoning_effort", toml_edit::value(effort.clone()));
+                }
+                set_item(
+                    table,
+                    &["provider", "default"],
+                    toml_edit::Item::Table(route_table),
+                );
+            }
+            None => remove_item(table, &["provider", "default"]),
+        }
+    }
+    if let Some(theme) = patch.theme {
+        set_item(table, &["ui", "theme"], toml_edit::value(theme_name(theme)));
+    }
+    if let Some(plain) = patch.plain {
+        set_item(table, &["ui", "plain"], toml_edit::value(plain));
+    }
+    let text = document.to_string();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| ConfigError {
             origin: ConfigSource::User,
@@ -1308,25 +1316,48 @@ pub fn update_user_config(
     })
 }
 
-fn set_toml(table: &mut toml::map::Map<String, toml::Value>, path: &[&str], value: toml::Value) {
-    let (last, rest) = path.split_last().expect("non-empty path");
+fn theme_name(theme: UiTheme) -> &'static str {
+    match theme {
+        UiTheme::Auto => "auto",
+        UiTheme::Dark => "dark",
+        UiTheme::Light => "light",
+        UiTheme::Mono => "mono",
+        UiTheme::HighContrast => "high_contrast",
+    }
+}
+
+fn set_item(table: &mut toml_edit::Table, path: &[&str], item: toml_edit::Item) {
+    let Some((last, rest)) = path.split_last() else {
+        return;
+    };
+    if rest.is_empty() {
+        table.insert(last, item);
+        return;
+    }
+    let key = rest[0];
+    if !table.get(key).is_some_and(toml_edit::Item::is_table) {
+        table.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    if let Some(next) = table.get_mut(key).and_then(toml_edit::Item::as_table_mut) {
+        set_item(next, &path[1..], item);
+    }
+}
+
+fn remove_item(table: &mut toml_edit::Table, path: &[&str]) {
+    let Some((last, rest)) = path.split_last() else {
+        return;
+    };
     let mut current = table;
     for segment in rest {
-        if !current.contains_key(*segment) {
-            current.insert(
-                (*segment).to_string(),
-                toml::Value::Table(toml::map::Map::new()),
-            );
-        }
         let Some(next) = current
-            .get_mut(*segment)
-            .and_then(toml::Value::as_table_mut)
+            .get_mut(segment)
+            .and_then(toml_edit::Item::as_table_mut)
         else {
             return;
         };
         current = next;
     }
-    current.insert((*last).to_string(), value);
+    current.remove(last);
 }
 
 #[derive(Clone, Debug, thiserror::Error)]

@@ -9,8 +9,9 @@ use aox_adapter::{
 };
 use aox_api::{
     provider_adapter, AbortReason, AgentStatus, ApprovalId, ApprovalOutcome, CoreError, CoreEvent,
-    CoreHandle, CoreSettings, ErrorCode, Message, MessageId, MessageRole, MessageSource, Notice,
-    PermissionMode, SessionEventData, SessionId, SubagentTaskStatus,
+    CoreHandle, CoreSettings, ErrorCode, Message, MessageId, MessageRole, MessageSource,
+    ModelSelection, Notice, PermissionMode, SelectionSource, SessionEventData, SessionId,
+    SubagentTaskStatus,
 };
 use aox_commands::{Builtin, CommandRegistry, ParsedCommand};
 use aox_session_jsonl::JsonlSessionStore;
@@ -535,6 +536,20 @@ async fn pump_events(
                 shared
                     .notify("session.event", json!({"sessionId": id, "event": event}))
                     .await;
+                if matches!(&event.data, SessionEventData::ModelSelectionChanged { .. }) {
+                    let view = core.selection_view();
+                    shared
+                        .notify(
+                            "session/model/changed",
+                            json!({
+                                "sessionId": id,
+                                "selection": view.selected,
+                                "lastUsed": view.last_used,
+                                "pending": view.pending
+                            }),
+                        )
+                        .await;
+                }
                 let mut state = state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -784,6 +799,10 @@ async fn handle_request(
         "session/working-directory/get" => working_directory(shared, params).await,
         "session/working-directory/set" => set_working_directory(shared, params).await,
         "session/query" => session_query(shared, params).await,
+        "models/list" => models_list(shared, params).await,
+        "models/select" => models_select(shared, params).await,
+        "models/default/set" => models_default_set(shared, params).await,
+        "session/model/get" => session_model_get(shared, params).await,
         "commands/list" => commands_list(shared, params).await,
         "commands/dispatch" => commands_dispatch(shared, params).await,
         "commands/reload" => commands_reload(shared, params).await,
@@ -874,13 +893,22 @@ async fn initialize(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcErr
         RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error.to_string()))
     })?;
     let mut settings = shared.loader.settings(&config, &cwd, trusted);
-    settings.provider = provider;
-    settings.model = model;
+    settings.provider = provider.clone();
+    settings.model = model.clone();
     if let Some(max_tokens) = max_tokens {
         settings.max_output_tokens = max_tokens;
     }
-    if let Some(effort) = reasoning_effort {
-        settings.reasoning_effort = Some(effort);
+    settings.reasoning_effort = reasoning_effort.clone().or(settings.reasoning_effort);
+    if let Some(plan) = settings.provider_plan.clone() {
+        if !plan.legacy {
+            let selection = map_legacy_route(&plan, &provider, &model, reasoning_effort)?;
+            if !settings.apply_catalog_selection(&selection) {
+                return Err(RpcError::notice_invalid(&Notice::new(
+                    ErrorCode::ModelNotFound,
+                    "the selected route is not in the provider catalog",
+                )));
+            }
+        }
     }
     if host_hooks {
         settings.hook_prompt_runner = Some(Arc::new(HostPromptHookRunner {
@@ -893,6 +921,7 @@ async fn initialize(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcErr
         RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error.to_string()))
     })?;
     let session_root = shared.loader.session_root(&config, &cwd);
+    let catalog = settings.provider_catalog.clone();
     let factory = Factory {
         cwd,
         session_root,
@@ -912,8 +941,10 @@ async fn initialize(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcErr
         "capabilities": {
             "commands": true,
             "hostHooks": true,
-            "reload": true
-        }
+            "reload": true,
+            "models": true
+        },
+        "catalog": catalog
     }))
 }
 
@@ -944,6 +975,179 @@ fn required_string(params: &Value, field: &str) -> Result<String, RpcError> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .ok_or_else(|| RpcError::invalid_input(format!("{field} is required")))
+}
+
+fn map_legacy_route(
+    plan: &aox_config::CatalogPlan,
+    provider: &str,
+    model: &str,
+    effort: Option<String>,
+) -> Result<aox_config::RouteSelectionConfig, RpcError> {
+    let provider_id = if plan.providers.contains_key(provider) {
+        provider.to_string()
+    } else {
+        let matches = plan
+            .providers
+            .iter()
+            .filter(|(_, definition)| definition.kind == provider)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [id] => id.clone(),
+            [] => {
+                return Err(RpcError::notice_invalid(&Notice::new(
+                    ErrorCode::ModelNotFound,
+                    format!("no configured provider matches {provider}"),
+                )))
+            }
+            _ => {
+                return Err(RpcError::notice_invalid(&Notice::new(
+                    ErrorCode::ModelNotFound,
+                    format!("provider kind {provider} is ambiguous; send a provider id"),
+                )))
+            }
+        }
+    };
+    let Some(definition) = plan.providers.get(&provider_id) else {
+        return Err(RpcError::notice_invalid(&Notice::new(
+            ErrorCode::ModelNotFound,
+            format!("unknown provider {provider_id}"),
+        )));
+    };
+    let model_key = if definition.models.contains_key(model) {
+        model.to_string()
+    } else {
+        let matches = definition
+            .models
+            .iter()
+            .filter(|(_, definition)| definition.model == model)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [key] => key.clone(),
+            [] => {
+                return Err(RpcError::notice_invalid(&Notice::new(
+                    ErrorCode::ModelNotFound,
+                    format!("no model in {provider_id} matches {model}"),
+                )))
+            }
+            _ => {
+                return Err(RpcError::notice_invalid(&Notice::new(
+                    ErrorCode::ModelNotFound,
+                    format!("model {model} is ambiguous; send a model key"),
+                )))
+            }
+        }
+    };
+    Ok(aox_config::RouteSelectionConfig {
+        provider: provider_id,
+        model: model_key,
+        reasoning_effort: effort,
+    })
+}
+
+fn selection_error(error: aox_api::SelectionError) -> RpcError {
+    RpcError::notice_invalid(&Notice::new(error.code(), error.to_string()))
+}
+
+fn selection_params(params: &Value) -> Result<ModelSelection, RpcError> {
+    let provider = required_string(params, "provider")?;
+    let model = required_string(params, "model")?;
+    let reasoning_effort = match params.get("effort") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|effort| !effort.is_empty())
+                .ok_or_else(|| RpcError::invalid_input("effort must be a non-empty string"))?
+                .to_string(),
+        ),
+    };
+    Ok(ModelSelection {
+        provider,
+        model,
+        reasoning_effort,
+    })
+}
+
+fn selected_session(shared: &Arc<Shared>, params: &Value) -> Result<Arc<Session>, RpcError> {
+    if let Some(id) = params.get("sessionId").and_then(Value::as_str) {
+        return shared
+            .session(id)
+            .ok_or_else(|| RpcError::invalid_input("unknown sessionId"));
+    }
+    let sessions = shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match sessions.len() {
+        0 => Err(RpcError::invalid_input("no SDK session is open")),
+        1 => Ok(sessions
+            .values()
+            .next()
+            .cloned()
+            .expect("one session exists")),
+        _ => Err(RpcError::invalid_input(
+            "sessionId is required when multiple sessions are open",
+        )),
+    }
+}
+
+async fn models_list(shared: &Arc<Shared>, _params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let (config, _trusted) = shared
+        .loader
+        .load(&factory.cwd)
+        .map_err(|error| RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error)))?;
+    let credentials = factory
+        .settings
+        .credentials
+        .as_ref()
+        .ok_or_else(|| RpcError::internal_error("the credential store is unavailable"))?;
+    let catalog = aox_api::catalog_from_config(&config, credentials.as_ref()).map_err(|error| {
+        RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error.to_string()))
+    })?;
+    serde_json::to_value(catalog).map_err(|error| RpcError::internal_error(error.to_string()))
+}
+
+async fn models_select(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let selection = selection_params(&params)?;
+    let scope = params
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("session");
+    if !matches!(scope, "session" | "default") {
+        return Err(RpcError::invalid_input("scope must be session or default"));
+    }
+    let session = selected_session(shared, &params)?;
+    if scope == "default" {
+        let route = session
+            .core
+            .set_default_selection(selection)
+            .map_err(selection_error)?;
+        return Ok(json!({"default": route}));
+    }
+    let view = session
+        .core
+        .select_model(selection, SelectionSource::Sdk)
+        .map_err(selection_error)?;
+    let pending = view.pending;
+    Ok(json!({"selection": view, "pending": pending}))
+}
+
+async fn models_default_set(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let selection = selection_params(&params)?;
+    let session = selected_session(shared, &params)?;
+    let route = session
+        .core
+        .set_default_selection(selection)
+        .map_err(selection_error)?;
+    Ok(json!({"default": route}))
+}
+
+async fn session_model_get(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let session = selected_session(shared, &params)?;
+    Ok(json!(session.core.selection_view()))
 }
 
 async fn session_prompt(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {

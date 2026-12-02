@@ -839,3 +839,92 @@ async fn sdk_reloads_the_plugin_catalog() {
     assert_eq!(result["plugins"], json!([]));
     assert_eq!(result["servers"], 0);
 }
+
+#[tokio::test]
+async fn sdk_lists_selects_and_persists_models() {
+    let workspace = TempDir::new().unwrap();
+    let config = config_with_root(&workspace, &workspace.path().join("sessions"));
+    let mut client = Client::start(&workspace, &config).await;
+    initialize(&mut client, &workspace).await;
+
+    let list = client.call("models/list", json!({})).await.unwrap();
+    let providers = list["providers"].as_array().unwrap();
+    assert!(providers
+        .iter()
+        .any(|provider| provider["id"] == "legacy-mock"));
+    assert_eq!(list["default"]["provider"], "legacy-mock");
+
+    let id = session_id();
+    client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [{"type": "text", "text": "open"}]
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call("session/wait", json!({"sessionId": id}))
+        .await
+        .unwrap();
+
+    let selected = client
+        .call(
+            "models/select",
+            json!({
+                "sessionId": id,
+                "provider": "legacy-mock",
+                "model": "mock-1",
+                "scope": "session"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        selected["selection"]["selected"]["provider_id"],
+        "legacy-mock"
+    );
+    assert_eq!(selected["selection"]["pending"], true);
+
+    let got = client
+        .call("session/model/get", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert_eq!(got["selected"]["model_key"], "mock-1");
+
+    let error = client
+        .call(
+            "models/select",
+            json!({
+                "sessionId": id,
+                "provider": "legacy-mock",
+                "model": "missing-model",
+                "scope": "session"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["data"]["code"], "MODEL_NOT_FOUND");
+
+    let default = client
+        .call(
+            "models/default/set",
+            json!({
+                "sessionId": id,
+                "provider": "legacy-mock",
+                "model": "mock-1"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(default["default"]["provider"], "legacy-mock");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("[provider.default]"));
+
+    assert!(client
+        .notifications
+        .iter()
+        .any(|value| value["method"] == "session/model/changed"));
+}

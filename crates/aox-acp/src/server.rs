@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use aox_api::{
     list_sessions, AbortReason, AgentStatus, ApprovalId, ApprovalOutcome, ConversationView,
-    CoreEvent, CoreHandle, ErrorCode, Message, MessageRole, MessageSource, Notice, SessionId,
-    SessionOrigin, ToolCallId, ToolCardStatus, ToolCardView, TurnEndReason,
+    CoreEvent, CoreHandle, ErrorCode, Message, MessageRole, MessageSource, ModelSelection, Notice,
+    SelectionSource, SessionId, SessionOrigin, ToolCallId, ToolCardStatus, ToolCardView,
+    TurnEndReason,
 };
 use aox_types::{
     supported_image_mime, ContentBlock, MessageId, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQUEST,
@@ -896,7 +897,8 @@ async fn handle_request(
             Ok(json!({}))
         }
         "$/cancel_request" => Ok(json!({})),
-        "session/set_mode" | "session/set_config_option" => set_session_mode(shared, params).await,
+        "session/set_mode" => set_session_mode(shared, params).await,
+        "session/set_config_option" => set_session_config(shared, params).await,
         "session/set_working_directory" => set_working_directory(shared, params).await,
         _ => Err(RpcError::new(
             METHOD_NOT_FOUND,
@@ -983,6 +985,7 @@ async fn session_new(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcEr
         return Err(error);
     }
     let id = session.id.clone();
+    let config_options = config_options(&core);
     shared
         .sessions
         .lock()
@@ -990,8 +993,183 @@ async fn session_new(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcEr
         .insert(id.clone(), session);
     Ok(json!({
         "sessionId": id,
-        "modes": modes_response(permission_mode)
+        "modes": modes_response(permission_mode),
+        "configOptions": config_options
     }))
+}
+
+fn config_options(core: &CoreHandle) -> Value {
+    let catalog = core.provider_catalog();
+    let selection = core.selection_view();
+    let current = selection.selected.as_ref().or(selection.last_used.as_ref());
+    let current_model = current
+        .map(|record| format!("{}/{}", record.provider_id, record.model_key))
+        .or_else(|| {
+            catalog
+                .as_ref()
+                .and_then(|catalog| catalog.default.as_ref())
+                .map(|default| format!("{}/{}", default.provider, default.model))
+        });
+    let mut model_options = Vec::new();
+    if let Some(catalog) = &catalog {
+        for provider in &catalog.providers {
+            for model in &provider.models {
+                model_options.push(json!({
+                    "value": format!("{}/{}", provider.id, model.key),
+                    "name": format!("{} / {}", provider.display_name, model.display_name),
+                    "description": model.status
+                }));
+            }
+        }
+    }
+    let effort_current = current
+        .and_then(|record| record.reasoning_effort.clone())
+        .or_else(|| {
+            catalog
+                .as_ref()
+                .and_then(|catalog| catalog.default.as_ref())
+                .and_then(|default| default.reasoning_effort.clone())
+        });
+    let effort_choices = current
+        .and_then(|record| {
+            catalog.as_ref().and_then(|catalog| {
+                catalog
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == record.provider_id)
+                    .and_then(|provider| {
+                        provider
+                            .models
+                            .iter()
+                            .find(|model| model.key == record.model_key)
+                    })
+                    .map(|model| model.reasoning_efforts.clone())
+            })
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|effort| json!({"value": effort, "name": effort}))
+        .collect::<Vec<_>>();
+    json!([
+        {
+            "id": "model",
+            "name": "Model",
+            "currentValue": current_model,
+            "options": model_options
+        },
+        {
+            "id": "reasoning_effort",
+            "name": "Reasoning effort",
+            "currentValue": effort_current,
+            "options": effort_choices
+        }
+    ])
+}
+
+fn model_value(value: &Value) -> Result<ModelSelection, RpcError> {
+    if let Some(text) = value.as_str() {
+        let (provider, model) = text.split_once('/').ok_or_else(|| {
+            RpcError::invalid_input("model value must be provider/model or an object")
+        })?;
+        if provider.is_empty() || model.is_empty() {
+            return Err(RpcError::invalid_input(
+                "model value must be provider/model or an object",
+            ));
+        }
+        return Ok(ModelSelection {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            reasoning_effort: None,
+        });
+    }
+    let object = value.as_object().ok_or_else(|| {
+        RpcError::invalid_input("model value must be provider/model or an object")
+    })?;
+    let provider = object
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| RpcError::invalid_input("model value provider is required"))?;
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| RpcError::invalid_input("model value model is required"))?;
+    let reasoning_effort = match object
+        .get("effort")
+        .or_else(|| object.get("reasoningEffort"))
+    {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| RpcError::invalid_input("model effort must be a string"))?
+                .to_string(),
+        ),
+    };
+    Ok(ModelSelection {
+        provider: provider.to_string(),
+        model: model.to_string(),
+        reasoning_effort,
+    })
+}
+
+async fn set_session_config(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_input("sessionId is required"))?;
+    let session = shared
+        .session(session_id)
+        .ok_or_else(|| RpcError::invalid_input("unknown sessionId"))?;
+    let Some(config_id) = params.get("configId").and_then(Value::as_str) else {
+        // Old clients send only modeId (or value) here; keep that alias.
+        return set_session_mode(shared, params).await;
+    };
+    match config_id {
+        "model" => {
+            let value = params
+                .get("value")
+                .ok_or_else(|| RpcError::invalid_input("value is required"))?;
+            let selection = model_value(value)?;
+            let view = session
+                .core
+                .select_model(selection, SelectionSource::Acp)
+                .map_err(|error| {
+                    RpcError::notice_invalid(&Notice::new(error.code(), error.to_string()))
+                })?;
+            Ok(json!({"configId": "model", "selection": view}))
+        }
+        "reasoning_effort" => {
+            let effort = params
+                .get("value")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| RpcError::invalid_input("value is required"))?;
+            let current = session
+                .core
+                .selection_view()
+                .selected
+                .or(session.core.selection_view().last_used)
+                .ok_or_else(|| RpcError::invalid_input("select a model before an effort"))?;
+            let selection = ModelSelection {
+                provider: current.provider_id,
+                model: current.model_key,
+                reasoning_effort: Some(effort.to_string()),
+            };
+            let view = session
+                .core
+                .select_model(selection, SelectionSource::Acp)
+                .map_err(|error| {
+                    RpcError::notice_invalid(&Notice::new(error.code(), error.to_string()))
+                })?;
+            Ok(json!({"configId": "reasoning_effort", "selection": view}))
+        }
+        other => Err(RpcError::invalid_input(format!(
+            "unknown config id: {other}"
+        ))),
+    }
 }
 
 async fn set_session_mode(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
@@ -1183,6 +1361,7 @@ async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
     } else {
         None
     };
+    let config_options = config_options(&session.core);
     shared
         .sessions
         .lock()
@@ -1190,7 +1369,8 @@ async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
         .insert(id.clone(), session);
     let mut response = json!({
         "sessionId": id,
-        "modes": modes_response(permission_mode)
+        "modes": modes_response(permission_mode),
+        "configOptions": config_options
     });
     if let Some(message) = continuation {
         response["continuation"] = json!(message.to_string());

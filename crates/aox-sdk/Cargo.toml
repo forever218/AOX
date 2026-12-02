@@ -11,6 +11,7 @@ aox-adapter.workspace = true
 aox-api.workspace = true
 aox-attachment.workspace = true
 aox-commands.workspace = true
+aox-config.workspace = true
 aox-plugin.workspace = true
 aox-hooks.workspace = true
 base64.workspace = true
