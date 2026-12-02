@@ -3867,3 +3867,29 @@ fn an_unknown_patch_id_fails_closed() {
     );
     assert!(matches!(error, Err(aox_api::CoreError::Config(_))));
 }
+
+#[tokio::test]
+async fn snapshots_are_coherent_while_a_turn_runs() {
+    let core = CoreHandle::mock().unwrap();
+    let session = core.session_id();
+    let initial = core.snapshot();
+    assert_eq!(initial.conversation.session_id, session);
+    assert_eq!(initial.status, AgentStatus::Idle);
+    assert!(initial.queue.is_empty());
+    let mut previous = initial.as_of_seq;
+    core.submit("snapshot coherence").unwrap();
+    for _ in 0..40 {
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.conversation.session_id, session);
+        assert!(snapshot.as_of_seq >= previous);
+        previous = snapshot.as_of_seq;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    core.when_idle().await.unwrap();
+    let final_snapshot = core.snapshot();
+    assert!(final_snapshot.as_of_seq >= previous);
+    assert!(!final_snapshot.conversation.messages.is_empty());
+    assert!(final_snapshot.as_of_seq > initial.as_of_seq);
+    assert!(final_snapshot.typed.pending_approval.is_none());
+    core.shutdown().unwrap();
+}

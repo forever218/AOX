@@ -18,6 +18,13 @@ pub struct DeliverablesProjection {
     deliveries: Vec<DeliverableView>,
 }
 
+impl DeliverablesProjection {
+    #[must_use]
+    pub fn deliveries(&self) -> &[DeliverableView] {
+        &self.deliveries
+    }
+}
+
 impl Projection for DeliverablesProjection {
     fn key(&self) -> &str {
         "deliverables"
@@ -59,6 +66,13 @@ impl Projection for DeliverablesProjection {
 #[derive(Default)]
 pub struct WorkspaceChangesProjection {
     turns: Vec<WorkspaceChangesSummary>,
+}
+
+impl WorkspaceChangesProjection {
+    #[must_use]
+    pub fn turns(&self) -> &[WorkspaceChangesSummary] {
+        &self.turns
+    }
 }
 
 impl Projection for WorkspaceChangesProjection {

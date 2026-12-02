@@ -13,8 +13,6 @@ use aox_api::{
 };
 use aox_i18n::I18n;
 use ratatui::text::Line;
-use tokio::sync::broadcast::error::TryRecvError;
-use tokio::sync::broadcast::Receiver;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::commands::{Builtin, CommandRegistry, Panel, ParsedCommand};
@@ -25,6 +23,7 @@ use crate::keymap::{map_key_with_question_mode, Action};
 use crate::model_picker::ModelPicker;
 use crate::mouse::Selection;
 use crate::theme::Theme;
+use aox_ui::{UiController, UiIntent};
 
 /// The transcript rows drawn in the last frame, with the screen row their
 /// first line occupied.
@@ -301,11 +300,10 @@ pub struct App {
         )>,
     >,
     pub hits: Vec<HitRegion>,
+    pub ui: Option<UiController>,
     pub transcript_view: Option<TranscriptView>,
     press: Option<(u16, u16)>,
     pending_click: Option<HitAction>,
-    core: Option<CoreHandle>,
-    events: Option<Receiver<CoreEvent>>,
 }
 
 impl App {
@@ -440,11 +438,10 @@ impl App {
             provider_tests: BTreeMap::new(),
             provider_test_rx: None,
             hits: Vec::new(),
+            ui: None,
             transcript_view: None,
             press: None,
             pending_click: None,
-            core: None,
-            events: None,
         }
     }
 
@@ -461,12 +458,12 @@ impl App {
 
     #[must_use]
     pub fn has_core(&self) -> bool {
-        self.core.is_some()
+        self.ui.as_ref().is_some_and(UiController::is_attached)
     }
 
     #[must_use]
     pub fn session_id(&self) -> Option<aox_api::SessionId> {
-        self.core.as_ref().map(CoreHandle::session_id)
+        self.ui.as_ref().and_then(UiController::session_id)
     }
 
     #[must_use]
@@ -538,11 +535,11 @@ impl App {
         self.sync_projections(&snapshot);
         self.projections = Some(snapshot);
         self.queued_inputs = core.queue().map_or(0, |queue| queue.len());
-        self.catalog = core.provider_catalog();
-        self.model_selection = core.selection_view();
+        let (ui, initial) = UiController::attach(core, aox_api::SelectionSource::Tui);
+        self.catalog = initial.catalog;
+        self.model_selection = initial.selection;
         self.transcript_dirty = true;
-        self.events = Some(core.subscribe());
-        self.core = Some(core);
+        self.ui = Some(ui);
         self
     }
 
@@ -751,7 +748,11 @@ impl App {
                 self.settings_open = false;
                 self.diagnostics_open = false;
                 self.task_selected = 0;
-                self.tasks = self.core.as_ref().map_or_else(Vec::new, CoreHandle::tasks);
+                self.tasks = self
+                    .ui
+                    .as_ref()
+                    .and_then(UiController::core)
+                    .map_or_else(Vec::new, CoreHandle::tasks);
             }
             Action::JobsOpen => {
                 self.help_open = false;
@@ -784,7 +785,7 @@ impl App {
             }
             Action::CompactSession => {
                 self.help_open = false;
-                match &self.core {
+                match self.ui.as_ref().and_then(UiController::core) {
                     Some(core) => {
                         if let Err(error) = core.compact() {
                             self.error = Some(error.notice());
@@ -995,12 +996,12 @@ impl App {
 
     pub fn open_model_picker(&mut self) {
         self.help_open = false;
-        let Some(core) = &self.core else {
+        let Some(ui) = &self.ui else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
-        self.catalog = core.provider_catalog();
-        self.model_selection = core.selection_view();
+        self.catalog = ui.catalog();
+        self.model_selection = ui.selection();
         let Some(catalog) = &self.catalog else {
             self.error = Some(Notice::new(
                 aox_api::ErrorCode::CoreConfig,
@@ -1111,20 +1112,28 @@ impl App {
         let Some(selection) = self.model_picker.as_ref().and_then(ModelPicker::selection) else {
             return;
         };
-        let Some(core) = &self.core else {
-            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
-            return;
+        let result = {
+            let Some(ui) = &mut self.ui else {
+                self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+                return;
+            };
+            ui.dispatch(UiIntent::SelectModel {
+                selection,
+                scope: aox_api::SelectionScope::Session,
+            })
         };
-        match core.select_model(selection, aox_api::SelectionSource::Tui) {
-            Ok(view) => {
-                self.model_selection = view;
+        match result {
+            Ok(outcome) => {
+                if let Some(view) = outcome.selection {
+                    self.model_selection = view;
+                }
                 self.model_picker = None;
                 if !self.model_selection.pending {
                     self.error = None;
                 }
             }
             Err(error) => {
-                self.error = Some(Notice::new(error.code(), error.to_string()));
+                self.error = Some(error.notice());
             }
         }
         self.dirty = true;
@@ -1132,7 +1141,9 @@ impl App {
 
     pub fn open_providers(&mut self) {
         self.help_open = false;
-        if let Some(core) = &self.core {
+        if let Some(ui) = &self.ui {
+            self.catalog = ui.catalog();
+        } else if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
             self.catalog = core.provider_catalog();
         }
         self.providers_open = true;
@@ -1211,18 +1222,25 @@ impl App {
             self.provider_notice = Some("the credential is empty".to_string());
             return;
         }
-        let Some(core) = &self.core else {
-            self.provider_notice = Some("the core is unavailable".to_string());
-            return;
+        let result = {
+            let Some(ui) = &mut self.ui else {
+                self.provider_notice = Some("the core is unavailable".to_string());
+                return;
+            };
+            ui.dispatch(UiIntent::SetCredential {
+                provider: provider.clone(),
+                secret: aox_api::SecretString::new(secret.trim()),
+            })
+            .map(|_| (ui.catalog(), ui.selection()))
         };
-        match core.set_provider_credential(&provider, secret.trim()) {
-            Ok(catalog) => {
+        match result {
+            Ok((catalog, selection)) => {
                 self.catalog = catalog;
+                self.model_selection = selection;
                 self.provider_notice = Some(format!("{provider}: credential stored"));
-                self.model_selection = core.selection_view();
             }
             Err(error) => {
-                self.provider_notice = Some(format!("{provider}: {}", error.message));
+                self.provider_notice = Some(format!("{provider}: {error}"));
             }
         }
         self.dirty = true;
@@ -1232,34 +1250,43 @@ impl App {
         let Some(provider) = self.selected_provider_id() else {
             return;
         };
-        let Some(core) = &self.core else {
-            self.provider_notice = Some("the core is unavailable".to_string());
-            return;
+        let result = {
+            let Some(ui) = &mut self.ui else {
+                self.provider_notice = Some("the core is unavailable".to_string());
+                return;
+            };
+            ui.dispatch(UiIntent::ClearCredential {
+                provider: provider.clone(),
+            })
+            .map(|_| (ui.catalog(), ui.selection()))
         };
-        match core.clear_provider_credential(&provider) {
-            Ok(catalog) => {
+        match result {
+            Ok((catalog, selection)) => {
                 self.catalog = catalog;
+                self.model_selection = selection;
                 self.provider_notice = Some(format!("{provider}: credential cleared"));
-                self.model_selection = core.selection_view();
             }
             Err(error) => {
-                self.provider_notice = Some(format!("{provider}: {}", error.message));
+                self.provider_notice = Some(format!("{provider}: {error}"));
             }
         }
         self.dirty = true;
     }
 
     fn reload_providers(&mut self) {
-        let Some(core) = &self.core else {
-            return;
+        let result = {
+            let Some(ui) = &mut self.ui else {
+                return;
+            };
+            ui.dispatch(UiIntent::ReloadCatalog).map(|_| ui.catalog())
         };
-        match core.reload_catalog() {
+        match result {
             Ok(catalog) => {
                 self.catalog = catalog;
                 self.provider_notice = Some("catalog reloaded".to_string());
             }
             Err(error) => {
-                self.provider_notice = Some(error.message);
+                self.provider_notice = Some(error.to_string());
             }
         }
         self.dirty = true;
@@ -1269,7 +1296,7 @@ impl App {
         let Some(provider) = self.selected_provider_id() else {
             return;
         };
-        let Some(core) = self.core.clone() else {
+        let Some(core) = self.ui.as_ref().and_then(|ui| ui.core().cloned()) else {
             self.provider_notice = Some("the core is unavailable".to_string());
             return;
         };
@@ -1667,7 +1694,7 @@ impl App {
             }
             ParsedCommand::Prompt(prompt) => {
                 if !prompt.allowed_tools.is_empty() {
-                    if let Some(core) = &self.core {
+                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                         if let Err(error) = core.grant_tools(&prompt.allowed_tools) {
                             self.error = Some(error.notice());
                             return;
@@ -1675,7 +1702,7 @@ impl App {
                     }
                 }
                 if prompt.model.is_some() || prompt.effort.is_some() {
-                    if let Some(core) = &self.core {
+                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                         if let Err(error) =
                             core.set_model_override(prompt.model.clone(), prompt.effort.clone())
                         {
@@ -1697,7 +1724,7 @@ impl App {
                 text,
                 allowed_tools,
             } => {
-                if let Some(core) = &self.core {
+                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                     if let Err(error) = core.grant_tools(&allowed_tools) {
                         self.error = Some(error.notice());
                         return;
@@ -1725,7 +1752,7 @@ impl App {
     }
 
     fn submit_message_text(&mut self, original: &str, message_text: &str, priority: QueuePriority) {
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
@@ -1737,7 +1764,11 @@ impl App {
         } else {
             std::path::PathBuf::from(&self.diagnostics.workspace)
         };
-        let store = self.core.as_ref().map(|core| core.attachments());
+        let store = self
+            .ui
+            .as_ref()
+            .and_then(UiController::core)
+            .map(|core| core.attachments());
         let message =
             match crate::attachments::user_message(message_text, &workspace, store.as_deref()) {
                 Ok(message) => message,
@@ -1777,7 +1808,7 @@ impl App {
         let Some(message) = self.later_queue.first().cloned() else {
             return;
         };
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             return;
         };
         if core.submit_message(message).is_ok() {
@@ -1914,42 +1945,38 @@ impl App {
             self.refresh_mcp();
             self.dirty = true;
         }
-        let mut drained = Vec::new();
-        let mut lagged = false;
-        if let Some(events) = &mut self.events {
-            loop {
-                match events.try_recv() {
-                    Ok(event) => drained.push(event),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Lagged(dropped)) => {
-                        lagged = true;
-                        self.error_from_event = true;
-                        self.error = Some(Notice::new(
-                            aox_api::ErrorCode::EventLag,
-                            format!("dropped {dropped}"),
-                        ));
-                    }
-                    Err(TryRecvError::Closed) => {
-                        self.error_from_event = true;
-                        self.error = Some(Notice::plain(aox_api::ErrorCode::CoreClosed));
-                        break;
-                    }
-                }
-            }
+        let poll = self
+            .ui
+            .as_mut()
+            .map(UiController::poll_events)
+            .unwrap_or_default();
+        if let Some(dropped) = poll.lagged {
+            self.error_from_event = true;
+            self.error = Some(Notice::new(
+                aox_api::ErrorCode::EventLag,
+                format!("dropped {dropped}"),
+            ));
         }
-        let had_events = !drained.is_empty();
-        for event in drained {
+        if poll.closed {
+            self.error_from_event = true;
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreClosed));
+        }
+        let had_events = !poll.events.is_empty();
+        for event in poll.events {
+            if let Some(ui) = &mut self.ui {
+                ui.observe(&event);
+            }
             self.apply_event(event);
         }
-        if lagged {
-            if let Some(core) = &self.core {
+        if poll.lagged.is_some() {
+            if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                 self.status = core.status();
                 self.queued_inputs = core
                     .queue()
                     .map_or(self.queued_inputs, |queue| queue.next_turn.len());
             }
         }
-        if let Some(core) = &self.core {
+        if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
             let tasks = core.tasks();
             if self.tasks != tasks {
                 self.tasks = tasks;
@@ -2174,7 +2201,7 @@ impl App {
             ParsedCommand::Goal(args) => self.run_goal_command(&args),
             ParsedCommand::Prompt(prompt) => {
                 if !prompt.allowed_tools.is_empty() {
-                    if let Some(core) = &self.core {
+                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                         if let Err(error) = core.grant_tools(&prompt.allowed_tools) {
                             self.error = Some(error.notice());
                             return;
@@ -2182,7 +2209,7 @@ impl App {
                     }
                 }
                 if prompt.model.is_some() || prompt.effort.is_some() {
-                    if let Some(core) = &self.core {
+                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                         if let Err(error) =
                             core.set_model_override(prompt.model.clone(), prompt.effort.clone())
                         {
@@ -2199,7 +2226,7 @@ impl App {
                 text,
                 allowed_tools,
             } => {
-                if let Some(core) = &self.core {
+                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                     if let Err(error) = core.grant_tools(&allowed_tools) {
                         self.error = Some(error.notice());
                         return;
@@ -2521,7 +2548,7 @@ impl App {
     }
 
     fn plan_command(&mut self, args: &str) {
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
@@ -2536,7 +2563,7 @@ impl App {
     }
 
     fn run_goal_command(&mut self, args: &str) {
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
@@ -2592,7 +2619,7 @@ impl App {
             self.open_directory_picker(DirectoryPurpose::WorkingDirectory, trust);
             return;
         }
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
@@ -2616,7 +2643,7 @@ impl App {
             self.open_directory_picker(DirectoryPurpose::AdditionalRoot, trust);
             return;
         }
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
@@ -2683,7 +2710,7 @@ impl App {
     }
 
     fn apply_directory(&mut self, path: &Path, trust: bool, purpose: DirectoryPurpose) {
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
@@ -2854,7 +2881,7 @@ impl App {
                     _ => {
                         if let Some(mode) = patch.permission_mode {
                             self.diagnostics.permission_mode = mode.as_str().to_string();
-                            if let Some(core) = &self.core {
+                            if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                                 core.set_permission_mode(mode);
                             }
                         }
@@ -2959,7 +2986,7 @@ impl App {
     }
 
     fn export_diagnostics(&mut self) {
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
@@ -2983,18 +3010,24 @@ impl App {
     }
 
     fn reload_policy(&mut self) {
-        let Some(core) = &mut self.core else {
-            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
-            return;
-        };
-        match core.reload_managed_policy() {
-            Ok(()) => self.diagnostics = core.diagnostics(),
-            Err(error) => self.error = Some(error.notice()),
+        let result = self.ui.as_mut().map(UiController::reload_policy);
+        match result {
+            Some(Ok(())) => {
+                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
+                    self.diagnostics = core.diagnostics();
+                }
+            }
+            Some(Err(error)) => self.error = Some(error.notice()),
+            None => self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable)),
         }
     }
 
     fn refresh_schedules(&mut self) {
-        let service = self.core.as_ref().map(|core| core.schedule());
+        let service = self
+            .ui
+            .as_ref()
+            .and_then(UiController::core)
+            .map(|core| core.schedule());
         self.schedules = service
             .as_ref()
             .map_or_else(Vec::new, |service| service.list());
@@ -3019,9 +3052,10 @@ impl App {
                 }
             }
             Action::Char('p') => {
-                if let (Some(core), Some(task)) =
-                    (&self.core, self.schedules.get(self.schedule_selected))
-                {
+                if let (Some(core), Some(task)) = (
+                    self.ui.as_ref().and_then(UiController::core),
+                    self.schedules.get(self.schedule_selected),
+                ) {
                     let active = task.status != aox_api::ScheduleStatus::Active;
                     match core
                         .schedule()
@@ -3037,9 +3071,10 @@ impl App {
                 }
             }
             Action::Char('r') => {
-                if let (Some(core), Some(task)) =
-                    (&self.core, self.schedules.get(self.schedule_selected))
-                {
+                if let (Some(core), Some(task)) = (
+                    self.ui.as_ref().and_then(UiController::core),
+                    self.schedules.get(self.schedule_selected),
+                ) {
                     match core.schedule().run_now(task.id) {
                         Ok(_) => self.schedule_notice = Some("delivery requested".to_string()),
                         Err(error) => self.schedule_notice = Some(error.to_string()),
@@ -3048,9 +3083,10 @@ impl App {
                 }
             }
             Action::Char('d') => {
-                if let (Some(core), Some(task)) =
-                    (&self.core, self.schedules.get(self.schedule_selected))
-                {
+                if let (Some(core), Some(task)) = (
+                    self.ui.as_ref().and_then(UiController::core),
+                    self.schedules.get(self.schedule_selected),
+                ) {
                     match core.schedule().delete(task.id, Some(task.updated_at_ms)) {
                         Ok(()) => self.schedule_notice = Some("deleted".to_string()),
                         Err(error) => self.schedule_notice = Some(error.to_string()),
@@ -3069,8 +3105,9 @@ impl App {
 
     fn refresh_jobs(&mut self) {
         self.jobs = self
-            .core
+            .ui
             .as_ref()
+            .and_then(UiController::core)
             .map_or_else(Vec::new, |core| core.jobs().list());
         self.job_selected = self.job_selected.min(self.jobs.len().saturating_sub(1));
     }
@@ -3089,7 +3126,10 @@ impl App {
                 }
             }
             Action::Char('k') => {
-                if let (Some(core), Some(job)) = (&self.core, self.jobs.get(self.job_selected)) {
+                if let (Some(core), Some(job)) = (
+                    self.ui.as_ref().and_then(UiController::core),
+                    self.jobs.get(self.job_selected),
+                ) {
                     let _ = core
                         .jobs()
                         .kill(job.id, Some("stopped from the jobs panel"));
@@ -3119,7 +3159,10 @@ impl App {
                 }
             }
             Action::Char('s') => {
-                if let (Some(core), Some(task)) = (&self.core, self.tasks.get(self.task_selected)) {
+                if let (Some(core), Some(task)) = (
+                    self.ui.as_ref().and_then(UiController::core),
+                    self.tasks.get(self.task_selected),
+                ) {
                     if task.status == SubagentTaskStatus::Running {
                         core.stop_task(task.id);
                         self.tasks = core.tasks();
@@ -3167,7 +3210,7 @@ impl App {
     }
 
     fn refresh_discover(&mut self) {
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.discover.clear();
             return;
         };
@@ -3207,8 +3250,9 @@ impl App {
                     return;
                 };
                 match self
-                    .core
+                    .ui
                     .as_ref()
+                    .and_then(UiController::core)
                     .map(|core| core.plugin_market_install(&plugin.id, &version))
                 {
                     Some(Ok(installed)) => {
@@ -3225,8 +3269,9 @@ impl App {
                     return;
                 };
                 match self
-                    .core
+                    .ui
                     .as_ref()
+                    .and_then(UiController::core)
                     .map(|core| core.plugin_market_rollback(&plugin.id))
                 {
                     Some(Ok(version)) => {
@@ -3240,8 +3285,9 @@ impl App {
             }
             Action::Char('g') | Action::Char('G') => {
                 match self
-                    .core
+                    .ui
                     .as_ref()
+                    .and_then(UiController::core)
                     .map(|core| core.plugin_market_collect_orphans())
                 {
                     Some(Ok(removed)) if removed.is_empty() => {
@@ -3278,7 +3324,7 @@ impl App {
     }
 
     fn refresh_mcp(&mut self) {
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.mcp_servers.clear();
             return;
         };
@@ -3311,8 +3357,9 @@ impl App {
                     return;
                 };
                 match self
-                    .core
+                    .ui
                     .as_ref()
+                    .and_then(UiController::core)
                     .map(|core| core.mcp_restart(&server.name))
                 {
                     Some(Ok(())) => {
@@ -3330,8 +3377,9 @@ impl App {
                 };
                 let enabled = !server.enabled;
                 match self
-                    .core
+                    .ui
                     .as_ref()
+                    .and_then(UiController::core)
                     .map(|core| core.mcp_set_enabled(&server.name, enabled))
                 {
                     Some(Ok(())) => {
@@ -3349,8 +3397,9 @@ impl App {
             }
             Action::Char('b') | Action::Char('B') => {
                 match self
-                    .core
+                    .ui
                     .as_ref()
+                    .and_then(UiController::core)
                     .map(|core| core.mcp_add_browser_preset(aox_types::BrowserPreset::Playwright))
                 {
                     Some(Ok(())) => {
@@ -3366,7 +3415,12 @@ impl App {
                 let Some(server) = self.selected_mcp() else {
                     return;
                 };
-                match self.core.as_ref().map(|core| core.mcp_probe(&server.name)) {
+                match self
+                    .ui
+                    .as_ref()
+                    .and_then(UiController::core)
+                    .map(|core| core.mcp_probe(&server.name))
+                {
                     Some(Ok(probe)) if probe.ok => {
                         self.mcp_notice = Some(format!(
                             "{}: {} tools in {} ms",
@@ -3386,8 +3440,9 @@ impl App {
                     return;
                 };
                 match self
-                    .core
+                    .ui
                     .as_ref()
+                    .and_then(UiController::core)
                     .map(|core| core.mcp_begin_oauth(&server.name))
                 {
                     Some(Ok(attempt)) => {
@@ -3405,8 +3460,9 @@ impl App {
                     return;
                 };
                 match self
-                    .core
+                    .ui
                     .as_ref()
+                    .and_then(UiController::core)
                     .map(|core| core.mcp_cancel_oauth(&server.name))
                 {
                     Some(Ok(())) => {
@@ -3456,7 +3512,7 @@ impl App {
     }
 
     fn refresh_queue(&mut self) {
-        match &self.core {
+        match self.ui.as_ref().and_then(UiController::core) {
             Some(core) => match core.queue() {
                 Ok(queue) => {
                     self.queue = queue;
@@ -3493,9 +3549,11 @@ impl App {
                     input.pop();
                 }
                 Action::Submit => {
-                    if let (Some(core), Some(id), Some(text)) =
-                        (&self.core, self.queue_edit_id, self.queue_edit.clone())
-                    {
+                    if let (Some(core), Some(id), Some(text)) = (
+                        self.ui.as_ref().and_then(UiController::core),
+                        self.queue_edit_id,
+                        self.queue_edit.clone(),
+                    ) {
                         if let Err(error) = core.edit_queued(id, text) {
                             self.error = Some(error.notice());
                         }
@@ -3535,7 +3593,7 @@ impl App {
             Action::Char('d') | Action::Char('D') => {
                 if let Some(entry) = entries.get(self.queue_selected) {
                     let id = entry.id;
-                    if let Some(core) = &self.core {
+                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                         if let Err(error) = core.remove_queued(id) {
                             self.error = Some(error.notice());
                         } else {
@@ -3547,7 +3605,7 @@ impl App {
             }
             Action::Char('s') | Action::Char('S') => {
                 if let Some(entry) = entries.get(self.queue_selected) {
-                    if let Some(core) = &self.core {
+                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
                         let text = entry.text.clone();
                         let id = entry.id;
                         if let Err(error) = core.remove_queued(id) {
@@ -3702,7 +3760,7 @@ impl App {
     }
 
     fn cancel_turn(&mut self) {
-        if let Some(core) = &self.core {
+        if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
             let _ = core.cancel(AbortReason::UserCancel, false);
         }
     }
@@ -3731,7 +3789,7 @@ impl App {
             Action::Submit => self.picker_choose(),
             Action::Escape => {
                 self.picker = None;
-                if self.core.is_none() {
+                if !self.ui.as_ref().is_some_and(UiController::is_attached) {
                     self.switch_to = Some(None);
                 }
             }
@@ -3765,7 +3823,7 @@ impl App {
 
     #[must_use]
     pub fn core_session_id(&self) -> Option<SessionId> {
-        self.core.as_ref().map(|core| core.session_id())
+        self.ui.as_ref().and_then(UiController::session_id)
     }
 
     pub fn open_sessions(&mut self) {
@@ -3883,7 +3941,7 @@ impl App {
         let Some(root) = &self.session_root else {
             return;
         };
-        let keep = self.core.as_ref().map(|core| core.session_id());
+        let keep = self.ui.as_ref().and_then(UiController::session_id);
         match aox_api::prune_sessions(root, keep, self.retention_days, true) {
             Ok(preview) => {
                 if let Some(picker) = &mut self.picker {
@@ -3927,7 +3985,7 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let keep = self.core.as_ref().map(|core| core.session_id());
+        let keep = self.ui.as_ref().and_then(UiController::session_id);
         match aox_api::prune_selected(root, &ids, keep, self.retention_days) {
             Ok(()) => {
                 if let Some(picker) = &mut self.picker {
@@ -4067,7 +4125,7 @@ impl App {
         let Some(question) = self.pending_question.clone() else {
             return;
         };
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
@@ -4086,7 +4144,7 @@ impl App {
         let Some(approval) = self.pending_approval.clone() else {
             return;
         };
-        let Some(core) = &self.core else {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
         };
@@ -4235,8 +4293,8 @@ fn pending_tool(messages: &[Message]) -> Option<String> {
 
 impl Drop for App {
     fn drop(&mut self) {
-        if let Some(core) = &self.core {
-            let _ = core.shutdown();
+        if let Some(ui) = &mut self.ui {
+            ui.shutdown();
         }
     }
 }
@@ -4330,7 +4388,11 @@ mod tests {
         app.submit();
         assert!(app.error.is_none(), "{:?}", app.error);
         assert_eq!(
-            app.core.as_ref().unwrap().additional_directories(),
+            app.ui
+                .as_ref()
+                .and_then(UiController::core)
+                .unwrap()
+                .additional_directories(),
             vec![sibling
                 .canonicalize()
                 .unwrap()

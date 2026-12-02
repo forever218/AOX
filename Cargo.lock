@@ -606,6 +606,7 @@ dependencies = [
  "aox-tools",
  "aox-tools-builtin",
  "aox-types",
+ "aox-ui",
  "base64 0.22.1",
  "crossterm",
  "image",
@@ -630,6 +631,21 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "uuid",
+]
+
+[[package]]
+name = "aox-ui"
+version = "0.1.1"
+dependencies = [
+ "aox-api",
+ "aox-commands",
+ "aox-config",
+ "aox-i18n",
+ "aox-types",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

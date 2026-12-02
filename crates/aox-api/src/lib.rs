@@ -9,6 +9,7 @@ mod metrics;
 mod profiles;
 mod projections;
 mod runtime;
+mod snapshot;
 mod subagents;
 mod team_gate;
 mod trace;
@@ -29,7 +30,7 @@ use aox_agent::{
 use aox_attachment::AttachmentStore;
 use aox_config::AoxConfig;
 pub use aox_config::ProviderAuth;
-pub use aox_credentials::{CredentialInfo, CredentialSource};
+pub use aox_credentials::{CredentialInfo, CredentialSource, SecretString};
 use aox_goal::{GoalProjection, GoalService};
 use aox_jobs::{job_completion_notice, JobNotifier, JobService};
 use aox_llm::{LlmAdapter, MockAdapter, StreamChunk};
@@ -93,6 +94,7 @@ pub use catalog::{
 pub use metrics::MetricsView;
 pub use profiles::{apply_profile, AppliedProfile, ProfileRegistry, SettingsPatch};
 pub use runtime::{Runtime, RuntimeBuilder, RuntimeProviders, SessionWorkspace, WorkspaceProvider};
+pub use snapshot::{CoreSnapshot, TypedProjections};
 
 use crate::metrics::Metrics;
 pub use projections::{
@@ -3117,6 +3119,7 @@ pub struct CoreHandle {
     events: broadcast::Sender<CoreEvent>,
     inbox: Arc<InboxWriter>,
     projections: Arc<Mutex<ProjectionRegistry>>,
+    view: SharedView,
     start_gate: Arc<StartGate>,
     session_id: SessionId,
     status: Arc<Mutex<AgentStatus>>,
@@ -3885,6 +3888,7 @@ impl CoreHandle {
         let goal_round_driver = Arc::new(AtomicBool::new(true));
         let thread_driver = goal_round_driver.clone();
         let thread_selection = selection.clone();
+        let handle_view = view.clone();
         let pending_selection = Arc::new(Mutex::new(None));
         let thread_pending_selection = pending_selection.clone();
         let thread = std::thread::Builder::new()
@@ -3976,6 +3980,7 @@ impl CoreHandle {
             events,
             inbox,
             projections,
+            view: handle_view,
             start_gate,
             session_id,
             status,
@@ -7040,6 +7045,22 @@ fn apply_view(view: &SharedView, event: &SessionEvent, events: &broadcast::Sende
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Folds events the view retained after the registry's last applied sequence.
+/// Callers must hold the view lock and then the projection lock.
+fn catch_up_projections(session_view: &SessionView, registry: &mut ProjectionRegistry) {
+    let start = if registry.applied() == 0 {
+        0
+    } else {
+        session_view
+            .events()
+            .partition_point(|event| event.seq <= registry.as_of_seq())
+    };
+    for event in &session_view.events()[start..] {
+        registry.apply(event);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_conversation(
     view: &SharedView,
     projections: &Arc<Mutex<ProjectionRegistry>>,
@@ -7071,16 +7092,7 @@ fn send_conversation(
         let mut registry = projections
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let start = if registry.applied() == 0 {
-            0
-        } else {
-            session_view
-                .events()
-                .partition_point(|event| event.seq <= registry.as_of_seq())
-        };
-        for event in &session_view.events()[start..] {
-            registry.apply(event);
-        }
+        catch_up_projections(session_view, &mut registry);
         if let Some(projection) = registry.projection_mut::<StatusProjection>("status") {
             projection.set(status, last_error.clone());
         }

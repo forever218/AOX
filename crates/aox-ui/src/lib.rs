@@ -1,0 +1,35 @@
+//! Renderer-free UI kernel.
+//!
+//! The kernel owns transient UI state shared by the TUI, a future GUI, and
+//! headless adapters: the overlay stack, list and picker selection, composer
+//! text, and shared preferences. It defines semantic intents but no rendering
+//! types and no provider/model literals.
+//!
+//! Renderers own focus, hover, viewport, layout rectangles, hit maps, cursor
+//! placement, and drawn cells.
+
+#![forbid(unsafe_code)]
+
+pub mod action;
+pub mod composer;
+pub mod controller;
+pub mod host;
+pub mod intent;
+pub mod list;
+pub mod overlay;
+pub mod picker;
+pub mod preferences;
+pub mod snapshot;
+pub mod view;
+
+pub use action::{ActionDescriptor, ActionId, ActionPayload, ActionRef};
+pub use composer::{ComposerState, SubmitPriority};
+pub use controller::{EventPoll, UiController};
+pub use host::{Attention, ComposerDraft, SessionsView, UiHost};
+pub use intent::{UiError, UiIntent, UiOutcome};
+pub use list::{ListId, ListModel};
+pub use overlay::{OverlayEntry, OverlayId, OverlayKind, OverlayStack};
+pub use picker::{PickerId, PickerModel};
+pub use preferences::{RecentRoute, UiPreferences};
+pub use snapshot::UiSnapshot;
+pub use view::ViewAction;

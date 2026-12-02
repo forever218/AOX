@@ -1721,6 +1721,18 @@ selection semantics is misleading.
 
 ### 10.2 V3b: shared kernel, full surfaces, GUI contract
 
+V3b-01 implementation note: `aox-ui` exists with renderer-free `OverlayStack`,
+`ListModel`, `PickerModel`, `ComposerState`, preferences, action descriptors,
+`UiSnapshot`/`UiIntent`, `UiController`, and a library-only `UiHost`.
+`CoreHandle::snapshot()` now captures `CoreSnapshot` under the documented
+view -> projections order, catches the registry up from the retained view, and
+releases both before reading the queue. Metrics and goal remain live service
+reads outside the watermark, and selection is composed from the captured
+projection plus the pending/degraded runtime values. `App` no longer stores a
+`CoreHandle` or event receiver; `UiController::core()` remains a documented
+transitional read accessor until the remaining surfaces migrate in V3b-02/03.
+`SessionHost` still parks `App`s, so `UiHost` adoption is deferred.
+
 | ID | Work package | Depends | Acceptance |
 |---|---|---|---|
 | V3b-01 | Extract the renderer-free `aox-ui` kernel: `UiHost`/`UiController`, snapshot/intent protocol, overlay/list/picker/composer models; migrate V3a controls | V3a-03, V3a-05 | No ratatui/egui dependency; controller sole CoreHandle owner; existing V3a tests unchanged |

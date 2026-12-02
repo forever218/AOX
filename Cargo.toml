@@ -43,6 +43,7 @@ aox-team = { path = "crates/aox-team" }
 aox-memory = { path = "crates/aox-memory" }
 aox-subagent = { path = "crates/aox-subagent" }
 aox-api = { path = "crates/aox-api" }
+aox-ui = { path = "crates/aox-ui" }
 aox-tui = { path = "crates/aox-tui" }
 aox-gui = { path = "crates/aox-gui" }
 aox-testkit = { path = "crates/aox-testkit" }

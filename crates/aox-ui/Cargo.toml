@@ -1,0 +1,23 @@
+[package]
+name = "aox-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Renderer-free UI kernel: snapshots, intents, overlays, lists, and composer state"
+
+[dependencies]
+aox-api.workspace = true
+aox-commands.workspace = true
+aox-config.workspace = true
+aox-i18n.workspace = true
+aox-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
