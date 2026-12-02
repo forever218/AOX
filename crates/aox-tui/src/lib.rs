@@ -42,6 +42,7 @@ use ratatui::Terminal;
 use crate::app::App;
 use crate::host::SessionHost;
 use crate::launch::LaunchArgs;
+use crate::theme::Theme;
 use crate::trust::TrustChoice;
 
 /// Fatal startup failures keep a stable code and a redacted detail on stderr.
@@ -111,6 +112,7 @@ pub fn run(args: LaunchArgs) -> Result<()> {
                 }
             }
         }
+        let theme = Theme::from_setting(config.ui.theme, config.ui.plain);
         let mut settings = startup::core_settings(&config, cwd.clone());
         settings.trust_project = trusted;
         settings.launch_cwd = Some(cwd.clone());
@@ -135,6 +137,7 @@ pub fn run(args: LaunchArgs) -> Result<()> {
                     &session_root,
                     locale,
                     config.session.retention_days,
+                    theme,
                     startup_error.take(),
                     &mut draft_input,
                     args.read_only,
@@ -187,6 +190,7 @@ pub fn run(args: LaunchArgs) -> Result<()> {
                             let mut app = App::new(i18n)
                                 .with_session_root(std::path::PathBuf::from(session_root.clone()))
                                 .with_retention_days(config.session.retention_days)
+                                .with_theme(theme)
                                 .with_notifications(config.ui.notifications)
                                 .with_core(core);
                             if !draft_input.is_empty() {
@@ -204,6 +208,7 @@ pub fn run(args: LaunchArgs) -> Result<()> {
                                 &session_root,
                                 locale,
                                 config.session.retention_days,
+                                theme,
                                 Some(error.notice()),
                                 &mut draft_input,
                                 args.read_only,
@@ -238,11 +243,13 @@ pub fn run(args: LaunchArgs) -> Result<()> {
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_picker(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     session_root: &str,
     locale: Locale,
     retention_days: u32,
+    theme: Theme,
     error: Option<Notice>,
     draft: &mut String,
     read_only: bool,
@@ -251,7 +258,8 @@ fn run_picker(
         .map_err(|error| coded(ErrorCode::Locale, "failed to load locale", error))?;
     let mut app = App::new(i18n)
         .with_session_root(std::path::PathBuf::from(session_root.to_string()))
-        .with_retention_days(retention_days);
+        .with_retention_days(retention_days)
+        .with_theme(theme);
     if !draft.is_empty() {
         app.cursor = draft.len();
         app.input = std::mem::take(draft);

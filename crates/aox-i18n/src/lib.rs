@@ -11,6 +11,8 @@ pub enum Locale {
     #[default]
     EnUs,
     ZhCn,
+    /// Test-only locale: English wrapped in markers to expose truncation.
+    Pseudo,
 }
 
 impl Locale {
@@ -19,6 +21,7 @@ impl Locale {
         match self {
             Self::EnUs => "en-US",
             Self::ZhCn => "zh-CN",
+            Self::Pseudo => "en-XA",
         }
     }
 
@@ -26,6 +29,8 @@ impl Locale {
     pub fn parse(value: &str) -> Self {
         if value.eq_ignore_ascii_case("zh-CN") || value.eq_ignore_ascii_case("zh") {
             Self::ZhCn
+        } else if value.eq_ignore_ascii_case("pseudo") || value.eq_ignore_ascii_case("en-XA") {
+            Self::Pseudo
         } else {
             Self::EnUs
         }
@@ -43,12 +48,15 @@ pub enum I18nError {
 pub struct I18n {
     locale: Locale,
     bundle: FluentBundle<FluentResource>,
+    pseudo: bool,
 }
 
 impl I18n {
     pub fn new(locale: Locale) -> Result<Self, I18nError> {
         let (language, text) = match locale {
-            Locale::EnUs => ("en-US", include_str!("../../../locales/en-US/main.ftl")),
+            Locale::EnUs | Locale::Pseudo => {
+                ("en-US", include_str!("../../../locales/en-US/main.ftl"))
+            }
             Locale::ZhCn => ("zh-CN", include_str!("../../../locales/zh-CN/main.ftl")),
         };
         let language: LanguageIdentifier =
@@ -64,7 +72,11 @@ impl I18n {
         bundle
             .add_resource(resource)
             .map_err(|errors| I18nError::Resource(format!("{errors:?}")))?;
-        Ok(Self { locale, bundle })
+        Ok(Self {
+            locale,
+            bundle,
+            pseudo: locale == Locale::Pseudo,
+        })
     }
 
     #[must_use]
@@ -93,9 +105,15 @@ impl I18n {
             bundle_args.set(*name, FluentValue::from(*value));
         }
         let args = (!args.is_empty()).then_some(&bundle_args);
-        self.bundle
+        let text = self
+            .bundle
             .format_pattern(pattern, args, &mut Vec::new())
-            .to_string()
+            .to_string();
+        if self.pseudo {
+            format!(">>{text}<<")
+        } else {
+            text
+        }
     }
 
     pub fn validate_parity() -> Result<(), I18nError> {

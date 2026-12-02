@@ -549,3 +549,26 @@ onboarding-pick-model = Pick a model (F9)
 onboarding-send = Send your first message
 help-filter = Search: { $query }
 help-empty = No matching actions
+
+theme-contrast = High contrast
+
+surface-approval = Approval
+surface-question = Question
+surface-confirm = Confirm
+surface-directory-picker = Directory Picker
+surface-sessions = Sessions
+surface-model-picker = Model Picker
+surface-providers = Providers
+surface-palette = Palette
+surface-activity = Activity
+surface-extensions = Extensions
+surface-notifications = Notifications
+surface-settings = Settings
+surface-diagnostics = Diagnostics
+surface-error-details = Error Details
+surface-search = Search
+surface-mention = Mention
+surface-info-panel = Info Panel
+surface-help = Help
+
+read-only = Read-only

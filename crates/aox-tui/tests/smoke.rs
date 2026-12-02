@@ -2242,7 +2242,7 @@ fn read_only_diagnostics_are_visible_in_the_header() {
         .draw(|frame| screens::render(frame, &mut app))
         .unwrap();
     let text = buffer_text(terminal.backend().buffer());
-    assert!(text.contains("read-only"));
+    assert!(text.contains("Read-only"));
 }
 
 #[test]

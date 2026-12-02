@@ -8,13 +8,14 @@ use aox_i18n::I18n;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Alignment;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use ratatui::Terminal;
 
 use crate::screens::centered_rect;
+use crate::theme::token;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrustChoice {
@@ -116,26 +117,26 @@ pub fn render(frame: &mut Frame<'_>, workspace: &Path, i18n: &I18n) {
         Line::from(Span::styled(
             workspace.display().to_string(),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(token::ACCENT)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(Span::styled(
             i18n.text("trust-warning"),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(token::WARNING),
         )),
         Line::from(""),
         Line::from(Span::styled(
             i18n.text("trust-allow"),
-            Style::default().fg(Color::Green),
+            Style::default().fg(token::SUCCESS),
         )),
         Line::from(Span::styled(
             i18n.text("trust-deny"),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(token::SUBTLE),
         )),
         Line::from(Span::styled(
             i18n.text("trust-quit"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )),
     ];
     let paragraph = Paragraph::new(Text::from(lines))

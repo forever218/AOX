@@ -467,7 +467,7 @@ fn snapshot_activity_jobs() {
     let mut app = app();
     app.open_activity(ActivityTab::Jobs);
     app.jobs = vec![aox_api::JobView {
-        id: aox_api::JobId::new(),
+        id: "00000000-0000-0000-0000-000000000012".parse().unwrap(),
         kind: "shell".to_string(),
         label: "cargo test --workspace".to_string(),
         status: aox_api::JobStatus::Running,

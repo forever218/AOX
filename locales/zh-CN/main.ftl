@@ -549,3 +549,26 @@ onboarding-pick-model = 选择模型（F9）
 onboarding-send = 发送第一条消息
 help-filter = 搜索：{ $query }
 help-empty = 没有匹配的操作
+
+theme-contrast = 高对比度
+
+surface-approval = 审批
+surface-question = 问题
+surface-confirm = 确认
+surface-directory-picker = 目录选择
+surface-sessions = 会话
+surface-model-picker = 模型选择
+surface-providers = 提供商
+surface-palette = 命令面板
+surface-activity = 活动
+surface-extensions = 扩展
+surface-notifications = 通知
+surface-settings = 设置
+surface-diagnostics = 诊断
+surface-error-details = 错误详情
+surface-search = 搜索
+surface-mention = 提及
+surface-info-panel = 信息面板
+surface-help = 帮助
+
+read-only = 只读

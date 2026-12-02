@@ -719,3 +719,21 @@ ask = [\"write_file\"]
     assert!(error.message.contains("allow"));
     assert!(aox_config::ManagedPolicy::schema().schema.object.is_some());
 }
+
+#[test]
+fn ui_theme_and_plain_default_and_load() {
+    let (config, _) = AoxConfig::load(&ConfigSources::default()).unwrap();
+    assert_eq!(config.ui.theme, aox_config::UiTheme::Auto);
+    assert!(!config.ui.plain);
+
+    let temp = TempDir::new().unwrap();
+    let user = temp.path().join("user.toml");
+    std::fs::write(&user, "[ui]\ntheme = \"high_contrast\"\nplain = true\n").unwrap();
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(user),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    assert_eq!(config.ui.theme, aox_config::UiTheme::HighContrast);
+    assert!(config.ui.plain);
+}

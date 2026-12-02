@@ -155,7 +155,9 @@ V3b 再做 `aox-ui` kernel 提取、完整组件/焦点/hit 框架、Activity/Ex
 共享 Button/Dialog/Tabs/Table/Toast 模型、model picker 迁入 `aox-ui`）；
 V3b-03 已完成（Activity 合并任务/作业/计划/队列，Extensions 合并 MCP/插件/
 市场，通知中心与 toast，破坏性操作确认框，行内错误卡片，由 action catalog
-生成的可搜索帮助，空会话首跑清单）。
+生成的可搜索帮助，空会话首跑清单）；V3b-04 已完成（语义色 token、dark/light/
+mono/high-contrast、`[ui] theme/plain`、locale 覆盖与伪 locale 测试、CJK
+输入渲染；主题仍在 buffer 边界应用）。
 
 V3 明确不做：GUI 产品实现、`Turn` 级 override、模型可见的切换提示、跨 provider
 subagent、多前端 prompt lease、远程模型发现、完整 golden 矩阵。这些都留到后

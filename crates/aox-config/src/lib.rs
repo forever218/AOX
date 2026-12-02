@@ -875,6 +875,22 @@ pub struct UiSettings {
     pub locale: String,
     #[serde(default)]
     pub notifications: NotificationMode,
+    #[serde(default)]
+    pub theme: UiTheme,
+    /// Monochrome output with text markers instead of color-only state.
+    #[serde(default)]
+    pub plain: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+    Mono,
+    HighContrast,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -981,6 +997,8 @@ impl Default for UiSettings {
         Self {
             locale: default_locale(),
             notifications: NotificationMode::Bell,
+            theme: UiTheme::Auto,
+            plain: false,
         }
     }
 }

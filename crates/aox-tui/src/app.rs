@@ -472,6 +472,12 @@ impl App {
     }
 
     #[must_use]
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    #[must_use]
     pub fn with_notifications(mut self, mode: aox_config::NotificationMode) -> Self {
         self.notification_mode = mode;
         self
@@ -2488,9 +2494,11 @@ impl App {
                     "dark" => Theme::Dark,
                     "light" => Theme::Light,
                     "mono" => Theme::Mono,
+                    "contrast" | "high-contrast" => Theme::HighContrast,
                     "" => match self.theme {
                         Theme::Dark => Theme::Light,
-                        Theme::Light => Theme::Mono,
+                        Theme::Light => Theme::HighContrast,
+                        Theme::HighContrast => Theme::Mono,
                         Theme::Mono => Theme::Dark,
                     },
                     other => {
@@ -2504,6 +2512,7 @@ impl App {
                 let name = match self.theme {
                     Theme::Dark => self.i18n.text("theme-dark"),
                     Theme::Light => self.i18n.text("theme-light"),
+                    Theme::HighContrast => self.i18n.text("theme-contrast"),
                     Theme::Mono => self.i18n.text("theme-mono"),
                 };
                 self.info_panel = Some(InfoPanel::new(
@@ -3209,6 +3218,7 @@ impl App {
         let next = match self.i18n.locale() {
             aox_i18n::Locale::EnUs => aox_i18n::Locale::ZhCn,
             aox_i18n::Locale::ZhCn => aox_i18n::Locale::EnUs,
+            aox_i18n::Locale::Pseudo => aox_i18n::Locale::EnUs,
         };
         match self.i18n.set_locale(next) {
             Ok(()) => {
@@ -3267,6 +3277,7 @@ impl App {
                 let next = match self.i18n.locale() {
                     aox_i18n::Locale::EnUs => aox_i18n::Locale::ZhCn,
                     aox_i18n::Locale::ZhCn => aox_i18n::Locale::EnUs,
+                    aox_i18n::Locale::Pseudo => aox_i18n::Locale::EnUs,
                 };
                 match self.i18n.set_locale(next) {
                     Ok(()) => self.transcript_dirty = true,

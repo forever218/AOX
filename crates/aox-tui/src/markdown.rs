@@ -4,8 +4,10 @@
 //! pulling a full CommonMark engine into the TUI. Unsupported syntax stays
 //! literal; no construct can consume more than the input's line count.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+
+use crate::theme::token;
 
 pub fn lines(text: &str, base: Style) -> Vec<Line<'static>> {
     if text.is_empty() {
@@ -21,7 +23,7 @@ pub fn lines(text: &str, base: Style) -> Vec<Line<'static>> {
             if in_code {
                 out.push(Line::from(Span::styled(
                     "  └",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(token::MUTED),
                 )));
             } else {
                 let label = info.trim();
@@ -32,7 +34,7 @@ pub fn lines(text: &str, base: Style) -> Vec<Line<'static>> {
                 };
                 out.push(Line::from(Span::styled(
                     text,
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(token::MUTED),
                 )));
             }
             in_code = !in_code;
@@ -41,7 +43,7 @@ pub fn lines(text: &str, base: Style) -> Vec<Line<'static>> {
         if in_code {
             out.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(line.to_string(), Style::default().fg(Color::Cyan)),
+                Span::styled(line.to_string(), Style::default().fg(token::ACCENT)),
             ]));
             continue;
         }
@@ -52,20 +54,20 @@ pub fn lines(text: &str, base: Style) -> Vec<Line<'static>> {
         if let Some(heading) = heading(trimmed) {
             out.push(Line::from(Span::styled(
                 heading.to_string(),
-                base.fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                base.fg(token::ACCENT).add_modifier(Modifier::BOLD),
             )));
             continue;
         }
         if let Some(quote) = trimmed.strip_prefix("> ") {
-            let mut spans = vec![Span::styled("│ ", Style::default().fg(Color::DarkGray))];
-            spans.extend(inline(quote, base.fg(Color::DarkGray)));
+            let mut spans = vec![Span::styled("│ ", Style::default().fg(token::MUTED))];
+            spans.extend(inline(quote, base.fg(token::MUTED)));
             out.push(Line::from(spans));
             continue;
         }
         if is_rule(trimmed) {
             out.push(Line::from(Span::styled(
                 "────────",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
             continue;
         }
@@ -102,7 +104,7 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
         let marker = if rest.starts_with("**") {
             Some(("**", base.add_modifier(Modifier::BOLD)))
         } else if rest.starts_with('`') {
-            Some(("`", Style::default().fg(Color::Cyan)))
+            Some(("`", Style::default().fg(token::ACCENT)))
         } else if rest.starts_with('*') {
             Some(("*", base.add_modifier(Modifier::ITALIC)))
         } else {

@@ -65,3 +65,12 @@ fn error_reference_lists_every_code_and_key() {
         }
     }
 }
+
+#[test]
+fn pseudo_locale_exposes_hardcoded_widths() {
+    let pseudo = I18n::new(Locale::Pseudo).unwrap();
+    assert_eq!(pseudo.text("app-name"), ">>AOX<<");
+    assert_eq!(pseudo.text("missing-key"), "missing-key");
+    assert_eq!(Locale::parse("pseudo"), Locale::Pseudo);
+    assert_eq!(Locale::parse("en-XA"), Locale::Pseudo);
+}

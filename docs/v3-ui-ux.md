@@ -1786,6 +1786,19 @@ the empty transcript is a first-run checklist. Remaining divergence: queue
 removal stays immediate (it only discards unsent input), and a failed turn is
 retried by sending again rather than by an inline retry button.
 
+V3b-04 implementation note: widget sources paint semantic `theme::token`
+values only; a source gate rejects raw ANSI names outside `theme.rs`. Themes
+are dark, light, mono, and high-contrast, resolved from `[ui] theme` and
+`[ui] plain`, with `NO_COLOR` and `AOX_THEME` still honored for `auto`; plain
+mode forces mono, and high contrast brightens muted roles. A locale-closure
+test resolves every literal `.text`/`.text_args` key and every surface/tab
+label key in en-US, zh-CN, and a pseudo-locale that wraps messages to expose
+truncation; a CJK composer render test covers wide-character layout. The
+transcript cache and the 300-row picker latency budget were already in place.
+Divergence: the theme is still applied at the buffer boundary rather than at
+widget construction (token names are the semantic source), and native IME
+composition preview remains terminal-owned.
+
 V3b-01 implementation note: `aox-ui` exists with renderer-free `OverlayStack`,
 `ListModel`, `PickerModel`, `ComposerState`, preferences, action descriptors,
 `UiSnapshot`/`UiIntent`, `UiController`, and a library-only `UiHost`.

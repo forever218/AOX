@@ -17,6 +17,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::hits::HitAction;
+use crate::theme::token;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.reset_hits();
@@ -83,7 +84,7 @@ fn render_minimum_size(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Line::from(Span::styled(
             app.i18n.text("terminal-too-small"),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(token::WARNING)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(format!("{}x{}", area.width, area.height)),
@@ -139,7 +140,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         parts.push(usage);
     }
     let header = Paragraph::new(format!(" {} ", parts.join(" | ")))
-        .style(Style::default().fg(Color::Cyan))
+        .style(Style::default().fg(token::ACCENT))
         .alignment(Alignment::Left);
     frame.render_widget(header, area);
 }
@@ -175,15 +176,15 @@ fn render_context_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     );
     let action_style = if running {
         Style::default()
-            .fg(Color::White)
-            .bg(Color::Red)
+            .fg(token::TEXT)
+            .bg(token::DANGER)
             .add_modifier(Modifier::BOLD)
     } else if app.input.trim().is_empty() {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(token::MUTED)
     } else {
         Style::default()
-            .fg(Color::Black)
-            .bg(Color::Green)
+            .fg(token::INVERSE)
+            .bg(token::SUCCESS)
             .add_modifier(Modifier::BOLD)
     };
     frame.render_widget(
@@ -208,7 +209,7 @@ fn render_context_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     truncate_display(&text, usize::from(width)),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(token::SUBTLE),
                 )),
                 rect,
             );
@@ -294,14 +295,14 @@ fn model_chip(app: &App) -> Option<(String, Style)> {
     }
     let style = if app.model_selection.degraded.is_some() {
         Style::default()
-            .fg(Color::White)
-            .bg(Color::Red)
+            .fg(token::TEXT)
+            .bg(token::DANGER)
             .add_modifier(Modifier::BOLD)
     } else if app.model_selection.pending {
         text.insert_str(0, "* ");
-        Style::default().fg(Color::Black).bg(Color::Yellow)
+        Style::default().fg(token::INVERSE).bg(token::WARNING)
     } else {
-        Style::default().fg(Color::Black).bg(Color::Cyan)
+        Style::default().fg(token::INVERSE).bg(token::ACCENT)
     };
     Some((text, style))
 }
@@ -312,9 +313,9 @@ fn render_plan(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .iter()
         .map(|todo| {
             let (marker, color) = match todo.status {
-                aox_api::TodoStatus::Pending => ("[ ]", Color::DarkGray),
-                aox_api::TodoStatus::InProgress => ("[~]", Color::Yellow),
-                aox_api::TodoStatus::Completed => ("[x]", Color::Green),
+                aox_api::TodoStatus::Pending => ("[ ]", token::MUTED),
+                aox_api::TodoStatus::InProgress => ("[~]", token::WARNING),
+                aox_api::TodoStatus::Completed => ("[x]", token::SUCCESS),
             };
             Line::from(vec![
                 Span::styled(format!("{marker} "), Style::default().fg(color)),
@@ -372,7 +373,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         for (offset, line) in visible.iter_mut().enumerate() {
             let index = scroll + offset;
             if search.matches.contains(&index) {
-                line.style = Style::default().bg(Color::DarkGray);
+                line.style = Style::default().bg(token::MUTED);
             }
         }
     }
@@ -380,7 +381,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         for (offset, line) in visible.iter_mut().enumerate() {
             let row = area.y.saturating_add(1).saturating_add(offset as u16);
             if app.selection.contains(row) {
-                line.style = Style::default().bg(Color::Blue);
+                line.style = Style::default().bg(token::SELECTION);
             }
         }
     }
@@ -396,7 +397,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         let sticky = Paragraph::new(Line::from(truncate_display(&format!("> {prompt}"), width)))
             .style(
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(token::ACCENT)
                     .add_modifier(Modifier::BOLD),
             );
         frame.render_widget(
@@ -416,7 +417,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 .text_args("transcript-new", &[("count", &app.unseen.to_string())])
         )))
         .alignment(Alignment::Right)
-        .style(Style::default().fg(Color::Black).bg(Color::Yellow));
+        .style(Style::default().fg(token::INVERSE).bg(token::WARNING));
         frame.render_widget(
             pill,
             Rect {
@@ -457,7 +458,7 @@ fn onboarding_lines(app: &App) -> Vec<Line<'static>> {
         Line::from(Span::styled(
             app.i18n.text("onboarding-title"),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(token::ACCENT)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -484,7 +485,7 @@ fn onboarding_lines(app: &App) -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(Span::styled(
             app.i18n.text("transcript-empty"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )),
     ];
     lines
@@ -519,7 +520,7 @@ fn render_error_card(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let card = Paragraph::new(Text::from(vec![Line::from(summary)])).block(
         Block::bordered()
             .title(app.i18n.text("error-prefix"))
-            .border_style(Style::default().fg(Color::Red)),
+            .border_style(Style::default().fg(token::DANGER)),
     );
     frame.render_widget(card, rect);
     app.push_hit(rect, HitAction::OpenErrorDetails);
@@ -537,7 +538,7 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(Line::from(Span::styled(
             recovery_text(app),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(token::WARNING)
                 .add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(""));
@@ -577,19 +578,17 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
             }
         };
         let style = if message.is_error {
-            Style::default().fg(Color::Red)
+            Style::default().fg(token::DANGER)
         } else if goal_round || job_notice || schedule_notice {
-            Style::default().fg(Color::Cyan)
+            Style::default().fg(token::ACCENT)
         } else if plugin_source {
-            Style::default().fg(Color::Magenta)
+            Style::default().fg(token::INFO)
         } else {
             match message.role {
-                MessageRole::User => Style::default().fg(Color::Green),
-                MessageRole::Assistant => Style::default().fg(Color::White),
-                MessageRole::Tool => Style::default().fg(Color::Yellow),
-                MessageRole::System | MessageRole::Developer => {
-                    Style::default().fg(Color::DarkGray)
-                }
+                MessageRole::User => Style::default().fg(token::SUCCESS),
+                MessageRole::Assistant => Style::default().fg(token::TEXT),
+                MessageRole::Tool => Style::default().fg(token::WARNING),
+                MessageRole::System | MessageRole::Developer => Style::default().fg(token::MUTED),
             }
         };
         let prefix = format!("{role}: ");
@@ -616,7 +615,7 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
                         &mut lines,
                         &prefix,
                         reasoning,
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(token::MUTED),
                     );
                     rendered = true;
                 }
@@ -666,7 +665,7 @@ fn push_presentation_cards(lines: &mut Vec<Line<'static>>, app: &App) {
                 )
             ),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(token::ACCENT)
                 .add_modifier(Modifier::BOLD),
         )));
         for file in &delivery.files {
@@ -676,7 +675,7 @@ fn push_presentation_cards(lines: &mut Vec<Line<'static>>, app: &App) {
             };
             lines.push(Line::from(Span::styled(
                 text,
-                Style::default().fg(Color::White),
+                Style::default().fg(token::TEXT),
             )));
         }
         lines.push(Line::from(""));
@@ -693,7 +692,7 @@ fn push_presentation_cards(lines: &mut Vec<Line<'static>>, app: &App) {
             )
         ),
         Style::default()
-            .fg(Color::Cyan)
+            .fg(token::ACCENT)
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
@@ -708,7 +707,7 @@ fn push_presentation_cards(lines: &mut Vec<Line<'static>>, app: &App) {
                 ],
             )
         ),
-        Style::default().fg(Color::Gray),
+        Style::default().fg(token::SUBTLE),
     )));
     const SHOWN_FILES: usize = 20;
     for file in summary.files.iter().take(SHOWN_FILES) {
@@ -721,7 +720,7 @@ fn push_presentation_cards(lines: &mut Vec<Line<'static>>, app: &App) {
         };
         lines.push(Line::from(Span::styled(
             format!("    {}  {counts}", file.display),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     if summary.total > SHOWN_FILES {
@@ -733,7 +732,7 @@ fn push_presentation_cards(lines: &mut Vec<Line<'static>>, app: &App) {
                     &[("count", &(summary.total - SHOWN_FILES).to_string())]
                 )
             ),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     lines.push(Line::from(""));
@@ -751,7 +750,7 @@ fn build_live_lines(app: &App) -> Vec<Line<'static>> {
             &mut lines,
             &prefix,
             &app.stream_reasoning,
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         );
     }
     if !app.stream_text.is_empty() {
@@ -760,13 +759,13 @@ fn build_live_lines(app: &App) -> Vec<Line<'static>> {
             &mut lines,
             &prefix,
             &app.stream_text,
-            Style::default().fg(Color::White),
+            Style::default().fg(token::TEXT),
         );
     }
     if let Some(tool) = &app.tool_activity {
         lines.push(Line::from(Span::styled(
             format!("{} {tool}", app.i18n.text("tool-calling")),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(token::WARNING),
         )));
     }
     lines
@@ -856,17 +855,17 @@ fn recovery_text(app: &App) -> String {
 
 fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView) {
     let (status, color) = match card.status {
-        ToolCardStatus::Running => ("tool-status-running", Color::Yellow),
-        ToolCardStatus::Succeeded => ("tool-status-succeeded", Color::Green),
-        ToolCardStatus::Failed => ("tool-status-failed", Color::Red),
-        ToolCardStatus::Denied => ("tool-status-denied", Color::Red),
-        ToolCardStatus::Aborted => ("tool-status-aborted", Color::DarkGray),
+        ToolCardStatus::Running => ("tool-status-running", token::WARNING),
+        ToolCardStatus::Succeeded => ("tool-status-succeeded", token::SUCCESS),
+        ToolCardStatus::Failed => ("tool-status-failed", token::DANGER),
+        ToolCardStatus::Denied => ("tool-status-denied", token::DANGER),
+        ToolCardStatus::Aborted => ("tool-status-aborted", token::MUTED),
     };
     lines.push(Line::from(vec![
         Span::styled(
             format!("  ⏺ {} ", card.name),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(token::WARNING)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -877,7 +876,7 @@ fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView
     if let Some(summary) = tool_input_summary(card) {
         lines.push(Line::from(Span::styled(
             format!("    {summary}"),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(token::SUBTLE),
         )));
     }
     if let Some(diff) = &card.diff {
@@ -889,9 +888,9 @@ fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView
                 .or(line.old_line)
                 .map_or_else(String::new, |number| number.to_string());
             let (prefix, color) = match line.kind {
-                DiffKind::Add => ("+ ", Color::Green),
-                DiffKind::Remove => ("- ", Color::Red),
-                DiffKind::Context => ("  ", Color::DarkGray),
+                DiffKind::Add => ("+ ", token::SUCCESS),
+                DiffKind::Remove => ("- ", token::DANGER),
+                DiffKind::Context => ("  ", token::MUTED),
             };
             lines.push(Line::from(Span::styled(
                 format!("    {number:>4} {prefix}{}", line.text),
@@ -907,12 +906,12 @@ fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView
             };
             lines.push(Line::from(Span::styled(
                 format!("    … {}", app.i18n.text(key)),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         } else if diff.truncated {
             lines.push(Line::from(Span::styled(
                 format!("    … {}", app.i18n.text("tool-diff-truncated")),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
     }
@@ -923,24 +922,24 @@ fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView
                 app.i18n.text(error.kind.message_key().as_str()),
                 error.code
             ),
-            Style::default().fg(Color::Red),
+            Style::default().fg(token::DANGER),
         )));
         lines.push(Line::from(Span::styled(
             format!("    {}", error.message),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     if !card.output.is_empty() && card.diff.is_none() {
         for line in card.output.lines().take(6) {
             lines.push(Line::from(Span::styled(
                 format!("    {line}"),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
         if card.output.lines().count() > 6 || card.output_truncated {
             lines.push(Line::from(Span::styled(
                 format!("    … {}", app.i18n.text("tool-more-lines")),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
     }
@@ -1154,7 +1153,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         if goal.phase == GoalPhase::Active && goal.activation == GoalActivation::Disarmed {
             lines.push(
                 Line::from(app.i18n.text("goal-restart-hint"))
-                    .style(Style::default().fg(Color::DarkGray)),
+                    .style(Style::default().fg(token::MUTED)),
             );
         }
         if let Some(reason) = &goal.blocked_reason {
@@ -1163,15 +1162,15 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     "goal-blocker",
                     &[("code", &reason.code), ("message", &reason.message)],
                 ))
-                .style(Style::default().fg(Color::Yellow)),
+                .style(Style::default().fg(token::WARNING)),
             );
         }
     }
     if let Some(notice) = &app.goal_notice {
-        lines.push(Line::from(notice.clone()).style(Style::default().fg(Color::Cyan)));
+        lines.push(Line::from(notice.clone()).style(Style::default().fg(token::ACCENT)));
     }
     if let Some(text) = app.turn_end_text() {
-        lines.push(Line::from(text).style(Style::default().fg(Color::Yellow)));
+        lines.push(Line::from(text).style(Style::default().fg(token::WARNING)));
     }
     if let Some(error) = &app.error {
         lines.insert(
@@ -1183,7 +1182,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 error.code(),
                 app.i18n.text("error-details-title")
             ))
-            .style(Style::default().fg(Color::Red)),
+            .style(Style::default().fg(token::DANGER)),
         );
     }
     let footer = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true });
@@ -1213,7 +1212,7 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(Span::styled(
             truncate_display(&tool, width),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(token::WARNING)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(truncate_display(
@@ -1225,7 +1224,7 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if !input.is_empty() && input_budget >= 2 {
         lines.push(Line::from(Span::styled(
             app.i18n.text("approval-input"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
         let capacity = input_budget - 1;
         let total = input.lines().count();
@@ -1237,7 +1236,7 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
         for line in input.lines().take(shown) {
             lines.push(Line::from(Span::styled(
                 truncate_display(&format!("  {line}"), width),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(token::SUBTLE),
             )));
         }
         if total > shown {
@@ -1246,7 +1245,7 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     "approval-more-lines",
                     &[("count", &(total - shown).to_string())],
                 ),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
     }
@@ -1260,7 +1259,7 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             truncate_display(&rule, width),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(token::ACCENT),
         )));
         lines.push(Line::from(""));
     } else {
@@ -1277,11 +1276,11 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let label = app.i18n.text(key);
         let style = if index == app.approval_choice {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(token::INVERSE)
+                .bg(token::WARNING)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(token::TEXT)
         };
         let marker = if index == app.approval_choice {
             ">"
@@ -1298,7 +1297,7 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
         {
             lines.push(Line::from(Span::styled(
                 row,
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
     }
@@ -1335,7 +1334,7 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Line::from(Span::styled(
             truncate_display(&title, width),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(token::WARNING)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -1361,7 +1360,7 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             for row in detail_rows.iter().skip(scroll).take(visible) {
                 lines.push(Line::from(Span::styled(
                     row.clone(),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(token::SUBTLE),
                 )));
             }
             lines.push(Line::from(""));
@@ -1386,11 +1385,11 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         let marker = if checked { "[x]" } else { "[ ]" };
         let style = if checked {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(token::INVERSE)
+                .bg(token::WARNING)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(token::TEXT)
         };
         let line = format!("{marker} {}. {}", index + 1, option.label);
         lines.push(Line::from(Span::styled(
@@ -1400,7 +1399,7 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         if !option.description.is_empty() {
             lines.push(Line::from(Span::styled(
                 truncate_display(&format!("      {}", option.description), width),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(token::SUBTLE),
             )));
         }
     }
@@ -1412,7 +1411,7 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             .unwrap_or_default();
         lines.push(Line::from(Span::styled(
             format!("{}: {custom}", app.i18n.text("question-input")),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(token::WARNING),
         )));
     }
     lines.push(Line::from(""));
@@ -1424,7 +1423,7 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     for row in wrap_composer_line(&hint, width) {
         lines.push(Line::from(Span::styled(
             row,
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     let modal = Paragraph::new(Text::from(lines))
@@ -1509,7 +1508,7 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 app.i18n.text("sessions-prune-hint"),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
     } else {
@@ -1560,7 +1559,7 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             app.i18n.text("sessions-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     let title = if picker.confirming_prune {
@@ -1609,8 +1608,8 @@ fn render_directory_picker(frame: &mut Frame<'_>, area: Rect, app: &App) {
     for (index, label) in labels.iter().enumerate().take(visible) {
         let style = if index == picker.selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(token::INVERSE)
+                .bg(token::ACCENT)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
@@ -1621,12 +1620,12 @@ fn render_directory_picker(frame: &mut Frame<'_>, area: Rect, app: &App) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         app.i18n.text("directory-picker-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     if picker.trust {
         lines.push(Line::from(Span::styled(
             app.i18n.text("directory-picker-trust"),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(token::WARNING),
         )));
     }
     let title = match picker.purpose {
@@ -1654,8 +1653,8 @@ fn render_palette(frame: &mut Frame<'_>, area: Rect, app: &App) {
     for (index, (label, _)) in items.iter().enumerate() {
         let style = if index == palette.selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(token::INVERSE)
+                .bg(token::ACCENT)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
@@ -1667,14 +1666,14 @@ fn render_palette(frame: &mut Frame<'_>, area: Rect, app: &App) {
         if let Some(hint) = app.hint_for(action) {
             lines.push(Line::from(Span::styled(
                 truncate_display(&hint, usize::from(popup.width.saturating_sub(4))),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(token::SUBTLE),
             )));
         }
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         app.i18n.text("palette-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("palette-title")))
@@ -1696,12 +1695,12 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         if picker.rows().is_empty() {
             lines.push(Line::from(Span::styled(
                 i18n.text("model-picker-empty"),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         } else if visible == 0 {
             lines.push(Line::from(Span::styled(
                 i18n.text("model-picker-no-match"),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
         let height = usize::from(popup.height.saturating_sub(6));
@@ -1720,7 +1719,7 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 lines.push(Line::from(Span::styled(
                     row.provider_name.clone(),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(token::ACCENT)
                         .add_modifier(Modifier::BOLD),
                 )));
             }
@@ -1731,16 +1730,16 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             let selected = picker.selected == start + offset;
             let mut style = if selected {
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(token::INVERSE)
+                    .bg(token::ACCENT)
                     .add_modifier(Modifier::BOLD)
             } else if row.selectable() {
                 Style::default()
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(token::MUTED)
             };
             if selected && !row.selectable() {
-                style = style.fg(Color::Black).bg(Color::DarkGray);
+                style = style.fg(token::INVERSE).bg(token::MUTED);
             }
             let mut text = format!(
                 "{marker} {:<22} {}k/{}k",
@@ -1760,16 +1759,16 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 lines.push(Line::from(""));
                 let mut spans = vec![Span::styled(
                     format!("{}: ", i18n.text("model-picker-effort")),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(token::MUTED),
                 )];
                 for effort in &row.efforts {
                     let selected = picker.effort.as_deref() == Some(effort.as_str());
                     spans.push(Span::styled(
                         format!(" {effort} "),
                         if selected {
-                            Style::default().fg(Color::Black).bg(Color::Yellow)
+                            Style::default().fg(token::INVERSE).bg(token::WARNING)
                         } else {
-                            Style::default().fg(Color::Gray)
+                            Style::default().fg(token::SUBTLE)
                         },
                     ));
                 }
@@ -1779,12 +1778,12 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         if app.model_selection.pending {
             lines.push(Line::from(Span::styled(
                 i18n.text("model-picker-pending"),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(token::WARNING),
             )));
         }
         lines.push(Line::from(Span::styled(
             i18n.text("model-picker-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
         (lines, hit_rows)
     };
@@ -1819,7 +1818,7 @@ fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     if providers.is_empty() {
         lines.push(Line::from(Span::styled(
             i18n.text("providers-empty"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     for (index, provider) in providers.iter().enumerate() {
@@ -1835,8 +1834,8 @@ fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         };
         let style = if index == app.provider_selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(token::INVERSE)
+                .bg(token::ACCENT)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
@@ -1885,9 +1884,9 @@ fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             lines.push(Line::from(Span::styled(
                 format!("{}: {}", i18n.text("providers-test"), test.message),
                 Style::default().fg(if test.reachable {
-                    Color::Green
+                    token::SUCCESS
                 } else {
-                    Color::Red
+                    token::DANGER
                 }),
             )));
         }
@@ -1906,12 +1905,12 @@ fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     if let Some(notice) = &app.provider_notice {
         lines.push(Line::from(Span::styled(
             notice.clone(),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(token::WARNING),
         )));
     }
     lines.push(Line::from(Span::styled(
         i18n.text("providers-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(i18n.text("providers-title")))
@@ -2000,7 +1999,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
     lines.push(Line::from(Span::styled(
         app.i18n.text("settings-core-options"),
         Style::default()
-            .fg(Color::Cyan)
+            .fg(token::ACCENT)
             .add_modifier(Modifier::BOLD),
     )));
     if let Some(view) = &app.settings_view {
@@ -2016,11 +2015,11 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 aox_config::options::SettingHot::Restart => "settings-restart",
             };
             lines.push(Line::from(vec![
-                Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+                Span::styled(marker.to_string(), Style::default().fg(token::ACCENT)),
                 Span::styled(
                     format!("{}: ", app.i18n.text(&setting.label_key)),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(token::ACCENT)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -2029,7 +2028,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 ),
                 Span::styled(
                     format!("  [{}]", app.i18n.text(hot)),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(token::MUTED),
                 ),
             ]));
         }
@@ -2040,13 +2039,13 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     &app.i18n.text(&setting.description_key),
                     usize::from(popup.width.saturating_sub(4)),
                 ),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
     } else {
         lines.push(Line::from(Span::styled(
             app.i18n.text("settings-unavailable"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     lines.push(Line::from(""));
@@ -2073,22 +2072,22 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from(format!("{label}: {input}_")));
         lines.push(Line::from(Span::styled(
             app.i18n.text("settings-edit-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     } else {
         if let Some(notice) = &app.settings_notice {
             lines.push(Line::from(Span::styled(
                 notice.clone(),
-                Style::default().fg(Color::Green),
+                Style::default().fg(token::SUCCESS),
             )));
         }
         lines.push(Line::from(Span::styled(
             app.i18n.text("settings-config-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
         lines.push(Line::from(Span::styled(
             app.i18n.text("settings-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     let modal = Paragraph::new(Text::from(lines))
@@ -2104,11 +2103,11 @@ fn settings_row(app: &App, index: usize, label: &str, value: &str) -> Line<'stat
         "  "
     };
     Line::from(vec![
-        Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+        Span::styled(marker.to_string(), Style::default().fg(token::ACCENT)),
         Span::styled(
             format!("{}: ", app.i18n.text(label)),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(token::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(value.to_string(), Style::default()),
@@ -2157,7 +2156,7 @@ fn setting_line(label: String, value: &str) -> Line<'static> {
         Span::styled(
             format!("{label}: "),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(token::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(value.to_string(), Style::default()),
@@ -2186,11 +2185,11 @@ fn tab_line(labels: &[String], selected: usize) -> Line<'static> {
         }
         let style = if index == selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(token::INVERSE)
+                .bg(token::ACCENT)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(token::SUBTLE)
         };
         spans.push(Span::styled(format!(" {label} "), style));
     }
@@ -2248,7 +2247,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             };
             let status_color = task_color(task.status);
             lines.push(Line::from(vec![
-                Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+                Span::styled(marker.to_string(), Style::default().fg(token::ACCENT)),
                 Span::styled(
                     format!(
                         "[{}] ",
@@ -2268,7 +2267,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                         task.tool_uses,
                         task.usage.total_tokens()
                     ),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(token::MUTED),
                 ),
             ]));
         }
@@ -2276,14 +2275,14 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 format!("{}: {}", app.i18n.text("tasks-prompt"), task.prompt),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(token::SUBTLE),
             )));
             if !task.output.is_empty() {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     format!("{}:", app.i18n.text("tasks-output")),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(token::ACCENT)
                         .add_modifier(Modifier::BOLD),
                 )));
                 lines.extend(task.output.lines().map(|line| Line::from(line.to_string())));
@@ -2293,7 +2292,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         app.i18n.text("tasks-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("tasks-title")))
@@ -2318,23 +2317,17 @@ fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 "  "
             };
             lines.push(Line::from(vec![
-                Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+                Span::styled(marker.to_string(), Style::default().fg(token::ACCENT)),
                 Span::styled(
                     format!("[{}] ", job.status.as_str()),
                     Style::default().fg(job_color(job.status)),
                 ),
-                Span::styled(
-                    format!("{} ", job.kind),
-                    Style::default().fg(Color::DarkGray),
-                ),
+                Span::styled(format!("{} ", job.kind), Style::default().fg(token::MUTED)),
                 Span::styled(
                     job.label_line(),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!("  {}", job.id),
-                    Style::default().fg(Color::DarkGray),
-                ),
+                Span::styled(format!("  {}", job.id), Style::default().fg(token::MUTED)),
             ]));
         }
         if let Some(job) = app.jobs.get(app.job_selected) {
@@ -2343,7 +2336,7 @@ fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             if let Some(detail) = &job.detail {
                 lines.push(Line::from(Span::styled(
                     detail.clone(),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(token::SUBTLE),
                 )));
             }
             if !job.output.spill_paths.is_empty() {
@@ -2353,7 +2346,7 @@ fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                         app.i18n.text("jobs-spill"),
                         job.output.spill_paths.join(", ")
                     ),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(token::MUTED),
                 )));
             }
         }
@@ -2361,7 +2354,7 @@ fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         app.i18n.text("jobs-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("jobs-title")))
@@ -2388,7 +2381,7 @@ fn render_schedules(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 "  "
             };
             lines.push(Line::from(vec![
-                Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+                Span::styled(marker.to_string(), Style::default().fg(token::ACCENT)),
                 Span::styled(
                     format!("[{}] ", task.status.as_str()),
                     Style::default().fg(schedule_color(task.status)),
@@ -2399,7 +2392,7 @@ fn render_schedules(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 ),
                 Span::styled(
                     format!("  {}", task.scheduled_at),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(token::MUTED),
                 ),
             ]));
         }
@@ -2426,12 +2419,12 @@ fn render_schedules(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 task.prompt.clone(),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(token::SUBTLE),
             )));
             if let Some(error) = &task.last_error {
                 lines.push(Line::from(Span::styled(
                     error.clone(),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(token::DANGER),
                 )));
             }
         }
@@ -2440,20 +2433,20 @@ fn render_schedules(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             error.clone(),
-            Style::default().fg(Color::Red),
+            Style::default().fg(token::DANGER),
         )));
     }
     if let Some(notice) = &app.schedule_notice {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             notice.clone(),
-            Style::default().fg(Color::Green),
+            Style::default().fg(token::SUCCESS),
         )));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         app.i18n.text("schedule-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("schedule-title")))
@@ -2463,28 +2456,28 @@ fn render_schedules(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
 
 fn schedule_color(status: aox_api::ScheduleStatus) -> Color {
     match status {
-        aox_api::ScheduleStatus::Active => Color::Green,
-        aox_api::ScheduleStatus::Paused => Color::Yellow,
-        aox_api::ScheduleStatus::Ended => Color::DarkGray,
+        aox_api::ScheduleStatus::Active => token::SUCCESS,
+        aox_api::ScheduleStatus::Paused => token::WARNING,
+        aox_api::ScheduleStatus::Ended => token::MUTED,
     }
 }
 
 fn job_color(status: aox_api::JobStatus) -> Color {
     match status {
-        aox_api::JobStatus::Running | aox_api::JobStatus::Stopping => Color::Yellow,
-        aox_api::JobStatus::Completed => Color::Green,
-        aox_api::JobStatus::Killed => Color::DarkGray,
-        aox_api::JobStatus::Failed => Color::Red,
+        aox_api::JobStatus::Running | aox_api::JobStatus::Stopping => token::WARNING,
+        aox_api::JobStatus::Completed => token::SUCCESS,
+        aox_api::JobStatus::Killed => token::MUTED,
+        aox_api::JobStatus::Failed => token::DANGER,
     }
 }
 
 fn task_color(status: SubagentTaskStatus) -> Color {
     match status {
-        SubagentTaskStatus::Running => Color::Yellow,
-        SubagentTaskStatus::Completed => Color::Green,
-        SubagentTaskStatus::Aborted => Color::DarkGray,
-        SubagentTaskStatus::Error | SubagentTaskStatus::Blocked => Color::Red,
-        SubagentTaskStatus::MaxTokens | SubagentTaskStatus::MaxTurns => Color::Magenta,
+        SubagentTaskStatus::Running => token::WARNING,
+        SubagentTaskStatus::Completed => token::SUCCESS,
+        SubagentTaskStatus::Aborted => token::MUTED,
+        SubagentTaskStatus::Error | SubagentTaskStatus::Blocked => token::DANGER,
+        SubagentTaskStatus::MaxTokens | SubagentTaskStatus::MaxTurns => token::INFO,
     }
 }
 
@@ -2523,7 +2516,7 @@ fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         if app.later_count > 0 {
             lines.push(Line::from(Span::styled(
                 format!("  [{}] {}", app.i18n.text("queue-later"), app.later_count),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
     }
@@ -2532,18 +2525,18 @@ fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         lines.push(Line::from(format!("{input}_")));
         lines.push(Line::from(Span::styled(
             app.i18n.text("queue-edit-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     } else {
         if let Some(notice) = &app.queue_notice {
             lines.push(Line::from(Span::styled(
                 notice.clone(),
-                Style::default().fg(Color::Green),
+                Style::default().fg(token::SUCCESS),
             )));
         }
         lines.push(Line::from(Span::styled(
             app.i18n.text("queue-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     let modal = Paragraph::new(Text::from(lines))
@@ -2562,7 +2555,7 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Line::from(Span::styled(
             app.i18n.text("discover-title"),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(token::WARNING)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -2577,11 +2570,11 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         let installed = plugin.installed_version.as_deref().unwrap_or("-");
         let style = if selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(token::INVERSE)
+                .bg(token::WARNING)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(token::TEXT)
         };
         lines.push(Line::from(Span::styled(
             truncate_display(
@@ -2597,7 +2590,7 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             if let Some(description) = &plugin.description {
                 lines.push(Line::from(Span::styled(
                     truncate_display(&format!("    {description}"), width),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(token::SUBTLE),
                 )));
             }
             lines.push(Line::from(Span::styled(
@@ -2608,7 +2601,7 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                     ),
                     width,
                 ),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
     }
@@ -2616,21 +2609,21 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             truncate_display(notice, width),
-            Style::default().fg(Color::Green),
+            Style::default().fg(token::SUCCESS),
         )));
     }
     if let Some(error) = &app.discover_error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             truncate_display(error, width),
-            Style::default().fg(Color::Red),
+            Style::default().fg(token::DANGER),
         )));
     }
     lines.push(Line::from(""));
     for row in wrap_composer_line(&app.i18n.text("discover-hint"), width) {
         lines.push(Line::from(Span::styled(
             row,
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     let modal = Paragraph::new(Text::from(lines))
@@ -2649,7 +2642,7 @@ fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Line::from(Span::styled(
             app.i18n.text("mcp-title"),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(token::WARNING)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -2663,11 +2656,11 @@ fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         let marker = if selected { ">" } else { " " };
         let style = if selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(token::INVERSE)
+                .bg(token::WARNING)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(token::TEXT)
         };
         lines.push(Line::from(Span::styled(
             truncate_display(
@@ -2689,20 +2682,20 @@ fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             }
             lines.push(Line::from(Span::styled(
                 truncate_display(&format!("    {}", detail.join(" · ")), width),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(token::ACCENT),
             )));
         }
         if selected {
             if let Some(url) = &server.auth_url {
                 lines.push(Line::from(Span::styled(
                     truncate_display(&app.i18n.text_args("mcp-auth-url", &[("url", url)]), width),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(token::WARNING),
                 )));
             }
             if let Some(error) = &server.error {
                 lines.push(Line::from(Span::styled(
                     truncate_display(&format!("    {error}"), width),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(token::DANGER),
                 )));
             }
         }
@@ -2711,21 +2704,21 @@ fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             truncate_display(notice, width),
-            Style::default().fg(Color::Green),
+            Style::default().fg(token::SUCCESS),
         )));
     }
     if let Some(error) = &app.mcp_error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             truncate_display(error, width),
-            Style::default().fg(Color::Red),
+            Style::default().fg(token::DANGER),
         )));
     }
     lines.push(Line::from(""));
     for row in wrap_composer_line(&app.i18n.text("mcp-hint"), width) {
         lines.push(Line::from(Span::styled(
             row,
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     let modal = Paragraph::new(Text::from(lines))
@@ -2768,11 +2761,11 @@ fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 details.push_str("  exec");
             }
             let color = if !plugin.digest_ok {
-                Color::Red
+                token::DANGER
             } else if plugin.enabled {
-                Color::Green
+                token::SUCCESS
             } else {
-                Color::Gray
+                token::SUBTLE
             };
             lines.push(Line::from(Span::styled(
                 details,
@@ -2799,7 +2792,7 @@ fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             if let Some(error) = &plugin.error {
                 lines.push(Line::from(Span::styled(
                     error.clone(),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(token::DANGER),
                 )));
             }
         }
@@ -2808,7 +2801,7 @@ fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     lines.push(Line::from(Span::styled(
         app.i18n.text("plugins-mcp"),
         Style::default()
-            .fg(Color::Cyan)
+            .fg(token::ACCENT)
             .add_modifier(Modifier::BOLD),
     )));
     for pending in &app.diagnostics.pending_mcp {
@@ -2818,7 +2811,7 @@ fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 "plugins-mcp-pending",
                 &[("name", &pending.name), ("digest", &digest)],
             ),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(token::WARNING),
         )));
     }
     if app.diagnostics.mcp_servers.is_empty() && app.diagnostics.pending_mcp.is_empty() {
@@ -2847,14 +2840,14 @@ fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             notice.clone(),
-            Style::default().fg(Color::Green),
+            Style::default().fg(token::SUCCESS),
         )));
     }
     if let Some(error) = &app.plugin_error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             error.clone(),
-            Style::default().fg(Color::Red),
+            Style::default().fg(token::DANGER),
         )));
     }
     lines.push(Line::from(""));
@@ -2865,12 +2858,12 @@ fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         )));
         lines.push(Line::from(Span::styled(
             app.i18n.text("plugins-install-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     } else {
         lines.push(Line::from(Span::styled(
             app.i18n.text("plugins-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )));
     }
     let modal = Paragraph::new(Text::from(lines))
@@ -3156,7 +3149,7 @@ fn render_diagnostics(frame: &mut Frame<'_>, area: Rect, app: &App) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         app.i18n.text("diagnostics-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("diagnostics-title")))
@@ -3166,10 +3159,10 @@ fn render_diagnostics(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn notice_color(level: NoticeLevel) -> Color {
     match level {
-        NoticeLevel::Info => Color::Cyan,
-        NoticeLevel::Success => Color::Green,
-        NoticeLevel::Warning => Color::Yellow,
-        NoticeLevel::Error => Color::Red,
+        NoticeLevel::Info => token::ACCENT,
+        NoticeLevel::Success => token::SUCCESS,
+        NoticeLevel::Warning => token::WARNING,
+        NoticeLevel::Error => token::DANGER,
     }
 }
 
@@ -3197,17 +3190,17 @@ fn render_notifications(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     for (index, item) in items.iter().enumerate().skip(start).take(visible_rows) {
         let marker = if index == selected { ">" } else { " " };
         let mut spans = vec![
-            Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+            Span::styled(marker.to_string(), Style::default().fg(token::ACCENT)),
             Span::styled(
                 format!("[{}] ", notice_level_label(app, item.level)),
                 Style::default().fg(notice_color(item.level)),
             ),
-            Span::styled(item.message.clone(), Style::default().fg(Color::White)),
+            Span::styled(item.message.clone(), Style::default().fg(token::TEXT)),
         ];
         if let Some(code) = &item.code {
             spans.push(Span::styled(
                 format!("  {code}"),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             ));
         }
         lines.push(Line::from(spans));
@@ -3215,7 +3208,7 @@ fn render_notifications(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         app.i18n.text("notifications-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("notifications-title")))
@@ -3241,9 +3234,9 @@ fn render_confirm(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let popup = centered_rect(60, 24, area);
     frame.render_widget(Clear, popup);
     let border = if confirm.destructive {
-        Color::Red
+        token::DANGER
     } else {
-        Color::Cyan
+        token::ACCENT
     };
     let title = app.i18n.text(&confirm.title_key);
     let width = usize::from(popup.width.saturating_sub(4)).max(8);
@@ -3262,16 +3255,16 @@ fn render_confirm(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Span::styled(
             yes,
             Style::default()
-                .fg(Color::Black)
+                .fg(token::INVERSE)
                 .bg(border)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
-        Span::styled(no, Style::default().fg(Color::Black).bg(Color::DarkGray)),
+        Span::styled(no, Style::default().fg(token::INVERSE).bg(token::MUTED)),
     ]));
     lines.push(Line::from(Span::styled(
         app.i18n.text("confirm-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     let modal = Paragraph::new(Text::from(lines)).block(
         Block::bordered()
@@ -3323,14 +3316,14 @@ fn render_toasts(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                         .fg(notice_color(item.level))
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(item.message.clone(), Style::default().fg(Color::White)),
+                Span::styled(item.message.clone(), Style::default().fg(token::TEXT)),
             ])
         })
         .collect::<Vec<_>>();
     let toast = Paragraph::new(Text::from(lines)).block(
         Block::bordered()
             .title(app.i18n.text("notifications-title"))
-            .border_style(Style::default().fg(Color::DarkGray)),
+            .border_style(Style::default().fg(token::MUTED)),
     );
     frame.render_widget(toast, rect);
     app.push_hit(rect, HitAction::OpenNotifications);
@@ -3349,7 +3342,7 @@ fn render_error_details(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(Span::styled(
             format!("{}: {}", app.i18n.text("error-details-code"), error.code()),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(token::WARNING)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(format!(
@@ -3360,13 +3353,13 @@ fn render_error_details(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(""),
         Line::from(Span::styled(
             app.i18n.text("error-details-detail"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )),
         Line::from(detail),
         Line::from(""),
         Line::from(Span::styled(
             app.i18n.text("error-details-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )),
     ];
     let modal = Paragraph::new(Text::from(lines))
@@ -3397,7 +3390,7 @@ fn render_search(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(position),
         Line::from(Span::styled(
             app.i18n.text("search-hint"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(token::MUTED),
         )),
     ];
     frame.render_widget(
@@ -3426,7 +3419,7 @@ fn render_mention(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .collect::<Vec<_>>();
     lines.push(Line::from(Span::styled(
         app.i18n.text("mention-hint"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(token::MUTED),
     )));
     frame.render_widget(
         Paragraph::new(Text::from(lines))
@@ -3496,11 +3489,11 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         let style = if index == selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(token::INVERSE)
+                .bg(token::ACCENT)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(token::TEXT)
         };
         lines.push(Line::from(Span::styled(
             truncate_display(&text, width),
@@ -3515,12 +3508,12 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if !conflicts.is_empty() {
         lines.push(Line::from(Span::styled(
             app.i18n.text("help-conflicts"),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(token::WARNING),
         )));
         for conflict in conflicts.iter().take(4) {
             lines.push(Line::from(Span::styled(
                 truncate_display(conflict, width),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(token::MUTED),
             )));
         }
     }
