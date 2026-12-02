@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use aox_ui::Surface;
+
 use aox_api::{
     AgentStatus, ContentBlock, DiffKind, GoalActivation, GoalPhase, MessageRole, MessageSource,
     PluginSurfaceView, QuestionIntent, SubagentTaskStatus, ToolCallId, ToolCardStatus,
@@ -17,6 +19,7 @@ use crate::app::App;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.reset_hits();
+    app.sync_surfaces();
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         render_minimum_size(frame, app, area);
@@ -45,50 +48,29 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_context_bar(frame, chunks[2], app);
     render_composer(frame, chunks[3], app, &composer);
     render_footer(frame, chunks[4], app);
-    if app.pending_approval.is_some() {
-        render_approval(frame, area, app);
-    } else if app.pending_question.is_some() {
-        render_question(frame, area, app);
-    } else if app.directory_picker.is_some() {
-        render_directory_picker(frame, area, app);
-    } else if app.picker.is_some() {
-        render_sessions(frame, area, app);
-    } else if app.model_picker.is_some() {
-        render_model_picker(frame, area, app);
-    } else if app.providers_open {
-        render_providers(frame, area, app);
-    } else if app.palette.is_some() {
-        render_palette(frame, area, app);
-    } else if app.queue_open {
-        render_queue(frame, area, app);
-    } else if app.discover_open {
-        render_discover(frame, area, app);
-    } else if app.mcp_open {
-        render_mcp(frame, area, app);
-    } else if app.plugins_open {
-        render_plugins(frame, area, app);
-    } else if app.settings_open {
-        render_settings(frame, area, app);
-    } else if app.diagnostics_open {
-        render_diagnostics(frame, area, app);
-    } else if app.tasks_open {
-        render_tasks(frame, area, app);
-    } else if app.jobs_open {
-        render_jobs(frame, area, app);
-    } else if app.schedule_open {
-        render_schedules(frame, area, app);
-    } else if app.error_details {
-        render_error_details(frame, area, app);
-    } else if app.search.is_some() {
-        render_search(frame, area, app);
-    } else if app.mention.is_some() {
-        render_mention(frame, area, app);
-    } else if app.info_panel.is_some() {
-        render_info_panel(frame, area, app);
-    } else if app.help_open {
-        render_help(frame, area, app);
-    } else {
-        place_cursor(frame, chunks[3], &composer);
+    match app.active_surface() {
+        Some(Surface::Approval) => render_approval(frame, area, app),
+        Some(Surface::Question) => render_question(frame, area, app),
+        Some(Surface::DirectoryPicker) => render_directory_picker(frame, area, app),
+        Some(Surface::Sessions) => render_sessions(frame, area, app),
+        Some(Surface::ModelPicker) => render_model_picker(frame, area, app),
+        Some(Surface::Providers) => render_providers(frame, area, app),
+        Some(Surface::Palette) => render_palette(frame, area, app),
+        Some(Surface::Queue) => render_queue(frame, area, app),
+        Some(Surface::Discover) => render_discover(frame, area, app),
+        Some(Surface::Mcp) => render_mcp(frame, area, app),
+        Some(Surface::Plugins) => render_plugins(frame, area, app),
+        Some(Surface::Settings) => render_settings(frame, area, app),
+        Some(Surface::Diagnostics) => render_diagnostics(frame, area, app),
+        Some(Surface::Tasks) => render_tasks(frame, area, app),
+        Some(Surface::Jobs) => render_jobs(frame, area, app),
+        Some(Surface::Schedule) => render_schedules(frame, area, app),
+        Some(Surface::ErrorDetails) => render_error_details(frame, area, app),
+        Some(Surface::Search) => render_search(frame, area, app),
+        Some(Surface::Mention) => render_mention(frame, area, app),
+        Some(Surface::InfoPanel) => render_info_panel(frame, area, app),
+        Some(Surface::Help) => render_help(frame, area, app),
+        None => place_cursor(frame, chunks[3], &composer),
     }
     crate::theme::apply(app.theme, frame.buffer_mut());
 }

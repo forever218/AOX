@@ -20,6 +20,7 @@ pub mod overlay;
 pub mod picker;
 pub mod preferences;
 pub mod snapshot;
+pub mod surface;
 pub mod view;
 
 pub use action::{ActionDescriptor, ActionId, ActionPayload, ActionRef};
@@ -32,4 +33,5 @@ pub use overlay::{OverlayEntry, OverlayId, OverlayKind, OverlayStack};
 pub use picker::{PickerId, PickerModel};
 pub use preferences::{RecentRoute, UiPreferences};
 pub use snapshot::UiSnapshot;
+pub use surface::Surface;
 pub use view::ViewAction;

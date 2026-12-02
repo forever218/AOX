@@ -330,10 +330,7 @@ fn event_loop(
                     _ => {}
                 },
                 Event::Paste(text) => {
-                    if app.pending_approval.is_none()
-                        && app.pending_question.is_none()
-                        && !app.help_open
-                    {
+                    if app.accepts_paste() {
                         app.handle_action(crate::keymap::Action::Paste(text));
                     }
                 }

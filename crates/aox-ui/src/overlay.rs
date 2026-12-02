@@ -100,6 +100,30 @@ impl OverlayStack {
     }
 
     #[must_use]
+    pub fn top_id(&self) -> Option<&str> {
+        self.top().map(|entry| entry.id.as_str())
+    }
+
+    /// The top entry that takes input; non-blocking panels are skipped.
+    #[must_use]
+    pub fn top_blocking(&self) -> Option<&OverlayEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.kind.blocks_input())
+    }
+
+    #[must_use]
+    pub fn entry(&self, id: &OverlayId) -> Option<&OverlayEntry> {
+        self.entries.iter().find(|entry| &entry.id == id)
+    }
+
+    #[must_use]
+    pub fn contains_id(&self, id: &str) -> bool {
+        self.entries.iter().any(|entry| entry.id.as_str() == id)
+    }
+
+    #[must_use]
     pub fn top_blocks_input(&self) -> bool {
         self.top().is_some_and(|entry| entry.kind.blocks_input())
     }

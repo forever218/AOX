@@ -1754,6 +1754,20 @@ selection semantics is misleading.
 
 ### 10.2 V3b: shared kernel, full surfaces, GUI contract
 
+V3b-02 implementation note (overlay slice): `aox-ui` now exposes the closed
+`Surface` set with stable ids and kinds, and the TUI keeps one `OverlayStack`.
+Render and input both read `App::active_surface()`; pending approval and
+question are re-asserted above every user surface (approval above question).
+The twelve overlay boolean fields were removed; presence is stored in the stack
+for fixed surfaces or derived from payload Options for pickers, palette,
+directory picker, search, mention, and the info panel. This fixes the three
+reachable key deadlocks (prompt over providers/info panel) and the nine
+render/input disagreements without changing single-surface snapshots. Logical
+focus (`FocusId`/`FocusManager`) and the reusable Button/List/Table/Tabs/
+Dialog/Picker/Toast components remain the next V3b-02 slices; focus, viewport,
+hover, hit rectangles, and IME stay renderer-local until the focus manager
+lands.
+
 V3b-01 implementation note: `aox-ui` exists with renderer-free `OverlayStack`,
 `ListModel`, `PickerModel`, `ComposerState`, preferences, action descriptors,
 `UiSnapshot`/`UiIntent`, `UiController`, and a library-only `UiHost`.

@@ -246,10 +246,10 @@ fn snapshot_picker_and_prune() {
 #[test]
 fn snapshot_help_palette_settings_diagnostics() {
     let mut app = app();
-    app.help_open = true;
+    app.open_surface(aox_ui::Surface::Help);
     insta::assert_snapshot!("help", draw(&mut app, 80, 24));
 
-    app.help_open = false;
+    app.close_surface(aox_ui::Surface::Help);
     app.handle_action(aox_tui::keymap::Action::PaletteOpen);
     insta::assert_snapshot!("palette", draw(&mut app, 80, 24));
 
@@ -266,11 +266,11 @@ fn snapshot_help_palette_settings_diagnostics() {
         workspace_trusted: true,
         ..DiagnosticsView::default()
     };
-    app.settings_open = true;
+    app.open_surface(aox_ui::Surface::Settings);
     insta::assert_snapshot!("settings", draw(&mut app, 80, 24));
 
-    app.settings_open = false;
-    app.diagnostics_open = true;
+    app.close_surface(aox_ui::Surface::Settings);
+    app.open_surface(aox_ui::Surface::Diagnostics);
     insta::assert_snapshot!("diagnostics", draw(&mut app, 80, 24));
 }
 
@@ -446,7 +446,7 @@ fn snapshot_model_picker_and_providers() {
     insta::assert_snapshot!("model_picker", draw(&mut app, 100, 30));
 
     app.model_picker = None;
-    app.providers_open = true;
+    app.open_surface(aox_ui::Surface::Providers);
     insta::assert_snapshot!("providers", draw(&mut app, 100, 30));
 }
 

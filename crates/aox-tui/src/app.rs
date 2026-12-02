@@ -23,7 +23,7 @@ use crate::keymap::{map_key_with_question_mode, Action};
 use crate::model_picker::ModelPicker;
 use crate::mouse::Selection;
 use crate::theme::Theme;
-use aox_ui::{UiController, UiIntent};
+use aox_ui::{OverlayStack, Surface, UiController, UiIntent};
 
 /// The transcript rows drawn in the last frame, with the screen row their
 /// first line occupied.
@@ -204,7 +204,6 @@ pub struct App {
     pub stream_text: String,
     pub stream_reasoning: String,
     pub tool_activity: Option<String>,
-    pub help_open: bool,
     pub should_quit: bool,
     pub dirty: bool,
     pub session_root: Option<PathBuf>,
@@ -218,17 +217,12 @@ pub struct App {
     pub working_directory: String,
     pub directory_picker: Option<DirectoryPicker>,
     pub palette: Option<PaletteState>,
-    pub settings_open: bool,
     pub settings_selected: usize,
     pub settings_edit: Option<String>,
     pub settings_notice: Option<String>,
     pub settings_view: Option<aox_api::SettingsView>,
-    pub diagnostics_open: bool,
-    pub tasks_open: bool,
-    pub jobs_open: bool,
     pub jobs: Vec<aox_api::JobView>,
     pub job_selected: usize,
-    pub schedule_open: bool,
     pub schedules: Vec<aox_api::ScheduleView>,
     pub schedule_selected: usize,
     pub schedule_notice: Option<String>,
@@ -249,20 +243,16 @@ pub struct App {
     pub selection: Selection,
     pub mention: Option<MentionState>,
     pub pasted: Pasted,
-    pub queue_open: bool,
     pub queue: QueueView,
     pub queue_selected: usize,
     pub queue_edit: Option<String>,
     pub queue_edit_id: Option<aox_api::MessageId>,
     pub queue_notice: Option<String>,
-    pub plugins_open: bool,
-    pub mcp_open: bool,
     pub mcp_servers: Vec<McpServerView>,
     pub mcp_selected: usize,
     pub mcp_notice: Option<String>,
     pub mcp_error: Option<String>,
     mcp_refresh_at: std::time::Instant,
-    pub discover_open: bool,
     pub discover: Vec<MarketPluginView>,
     pub discover_selected: usize,
     pub discover_notice: Option<String>,
@@ -276,7 +266,6 @@ pub struct App {
     notifications: Vec<String>,
     notified_plugin_messages: HashSet<aox_api::MessageId>,
     notifications_primed: bool,
-    pub error_details: bool,
     pub tasks: Vec<SubagentTaskView>,
     pub task_selected: usize,
     pub i18n: I18n,
@@ -289,7 +278,7 @@ pub struct App {
     pub catalog: Option<aox_api::ProviderCatalogView>,
     pub model_selection: aox_api::SelectionView,
     pub model_picker: Option<ModelPicker>,
-    pub providers_open: bool,
+    pub overlays: OverlayStack,
     pub provider_selected: usize,
     pub provider_edit: Option<String>,
     pub provider_notice: Option<String>,
@@ -348,7 +337,6 @@ impl App {
             stream_text: String::new(),
             stream_reasoning: String::new(),
             tool_activity: None,
-            help_open: false,
             should_quit: false,
             dirty: true,
             session_root: None,
@@ -361,17 +349,12 @@ impl App {
             working_directory: String::new(),
             directory_picker: None,
             palette: None,
-            settings_open: false,
             settings_selected: 0,
             settings_edit: None,
             settings_notice: None,
             settings_view: None,
-            diagnostics_open: false,
-            tasks_open: false,
-            jobs_open: false,
             jobs: Vec::new(),
             job_selected: 0,
-            schedule_open: false,
             schedules: Vec::new(),
             schedule_selected: 0,
             schedule_notice: None,
@@ -393,20 +376,16 @@ impl App {
             selection: Selection::default(),
             mention: None,
             pasted: Pasted::default(),
-            queue_open: false,
             queue: QueueView::default(),
             queue_selected: 0,
             queue_edit: None,
             queue_edit_id: None,
             queue_notice: None,
-            plugins_open: false,
-            mcp_open: false,
             mcp_servers: Vec::new(),
             mcp_selected: 0,
             mcp_notice: None,
             mcp_error: None,
             mcp_refresh_at: std::time::Instant::now(),
-            discover_open: false,
             discover: Vec::new(),
             discover_selected: 0,
             discover_notice: None,
@@ -420,7 +399,6 @@ impl App {
             notifications: Vec::new(),
             notified_plugin_messages: HashSet::new(),
             notifications_primed: false,
-            error_details: false,
             tasks: Vec::new(),
             task_selected: 0,
             i18n,
@@ -433,7 +411,7 @@ impl App {
             catalog: None,
             model_selection: aox_api::SelectionView::default(),
             model_picker: None,
-            providers_open: false,
+            overlays: OverlayStack::new(),
             provider_selected: 0,
             provider_edit: None,
             provider_notice: None,
@@ -545,124 +523,146 @@ impl App {
         self
     }
 
+    fn surface_present(&self, surface: Surface) -> bool {
+        match surface {
+            Surface::Approval => self.pending_approval.is_some(),
+            Surface::Question => self.pending_question.is_some(),
+            Surface::DirectoryPicker => self.directory_picker.is_some(),
+            Surface::Sessions => self.picker.is_some(),
+            Surface::ModelPicker => self.model_picker.is_some(),
+            Surface::Palette => self.palette.is_some(),
+            Surface::Search => self.search.is_some(),
+            Surface::Mention => self.mention.is_some(),
+            Surface::InfoPanel => self.info_panel.is_some(),
+            _ => self.overlays.contains_id(surface.id()),
+        }
+    }
+
+    /// Rebuilds the single overlay order. Payload surfaces are derived from
+    /// their Options; surfaces without a payload live in the stack itself.
+    /// Kernels modals are re-asserted above user surfaces.
+    pub fn sync_surfaces(&mut self) {
+        let mut next = OverlayStack::new();
+        for surface in Surface::ALL.iter().rev() {
+            if self.surface_present(*surface) {
+                next.open(surface.id(), surface.kind());
+            }
+        }
+        self.overlays = next;
+    }
+
+    #[must_use]
+    pub fn active_surface(&self) -> Option<Surface> {
+        self.overlays
+            .top()
+            .and_then(|entry| Surface::from_id(entry.id.as_str()))
+    }
+
+    #[must_use]
+    pub fn surface_open(&self, surface: Surface) -> bool {
+        self.surface_present(surface)
+    }
+
+    pub fn open_surface(&mut self, surface: Surface) {
+        self.overlays.open(surface.id(), surface.kind());
+        self.sync_surfaces();
+    }
+
+    pub fn close_surface(&mut self, surface: Surface) {
+        self.overlays.close(&surface.overlay_id());
+        self.sync_surfaces();
+    }
+
+    pub fn toggle_surface(&mut self, surface: Surface) {
+        if self.surface_open(surface) {
+            self.close_surface(surface);
+        } else {
+            self.open_surface(surface);
+        }
+    }
+
     pub fn handle_action(&mut self, action: Action) {
         self.dirty = true;
-        if self.error_details {
-            match action {
-                Action::Escape | Action::CloseHelp | Action::ErrorDetails => {
-                    self.error_details = false;
-                }
-                Action::Quit => self.should_quit = true,
-                _ => {}
+        self.sync_surfaces();
+        match self.active_surface() {
+            Some(Surface::Approval) => {
+                self.handle_approval_action(action);
+                return;
             }
-            return;
-        }
-        if self.info_panel.is_some() {
-            match action {
-                Action::Escape | Action::CloseHelp => self.info_panel = None,
-                Action::Up => {
-                    if let Some(panel) = &mut self.info_panel {
-                        panel.scroll = panel.scroll.saturating_sub(1);
-                    }
-                }
-                Action::Down => {
-                    if let Some(panel) = &mut self.info_panel {
-                        panel.scroll = panel.scroll.saturating_add(1);
-                    }
-                }
-                Action::Quit => self.should_quit = true,
-                _ => {}
+            Some(Surface::Question) => {
+                self.handle_question_action(action);
+                return;
             }
-            return;
-        }
-        if self.pending_approval.is_none() && self.model_picker.is_some() {
-            self.handle_model_picker_action(action);
-            return;
-        }
-        if self.pending_approval.is_none() && self.providers_open {
-            self.handle_providers_action(action);
-            return;
-        }
-        if self.pending_approval.is_none() && self.pending_question.is_some() {
-            self.handle_question_action(action);
-            return;
-        }
-        if self.pending_approval.is_none() && self.directory_picker.is_some() {
-            self.handle_directory_picker_action(action);
-            return;
-        }
-        if self.pending_approval.is_none() && self.picker.is_some() {
-            self.handle_picker_action(action);
-            return;
-        }
-        if self.pending_approval.is_none() && self.picker.is_none() && self.tasks_open {
-            self.handle_tasks_action(action);
-            return;
-        }
-        if self.pending_approval.is_none()
-            && self.picker.is_none()
-            && !self.tasks_open
-            && self.jobs_open
-        {
-            self.handle_jobs_action(action);
-            return;
-        }
-        if self.pending_approval.is_none()
-            && self.picker.is_none()
-            && !self.tasks_open
-            && !self.jobs_open
-            && self.schedule_open
-        {
-            self.handle_schedule_action(action);
-            return;
-        }
-        if self.pending_approval.is_none()
-            && self.picker.is_none()
-            && !self.tasks_open
-            && !self.jobs_open
-            && !self.schedule_open
-            && self.mcp_open
-        {
-            self.handle_mcp_action(action);
-            return;
-        }
-        if self.pending_approval.is_none()
-            && self.picker.is_none()
-            && !self.tasks_open
-            && !self.jobs_open
-            && !self.schedule_open
-            && !self.mcp_open
-            && self.discover_open
-        {
-            self.handle_discover_action(action);
-            return;
-        }
-        if self.pending_approval.is_none() && self.picker.is_none() {
-            if self.palette.is_some() {
+            Some(Surface::DirectoryPicker) => {
+                self.handle_directory_picker_action(action);
+                return;
+            }
+            Some(Surface::Sessions) => {
+                self.handle_picker_action(action);
+                return;
+            }
+            Some(Surface::ModelPicker) => {
+                self.handle_model_picker_action(action);
+                return;
+            }
+            Some(Surface::Providers) => {
+                self.handle_providers_action(action);
+                return;
+            }
+            Some(Surface::Palette) => {
                 self.handle_palette_action(action);
                 return;
             }
-            if self.queue_open {
+            Some(Surface::Queue) => {
                 self.handle_queue_action(action);
                 return;
             }
-            if self.plugins_open {
+            Some(Surface::Discover) => {
+                self.handle_discover_action(action);
+                return;
+            }
+            Some(Surface::Mcp) => {
+                self.handle_mcp_action(action);
+                return;
+            }
+            Some(Surface::Plugins) => {
                 self.handle_plugins_action(action);
                 return;
             }
-            if self.settings_open {
+            Some(Surface::Settings) => {
                 self.handle_settings_action(action);
                 return;
             }
-            if self.diagnostics_open {
+            Some(Surface::Diagnostics) => {
                 self.handle_info_action(action);
                 return;
             }
+            Some(Surface::Tasks) => {
+                self.handle_tasks_action(action);
+                return;
+            }
+            Some(Surface::Jobs) => {
+                self.handle_jobs_action(action);
+                return;
+            }
+            Some(Surface::Schedule) => {
+                self.handle_schedule_action(action);
+                return;
+            }
+            Some(Surface::ErrorDetails) => {
+                self.handle_error_details_action(action);
+                return;
+            }
+            Some(Surface::InfoPanel) => {
+                self.handle_info_panel_action(action);
+                return;
+            }
+            Some(Surface::Search) | Some(Surface::Mention) | Some(Surface::Help) | None => {}
         }
         match action {
             Action::Quit => self.should_quit = true,
-            Action::ToggleHelp => self.help_open = !self.help_open,
-            Action::CloseHelp => self.help_open = false,
+            Action::ToggleHelp => self.toggle_surface(Surface::Help),
+            Action::CloseHelp => self.close_surface(Surface::Help),
             Action::Submit => self.submit(),
             Action::SubmitNow => self.submit_with_priority(QueuePriority::Now),
             Action::SubmitLater => self.submit_with_priority(QueuePriority::Later),
@@ -715,31 +715,31 @@ impl App {
             | Action::QuestionScroll(_) => {}
             Action::OpenModelPicker => self.open_model_picker(),
             Action::OpenSessions => {
-                self.help_open = false;
+                self.close_surface(Surface::Help);
                 self.open_sessions();
             }
             Action::PaletteOpen => {
-                self.help_open = false;
+                self.close_surface(Surface::Help);
                 self.palette = Some(PaletteState::default());
             }
             Action::SettingsOpen => self.open_settings(),
             Action::DiagnosticsOpen => {
-                self.help_open = false;
-                self.diagnostics_open = true;
-                self.settings_open = false;
-                self.tasks_open = false;
-                self.jobs_open = false;
-                self.schedule_open = false;
+                self.close_surface(Surface::Help);
+                self.open_surface(Surface::Diagnostics);
+                self.close_surface(Surface::Settings);
+                self.close_surface(Surface::Tasks);
+                self.close_surface(Surface::Jobs);
+                self.close_surface(Surface::Schedule);
                 self.diagnostics_notice = None;
             }
             Action::QueueOpen => self.open_queue(),
             Action::TasksOpen => {
-                self.help_open = false;
-                self.tasks_open = true;
-                self.jobs_open = false;
-                self.schedule_open = false;
-                self.settings_open = false;
-                self.diagnostics_open = false;
+                self.close_surface(Surface::Help);
+                self.open_surface(Surface::Tasks);
+                self.close_surface(Surface::Jobs);
+                self.close_surface(Surface::Schedule);
+                self.close_surface(Surface::Settings);
+                self.close_surface(Surface::Diagnostics);
                 self.task_selected = 0;
                 self.tasks = self
                     .ui
@@ -748,36 +748,40 @@ impl App {
                     .map_or_else(Vec::new, CoreHandle::tasks);
             }
             Action::JobsOpen => {
-                self.help_open = false;
-                self.jobs_open = true;
-                self.tasks_open = false;
-                self.schedule_open = false;
-                self.settings_open = false;
-                self.diagnostics_open = false;
+                self.close_surface(Surface::Help);
+                self.open_surface(Surface::Jobs);
+                self.close_surface(Surface::Tasks);
+                self.close_surface(Surface::Schedule);
+                self.close_surface(Surface::Settings);
+                self.close_surface(Surface::Diagnostics);
                 self.job_selected = 0;
                 self.refresh_jobs();
             }
             Action::ScheduleOpen => {
-                self.help_open = false;
-                self.schedule_open = true;
-                self.tasks_open = false;
-                self.jobs_open = false;
-                self.settings_open = false;
-                self.diagnostics_open = false;
+                self.close_surface(Surface::Help);
+                self.open_surface(Surface::Schedule);
+                self.close_surface(Surface::Tasks);
+                self.close_surface(Surface::Jobs);
+                self.close_surface(Surface::Settings);
+                self.close_surface(Surface::Diagnostics);
                 self.schedule_selected = 0;
                 self.schedule_notice = None;
                 self.schedule_error = None;
                 self.refresh_schedules();
             }
             Action::ErrorDetails => {
-                self.error_details = self.error.is_some();
+                if self.error.is_some() {
+                    self.open_surface(Surface::ErrorDetails);
+                } else {
+                    self.close_surface(Surface::ErrorDetails);
+                }
             }
             Action::ToggleDiff => {
                 self.diff_expanded = !self.diff_expanded;
                 self.transcript_dirty = true;
             }
             Action::CompactSession => {
-                self.help_open = false;
+                self.close_surface(Surface::Help);
                 match self.ui.as_ref().and_then(UiController::core) {
                     Some(core) => {
                         if let Err(error) = core.compact() {
@@ -790,7 +794,7 @@ impl App {
                 }
             }
             Action::Escape => {
-                self.help_open = false;
+                self.close_surface(Surface::Help);
             }
             Action::SessionNew | Action::SessionFork | Action::SessionPrune => {}
             Action::RunCommand(name) => self.run_command(&name),
@@ -824,12 +828,63 @@ impl App {
 
     /// Routes one terminal key through custom bindings, search, mention,
     /// Vim, and the built-in map in that order.
+    fn handle_approval_action(&mut self, action: Action) {
+        match action {
+            Action::Quit => self.should_quit = true,
+            Action::Cancel => self.cancel_turn(),
+            Action::ApprovalPrev => {
+                self.approval_choice = self.approval_choice.saturating_sub(1);
+            }
+            Action::ApprovalNext => {
+                self.approval_choice = (self.approval_choice + 1).min(2);
+            }
+            Action::ApprovalConfirm => {
+                let outcome = match self.approval_choice {
+                    1 => ApprovalOutcome::AllowedOnce,
+                    2 => ApprovalOutcome::AllowedAlways,
+                    _ => ApprovalOutcome::Rejected,
+                };
+                self.respond_approval(outcome);
+            }
+            Action::ApprovalDeny => self.respond_approval(ApprovalOutcome::Rejected),
+            Action::ApprovalAllowOnce => self.respond_approval(ApprovalOutcome::AllowedOnce),
+            Action::ApprovalAllowAlways => self.respond_approval(ApprovalOutcome::AllowedAlways),
+            _ => {}
+        }
+    }
+
+    fn handle_error_details_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp | Action::ErrorDetails => {
+                self.close_surface(Surface::ErrorDetails);
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn handle_info_panel_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp => self.info_panel = None,
+            Action::Up => {
+                if let Some(panel) = &mut self.info_panel {
+                    panel.scroll = panel.scroll.saturating_sub(1);
+                }
+            }
+            Action::Down => {
+                if let Some(panel) = &mut self.info_panel {
+                    panel.scroll = panel.scroll.saturating_add(1);
+                }
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.keybindings.reload_if_changed();
-        if self.model_picker.is_some() {
-            self.handle_model_picker_key(key);
-            return;
-        }
+        self.sync_surfaces();
+        let top = self.active_surface();
         let context = self.key_context();
         match self
             .keybindings
@@ -846,11 +901,15 @@ impl App {
             }
             Resolved::None => self.pending_chord = None,
         }
-        if self.search.is_some() {
+        if top == Some(Surface::ModelPicker) {
+            self.handle_model_picker_key(key);
+            return;
+        }
+        if top == Some(Surface::Search) {
             self.handle_search_key(key);
             return;
         }
-        if self.mention.is_some() {
+        if top == Some(Surface::Mention) {
             self.handle_mention_key(key);
             return;
         }
@@ -870,22 +929,23 @@ impl App {
         }
         self.handle_action(map_key_with_question_mode(
             key,
-            self.help_open,
-            self.pending_approval.is_some(),
-            self.picker.is_some(),
-            self.pending_question.is_some(),
+            self.overlays.contains_id("help"),
+            top == Some(Surface::Approval),
+            top == Some(Surface::Sessions),
+            top == Some(Surface::Question),
             self.question_free_text(),
         ));
     }
 
     fn key_context(&self) -> KeyContext {
-        if self.search.is_some() {
+        let top = self.active_surface();
+        if top == Some(Surface::Search) {
             KeyContext::Search
-        } else if self.mention.is_some() {
+        } else if top == Some(Surface::Mention) {
             KeyContext::Mention
-        } else if self.palette.is_some() {
+        } else if top == Some(Surface::Palette) {
             KeyContext::Palette
-        } else if self.queue_open {
+        } else if top == Some(Surface::Queue) {
             KeyContext::Queue
         } else if self.vim_enabled && self.vim_mode == VimMode::Normal && self.composer_active() {
             KeyContext::VimNormal
@@ -897,9 +957,16 @@ impl App {
     }
 
     #[must_use]
+    pub fn accepts_paste(&self) -> bool {
+        self.pending_approval.is_none()
+            && self.pending_question.is_none()
+            && !self.surface_open(Surface::Help)
+    }
+
+    #[must_use]
     pub fn accepts_mouse(&self) -> bool {
         self.model_picker.is_some()
-            || self.providers_open
+            || self.surface_open(Surface::Providers)
             || (self.composer_active() && self.search.is_none() && self.mention.is_none())
     }
 
@@ -923,7 +990,7 @@ impl App {
             self.pending_click = Some(action);
             return;
         }
-        if self.model_picker.is_none() && !self.providers_open {
+        if self.model_picker.is_none() && !self.surface_open(Surface::Providers) {
             self.selection.start(column, row);
         }
     }
@@ -988,7 +1055,7 @@ impl App {
     }
 
     pub fn open_model_picker(&mut self) {
-        self.help_open = false;
+        self.close_surface(Surface::Help);
         let Some(ui) = &self.ui else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
@@ -1133,13 +1200,13 @@ impl App {
     }
 
     pub fn open_providers(&mut self) {
-        self.help_open = false;
+        self.close_surface(Surface::Help);
         if let Some(ui) = &self.ui {
             self.catalog = ui.catalog();
         } else if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
             self.catalog = core.provider_catalog();
         }
-        self.providers_open = true;
+        self.open_surface(Surface::Providers);
         self.provider_selected = 0;
         self.provider_edit = None;
         self.provider_notice = None;
@@ -1174,7 +1241,7 @@ impl App {
             return;
         }
         match action {
-            Action::Escape | Action::CloseHelp => self.providers_open = false,
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Providers),
             Action::Up => {
                 self.provider_selected = self.provider_selected.saturating_sub(1);
                 self.provider_edit = None;
@@ -1321,20 +1388,9 @@ impl App {
             && self.directory_picker.is_none()
             && self.picker.is_none()
             && self.model_picker.is_none()
-            && !self.providers_open
             && self.palette.is_none()
             && self.info_panel.is_none()
-            && !self.help_open
-            && !self.queue_open
-            && !self.settings_open
-            && !self.diagnostics_open
-            && !self.tasks_open
-            && !self.jobs_open
-            && !self.schedule_open
-            && !self.plugins_open
-            && !self.mcp_open
-            && !self.discover_open
-            && !self.error_details
+            && self.overlays.is_empty()
     }
 
     pub fn start_search(&mut self) {
@@ -1933,7 +1989,9 @@ impl App {
     }
 
     pub fn drain_events(&mut self) -> bool {
-        if self.mcp_open && self.mcp_refresh_at.elapsed() >= std::time::Duration::from_millis(750) {
+        if self.surface_open(Surface::Mcp)
+            && self.mcp_refresh_at.elapsed() >= std::time::Duration::from_millis(750)
+        {
             self.mcp_refresh_at = std::time::Instant::now();
             self.refresh_mcp();
             self.dirty = true;
@@ -2025,7 +2083,7 @@ impl App {
                     self.error_from_event = false;
                 } else if !self.error_from_event {
                     self.error = None;
-                    self.error_details = false;
+                    self.close_surface(Surface::ErrorDetails);
                 }
                 self.queued_inputs = view.queued_inputs;
                 self.last_turn_end = view.last_turn_end;
@@ -2035,7 +2093,7 @@ impl App {
                 self.goal = view.goal.clone();
                 if !had_approval && self.pending_approval.is_some() {
                     self.approval_choice = 0;
-                    self.error_details = false;
+                    self.close_surface(Surface::ErrorDetails);
                 }
                 let had_question = self.pending_question.is_some();
                 let previous_question = self
@@ -2053,7 +2111,7 @@ impl App {
                             question.questions.iter().map(|_| String::new()).collect();
                         self.question_scroll = 0;
                         self.question_scroll_max = 0;
-                        self.error_details = false;
+                        self.close_surface(Surface::ErrorDetails);
                     }
                     Some(_) => {}
                     None => {
@@ -2090,7 +2148,7 @@ impl App {
             }
             CoreEvent::QueueChanged(count) => {
                 self.queued_inputs = count;
-                if self.queue_open {
+                if self.surface_open(Surface::Queue) {
                     self.refresh_queue();
                 }
             }
@@ -2243,10 +2301,10 @@ impl App {
 
     fn run_panel(&mut self, panel: Panel, args: &str) {
         match panel {
-            Panel::Keybindings => self.help_open = true,
+            Panel::Keybindings => self.open_surface(Surface::Help),
             Panel::Doctor => {
-                self.help_open = false;
-                self.diagnostics_open = true;
+                self.close_surface(Surface::Help);
+                self.open_surface(Surface::Diagnostics);
             }
             Panel::Theme => {
                 let requested = args.trim().to_ascii_lowercase();
@@ -2514,7 +2572,7 @@ impl App {
             Builtin::Cd => self.change_directory(""),
             Builtin::AddDir => self.open_directory_picker(DirectoryPurpose::AdditionalRoot, false),
             Builtin::Sessions => {
-                self.help_open = false;
+                self.close_surface(Surface::Help);
                 self.open_sessions();
             }
             Builtin::Model => self.open_model_picker(),
@@ -2534,8 +2592,8 @@ impl App {
             Builtin::Plan => self.plan_command(""),
             Builtin::Goal => self.run_goal_command(""),
             Builtin::Diagnostics => {
-                self.help_open = false;
-                self.diagnostics_open = true;
+                self.close_surface(Surface::Help);
+                self.open_surface(Surface::Diagnostics);
                 self.diagnostics_notice = None;
             }
             Builtin::Providers => self.open_providers(),
@@ -2543,7 +2601,7 @@ impl App {
             Builtin::Mcp => self.open_mcp(),
             Builtin::Discover => self.open_discover(),
             Builtin::Compact => self.handle_action(Action::CompactSession),
-            Builtin::Help => self.help_open = !self.help_open,
+            Builtin::Help => self.toggle_surface(Surface::Help),
             Builtin::Cancel => self.cancel_turn(),
             Builtin::Quit => self.should_quit = true,
         }
@@ -2802,14 +2860,14 @@ impl App {
     }
 
     pub fn open_settings(&mut self) {
-        self.help_open = false;
-        self.settings_open = true;
+        self.close_surface(Surface::Help);
+        self.open_surface(Surface::Settings);
         self.settings_selected = 0;
         self.settings_edit = None;
         self.settings_notice = None;
-        self.diagnostics_open = false;
-        self.jobs_open = false;
-        self.schedule_open = false;
+        self.close_surface(Surface::Diagnostics);
+        self.close_surface(Surface::Jobs);
+        self.close_surface(Surface::Schedule);
         self.refresh_settings();
     }
 
@@ -2862,10 +2920,10 @@ impl App {
             Action::Submit => self.activate_settings_row(),
             Action::Char('l') | Action::Char('L') => self.toggle_locale_and_save(),
             Action::Char('r') | Action::Char('R') => self.revoke_workspace_trust(),
-            Action::Escape | Action::CloseHelp => self.settings_open = false,
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Settings),
             Action::Cancel => {
                 self.cancel_turn();
-                self.settings_open = false;
+                self.close_surface(Surface::Settings);
             }
             Action::Quit => self.should_quit = true,
             _ => {}
@@ -2875,11 +2933,11 @@ impl App {
     fn activate_settings_row(&mut self) {
         match self.settings_selected {
             0 => {
-                self.settings_open = false;
+                self.close_surface(Surface::Settings);
                 self.open_model_picker();
             }
             1 => {
-                self.settings_open = false;
+                self.close_surface(Surface::Settings);
                 self.open_providers();
             }
             index => {
@@ -3026,10 +3084,10 @@ impl App {
     fn handle_info_action(&mut self, action: Action) {
         match action {
             Action::Escape | Action::CloseHelp => {
-                self.settings_open = false;
-                self.diagnostics_open = false;
+                self.close_surface(Surface::Settings);
+                self.close_surface(Surface::Diagnostics);
             }
-            Action::Char('l') | Action::Char('L') if self.settings_open => {
+            Action::Char('l') | Action::Char('L') if self.surface_open(Surface::Settings) => {
                 let next = match self.i18n.locale() {
                     aox_i18n::Locale::EnUs => aox_i18n::Locale::ZhCn,
                     aox_i18n::Locale::ZhCn => aox_i18n::Locale::EnUs,
@@ -3042,17 +3100,17 @@ impl App {
                     }
                 }
             }
-            Action::Char('r') | Action::Char('R') if self.diagnostics_open => {
+            Action::Char('r') | Action::Char('R') if self.surface_open(Surface::Diagnostics) => {
                 self.reload_policy();
             }
-            Action::Char('x') | Action::Char('X') if self.diagnostics_open => {
+            Action::Char('x') | Action::Char('X') if self.surface_open(Surface::Diagnostics) => {
                 self.export_diagnostics();
             }
             Action::Quit => self.should_quit = true,
             Action::Cancel => {
                 self.cancel_turn();
-                self.settings_open = false;
-                self.diagnostics_open = false;
+                self.close_surface(Surface::Settings);
+                self.close_surface(Surface::Diagnostics);
             }
             _ => {}
         }
@@ -3113,7 +3171,7 @@ impl App {
     fn handle_schedule_action(&mut self, action: Action) {
         match action {
             Action::Escape | Action::CloseHelp | Action::ScheduleOpen => {
-                self.schedule_open = false;
+                self.close_surface(Surface::Schedule);
             }
             Action::Up => {
                 self.schedule_selected = self.schedule_selected.saturating_sub(1);
@@ -3170,7 +3228,7 @@ impl App {
             Action::Quit => self.should_quit = true,
             Action::Cancel => {
                 self.cancel_turn();
-                self.schedule_open = false;
+                self.close_surface(Surface::Schedule);
             }
             _ => {}
         }
@@ -3188,7 +3246,7 @@ impl App {
     fn handle_jobs_action(&mut self, action: Action) {
         match action {
             Action::Escape | Action::CloseHelp | Action::JobsOpen => {
-                self.jobs_open = false;
+                self.close_surface(Surface::Jobs);
             }
             Action::Up => {
                 self.job_selected = self.job_selected.saturating_sub(1);
@@ -3212,7 +3270,7 @@ impl App {
             Action::Quit => self.should_quit = true,
             Action::Cancel => {
                 self.cancel_turn();
-                self.jobs_open = false;
+                self.close_surface(Surface::Jobs);
             }
             _ => {}
         }
@@ -3221,7 +3279,7 @@ impl App {
     fn handle_tasks_action(&mut self, action: Action) {
         match action {
             Action::Escape | Action::CloseHelp | Action::TasksOpen => {
-                self.tasks_open = false;
+                self.close_surface(Surface::Tasks);
             }
             Action::Up => {
                 self.task_selected = self.task_selected.saturating_sub(1);
@@ -3245,22 +3303,22 @@ impl App {
             Action::Quit => self.should_quit = true,
             Action::Cancel => {
                 self.cancel_turn();
-                self.tasks_open = false;
+                self.close_surface(Surface::Tasks);
             }
             _ => {}
         }
     }
 
     fn open_plugins(&mut self) {
-        self.help_open = false;
-        self.settings_open = false;
-        self.diagnostics_open = false;
-        self.tasks_open = false;
-        self.jobs_open = false;
-        self.schedule_open = false;
-        self.mcp_open = false;
-        self.discover_open = false;
-        self.plugins_open = true;
+        self.close_surface(Surface::Help);
+        self.close_surface(Surface::Settings);
+        self.close_surface(Surface::Diagnostics);
+        self.close_surface(Surface::Tasks);
+        self.close_surface(Surface::Jobs);
+        self.close_surface(Surface::Schedule);
+        self.close_surface(Surface::Mcp);
+        self.close_surface(Surface::Discover);
+        self.open_surface(Surface::Plugins);
         self.plugin_input = None;
         self.plugin_error = None;
         self.plugin_notice = None;
@@ -3268,15 +3326,15 @@ impl App {
     }
 
     fn open_discover(&mut self) {
-        self.help_open = false;
-        self.settings_open = false;
-        self.diagnostics_open = false;
-        self.tasks_open = false;
-        self.jobs_open = false;
-        self.schedule_open = false;
-        self.plugins_open = false;
-        self.mcp_open = false;
-        self.discover_open = true;
+        self.close_surface(Surface::Help);
+        self.close_surface(Surface::Settings);
+        self.close_surface(Surface::Diagnostics);
+        self.close_surface(Surface::Tasks);
+        self.close_surface(Surface::Jobs);
+        self.close_surface(Surface::Schedule);
+        self.close_surface(Surface::Plugins);
+        self.close_surface(Surface::Mcp);
+        self.open_surface(Surface::Discover);
         self.discover_notice = None;
         self.discover_error = None;
         self.refresh_discover();
@@ -3306,7 +3364,7 @@ impl App {
 
     fn handle_discover_action(&mut self, action: Action) {
         match action {
-            Action::Escape | Action::CloseHelp => self.discover_open = false,
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Discover),
             Action::Quit => self.should_quit = true,
             Action::Up => self.discover_selected = self.discover_selected.saturating_sub(1),
             Action::Down => {
@@ -3381,15 +3439,15 @@ impl App {
     }
 
     fn open_mcp(&mut self) {
-        self.help_open = false;
-        self.settings_open = false;
-        self.diagnostics_open = false;
-        self.tasks_open = false;
-        self.jobs_open = false;
-        self.schedule_open = false;
-        self.plugins_open = false;
-        self.discover_open = false;
-        self.mcp_open = true;
+        self.close_surface(Surface::Help);
+        self.close_surface(Surface::Settings);
+        self.close_surface(Surface::Diagnostics);
+        self.close_surface(Surface::Tasks);
+        self.close_surface(Surface::Jobs);
+        self.close_surface(Surface::Schedule);
+        self.close_surface(Surface::Plugins);
+        self.close_surface(Surface::Discover);
+        self.open_surface(Surface::Mcp);
         self.mcp_notice = None;
         self.mcp_error = None;
         self.mcp_refresh_at = std::time::Instant::now();
@@ -3415,7 +3473,7 @@ impl App {
 
     fn handle_mcp_action(&mut self, action: Action) {
         match action {
-            Action::Escape | Action::CloseHelp => self.mcp_open = false,
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Mcp),
             Action::Quit => self.should_quit = true,
             Action::Up => {
                 self.mcp_selected = self.mcp_selected.saturating_sub(1);
@@ -3570,14 +3628,14 @@ impl App {
     }
 
     fn open_queue(&mut self) {
-        self.help_open = false;
-        self.plugins_open = false;
-        self.settings_open = false;
-        self.diagnostics_open = false;
-        self.tasks_open = false;
-        self.jobs_open = false;
-        self.schedule_open = false;
-        self.queue_open = true;
+        self.close_surface(Surface::Help);
+        self.close_surface(Surface::Plugins);
+        self.close_surface(Surface::Settings);
+        self.close_surface(Surface::Diagnostics);
+        self.close_surface(Surface::Tasks);
+        self.close_surface(Surface::Jobs);
+        self.close_surface(Surface::Schedule);
+        self.open_surface(Surface::Queue);
         self.queue_edit = None;
         self.queue_edit_id = None;
         self.queue_notice = None;
@@ -3692,10 +3750,10 @@ impl App {
                     self.refresh_queue();
                 }
             }
-            Action::Escape | Action::CloseHelp => self.queue_open = false,
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Queue),
             Action::Cancel => {
                 self.cancel_turn();
-                self.queue_open = false;
+                self.close_surface(Surface::Queue);
             }
             Action::Quit => self.should_quit = true,
             _ => {}
@@ -3732,7 +3790,7 @@ impl App {
             return;
         }
         match action {
-            Action::Escape | Action::CloseHelp => self.plugins_open = false,
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Plugins),
             Action::Up => self.plugin_selected = self.plugin_selected.saturating_sub(1),
             Action::Down => {
                 if !self.plugins.is_empty() {
@@ -3760,7 +3818,7 @@ impl App {
             }
             Action::Cancel => {
                 self.cancel_turn();
-                self.plugins_open = false;
+                self.close_surface(Surface::Plugins);
             }
             Action::Quit => self.should_quit = true,
             _ => {}
@@ -3905,8 +3963,8 @@ impl App {
         }
         self.picker = Some(SessionPicker::default());
         self.picker_filter.clear();
-        self.jobs_open = false;
-        self.schedule_open = false;
+        self.close_surface(Surface::Jobs);
+        self.close_surface(Surface::Schedule);
     }
 
     fn reload_sessions(&mut self) -> bool {

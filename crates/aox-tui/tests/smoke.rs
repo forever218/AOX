@@ -123,9 +123,9 @@ fn function_keys_open_overlays() {
 fn schedule_panel_opens_and_closes() {
     let mut app = app();
     app.handle_action(Action::ScheduleOpen);
-    assert!(app.schedule_open);
+    assert!(app.surface_open(aox_ui::Surface::Schedule));
     app.handle_action(Action::Escape);
-    assert!(!app.schedule_open);
+    assert!(!app.surface_open(aox_ui::Surface::Schedule));
 }
 
 #[test]
@@ -148,9 +148,9 @@ fn typing_and_help_toggle_work() {
     }
     assert_eq!(app.input, "hi");
     app.handle_action(Action::ToggleHelp);
-    assert!(app.help_open);
+    assert!(app.surface_open(aox_ui::Surface::Help));
     app.handle_action(Action::CloseHelp);
-    assert!(!app.help_open);
+    assert!(!app.surface_open(aox_ui::Surface::Help));
 }
 
 #[test]
@@ -1264,13 +1264,13 @@ fn opening_an_overlay_closes_help() {
     let mut app = app();
     app.handle_action(Action::ToggleHelp);
     app.handle_action(Action::PaletteOpen);
-    assert!(!app.help_open);
+    assert!(!app.surface_open(aox_ui::Surface::Help));
     assert!(app.palette.is_some());
     app.handle_action(Action::Escape);
     app.handle_action(Action::ToggleHelp);
     app.handle_action(Action::SettingsOpen);
-    assert!(!app.help_open);
-    assert!(app.settings_open);
+    assert!(!app.surface_open(aox_ui::Surface::Help));
+    assert!(app.surface_open(aox_ui::Surface::Settings));
     let f4 = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
     assert_eq!(map_key(f4, true, false, false), Action::SettingsOpen);
 }
@@ -1293,7 +1293,7 @@ fn palette_filters_and_dispatches() {
     assert!(text.contains("Diagnostics"));
     app.handle_action(Action::Submit);
     assert!(app.palette.is_none());
-    assert!(app.diagnostics_open);
+    assert!(app.surface_open(aox_ui::Surface::Diagnostics));
 }
 
 #[test]
@@ -1312,7 +1312,7 @@ fn settings_switches_locale_and_diagnostics_render() {
         ..DiagnosticsView::default()
     };
     app.handle_action(Action::SettingsOpen);
-    assert!(app.settings_open);
+    assert!(app.surface_open(aox_ui::Surface::Settings));
     app.handle_action(Action::Char('l'));
     assert_eq!(app.i18n.locale(), Locale::ZhCn);
     let backend = TestBackend::new(90, 30);
@@ -1324,7 +1324,7 @@ fn settings_switches_locale_and_diagnostics_render() {
     assert!(text.replace(' ', "").contains("设置"));
     assert!(text.contains("mock-1"));
     app.handle_action(Action::Escape);
-    assert!(!app.settings_open);
+    assert!(!app.surface_open(aox_ui::Surface::Settings));
     app.handle_action(Action::DiagnosticsOpen);
     terminal
         .draw(|frame| screens::render(frame, &mut app))
@@ -1338,7 +1338,7 @@ fn settings_switches_locale_and_diagnostics_render() {
 #[test]
 fn help_overlay_renders() {
     let mut app = app();
-    app.help_open = true;
+    app.open_surface(aox_ui::Surface::Help);
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -1453,7 +1453,7 @@ fn tasks_panel_renders_the_registry() {
         tool_uses: 2,
         duration_ms: 120,
     }];
-    app.tasks_open = true;
+    app.open_surface(aox_ui::Surface::Tasks);
     let backend = TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -1525,12 +1525,12 @@ fn mcp_config_maps_to_core_settings() {
 fn f6_opens_error_details_only_when_an_error_exists() {
     let mut app = app();
     app.handle_action(Action::ErrorDetails);
-    assert!(!app.error_details);
+    assert!(!app.surface_open(aox_ui::Surface::ErrorDetails));
     app.error = Some(Notice::new(ErrorCode::SessionOpen, "io failed"));
     app.handle_action(Action::ErrorDetails);
-    assert!(app.error_details);
+    assert!(app.surface_open(aox_ui::Surface::ErrorDetails));
     app.handle_action(Action::Escape);
-    assert!(!app.error_details);
+    assert!(!app.surface_open(aox_ui::Surface::ErrorDetails));
 }
 
 #[test]
@@ -1587,7 +1587,7 @@ fn composer_slash_commands_dispatch_builtins_without_a_core() {
     app.input = "/help".to_string();
     app.cursor = "/help".len();
     app.submit();
-    assert!(app.help_open);
+    assert!(app.surface_open(aox_ui::Surface::Help));
     assert!(app.input.is_empty());
     assert_eq!(app.history.last().map(String::as_str), Some("/help"));
 
@@ -1630,7 +1630,7 @@ fn the_palette_filters_registry_commands() {
 #[test]
 fn plugin_panel_shows_status_grants_and_mcp_servers() {
     let mut app = app();
-    app.plugins_open = true;
+    app.open_surface(aox_ui::Surface::Plugins);
     app.plugins = vec![aox_api::PluginView {
         id: "contrib".to_string(),
         name: "Contribution plugin".to_string(),
@@ -1689,8 +1689,8 @@ fn plugin_command_opens_the_panel_and_install_input_edits() {
     let mut app = app();
     app.input = "/plugin".to_string();
     app.submit();
-    assert!(app.plugins_open);
-    assert!(!app.diagnostics_open);
+    assert!(app.surface_open(aox_ui::Surface::Plugins));
+    assert!(!app.surface_open(aox_ui::Surface::Diagnostics));
     app.handle_action(Action::Char('i'));
     assert_eq!(app.plugin_input.as_deref(), Some(""));
     app.handle_action(Action::Char('x'));
@@ -1700,7 +1700,7 @@ fn plugin_command_opens_the_panel_and_install_input_edits() {
     app.handle_action(Action::Escape);
     assert!(app.plugin_input.is_none());
     app.handle_action(Action::Escape);
-    assert!(!app.plugins_open);
+    assert!(!app.surface_open(aox_ui::Surface::Plugins));
 }
 
 #[test]
@@ -1747,7 +1747,7 @@ fn http_mcp_config_maps_to_core_settings() {
 #[test]
 fn discover_panel_lists_market_versions_and_installed_state() {
     let mut app = app();
-    app.discover_open = true;
+    app.open_surface(aox_ui::Surface::Discover);
     app.discover = vec![aox_api::MarketPluginView {
         id: "app".to_string(),
         name: "Application".to_string(),
@@ -1771,7 +1771,7 @@ fn discover_panel_lists_market_versions_and_installed_state() {
 #[test]
 fn mcp_panel_shows_auth_state_and_url() {
     let mut app = app();
-    app.mcp_open = true;
+    app.open_surface(aox_ui::Surface::Mcp);
     app.mcp_servers = vec![aox_api::McpServerView {
         name: "remote".to_string(),
         connected: false,
@@ -1800,7 +1800,7 @@ fn mcp_panel_shows_auth_state_and_url() {
 #[test]
 fn plugin_panel_shows_pending_mcp_approvals() {
     let mut app = app();
-    app.plugins_open = true;
+    app.open_surface(aox_ui::Surface::Plugins);
     app.diagnostics.pending_mcp = vec![aox_api::PendingMcpView {
         name: "remote".to_string(),
         digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
@@ -1867,7 +1867,7 @@ fn settings_panel_edits_core_options_live() {
     let core = CoreHandle::mock().unwrap();
     let mut app = app().with_core(core.clone());
     app.handle_action(Action::SettingsOpen);
-    assert!(app.settings_open);
+    assert!(app.surface_open(aox_ui::Surface::Settings));
     let view = app.settings_view.as_ref().expect("settings view");
     let index = view
         .settings
@@ -1884,7 +1884,7 @@ fn settings_panel_edits_core_options_live() {
     assert_eq!(core.agent_options().max_steps, 3);
     assert!(app.settings_notice.is_some());
     app.handle_action(Action::Escape);
-    assert!(!app.settings_open);
+    assert!(!app.surface_open(aox_ui::Surface::Settings));
     core.shutdown().unwrap();
 }
 
@@ -1892,16 +1892,16 @@ fn settings_panel_edits_core_options_live() {
 fn settings_panel_opens_without_a_core() {
     let mut app = app();
     app.handle_action(Action::SettingsOpen);
-    assert!(app.settings_open);
+    assert!(app.surface_open(aox_ui::Surface::Settings));
     assert!(app.settings_view.is_none());
     app.handle_action(Action::Escape);
-    assert!(!app.settings_open);
+    assert!(!app.surface_open(aox_ui::Surface::Settings));
 }
 
 #[test]
 fn queue_panel_renders_next_turn_and_step_entries() {
     let mut app = app();
-    app.queue_open = true;
+    app.open_surface(aox_ui::Surface::Queue);
     app.queue = aox_api::QueueView {
         next_turn: vec![aox_api::QueueEntry {
             id: aox_api::MessageId::from_seed("queued-1"),
@@ -2138,7 +2138,7 @@ fn diagnostics_render_managed_policy_origin_and_count() {
         policy_rules: 3,
         ..DiagnosticsView::default()
     };
-    app.diagnostics_open = true;
+    app.open_surface(aox_ui::Surface::Diagnostics);
     let backend = TestBackend::new(120, 40);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -2257,7 +2257,7 @@ fn diagnostics_show_runtime_health_and_export_a_report() {
     app.metrics.tool_calls = 3;
     app.metrics.tool_failures = 1;
     app.metrics.provider_reachable = Some(true);
-    app.diagnostics_open = true;
+    app.open_surface(aox_ui::Surface::Diagnostics);
     let backend = TestBackend::new(100, 40);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -2615,7 +2615,7 @@ fn the_palette_lists_actions_and_help_documents_the_model_shortcut() {
         .any(|(_, action)| *action == Action::RunCommand("providers".to_string())));
 
     app.palette = None;
-    app.help_open = true;
+    app.open_surface(aox_ui::Surface::Help);
     let backend = TestBackend::new(100, 40);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -2675,14 +2675,14 @@ fn model_picker_and_provider_panel_handle_keyboard_navigation() {
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(app.model_picker.is_none());
 
-    app.providers_open = true;
+    app.open_surface(aox_ui::Surface::Providers);
     app.handle_action(aox_tui::keymap::Action::Submit);
     assert!(app.provider_edit.is_some());
     app.handle_action(aox_tui::keymap::Action::Escape);
     assert!(app.provider_edit.is_none());
-    assert!(app.providers_open);
+    assert!(app.surface_open(aox_ui::Surface::Providers));
     app.handle_action(aox_tui::keymap::Action::Escape);
-    assert!(!app.providers_open);
+    assert!(!app.surface_open(aox_ui::Surface::Providers));
 }
 
 #[tokio::test]
@@ -2784,4 +2784,150 @@ max_output_tokens = 8192
     );
     assert!(resumed.model_selection.degraded.is_none());
     core.shutdown().unwrap();
+}
+
+fn overlay_catalog() -> aox_api::ProviderCatalogView {
+    use aox_api::{
+        CredentialInfo, ModelSource, ModelStatus, ModelView, ProviderAuth, ProviderStatus,
+        ProviderView,
+    };
+    let model = |key: &str| ModelView {
+        key: key.to_string(),
+        model: format!("{key}-upstream"),
+        display_name: key.to_string(),
+        context_window: 200_000,
+        max_output_tokens: 8_192,
+        image_input: true,
+        reasoning_efforts: Vec::new(),
+        default_reasoning: None,
+        price: None,
+        status: ModelStatus::Available,
+        source: ModelSource::Config,
+    };
+    aox_api::ProviderCatalogView {
+        default: None,
+        fallback: None,
+        failures: Vec::new(),
+        providers: vec![ProviderView {
+            id: "work".to_string(),
+            display_name: "Work".to_string(),
+            kind: "anthropic".to_string(),
+            auth: ProviderAuth::Credential,
+            status: ProviderStatus::Ready,
+            credential: CredentialInfo::default(),
+            models: vec![model("one"), model("two")],
+        }],
+    }
+}
+
+fn overlay_model_picker(app: &mut App) {
+    app.model_picker = Some(aox_tui::model_picker::ModelPicker::new(
+        &overlay_catalog(),
+        &aox_api::SelectionView::default(),
+    ));
+}
+
+fn overlay_question() -> aox_api::QuestionView {
+    aox_api::QuestionView {
+        call_id: aox_api::ToolCallId::new("call-q").unwrap(),
+        intent: QuestionIntent::Plain,
+        detail: None,
+        questions: vec![UserQuestion {
+            id: "q1".to_string(),
+            header: "Pick".to_string(),
+            question: "Which option?".to_string(),
+            multi_select: false,
+            options: vec![UserQuestionOption {
+                label: "A".to_string(),
+                description: "first".to_string(),
+            }],
+        }],
+    }
+}
+
+fn overlay_approval() -> ApprovalView {
+    ApprovalView {
+        id: ApprovalId::new(),
+        call_id: aox_api::ToolCallId::new("call-a").unwrap(),
+        tool_name: "shell".to_string(),
+        reason: "needs approval".to_string(),
+        input: serde_json::json!({"command": "git status"}),
+        rule_preview: "shell(git status:*)".to_string(),
+    }
+}
+
+#[test]
+fn approval_owns_input_over_model_picker_and_info_panel() {
+    let mut app = app();
+    overlay_model_picker(&mut app);
+    app.info_panel = Some(aox_tui::app::InfoPanel::new(
+        "Info",
+        vec!["line".to_string()],
+    ));
+    app.pending_approval = Some(overlay_approval());
+    app.sync_surfaces();
+    assert_eq!(
+        app.active_surface().map(aox_ui::Surface::id),
+        Some("approval")
+    );
+
+    app.handle_action(Action::ApprovalNext);
+    assert_eq!(app.approval_choice, 1);
+    assert!(app.model_picker.is_some());
+    assert!(app.info_panel.is_some());
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.model_picker.is_some());
+    assert!(app.info_panel.is_some());
+}
+
+#[test]
+fn question_owns_input_over_providers() {
+    let mut app = app();
+    app.open_surface(aox_ui::Surface::Providers);
+    app.pending_question = Some(overlay_question());
+    app.sync_surfaces();
+    assert_eq!(
+        app.active_surface().map(aox_ui::Surface::id),
+        Some("question")
+    );
+
+    app.handle_action(Action::QuestionCancel);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.surface_open(aox_ui::Surface::Providers));
+    assert!(app.pending_question.is_some());
+}
+
+#[test]
+fn render_and_input_share_the_overlay_stack_top() {
+    let mut app = app();
+    overlay_model_picker(&mut app);
+    app.info_panel = Some(aox_tui::app::InfoPanel::new(
+        "Info",
+        vec!["line".to_string()],
+    ));
+    app.sync_surfaces();
+    assert_eq!(
+        app.active_surface().map(aox_ui::Surface::id),
+        Some("model_picker")
+    );
+
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Models"), "{text}");
+    assert!(!text.contains("Info"), "{text}");
+
+    let before_selected = app.model_picker.as_ref().unwrap().selected;
+    let before_scroll = app.info_panel.as_ref().unwrap().scroll;
+    app.handle_action(Action::Down);
+    assert_ne!(app.model_picker.as_ref().unwrap().selected, before_selected);
+    assert_eq!(app.info_panel.as_ref().unwrap().scroll, before_scroll);
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.model_picker.is_none());
+    assert!(app.info_panel.is_some());
 }
