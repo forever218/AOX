@@ -1786,6 +1786,20 @@ the empty transcript is a first-run checklist. Remaining divergence: queue
 removal stays immediate (it only discards unsent input), and a failed turn is
 retried by sending again rather than by an inline retry button.
 
+V3a-04/V3a-07 implementation note: the provider panel can add a provider with
+its first model (`a`: id, kind, model key, upstream model), add or update a
+model (`m`), remove a provider with confirmation (`d`), and still stores
+write-only credentials and runs connection tests. Provider, model, default
+route, fallback route, theme, and plain writes go through a comment-preserving
+`toml_edit` writer; each core writes its own configured user config path, and
+default model selection is available from the picker with Ctrl+D. A render
+matrix covers every surface in en-US/zh-CN across dark/light/mono/high-contrast
+at 80x24 and 120x40. Divergence: a model switch that would exceed the target
+context fails closed with the typed context error and the user runs `/compact`
+before switching; there is no implicit destructive compaction during a switch.
+Fallback routes are written through the API but have no dedicated TUI control
+yet.
+
 V3b-06 implementation note: `aox-ui` now exposes `SurfaceView`, a serializable
 renderer-neutral description of the active surface, stack, focus, unread
 notices, and pending prompts, plus `HeadlessSurface`, an overlay/focus adapter

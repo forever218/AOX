@@ -163,7 +163,10 @@ model/reasoning_effort configOptions 与 configId 分发，旧 initialize/set_mo
 行为保留；默认模型写入保留注释的 `[provider.default]`）；V3b-06 已完成
 （`SurfaceView`/`HeadlessSurface` 无渲染适配、TUI 与 headless 视图一致性
 测试、单交互前端策略 FrontendRegistry、aox-gui 仅依赖 aox-ui/aox-api 的
-依赖门禁；会话驻留仍在 TUI host，待 GUI 实现时迁移）。
+依赖门禁；会话驻留仍在 TUI host，待 GUI 实现时迁移）。V3a-04/V3a-07 也已
+补齐（Provider 面板新增提供商/模型、保留注释的配置写入、Ctrl+D 设默认模型、
+全 surface × 双语 × 四主题 × 两种尺寸的渲染矩阵；切换导致上下文超限时失败
+关闭并提示先 /compact，不做隐式压缩）。
 
 V3 明确不做：GUI 产品实现、`Turn` 级 override、模型可见的切换提示、跨 provider
 subagent、多前端 prompt lease、远程模型发现、完整 golden 矩阵。这些都留到后

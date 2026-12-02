@@ -109,7 +109,7 @@ providers-missing = 缺失
 providers-models = 模型
 providers-test = 最近测试
 providers-edit = API 密钥
-providers-hint = 上下选择 · Enter 设置凭据 · t 测试 · x 清除 · r 刷新 · Esc 关闭
+providers-hint = 上下选择 · Enter 设置凭据 · a 新建提供商 · m 新建模型 · d 移除 · t 测试 · x 清除 · r 刷新 · Esc 关闭
 
 model-picker-title = 模型
 model-picker-search = 搜索模型
@@ -118,7 +118,7 @@ model-picker-no-match = 没有匹配的模型
 model-picker-effort = 推理强度
 model-picker-pending = 等待下一步应用
 model-picker-unavailable = 不可用
-model-picker-hint = 上下选择 · 左右调整强度 · Enter 切换 · Esc 关闭
+model-picker-hint = 上下选择 · 左右调整强度 · Enter 切换 · Ctrl+D 设为默认 · Esc 关闭
 
 settings-model-route = 模型路由
 settings-providers = 提供方
@@ -572,3 +572,15 @@ surface-info-panel = 信息面板
 surface-help = 帮助
 
 read-only = 只读
+
+providers-add-provider = 新建提供商
+providers-add-model = 新建模型
+providers-usage-provider = 输入：id kind model-key upstream-model
+providers-usage-model = 输入：provider key upstream
+providers-unknown-kind = 未知的提供商类型
+providers-added = 提供商已保存，对新会话生效
+providers-model-added = 模型已保存，对新会话生效
+providers-removed = 提供商已移除
+confirm-delete-provider-title = 移除提供商
+confirm-delete-provider-message = 移除 { $name }？现有会话保留历史，但无法再切回该提供商。
+model-default-saved = 默认模型已保存，对新会话生效

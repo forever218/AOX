@@ -416,6 +416,55 @@ impl ProviderError {
     }
 }
 
+/// Writes or replaces one named provider in the user configuration. The write
+/// is comment-preserving and applies to new sessions; the live adapter is not
+/// rebuilt.
+pub fn update_provider_config(
+    patch: &aox_config::ProviderConfigPatch,
+) -> Result<(), ProviderError> {
+    write_config_patch(aox_config::UserSettingsPatch {
+        provider_upsert: Some(patch.clone()),
+        ..aox_config::UserSettingsPatch::default()
+    })
+}
+
+/// Removes a named provider from the user configuration.
+pub fn remove_provider_config(id: &str) -> Result<(), ProviderError> {
+    write_config_patch(aox_config::UserSettingsPatch {
+        provider_remove: Some(id.to_string()),
+        ..aox_config::UserSettingsPatch::default()
+    })
+}
+
+/// Adds or updates one model entry in a named provider.
+pub fn update_model_config(patch: &aox_config::ModelConfigPatch) -> Result<(), ProviderError> {
+    write_config_patch(aox_config::UserSettingsPatch {
+        model_upsert: Some(patch.clone()),
+        ..aox_config::UserSettingsPatch::default()
+    })
+}
+
+/// Writes or removes the fallback route in the user configuration.
+pub fn update_fallback_route(
+    route: Option<aox_config::RouteSelectionConfig>,
+) -> Result<(), ProviderError> {
+    write_config_patch(aox_config::UserSettingsPatch {
+        fallback_route: Some(route),
+        ..aox_config::UserSettingsPatch::default()
+    })
+}
+
+fn write_config_patch(patch: aox_config::UserSettingsPatch) -> Result<(), ProviderError> {
+    let path = aox_config::default_user_config_path().ok_or_else(|| {
+        ProviderError::new(
+            ErrorCode::CoreConfig,
+            "the user configuration path is unavailable",
+        )
+    })?;
+    aox_config::update_user_config(&path, &patch)
+        .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SelectionError {
     #[error("the provider catalog is unavailable: {0}")]
@@ -762,6 +811,7 @@ impl CoreSettings {
         let (lsp_servers, lsp_errors) = lsp_servers_from_config(config, credentials.as_ref());
         let (mcp_servers, mcp_errors) = mcp_servers_from_config(config);
         let mut settings = Self {
+            user_config_path: aox_config::default_user_config_path(),
             workspace,
             permission_mode: if config.permissions.mode == PermissionMode::Auto
                 && !aox_config::auto_mode_enabled(&config.permissions.auto)
@@ -2273,11 +2323,9 @@ fn apply_default_selection(
         model: selection.model.clone(),
         reasoning_effort: route.reasoning_effort.clone(),
     };
-    let path = configured_path
-        .or_else(aox_config::default_user_config_path)
-        .ok_or_else(|| {
-            SelectionError::Config("the user configuration path is unavailable".to_string())
-        })?;
+    let path = configured_path.ok_or_else(|| {
+        SelectionError::Config("the user configuration path is unavailable".to_string())
+    })?;
     aox_config::update_user_config(
         &path,
         &aox_config::UserSettingsPatch {
@@ -3343,6 +3391,7 @@ pub struct CoreHandle {
     plugin_market_index: Option<PathBuf>,
     plugin_market_strict: bool,
     plugin_keep_versions: usize,
+    user_config_path: Option<PathBuf>,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     read_only: bool,
@@ -3681,6 +3730,7 @@ impl CoreHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings.provider_catalog.clone();
         core.read_only = read_only;
+        core.user_config_path = settings.user_config_path.clone();
         core.goal_round_driver
             .store(settings.goal_round_driver, Ordering::Relaxed);
         core.mcp = mcp;
@@ -4208,6 +4258,7 @@ impl CoreHandle {
             plugin_market_index: None,
             plugin_market_strict: false,
             plugin_keep_versions: 5,
+            user_config_path: None,
             compact_requested,
             thread: Arc::new(Mutex::new(Some(thread))),
             read_only: false,
@@ -4473,6 +4524,71 @@ impl CoreHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Writes a named-provider definition through this session's user config
+    /// path. Applies to new sessions; the live adapter is not rebuilt.
+    pub fn update_provider_config(
+        &self,
+        patch: &aox_config::ProviderConfigPatch,
+    ) -> Result<(), ProviderError> {
+        self.write_config(aox_config::UserSettingsPatch {
+            provider_upsert: Some(patch.clone()),
+            ..aox_config::UserSettingsPatch::default()
+        })
+    }
+
+    /// Removes a named provider from this session's user config path.
+    pub fn remove_provider_config(&self, id: &str) -> Result<(), ProviderError> {
+        self.write_config(aox_config::UserSettingsPatch {
+            provider_remove: Some(id.to_string()),
+            ..aox_config::UserSettingsPatch::default()
+        })
+    }
+
+    /// Adds a provider together with its first model and makes that route the
+    /// default for new sessions. This keeps a first-run config resolvable.
+    pub fn add_provider(
+        &self,
+        provider: aox_config::ProviderConfigPatch,
+        model: aox_config::ModelConfigPatch,
+        make_default: bool,
+    ) -> Result<(), ProviderError> {
+        let default_route = make_default.then(|| {
+            Some(aox_config::RouteSelectionConfig {
+                provider: provider.id.clone(),
+                model: model.key.clone(),
+                reasoning_effort: None,
+            })
+        });
+        self.write_config(aox_config::UserSettingsPatch {
+            provider_upsert: Some(provider),
+            model_upsert: Some(model),
+            default_route,
+            ..aox_config::UserSettingsPatch::default()
+        })
+    }
+
+    /// Adds or updates one model in a named provider.
+    pub fn update_model_config(
+        &self,
+        patch: &aox_config::ModelConfigPatch,
+    ) -> Result<(), ProviderError> {
+        self.write_config(aox_config::UserSettingsPatch {
+            model_upsert: Some(patch.clone()),
+            ..aox_config::UserSettingsPatch::default()
+        })
+    }
+
+    fn write_config(&self, patch: aox_config::UserSettingsPatch) -> Result<(), ProviderError> {
+        let path = self.user_config_path.as_ref().ok_or_else(|| {
+            ProviderError::new(
+                ErrorCode::CoreConfig,
+                "the user configuration path is unavailable",
+            )
+        })?;
+        aox_config::update_user_config(path, &patch)
+            .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))
     }
 
     /// Rebuilds the catalog from the current configuration and credential

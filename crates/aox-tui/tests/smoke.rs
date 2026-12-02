@@ -3162,3 +3162,167 @@ fn confirm_dialog_renders_and_accepts_clicks() {
     app.mouse_up(yes.rect.x + 1, yes.rect.y);
     assert!(app.confirm.is_none());
 }
+
+#[test]
+fn provider_setup_and_default_model_write_the_session_config() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let user = temp.path().join("user.toml");
+    std::fs::write(
+        &user,
+        r#"
+[provider.default]
+provider = "alpha"
+model = "first"
+
+[providers.alpha]
+kind = "mock"
+auth = "none"
+
+[providers.alpha.models.first]
+model = "mock-1"
+context_window = 200000
+max_output_tokens = 8192
+
+[providers.beta]
+kind = "mock"
+auth = "none"
+
+[providers.beta.models.second]
+model = "mock-2"
+context_window = 200000
+max_output_tokens = 8192
+"#,
+    )
+    .unwrap();
+    let (config, _) = AoxConfig::load(&aox_config::ConfigSources {
+        user: Some(user.clone()),
+        ..aox_config::ConfigSources::default()
+    })
+    .unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let sessions = temp.path().join("sessions");
+    let mut settings = aox_api::CoreSettings::from_config(&config, workspace.clone());
+    settings.user_config_path = Some(user.clone());
+    let core =
+        CoreHandle::open_local(&sessions, None, workspace.to_string_lossy(), &settings).unwrap();
+    let mut app = app().with_core(core.clone());
+
+    app.open_providers();
+    app.handle_action(Action::Char('a'));
+    for character in "local mock fast mock-9".chars() {
+        app.handle_action(Action::Char(character));
+    }
+    app.handle_action(Action::Submit);
+    let text = std::fs::read_to_string(&user).unwrap();
+    assert!(text.contains("[providers.local]"));
+    assert!(text.contains("[providers.local.models.fast]"), "{text}");
+    assert!(text.contains("provider = \"local\""));
+    assert!(text.contains("model = \"fast\""));
+
+    app.close_surface(aox_ui::Surface::Providers);
+    app.open_model_picker();
+    for character in "second".chars() {
+        app.handle_action(Action::Char(character));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(app.model_picker.is_none());
+    let text = std::fs::read_to_string(&user).unwrap();
+    assert!(text.contains("provider = \"beta\""));
+    assert!(text.contains("model = \"second\""));
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn every_surface_renders_in_both_locales_and_all_themes() {
+    fn prepare(app: &mut App, surface: aox_ui::Surface) {
+        match surface {
+            aox_ui::Surface::Approval => app.pending_approval = Some(overlay_approval()),
+            aox_ui::Surface::Question => app.pending_question = Some(overlay_question()),
+            aox_ui::Surface::Confirm => {
+                app.confirm = Some(
+                    aox_ui::ConfirmModel::new(
+                        "confirm-kill-job-title",
+                        "Stop the job?",
+                        aox_ui::ActionRef::new(aox_ui::ActionId::new("job.kill")),
+                    )
+                    .destructive(),
+                );
+            }
+            aox_ui::Surface::DirectoryPicker => {
+                app.directory_picker = Some(aox_tui::app::DirectoryPicker {
+                    current: PathBuf::from("."),
+                    entries: Vec::new(),
+                    selected: 0,
+                    trust: false,
+                    purpose: aox_tui::app::DirectoryPurpose::WorkingDirectory,
+                });
+            }
+            aox_ui::Surface::Sessions => {
+                app.picker = Some(aox_tui::app::SessionPicker::default());
+            }
+            aox_ui::Surface::ModelPicker => overlay_model_picker(app),
+            aox_ui::Surface::Palette => {
+                app.palette = Some(aox_tui::app::PaletteState::default());
+            }
+            aox_ui::Surface::ErrorDetails => {
+                app.error = Some(Notice::new(ErrorCode::SessionOpen, "details"));
+            }
+            aox_ui::Surface::Search => {
+                app.search = Some(aox_tui::app::SearchState::default());
+            }
+            aox_ui::Surface::Mention => {
+                app.mention = Some(aox_tui::app::MentionState::default());
+            }
+            aox_ui::Surface::InfoPanel => {
+                app.info_panel = Some(aox_tui::app::InfoPanel::new(
+                    "Info",
+                    vec!["line".to_string()],
+                ));
+            }
+            _ => app.open_surface(surface),
+        }
+        if !matches!(
+            surface,
+            aox_ui::Surface::Approval
+                | aox_ui::Surface::Question
+                | aox_ui::Surface::Confirm
+                | aox_ui::Surface::DirectoryPicker
+                | aox_ui::Surface::Sessions
+                | aox_ui::Surface::ModelPicker
+                | aox_ui::Surface::Palette
+                | aox_ui::Surface::Search
+                | aox_ui::Surface::Mention
+                | aox_ui::Surface::InfoPanel
+        ) {
+            app.open_surface(surface);
+        }
+    }
+
+    for locale in [Locale::EnUs, Locale::ZhCn] {
+        for theme in [Theme::Dark, Theme::Light, Theme::Mono, Theme::HighContrast] {
+            for surface in aox_ui::Surface::ALL {
+                for (width, height) in [(80, 24), (120, 40)] {
+                    let mut app = App::new(I18n::new(locale).unwrap());
+                    app.theme = theme;
+                    prepare(&mut app, *surface);
+                    let backend = TestBackend::new(width, height);
+                    let mut terminal = Terminal::new(backend).unwrap();
+                    terminal
+                        .draw(|frame| screens::render(frame, &mut app))
+                        .unwrap();
+                    assert!(
+                        terminal
+                            .backend()
+                            .buffer()
+                            .content
+                            .iter()
+                            .any(|cell| cell.symbol() != " "),
+                        "{:?} rendered blank in {locale:?}/{theme:?}",
+                        surface
+                    );
+                }
+            }
+        }
+    }
+}

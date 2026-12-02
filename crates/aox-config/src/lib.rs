@@ -1171,6 +1171,26 @@ pub fn load_managed_policy_file(path: &Path) -> Result<ManagedPolicy, ConfigErro
     })
 }
 
+#[derive(Clone, Debug)]
+pub struct ProviderConfigPatch {
+    pub id: String,
+    pub kind: String,
+    pub display_name: Option<String>,
+    pub auth: ProviderAuth,
+    pub credential: Option<String>,
+    pub base_url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelConfigPatch {
+    pub provider: String,
+    pub key: String,
+    pub model: String,
+    pub display_name: Option<String>,
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct UserSettingsPatch {
     pub provider: Option<String>,
@@ -1182,6 +1202,10 @@ pub struct UserSettingsPatch {
     pub notifications: Option<NotificationMode>,
     /// `Some(Some(route))` writes `[provider.default]`; `Some(None)` removes it.
     pub default_route: Option<Option<RouteSelectionConfig>>,
+    pub fallback_route: Option<Option<RouteSelectionConfig>>,
+    pub provider_upsert: Option<ProviderConfigPatch>,
+    pub provider_remove: Option<String>,
+    pub model_upsert: Option<ModelConfigPatch>,
     pub theme: Option<UiTheme>,
     pub plain: Option<bool>,
 }
@@ -1285,6 +1309,114 @@ pub fn update_user_config(
             None => remove_item(table, &["provider", "default"]),
         }
     }
+    if let Some(route) = &patch.fallback_route {
+        match route {
+            Some(route) => {
+                let mut route_table = toml_edit::Table::new();
+                route_table.insert("provider", toml_edit::value(route.provider.clone()));
+                route_table.insert("model", toml_edit::value(route.model.clone()));
+                if let Some(effort) = &route.reasoning_effort {
+                    route_table.insert("reasoning_effort", toml_edit::value(effort.clone()));
+                }
+                set_item(
+                    table,
+                    &["provider", "fallback"],
+                    toml_edit::Item::Table(route_table),
+                );
+            }
+            None => remove_item(table, &["provider", "fallback"]),
+        }
+    }
+    if let Some(id) = &patch.provider_remove {
+        remove_item(table, &["providers", id]);
+    }
+    if let Some(provider) = &patch.provider_upsert {
+        set_item(
+            table,
+            &["providers", &provider.id, "kind"],
+            toml_edit::value(provider.kind.clone()),
+        );
+        if let Some(display_name) = &provider.display_name {
+            set_item(
+                table,
+                &["providers", &provider.id, "display_name"],
+                toml_edit::value(display_name.clone()),
+            );
+        }
+        let auth = match provider.auth {
+            ProviderAuth::None => "none",
+            ProviderAuth::Credential => "credential",
+        };
+        set_item(
+            table,
+            &["providers", &provider.id, "auth"],
+            toml_edit::value(auth),
+        );
+        if let Some(credential) = &provider.credential {
+            set_item(
+                table,
+                &["providers", &provider.id, "credential"],
+                toml_edit::value(credential.clone()),
+            );
+        } else {
+            remove_item(table, &["providers", &provider.id, "credential"]);
+        }
+        if let Some(base_url) = &provider.base_url {
+            set_item(
+                table,
+                &["providers", &provider.id, "base_url"],
+                toml_edit::value(base_url.clone()),
+            );
+        } else {
+            remove_item(table, &["providers", &provider.id, "base_url"]);
+        }
+    }
+    if let Some(model) = &patch.model_upsert {
+        set_item(
+            table,
+            &["providers", &model.provider, "models", &model.key, "model"],
+            toml_edit::value(model.model.clone()),
+        );
+        if let Some(display_name) = &model.display_name {
+            set_item(
+                table,
+                &[
+                    "providers",
+                    &model.provider,
+                    "models",
+                    &model.key,
+                    "display_name",
+                ],
+                toml_edit::value(display_name.clone()),
+            );
+        }
+        if let Some(context_window) = model.context_window {
+            set_item(
+                table,
+                &[
+                    "providers",
+                    &model.provider,
+                    "models",
+                    &model.key,
+                    "context_window",
+                ],
+                toml_edit::value(i64::try_from(context_window).unwrap_or(i64::MAX)),
+            );
+        }
+        if let Some(max_output_tokens) = model.max_output_tokens {
+            set_item(
+                table,
+                &[
+                    "providers",
+                    &model.provider,
+                    "models",
+                    &model.key,
+                    "max_output_tokens",
+                ],
+                toml_edit::value(i64::from(max_output_tokens)),
+            );
+        }
+    }
     if let Some(theme) = patch.theme {
         set_item(table, &["ui", "theme"], toml_edit::value(theme_name(theme)));
     }
@@ -1336,7 +1468,9 @@ fn set_item(table: &mut toml_edit::Table, path: &[&str], item: toml_edit::Item) 
     }
     let key = rest[0];
     if !table.get(key).is_some_and(toml_edit::Item::is_table) {
-        table.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+        let mut nested = toml_edit::Table::new();
+        nested.set_implicit(true);
+        table.insert(key, toml_edit::Item::Table(nested));
     }
     if let Some(next) = table.get_mut(key).and_then(toml_edit::Item::as_table_mut) {
         set_item(next, &path[1..], item);

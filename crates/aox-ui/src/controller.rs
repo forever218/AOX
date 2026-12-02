@@ -331,14 +331,15 @@ impl UiController {
             UiIntent::SetPermissionMode(mode) => {
                 core.set_permission_mode(mode);
             }
-            UiIntent::SelectModel { selection, scope } => {
-                if scope != aox_api::SelectionScope::Session {
-                    return Err(UiError::Invalid(
-                        "the default scope is a configuration write".to_string(),
-                    ));
+            UiIntent::SelectModel { selection, scope } => match scope {
+                aox_api::SelectionScope::Session => {
+                    outcome.selection = Some(core.select_model(selection, source)?);
                 }
-                outcome.selection = Some(core.select_model(selection, source)?);
-            }
+                aox_api::SelectionScope::Default => {
+                    core.set_default_selection(selection)?;
+                    outcome.selection = Some(core.selection_view());
+                }
+            },
             UiIntent::SetCredential { provider, secret } => {
                 core.set_provider_credential(&provider, secret.expose())?;
                 outcome.selection = Some(core.selection_view());

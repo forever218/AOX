@@ -44,6 +44,14 @@ pub(crate) struct TranscriptCache {
     pub lines: Vec<Line<'static>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProviderEditKind {
+    #[default]
+    Credential,
+    Provider,
+    Model,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PaletteState {
     pub selected: usize,
@@ -296,6 +304,7 @@ pub struct App {
     focus: FocusManager,
     pub provider_selected: usize,
     pub provider_edit: Option<String>,
+    pub provider_edit_kind: ProviderEditKind,
     pub provider_notice: Option<String>,
     pub provider_tests: BTreeMap<String, aox_api::ProviderTestView>,
     provider_test_rx: Option<
@@ -438,6 +447,7 @@ impl App {
             focus: initial_focus(),
             provider_selected: 0,
             provider_edit: None,
+            provider_edit_kind: ProviderEditKind::Credential,
             provider_notice: None,
             provider_tests: BTreeMap::new(),
             provider_test_rx: None,
@@ -1242,6 +1252,11 @@ impl App {
 
     fn handle_model_picker_key(&mut self, key: KeyEvent) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('d') {
+            self.set_default_model_from_picker();
+            self.dirty = true;
+            return;
+        }
         match key.code {
             KeyCode::Esc => self.model_picker = None,
             KeyCode::Enter => self.confirm_model_picker(),
@@ -1336,6 +1351,30 @@ impl App {
         }
     }
 
+    fn set_default_model_from_picker(&mut self) {
+        let Some(selection) = self.model_picker.as_ref().and_then(ModelPicker::selection) else {
+            return;
+        };
+        let result = {
+            let Some(ui) = &mut self.ui else {
+                self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+                return;
+            };
+            ui.dispatch(UiIntent::SelectModel {
+                selection,
+                scope: aox_api::SelectionScope::Default,
+            })
+        };
+        match result {
+            Ok(_) => {
+                self.model_picker = None;
+                self.push_notice_text(NoticeLevel::Success, self.i18n.text("model-default-saved"));
+            }
+            Err(error) => self.error = Some(error.notice()),
+        }
+        self.dirty = true;
+    }
+
     fn confirm_model_picker(&mut self) {
         let Some(selection) = self.model_picker.as_ref().and_then(ModelPicker::selection) else {
             return;
@@ -1377,6 +1416,7 @@ impl App {
         self.open_surface(Surface::Providers);
         self.provider_selected = 0;
         self.provider_edit = None;
+        self.provider_edit_kind = ProviderEditKind::Credential;
         self.provider_notice = None;
     }
 
@@ -1397,7 +1437,7 @@ impl App {
                         input.pop();
                     }
                 }
-                Action::Submit => self.save_provider_credential(),
+                Action::Submit => self.save_provider_edit(),
                 Action::Char(character) => {
                     if let Some(input) = &mut self.provider_edit {
                         input.push(character);
@@ -1431,11 +1471,142 @@ impl App {
                     self.provider_notice = None;
                 }
             }
+            Action::Char('a') | Action::Char('A') => {
+                self.provider_edit = Some(String::new());
+                self.provider_edit_kind = ProviderEditKind::Provider;
+                self.provider_notice = Some(self.i18n.text("providers-usage-provider"));
+            }
+            Action::Char('m') | Action::Char('M') => {
+                if let Some(provider) = self.selected_provider_id() {
+                    self.provider_edit = Some(format!("{provider} "));
+                    self.provider_edit_kind = ProviderEditKind::Model;
+                    self.provider_notice = Some(self.i18n.text("providers-usage-model"));
+                }
+            }
+            Action::Char('d') | Action::Char('D') => {
+                if let Some(provider) = self.selected_provider_id() {
+                    self.confirm = Some(
+                        ConfirmModel::new(
+                            "confirm-delete-provider-title",
+                            self.i18n.text_args(
+                                "confirm-delete-provider-message",
+                                &[("name", provider.as_str())],
+                            ),
+                            aox_ui::ActionRef::new(aox_ui::ActionId::new("provider.remove")),
+                        )
+                        .destructive()
+                        .with_context(provider),
+                    );
+                }
+            }
             Action::Char('t') | Action::Char('T') => self.test_selected_provider(),
             Action::Char('x') | Action::Char('X') => self.clear_selected_credential(),
             Action::Char('r') | Action::Char('R') => self.reload_providers(),
             Action::Quit => self.should_quit = true,
             _ => {}
+        }
+    }
+
+    fn save_provider_edit(&mut self) {
+        match self.provider_edit_kind {
+            ProviderEditKind::Credential => self.save_provider_credential(),
+            ProviderEditKind::Provider => self.save_provider_definition(),
+            ProviderEditKind::Model => self.save_provider_model(),
+        }
+    }
+
+    fn save_provider_definition(&mut self) {
+        let Some(input) = self.provider_edit.take() else {
+            return;
+        };
+        self.provider_edit_kind = ProviderEditKind::Credential;
+        let mut parts = input.split_whitespace();
+        let (Some(id), Some(kind), Some(key), Some(upstream)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            self.provider_notice = Some(self.i18n.text("providers-usage-provider"));
+            return;
+        };
+        if !matches!(kind, "mock" | "openai" | "openai-compatible" | "anthropic") {
+            self.provider_notice = Some(self.i18n.text("providers-unknown-kind"));
+            return;
+        }
+        let credential = match kind {
+            "mock" => None,
+            "anthropic" => Some("ANTHROPIC_API_KEY".to_string()),
+            _ => Some("OPENAI_API_KEY".to_string()),
+        };
+        let auth = if credential.is_some() {
+            aox_config::ProviderAuth::Credential
+        } else {
+            aox_config::ProviderAuth::None
+        };
+        let provider = aox_config::ProviderConfigPatch {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            display_name: None,
+            auth,
+            credential,
+            base_url: None,
+        };
+        let model = aox_config::ModelConfigPatch {
+            provider: id.to_string(),
+            key: key.to_string(),
+            model: upstream.to_string(),
+            display_name: None,
+            context_window: Some(aox_types::model_context_window(upstream)),
+            max_output_tokens: Some(aox_types::model_max_output_tokens(upstream)),
+        };
+        let unavailable = self.i18n.text("error-core-unavailable");
+        let result = self.ui.as_ref().and_then(UiController::core).map_or_else(
+            || Err(unavailable),
+            |core| {
+                core.add_provider(provider, model, true)
+                    .map_err(|error| error.message)
+            },
+        );
+        match result {
+            Ok(()) => {
+                self.provider_notice = Some(self.i18n.text("providers-added"));
+                self.reload_providers();
+            }
+            Err(message) => self.provider_notice = Some(message),
+        }
+    }
+
+    fn save_provider_model(&mut self) {
+        let Some(input) = self.provider_edit.take() else {
+            return;
+        };
+        self.provider_edit_kind = ProviderEditKind::Credential;
+        let mut parts = input.split_whitespace();
+        let (Some(provider), Some(key), Some(model)) = (parts.next(), parts.next(), parts.next())
+        else {
+            self.provider_notice = Some(self.i18n.text("providers-usage-model"));
+            return;
+        };
+        let patch = aox_config::ModelConfigPatch {
+            provider: provider.to_string(),
+            key: key.to_string(),
+            model: model.to_string(),
+            display_name: None,
+            context_window: Some(aox_types::model_context_window(model)),
+            max_output_tokens: Some(aox_types::model_max_output_tokens(model)),
+        };
+        let unavailable = self.i18n.text("error-core-unavailable");
+        let result = self.ui.as_ref().and_then(UiController::core).map_or_else(
+            || Err(unavailable),
+            |core| {
+                core.update_model_config(&patch)
+                    .map_err(|error| error.message)
+            },
+        );
+        match result {
+            Ok(()) => {
+                self.provider_notice = Some(self.i18n.text("providers-model-added"));
+                self.reload_providers();
+            }
+            Err(message) => self.provider_notice = Some(message),
         }
     }
 
@@ -3509,6 +3680,26 @@ impl App {
                 }
                 self.activity_tab = ActivityTab::Jobs;
                 self.refresh_jobs();
+            }
+            "provider.remove" => {
+                let Some(id) = confirm.context.as_deref() else {
+                    return;
+                };
+                let unavailable = self.i18n.text("error-core-unavailable");
+                let result = self.ui.as_ref().and_then(UiController::core).map_or_else(
+                    || Err(unavailable),
+                    |core| {
+                        core.remove_provider_config(id)
+                            .map_err(|error| error.message)
+                    },
+                );
+                match result {
+                    Ok(()) => {
+                        self.provider_notice = Some(self.i18n.text("providers-removed"));
+                        self.reload_providers();
+                    }
+                    Err(message) => self.provider_notice = Some(message),
+                }
             }
             "schedule.delete" => {
                 let Some(context) = confirm.context.as_deref() else {

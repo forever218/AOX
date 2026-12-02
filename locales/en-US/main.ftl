@@ -109,7 +109,7 @@ providers-missing = missing
 providers-models = models
 providers-test = Last test
 providers-edit = API key
-providers-hint = Up/Down select · Enter set credential · t test · x clear · r reload · Esc close
+providers-hint = Up/Down select · Enter set credential · a add provider · m add model · d remove · t test · x clear · r reload · Esc close
 
 model-picker-title = Models
 model-picker-search = Search models
@@ -118,7 +118,7 @@ model-picker-no-match = No matching models
 model-picker-effort = Effort
 model-picker-pending = Pending: next step
 model-picker-unavailable = unavailable
-model-picker-hint = Up/Down select · Left/Right effort · Enter switch · Esc close
+model-picker-hint = Up/Down select · Left/Right effort · Enter switch · Ctrl+D default · Esc close
 
 settings-model-route = Model route
 settings-providers = Providers
@@ -572,3 +572,15 @@ surface-info-panel = Info Panel
 surface-help = Help
 
 read-only = Read-only
+
+providers-add-provider = New provider
+providers-add-model = New model
+providers-usage-provider = Enter: id kind model-key upstream-model
+providers-usage-model = Enter: provider key upstream
+providers-unknown-kind = Unknown provider kind
+providers-added = Provider saved for new sessions
+providers-model-added = Model saved for new sessions
+providers-removed = Provider removed
+confirm-delete-provider-title = Remove provider
+confirm-delete-provider-message = Remove { $name }? Existing sessions keep their history but cannot switch back to it.
+model-default-saved = Default model saved for new sessions

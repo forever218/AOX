@@ -1892,15 +1892,20 @@ fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         }
     }
     lines.push(Line::from(""));
-    if app.provider_edit.is_some() {
-        let masked = app
-            .provider_edit
-            .as_deref()
-            .map_or_else(String::new, |value| "*".repeat(value.chars().count()));
-        lines.push(Line::from(format!(
-            "{}: {masked}",
-            i18n.text("providers-edit")
-        )));
+    if let Some(input) = &app.provider_edit {
+        let (label, shown) = match app.provider_edit_kind {
+            crate::app::ProviderEditKind::Credential => (
+                i18n.text("providers-edit"),
+                "*".repeat(input.chars().count()),
+            ),
+            crate::app::ProviderEditKind::Provider => {
+                (i18n.text("providers-add-provider"), input.clone())
+            }
+            crate::app::ProviderEditKind::Model => {
+                (i18n.text("providers-add-model"), input.clone())
+            }
+        };
+        lines.push(Line::from(format!("{label}: {shown}")));
     }
     if let Some(notice) = &app.provider_notice {
         lines.push(Line::from(Span::styled(

@@ -294,3 +294,74 @@ context_window = 200000
     assert_eq!(error.code, aox_api::ErrorCode::ModelNotFound);
     core.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn default_selection_and_provider_edits_write_the_configured_file() {
+    use aox_api::ModelSelection;
+
+    let (config, temp) = named_mock_config(
+        br#"
+[provider.default]
+provider = "alpha"
+model = "first"
+
+[providers.alpha]
+kind = "mock"
+auth = "none"
+
+[providers.alpha.models.first]
+model = "mock-1"
+context_window = 200000
+
+[providers.beta]
+kind = "mock"
+auth = "none"
+
+[providers.beta.models.second]
+model = "mock-2"
+context_window = 200000
+"#,
+    );
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let sessions = temp.path().join("sessions");
+    let user = temp.path().join("user.toml");
+    let mut settings = CoreSettings::from_config(&config, workspace.clone());
+    settings.user_config_path = Some(user.clone());
+    let core =
+        aox_api::CoreHandle::open_local(&sessions, None, workspace.to_string_lossy(), &settings)
+            .unwrap();
+
+    let route = core
+        .set_default_selection(ModelSelection {
+            provider: "beta".to_string(),
+            model: "second".to_string(),
+            reasoning_effort: None,
+        })
+        .unwrap();
+    assert_eq!(route.provider, "beta");
+    assert_eq!(route.model, "second");
+    assert!(core.selection_view().selected.is_none());
+    let text = std::fs::read_to_string(&user).unwrap();
+    assert!(text.contains("[provider.default]"));
+    assert!(text.contains("provider = \"beta\""));
+
+    core.update_model_config(&aox_config::ModelConfigPatch {
+        provider: "alpha".to_string(),
+        key: "third".to_string(),
+        model: "mock-3".to_string(),
+        display_name: Some("Third".to_string()),
+        context_window: Some(200_000),
+        max_output_tokens: Some(8_192),
+    })
+    .unwrap();
+    let text = std::fs::read_to_string(&user).unwrap();
+    assert!(text.contains("[providers.alpha.models.third]"));
+    assert!(text.contains("model = \"mock-3\""));
+
+    core.remove_provider_config("beta").unwrap();
+    let text = std::fs::read_to_string(&user).unwrap();
+    assert!(!text.contains("[providers.beta]"));
+    assert!(text.contains("[providers.alpha.models.third]"));
+    core.shutdown().unwrap();
+}

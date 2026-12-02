@@ -782,3 +782,67 @@ fn user_config_updates_preserve_comments_and_unknown_keys() {
     assert!(!text.contains("[provider.default]"));
     assert!(text.contains("keep = true"));
 }
+
+#[test]
+fn provider_updates_round_trip_through_the_catalog() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "# providers\n[provider]\nname = \"mock\"\nmodel = \"mock-1\"\n",
+    )
+    .unwrap();
+    aox_config::update_user_config(
+        &path,
+        &aox_config::UserSettingsPatch {
+            provider_upsert: Some(aox_config::ProviderConfigPatch {
+                id: "local".to_string(),
+                kind: "mock".to_string(),
+                display_name: Some("Local".to_string()),
+                auth: aox_config::ProviderAuth::None,
+                credential: None,
+                base_url: None,
+            }),
+            model_upsert: Some(aox_config::ModelConfigPatch {
+                provider: "local".to_string(),
+                key: "fast".to_string(),
+                model: "mock-9".to_string(),
+                display_name: Some("Fast".to_string()),
+                context_window: Some(200_000),
+                max_output_tokens: Some(8_192),
+            }),
+            default_route: Some(Some(aox_config::RouteSelectionConfig {
+                provider: "local".to_string(),
+                model: "fast".to_string(),
+                reasoning_effort: None,
+            })),
+            ..aox_config::UserSettingsPatch::default()
+        },
+    )
+    .unwrap();
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(path.clone()),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    let plan = aox_config::resolve_catalog(&config).unwrap();
+    assert!(!plan.legacy);
+    assert_eq!(
+        plan.providers["local"].display_name.as_deref(),
+        Some("Local")
+    );
+    assert_eq!(plan.providers["local"].models["fast"].model, "mock-9");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# providers"));
+
+    aox_config::update_user_config(
+        &path,
+        &aox_config::UserSettingsPatch {
+            provider_remove: Some("local".to_string()),
+            ..aox_config::UserSettingsPatch::default()
+        },
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("[providers.local]"));
+}
