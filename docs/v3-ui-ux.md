@@ -1762,11 +1762,29 @@ The twelve overlay boolean fields were removed; presence is stored in the stack
 for fixed surfaces or derived from payload Options for pickers, palette,
 directory picker, search, mention, and the info panel. This fixes the three
 reachable key deadlocks (prompt over providers/info panel) and the nine
-render/input disagreements without changing single-surface snapshots. Logical
-focus (`FocusId`/`FocusManager`) and the reusable Button/List/Table/Tabs/
-Dialog/Picker/Toast components remain the next V3b-02 slices; focus, viewport,
-hover, hit rectangles, and IME stay renderer-local until the focus manager
-lands.
+render/input disagreements without changing single-surface snapshots. The logical
+`FocusManager` (scope stack, trigger restore, disabled-aware tab traversal) and
+the reusable Button/Dialog/Tabs/Table/Toast models now live in `aox-ui`, the
+model picker moved to `aox_ui::model_picker` with a compatibility re-export,
+and the TUI hit map is versioned so a press from an older drawn layout is
+dropped. Focus rings, hover/pressed state, rectangles, IME, and cursor
+placement stay renderer-local.
+
+V3b-03 implementation note: Activity merges tasks, jobs, schedules, and queue
+behind one `Surface::Activity` with `ActivityTab`; Extensions merges MCP,
+plugins, and the market behind `Surface::Extensions` with `ExtensionTab`.
+Tabs switch with Tab/BackTab and number keys, and the tab bar is clickable
+through the versioned hit map. `aox-ui::NoticeCenter` stores severity, stable
+code, optional action, and TTL, deduplicates a repeated latest entry, is
+bounded, and feeds bottom-right toasts plus a notification-center surface;
+expired entries are pruned on the poll tick. Destructive job kill and schedule
+delete open a `ConfirmModel` dialog answered with y/Enter or n/Esc and
+clickable buttons. Errors also render an inline card above the composer with
+the stable code and an F6 detail path. Help is generated from the UI action
+catalog and visible slash commands, filterable, and executes the selected row;
+the empty transcript is a first-run checklist. Remaining divergence: queue
+removal stays immediate (it only discards unsent input), and a failed turn is
+retried by sending again rather than by an inline retry button.
 
 V3b-01 implementation note: `aox-ui` exists with renderer-free `OverlayStack`,
 `ListModel`, `PickerModel`, `ComposerState`, preferences, action descriptors,

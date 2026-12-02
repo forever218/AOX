@@ -151,6 +151,12 @@ setter，不能在 TUI 里直接改 TOML。
 V3b 再做 `aox-ui` kernel 提取、完整组件/焦点/hit 框架、Activity/Extensions/
 通知/主题/i18n/无障碍、SDK/ACP parity 和 GUI headless contract。
 
+当前进度：V3b-02 已完成（单一 Surface 栈、逻辑 FocusManager、版本化 hit map、
+共享 Button/Dialog/Tabs/Table/Toast 模型、model picker 迁入 `aox-ui`）；
+V3b-03 已完成（Activity 合并任务/作业/计划/队列，Extensions 合并 MCP/插件/
+市场，通知中心与 toast，破坏性操作确认框，行内错误卡片，由 action catalog
+生成的可搜索帮助，空会话首跑清单）。
+
 V3 明确不做：GUI 产品实现、`Turn` 级 override、模型可见的切换提示、跨 provider
 subagent、多前端 prompt lease、远程模型发现、完整 golden 矩阵。这些都留到后
 续，但当前文档保留接口位置。

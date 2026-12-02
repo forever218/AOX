@@ -172,6 +172,46 @@ impl TableModel {
     }
 }
 
+/// A destructive or irreversible action waiting for explicit confirmation.
+/// `confirm` carries the semantic action; `context` names its target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfirmModel {
+    pub title_key: String,
+    pub message: String,
+    pub confirm: ActionRef,
+    pub destructive: bool,
+    pub context: Option<String>,
+}
+
+impl ConfirmModel {
+    #[must_use]
+    pub fn new(
+        title_key: impl Into<String>,
+        message: impl Into<String>,
+        confirm: ActionRef,
+    ) -> Self {
+        Self {
+            title_key: title_key.into(),
+            message: message.into(),
+            confirm,
+            destructive: false,
+            context: None,
+        }
+    }
+
+    #[must_use]
+    pub fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
+    }
+
+    #[must_use]
+    pub fn with_context(mut self, context: impl Into<String>) -> Self {
+        self.context = Some(context.into());
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToastLevel {
     Info,
@@ -257,6 +297,20 @@ mod tests {
         assert_eq!(table.selected_row().unwrap(), ["two".to_string()]);
         table.set_rows(vec![vec!["three".to_string()]]);
         assert_eq!(table.selected(), 0);
+    }
+
+    #[test]
+    fn confirmations_carry_their_target_and_kind() {
+        let confirm = ConfirmModel::new(
+            "confirm.kill",
+            "kill job 12?",
+            ActionRef::new(ActionId::new("job.kill")),
+        )
+        .destructive()
+        .with_context("12");
+        assert!(confirm.destructive);
+        assert_eq!(confirm.context.as_deref(), Some("12"));
+        assert_eq!(confirm.confirm.id.as_str(), "job.kill");
     }
 
     #[test]

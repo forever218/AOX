@@ -15,11 +15,14 @@ use aox_i18n::{I18n, Locale};
 use aox_session::{NewSessionEvent, SessionEventData, SessionHandle, SessionHeader, SessionStore};
 use aox_session_jsonl::JsonlSessionStore;
 use aox_tui::app::{App, VimMode};
+use aox_tui::hits::HitAction;
 use aox_tui::keymap::{map_key, map_key_with_question, Action};
 use aox_tui::launch::LaunchArgs;
 use aox_tui::screens;
 use aox_tui::startup;
 use aox_tui::theme::Theme;
+use aox_types::{JobOutputInfo, ScheduleTarget, ScheduleTiming};
+use aox_ui::{ActivityTab, ExtensionTab, NoticeLevel};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -123,9 +126,10 @@ fn function_keys_open_overlays() {
 fn schedule_panel_opens_and_closes() {
     let mut app = app();
     app.handle_action(Action::ScheduleOpen);
-    assert!(app.surface_open(aox_ui::Surface::Schedule));
+    assert!(app.surface_open(aox_ui::Surface::Activity));
+    assert_eq!(app.activity_tab, ActivityTab::Schedules);
     app.handle_action(Action::Escape);
-    assert!(!app.surface_open(aox_ui::Surface::Schedule));
+    assert!(!app.surface_open(aox_ui::Surface::Activity));
 }
 
 #[test]
@@ -1443,6 +1447,7 @@ fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
 #[test]
 fn tasks_panel_renders_the_registry() {
     let mut app = app();
+    app.open_activity(ActivityTab::Tasks);
     app.tasks = vec![SubagentTaskView {
         id: SessionId::new(),
         name: "scout".to_string(),
@@ -1453,7 +1458,6 @@ fn tasks_panel_renders_the_registry() {
         tool_uses: 2,
         duration_ms: 120,
     }];
-    app.open_surface(aox_ui::Surface::Tasks);
     let backend = TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -1630,7 +1634,7 @@ fn the_palette_filters_registry_commands() {
 #[test]
 fn plugin_panel_shows_status_grants_and_mcp_servers() {
     let mut app = app();
-    app.open_surface(aox_ui::Surface::Plugins);
+    app.open_extensions(ExtensionTab::Plugins);
     app.plugins = vec![aox_api::PluginView {
         id: "contrib".to_string(),
         name: "Contribution plugin".to_string(),
@@ -1689,7 +1693,7 @@ fn plugin_command_opens_the_panel_and_install_input_edits() {
     let mut app = app();
     app.input = "/plugin".to_string();
     app.submit();
-    assert!(app.surface_open(aox_ui::Surface::Plugins));
+    assert!(app.surface_open(aox_ui::Surface::Extensions));
     assert!(!app.surface_open(aox_ui::Surface::Diagnostics));
     app.handle_action(Action::Char('i'));
     assert_eq!(app.plugin_input.as_deref(), Some(""));
@@ -1700,7 +1704,7 @@ fn plugin_command_opens_the_panel_and_install_input_edits() {
     app.handle_action(Action::Escape);
     assert!(app.plugin_input.is_none());
     app.handle_action(Action::Escape);
-    assert!(!app.surface_open(aox_ui::Surface::Plugins));
+    assert!(!app.surface_open(aox_ui::Surface::Extensions));
 }
 
 #[test]
@@ -1747,7 +1751,7 @@ fn http_mcp_config_maps_to_core_settings() {
 #[test]
 fn discover_panel_lists_market_versions_and_installed_state() {
     let mut app = app();
-    app.open_surface(aox_ui::Surface::Discover);
+    app.open_extensions(ExtensionTab::Market);
     app.discover = vec![aox_api::MarketPluginView {
         id: "app".to_string(),
         name: "Application".to_string(),
@@ -1771,7 +1775,7 @@ fn discover_panel_lists_market_versions_and_installed_state() {
 #[test]
 fn mcp_panel_shows_auth_state_and_url() {
     let mut app = app();
-    app.open_surface(aox_ui::Surface::Mcp);
+    app.open_extensions(ExtensionTab::Mcp);
     app.mcp_servers = vec![aox_api::McpServerView {
         name: "remote".to_string(),
         connected: false,
@@ -1800,7 +1804,7 @@ fn mcp_panel_shows_auth_state_and_url() {
 #[test]
 fn plugin_panel_shows_pending_mcp_approvals() {
     let mut app = app();
-    app.open_surface(aox_ui::Surface::Plugins);
+    app.open_extensions(ExtensionTab::Plugins);
     app.diagnostics.pending_mcp = vec![aox_api::PendingMcpView {
         name: "remote".to_string(),
         digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
@@ -1901,7 +1905,7 @@ fn settings_panel_opens_without_a_core() {
 #[test]
 fn queue_panel_renders_next_turn_and_step_entries() {
     let mut app = app();
-    app.open_surface(aox_ui::Surface::Queue);
+    app.open_activity(ActivityTab::Queue);
     app.queue = aox_api::QueueView {
         next_turn: vec![aox_api::QueueEntry {
             id: aox_api::MessageId::from_seed("queued-1"),
@@ -2992,4 +2996,169 @@ fn opening_and_closing_surfaces_restores_focus() {
     app.model_picker = None;
     app.sync_surfaces();
     assert_eq!(active(&app).as_deref(), Some("shell.composer"));
+}
+
+#[test]
+fn activity_tabs_switch_by_key_and_click() {
+    let mut app = app();
+    app.open_activity(ActivityTab::Tasks);
+    let backend = TestBackend::new(120, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+
+    app.handle_action(Action::TabNext);
+    assert_eq!(app.activity_tab, ActivityTab::Jobs);
+    assert!(app.surface_open(aox_ui::Surface::Activity));
+
+    let regions = app.hits.regions().to_vec();
+    let tasks = regions
+        .iter()
+        .find(|region| region.action == HitAction::SelectActivityTab(0))
+        .expect("tasks tab hit");
+    app.mouse_down(tasks.rect.x + 1, tasks.rect.y);
+    app.mouse_up(tasks.rect.x + 1, tasks.rect.y);
+    assert_eq!(app.activity_tab, ActivityTab::Tasks);
+
+    app.handle_action(Action::Escape);
+    assert!(!app.surface_open(aox_ui::Surface::Activity));
+}
+
+#[test]
+fn extensions_tabs_switch_by_key_and_close() {
+    let mut app = app();
+    app.open_extensions(ExtensionTab::Mcp);
+    assert!(app.surface_open(aox_ui::Surface::Extensions));
+    app.handle_action(Action::TabNext);
+    assert_eq!(app.extension_tab, ExtensionTab::Plugins);
+    app.handle_action(Action::Char('3'));
+    assert_eq!(app.extension_tab, ExtensionTab::Market);
+    app.handle_action(Action::Escape);
+    assert!(!app.surface_open(aox_ui::Surface::Extensions));
+}
+
+#[test]
+fn killing_a_job_asks_for_confirmation_first() {
+    let mut app = app();
+    app.open_activity(ActivityTab::Jobs);
+    app.jobs = vec![aox_api::JobView {
+        id: aox_api::JobId::new(),
+        kind: "shell".to_string(),
+        label: "cargo test".to_string(),
+        status: aox_api::JobStatus::Running,
+        progress: None,
+        detail: None,
+        exit_code: None,
+        started_at: 0,
+        finished_at: None,
+        output: JobOutputInfo {
+            total: 0,
+            earliest: 0,
+            spill_paths: Vec::new(),
+        },
+    }];
+    app.handle_action(Action::Char('k'));
+    let confirm = app.confirm.as_ref().expect("confirmation opened");
+    assert_eq!(confirm.confirm.id.as_str(), "job.kill");
+    assert!(confirm.destructive);
+    app.handle_action(Action::Escape);
+    assert!(app.confirm.is_none());
+
+    app.handle_action(Action::Char('k'));
+    app.handle_action(Action::Submit);
+    assert!(app.confirm.is_none());
+}
+
+#[test]
+fn deleting_a_schedule_asks_for_confirmation_first() {
+    let mut app = app();
+    app.open_activity(ActivityTab::Schedules);
+    app.schedules = vec![aox_api::ScheduleView {
+        id: aox_api::ScheduleId::new(),
+        title: "nightly".to_string(),
+        prompt: "run the checks".to_string(),
+        timing: ScheduleTiming::Every {
+            every_seconds: 3600,
+        },
+        target: ScheduleTarget::New { cwd: None },
+        status: aox_api::ScheduleStatus::Active,
+        scheduled_at_ms: 0,
+        scheduled_at: "1970-01-01T00:00:00Z".to_string(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        last_delivery: None,
+        delivery_count: 0,
+        last_error: None,
+    }];
+    app.handle_action(Action::Char('d'));
+    let confirm = app.confirm.as_ref().expect("confirmation opened");
+    assert_eq!(confirm.confirm.id.as_str(), "schedule.delete");
+    app.handle_action(Action::Char('n'));
+    assert!(app.confirm.is_none());
+}
+
+#[test]
+fn errors_and_attention_reach_the_notification_center() {
+    let mut app = app();
+    app.apply_event(CoreEvent::Error(Notice::new(
+        ErrorCode::LlmError,
+        "upstream boom",
+    )));
+    assert_eq!(app.notices.items().len(), 1);
+    assert_eq!(app.notices.items()[0].level, NoticeLevel::Error);
+    assert_eq!(
+        app.notices.items()[0].code.as_deref(),
+        Some(ErrorCode::LlmError.as_str())
+    );
+    assert_eq!(app.notices.unread(), 1);
+
+    app.open_notifications();
+    assert!(app.surface_open(aox_ui::Surface::Notifications));
+    assert_eq!(app.notices.unread(), 0);
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Notifications"));
+    assert!(text.contains("upstream boom"));
+    assert!(text.contains("error"));
+
+    app.handle_action(Action::Char('x'));
+    assert!(app.notices.is_empty());
+    app.handle_action(Action::Escape);
+    assert!(!app.surface_open(aox_ui::Surface::Notifications));
+}
+
+#[test]
+fn confirm_dialog_renders_and_accepts_clicks() {
+    let mut app = app();
+    app.confirm = Some(
+        aox_ui::ConfirmModel::new(
+            "confirm-kill-job-title",
+            "Stop cargo test?",
+            aox_ui::ActionRef::new(aox_ui::ActionId::new("job.kill")),
+        )
+        .destructive(),
+    );
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Kill job"));
+    assert!(text.contains("Stop cargo test?"));
+    assert!(text.contains("Confirm"));
+
+    let regions = app.hits.regions().to_vec();
+    let yes = regions
+        .iter()
+        .find(|region| region.action == HitAction::ConfirmAccept)
+        .expect("confirm button hit");
+    app.mouse_down(yes.rect.x + 1, yes.rect.y);
+    app.mouse_up(yes.rect.x + 1, yes.rect.y);
+    assert!(app.confirm.is_none());
 }

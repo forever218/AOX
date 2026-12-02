@@ -9,6 +9,8 @@ use aox_tui::app::App;
 use aox_tui::keymap::Action;
 use aox_tui::screens;
 use aox_types::EventSeq;
+use aox_types::JobOutputInfo;
+use aox_ui::{ActivityTab, ConfirmModel, ExtensionTab, NoticeLevel};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
@@ -458,4 +460,74 @@ fn snapshot_settings_with_core_options() {
     app.handle_action(Action::SettingsOpen);
     insta::assert_snapshot!("settings_core", draw(&mut app, 100, 32));
     core.shutdown().unwrap();
+}
+
+#[test]
+fn snapshot_activity_jobs() {
+    let mut app = app();
+    app.open_activity(ActivityTab::Jobs);
+    app.jobs = vec![aox_api::JobView {
+        id: aox_api::JobId::new(),
+        kind: "shell".to_string(),
+        label: "cargo test --workspace".to_string(),
+        status: aox_api::JobStatus::Running,
+        progress: Some("42 tests".to_string()),
+        detail: None,
+        exit_code: None,
+        started_at: 0,
+        finished_at: None,
+        output: JobOutputInfo {
+            total: 2048,
+            earliest: 0,
+            spill_paths: Vec::new(),
+        },
+    }];
+    insta::assert_snapshot!("activity_jobs", draw(&mut app, 100, 30));
+}
+
+#[test]
+fn snapshot_extensions_mcp() {
+    let mut app = app();
+    app.open_extensions(ExtensionTab::Mcp);
+    app.mcp_servers = vec![aox_api::McpServerView {
+        name: "remote".to_string(),
+        connected: true,
+        state: "ready".to_string(),
+        enabled: true,
+        needs_auth: false,
+        tools: 3,
+        sandbox: "read-only".to_string(),
+        error: None,
+        auth_url: None,
+        oauth_phase: None,
+    }];
+    insta::assert_snapshot!("extensions_mcp", draw(&mut app, 100, 30));
+}
+
+#[test]
+fn snapshot_notifications_center() {
+    let mut app = app();
+    app.apply_event(CoreEvent::Error(Notice::new(
+        ErrorCode::LlmError,
+        "the provider rejected the request",
+    )));
+    app.notices
+        .push(NoticeLevel::Warning, "approval required", 0);
+    app.notices.push(NoticeLevel::Success, "model switched", 0);
+    app.open_notifications();
+    insta::assert_snapshot!("notifications", draw(&mut app, 100, 30));
+}
+
+#[test]
+fn snapshot_confirm_dialog() {
+    let mut app = app();
+    app.confirm = Some(
+        ConfirmModel::new(
+            "confirm-kill-job-title",
+            "Stop cargo test --workspace? Running work is interrupted.",
+            aox_ui::ActionRef::new(aox_ui::ActionId::new("job.kill")),
+        )
+        .destructive(),
+    );
+    insta::assert_snapshot!("confirm", draw(&mut app, 100, 30));
 }

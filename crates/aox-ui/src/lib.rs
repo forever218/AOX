@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod activity;
 pub mod component;
 pub mod composer;
 pub mod controller;
@@ -19,6 +20,7 @@ pub mod host;
 pub mod intent;
 pub mod list;
 pub mod model_picker;
+pub mod notice;
 pub mod overlay;
 pub mod picker;
 pub mod preferences;
@@ -27,8 +29,10 @@ pub mod surface;
 pub mod view;
 
 pub use action::{ActionDescriptor, ActionId, ActionPayload, ActionRef};
+pub use activity::{ActivityTab, ExtensionTab};
 pub use component::{
-    ButtonModel, DialogModel, TableColumn, TableModel, TabsModel, ToastLevel, ToastModel,
+    ButtonModel, ConfirmModel, DialogModel, TableColumn, TableModel, TabsModel, ToastLevel,
+    ToastModel,
 };
 pub use composer::{ComposerState, SubmitPriority};
 pub use controller::{EventPoll, UiController};
@@ -39,6 +43,7 @@ pub use focus::{
 pub use host::{Attention, ComposerDraft, SessionsView, UiHost};
 pub use intent::{UiError, UiIntent, UiOutcome};
 pub use list::{ListId, ListModel};
+pub use notice::{NoticeCenter, NoticeItem, NoticeLevel};
 pub use overlay::{OverlayEntry, OverlayId, OverlayKind, OverlayStack};
 pub use picker::{PickerId, PickerModel};
 pub use preferences::{RecentRoute, UiPreferences};

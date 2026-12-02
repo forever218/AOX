@@ -14,6 +14,13 @@ pub enum HitAction {
     Send,
     Stop,
     OpenSettings,
+    SelectActivityTab(usize),
+    SelectExtensionTab(usize),
+    PickNotice(usize),
+    OpenNotifications,
+    ConfirmAccept,
+    ConfirmCancel,
+    OpenErrorDetails,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

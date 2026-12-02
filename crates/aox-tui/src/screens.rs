@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use aox_ui::Surface;
+use aox_ui::{ActivityTab, ExtensionTab, NoticeLevel, Surface};
 
 use aox_api::{
     AgentStatus, ContentBlock, DiffKind, GoalActivation, GoalPhase, MessageRole, MessageSource,
@@ -16,6 +16,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
+use crate::hits::HitAction;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.reset_hits();
@@ -56,15 +57,12 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         Some(Surface::ModelPicker) => render_model_picker(frame, area, app),
         Some(Surface::Providers) => render_providers(frame, area, app),
         Some(Surface::Palette) => render_palette(frame, area, app),
-        Some(Surface::Queue) => render_queue(frame, area, app),
-        Some(Surface::Discover) => render_discover(frame, area, app),
-        Some(Surface::Mcp) => render_mcp(frame, area, app),
-        Some(Surface::Plugins) => render_plugins(frame, area, app),
+        Some(Surface::Activity) => render_activity(frame, area, app),
+        Some(Surface::Extensions) => render_extensions(frame, area, app),
+        Some(Surface::Notifications) => render_notifications(frame, area, app),
+        Some(Surface::Confirm) => render_confirm(frame, area, app),
         Some(Surface::Settings) => render_settings(frame, area, app),
         Some(Surface::Diagnostics) => render_diagnostics(frame, area, app),
-        Some(Surface::Tasks) => render_tasks(frame, area, app),
-        Some(Surface::Jobs) => render_jobs(frame, area, app),
-        Some(Surface::Schedule) => render_schedules(frame, area, app),
         Some(Surface::ErrorDetails) => render_error_details(frame, area, app),
         Some(Surface::Search) => render_search(frame, area, app),
         Some(Surface::Mention) => render_mention(frame, area, app),
@@ -72,6 +70,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         Some(Surface::Help) => render_help(frame, area, app),
         None => place_cursor(frame, chunks[3], &composer),
     }
+    render_toasts(frame, area, app);
     app.end_hits();
     crate::theme::apply(app.theme, frame.buffer_mut());
 }
@@ -365,7 +364,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         app.scroll_top
     };
     let mut visible = if total == 0 {
-        vec![Line::from(app.i18n.text("transcript-empty"))]
+        onboarding_lines(app)
     } else {
         visible_lines(committed, &live, scroll, view_height, total)
     };
@@ -391,6 +390,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     });
     let transcript = Paragraph::new(Text::from(visible)).block(Block::bordered());
     frame.render_widget(transcript, area);
+    render_error_card(frame, area, app);
     if let Some(prompt) = app.sticky_prompt() {
         let width = usize::from(area.width.saturating_sub(2));
         let sticky = Paragraph::new(Line::from(truncate_display(&format!("> {prompt}"), width)))
@@ -449,6 +449,80 @@ fn visible_lines(
         visible.extend(live[live_start..live_end].iter().cloned());
     }
     visible
+}
+
+fn onboarding_lines(app: &App) -> Vec<Line<'static>> {
+    let step = |done: bool| if done { "[x]" } else { "[ ]" };
+    let lines = vec![
+        Line::from(Span::styled(
+            app.i18n.text("onboarding-title"),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(format!(
+            "{} {}",
+            step(app.diagnostics.workspace_trusted),
+            app.i18n.text("onboarding-trusted")
+        )),
+        Line::from(format!(
+            "{} {}",
+            step(!app.diagnostics.provider.is_empty()),
+            app.i18n.text("onboarding-connect-provider")
+        )),
+        Line::from(format!(
+            "{} {}",
+            step(app.model_selection.selected.is_some()),
+            app.i18n.text("onboarding-pick-model")
+        )),
+        Line::from(format!(
+            "{} {}",
+            step(!app.messages.is_empty()),
+            app.i18n.text("onboarding-send")
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            app.i18n.text("transcript-empty"),
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    lines
+}
+
+fn render_error_card(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let Some(error) = &app.error else {
+        return;
+    };
+    if area.height < 8 || area.width < 30 {
+        return;
+    }
+    let message = app.notice_text(error);
+    let code = error.code().to_string();
+    let width = area.width.saturating_sub(4).min(90);
+    let height = 4;
+    let rect = Rect::new(
+        area.x + 2,
+        area.bottom().saturating_sub(height + 1),
+        width,
+        height,
+    );
+    frame.render_widget(Clear, rect);
+    let summary = truncate_display(
+        &format!(
+            "{} ({code}) · F6 {}",
+            message,
+            app.i18n.text("error-details-title")
+        ),
+        usize::from(width.saturating_sub(4)),
+    );
+    let card = Paragraph::new(Text::from(vec![Line::from(summary)])).block(
+        Block::bordered()
+            .title(app.i18n.text("error-prefix"))
+            .border_style(Style::default().fg(Color::Red)),
+    );
+    frame.render_widget(card, rect);
+    app.push_hit(rect, HitAction::OpenErrorDetails);
 }
 
 fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
@@ -2090,10 +2164,79 @@ fn setting_line(label: String, value: &str) -> Line<'static> {
     ])
 }
 
-fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn tab_labels(app: &App, activity: bool) -> Vec<String> {
+    if activity {
+        ActivityTab::ALL
+            .iter()
+            .map(|tab| app.i18n.text(tab.label_key()))
+            .collect()
+    } else {
+        ExtensionTab::ALL
+            .iter()
+            .map(|tab| app.i18n.text(tab.label_key()))
+            .collect()
+    }
+}
+
+fn tab_line(labels: &[String], selected: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (index, label) in labels.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let style = if index == selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(format!(" {label} "), style));
+    }
+    Line::from(spans)
+}
+
+fn push_tab_hits(app: &mut App, popup: Rect, labels: &[String], y: u16, activity: bool) {
+    let mut column = popup.x + 2;
+    for (index, label) in labels.iter().enumerate() {
+        let width = u16::try_from(UnicodeWidthStr::width(label.as_str())).unwrap_or(0) + 2;
+        let action = if activity {
+            HitAction::SelectActivityTab(index)
+        } else {
+            HitAction::SelectExtensionTab(index)
+        };
+        app.push_hit(Rect::new(column, y, width, 1), action);
+        column = column.saturating_add(width).saturating_add(1);
+    }
+}
+
+fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    match app.activity_tab {
+        ActivityTab::Tasks => render_tasks(frame, area, app),
+        ActivityTab::Jobs => render_jobs(frame, area, app),
+        ActivityTab::Schedules => render_schedules(frame, area, app),
+        ActivityTab::Queue => render_queue(frame, area, app),
+    }
+}
+
+fn render_extensions(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    match app.extension_tab {
+        ExtensionTab::Mcp => render_mcp(frame, area, app),
+        ExtensionTab::Plugins => render_plugins(frame, area, app),
+        ExtensionTab::Market => render_discover(frame, area, app),
+    }
+}
+
+fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let popup = centered_rect(84, 78, area);
     frame.render_widget(Clear, popup);
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let labels = tab_labels(app, true);
+    push_tab_hits(app, popup, &labels, popup.y + 1, true);
+    let mut lines: Vec<Line<'static>> = vec![
+        tab_line(&labels, ActivityTab::Tasks.index()),
+        Line::from(""),
+    ];
     if app.tasks.is_empty() {
         lines.push(Line::from(app.i18n.text("tasks-empty")));
     } else {
@@ -2158,10 +2301,13 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
-fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let popup = centered_rect(84, 70, area);
     frame.render_widget(Clear, popup);
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let labels = tab_labels(app, true);
+    push_tab_hits(app, popup, &labels, popup.y + 1, true);
+    let mut lines: Vec<Line<'static>> =
+        vec![tab_line(&labels, ActivityTab::Jobs.index()), Line::from("")];
     if app.jobs.is_empty() {
         lines.push(Line::from(app.i18n.text("jobs-empty")));
     } else {
@@ -2223,10 +2369,15 @@ fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
-fn render_schedules(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_schedules(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let popup = centered_rect(84, 70, area);
     frame.render_widget(Clear, popup);
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let labels = tab_labels(app, true);
+    push_tab_hits(app, popup, &labels, popup.y + 1, true);
+    let mut lines: Vec<Line<'static>> = vec![
+        tab_line(&labels, ActivityTab::Schedules.index()),
+        Line::from(""),
+    ];
     if app.schedules.is_empty() {
         lines.push(Line::from(app.i18n.text("schedule-empty")));
     } else {
@@ -2337,10 +2488,15 @@ fn task_color(status: SubagentTaskStatus) -> Color {
     }
 }
 
-fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let popup = centered_rect(80, 70, area);
     frame.render_widget(Clear, popup);
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let labels = tab_labels(app, true);
+    push_tab_hits(app, popup, &labels, popup.y + 1, true);
+    let mut lines: Vec<Line<'static>> = vec![
+        tab_line(&labels, ActivityTab::Queue.index()),
+        Line::from(""),
+    ];
     let entries = app
         .queue
         .next_turn
@@ -2396,10 +2552,12 @@ fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
-fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let popup = centered_rect(80, 70, area);
     frame.render_widget(Clear, popup);
     let width = usize::from(popup.width.saturating_sub(4)).max(8);
+    let labels = tab_labels(app, false);
+    push_tab_hits(app, popup, &labels, popup.y + 3, false);
     let mut lines = vec![
         Line::from(Span::styled(
             app.i18n.text("discover-title"),
@@ -2408,6 +2566,7 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
+        tab_line(&labels, ExtensionTab::Market.index()),
     ];
     if app.discover.is_empty() {
         lines.push(Line::from(app.i18n.text("discover-empty")));
@@ -2480,10 +2639,12 @@ fn render_discover(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
-fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let popup = centered_rect(80, 70, area);
     frame.render_widget(Clear, popup);
     let width = usize::from(popup.width.saturating_sub(4)).max(8);
+    let labels = tab_labels(app, false);
+    push_tab_hits(app, popup, &labels, popup.y + 3, false);
     let mut lines = vec![
         Line::from(Span::styled(
             app.i18n.text("mcp-title"),
@@ -2492,6 +2653,7 @@ fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
+        tab_line(&labels, ExtensionTab::Mcp.index()),
     ];
     if app.mcp_servers.is_empty() {
         lines.push(Line::from(app.i18n.text("mcp-empty")));
@@ -2572,10 +2734,15 @@ fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
-fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let popup = centered_rect(88, 82, area);
     frame.render_widget(Clear, popup);
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let labels = tab_labels(app, false);
+    push_tab_hits(app, popup, &labels, popup.y + 2, false);
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(""),
+        tab_line(&labels, ExtensionTab::Plugins.index()),
+    ];
     if app.plugins.is_empty() {
         lines.push(Line::from(app.i18n.text("plugins-empty")));
     } else {
@@ -2997,6 +3164,177 @@ fn render_diagnostics(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(modal, popup);
 }
 
+fn notice_color(level: NoticeLevel) -> Color {
+    match level {
+        NoticeLevel::Info => Color::Cyan,
+        NoticeLevel::Success => Color::Green,
+        NoticeLevel::Warning => Color::Yellow,
+        NoticeLevel::Error => Color::Red,
+    }
+}
+
+fn notice_level_label(app: &App, level: NoticeLevel) -> String {
+    let key = match level {
+        NoticeLevel::Info => "notice-level-info",
+        NoticeLevel::Success => "notice-level-success",
+        NoticeLevel::Warning => "notice-level-warning",
+        NoticeLevel::Error => "notice-level-error",
+    };
+    app.i18n.text(key)
+}
+
+fn render_notifications(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let popup = centered_rect(76, 70, area);
+    frame.render_widget(Clear, popup);
+    let items = app.notices.items().to_vec();
+    let visible_rows = usize::from(popup.height.saturating_sub(4)).max(1);
+    let selected = app.notice_selected.min(items.len().saturating_sub(1));
+    let start = selected.saturating_sub(visible_rows.saturating_sub(1));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if items.is_empty() {
+        lines.push(Line::from(app.i18n.text("notifications-empty")));
+    }
+    for (index, item) in items.iter().enumerate().skip(start).take(visible_rows) {
+        let marker = if index == selected { ">" } else { " " };
+        let mut spans = vec![
+            Span::styled(marker.to_string(), Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("[{}] ", notice_level_label(app, item.level)),
+                Style::default().fg(notice_color(item.level)),
+            ),
+            Span::styled(item.message.clone(), Style::default().fg(Color::White)),
+        ];
+        if let Some(code) = &item.code {
+            spans.push(Span::styled(
+                format!("  {code}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("notifications-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("notifications-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+    for (row, index) in (start..items.len()).take(visible_rows).enumerate() {
+        app.push_hit(
+            Rect::new(
+                popup.x + 2,
+                popup.y + 1 + u16::try_from(row).unwrap_or(0),
+                popup.width.saturating_sub(4),
+                1,
+            ),
+            HitAction::PickNotice(index),
+        );
+    }
+}
+
+fn render_confirm(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let Some(confirm) = app.confirm.clone() else {
+        return;
+    };
+    let popup = centered_rect(60, 24, area);
+    frame.render_widget(Clear, popup);
+    let border = if confirm.destructive {
+        Color::Red
+    } else {
+        Color::Cyan
+    };
+    let title = app.i18n.text(&confirm.title_key);
+    let width = usize::from(popup.width.saturating_sub(4)).max(8);
+    let mut lines = wrap_composer_line(&confirm.message, width)
+        .into_iter()
+        .map(Line::from)
+        .collect::<Vec<_>>();
+    let yes = format!("[ {} ]", app.i18n.text("confirm-yes"));
+    let no = format!("[ {} ]", app.i18n.text("confirm-no"));
+    let yes_width = u16::try_from(UnicodeWidthStr::width(yes.as_str())).unwrap_or(0);
+    let no_width = u16::try_from(UnicodeWidthStr::width(no.as_str())).unwrap_or(0);
+    let mut button_row = popup.y + 1 + u16::try_from(lines.len()).unwrap_or(0) + 1;
+    button_row = button_row.min(popup.bottom().saturating_sub(3));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            yes,
+            Style::default()
+                .fg(Color::Black)
+                .bg(border)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(no, Style::default().fg(Color::Black).bg(Color::DarkGray)),
+    ]));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("confirm-hint"),
+        Style::default().fg(Color::DarkGray),
+    )));
+    let modal = Paragraph::new(Text::from(lines)).block(
+        Block::bordered()
+            .title(title)
+            .border_style(Style::default().fg(border)),
+    );
+    frame.render_widget(modal, popup);
+    app.push_hit(
+        Rect::new(popup.x + 1, button_row, yes_width, 1),
+        HitAction::ConfirmAccept,
+    );
+    app.push_hit(
+        Rect::new(popup.x + 1 + yes_width + 2, button_row, no_width, 1),
+        HitAction::ConfirmCancel,
+    );
+}
+
+fn render_toasts(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    if let Some(surface) = app.active_surface() {
+        if surface.kind().blocks_input() {
+            return;
+        }
+    }
+    let visible = app.notices.visible(crate::app::now_ms());
+    if visible.is_empty() || app.surface_open(Surface::Notifications) {
+        return;
+    }
+    let take = visible.len().min(3);
+    let count = u16::try_from(take).unwrap_or(3);
+    let width = 56.min(area.width.saturating_sub(2));
+    if width < 24 || area.height < 10 {
+        return;
+    }
+    let height = count + 2;
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width + 1),
+        area.y + area.height.saturating_sub(height + 4),
+        width,
+        height,
+    );
+    frame.render_widget(Clear, rect);
+    let lines = visible[visible.len() - take..]
+        .iter()
+        .map(|item| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{} ", notice_level_label(app, item.level)),
+                    Style::default()
+                        .fg(notice_color(item.level))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(item.message.clone(), Style::default().fg(Color::White)),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let toast = Paragraph::new(Text::from(lines)).block(
+        Block::bordered()
+            .title(app.i18n.text("notifications-title"))
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
+    frame.render_widget(toast, rect);
+    app.push_hit(rect, HitAction::OpenNotifications);
+}
 fn render_error_details(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let Some(error) = &app.error else {
         return;
@@ -3133,28 +3471,46 @@ fn render_info_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let popup = centered_rect(64, 60, area);
+    let popup = centered_rect(72, 70, area);
     frame.render_widget(Clear, popup);
-    let mut lines = vec![
-        Line::from(app.i18n.text("help-title")),
-        Line::from(app.i18n.text("help-submit")),
-        Line::from(app.i18n.text("help-priority")),
-        Line::from(app.i18n.text("help-newline")),
-        Line::from(app.i18n.text("help-cancel")),
-        Line::from(app.i18n.text("help-sessions")),
-        Line::from(app.i18n.text("help-settings")),
-        Line::from(app.i18n.text("help-diagnostics")),
-        Line::from(app.i18n.text("help-tasks")),
-        Line::from(app.i18n.text("help-jobs")),
-        Line::from(app.i18n.text("help-schedules")),
-        Line::from(app.i18n.text("help-error-details")),
-        Line::from(app.i18n.text("help-diff")),
-        Line::from(app.i18n.text("help-palette")),
-        Line::from(app.i18n.text("help-close")),
-        Line::from(app.i18n.text("help-quit")),
-        Line::from(app.i18n.text("help-model-picker")),
-        Line::from(app.i18n.text("help-providers")),
-    ];
+    let width = usize::from(popup.width.saturating_sub(4)).max(8);
+    let filter = app
+        .i18n
+        .text_args("help-filter", &[("query", app.help_filter.as_str())]);
+    let entries = app.filtered_help_entries();
+    let selected = app.help_selected.min(entries.len().saturating_sub(1));
+    let visible_rows = usize::from(popup.height.saturating_sub(10)).max(3);
+    let start = selected.saturating_sub(visible_rows.saturating_sub(1));
+    let mut lines = vec![Line::from(format!("{filter}_")), Line::from("")];
+    if entries.is_empty() {
+        lines.push(Line::from(app.i18n.text("help-empty")));
+    }
+    for (index, (label, detail, _)) in entries.iter().enumerate().skip(start).take(visible_rows) {
+        let marker = if index == selected { ">" } else { " " };
+        let mut text = format!("{marker} {label}");
+        if let Some(detail) = detail {
+            if !detail.is_empty() {
+                text.push_str("  ");
+                text.push_str(detail);
+            }
+        }
+        let style = if index == selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_display(&text, width),
+            style,
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(app.i18n.text("help-submit")));
+    lines.push(Line::from(app.i18n.text("help-close")));
+    lines.push(Line::from(app.i18n.text("help-quit")));
     let conflicts = app.keybindings.conflicts();
     if !conflicts.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -3163,7 +3519,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
         )));
         for conflict in conflicts.iter().take(4) {
             lines.push(Line::from(Span::styled(
-                truncate_display(conflict, usize::from(popup.width.saturating_sub(4))),
+                truncate_display(conflict, width),
                 Style::default().fg(Color::DarkGray),
             )));
         }

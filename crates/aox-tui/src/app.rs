@@ -28,7 +28,8 @@ use aox_ui::{
         scope_for_overlay, FocusId, FocusManager, FocusRole, FocusScope, FocusScopeKind,
         FocusTarget,
     },
-    OverlayStack, Surface, UiController, UiIntent,
+    ActivityTab, ConfirmModel, ExtensionTab, NoticeCenter, NoticeLevel, OverlayStack, Surface,
+    UiController, UiIntent,
 };
 
 /// The transcript rows drawn in the last frame, with the screen row their
@@ -274,6 +275,13 @@ pub struct App {
     notifications_primed: bool,
     pub tasks: Vec<SubagentTaskView>,
     pub task_selected: usize,
+    pub activity_tab: ActivityTab,
+    pub extension_tab: ExtensionTab,
+    pub notices: NoticeCenter,
+    pub notice_selected: usize,
+    pub confirm: Option<ConfirmModel>,
+    pub help_filter: String,
+    pub help_selected: usize,
     pub i18n: I18n,
     pub(crate) transcript_cache: Option<TranscriptCache>,
     pub(crate) transcript_dirty: bool,
@@ -409,6 +417,13 @@ impl App {
             notifications_primed: false,
             tasks: Vec::new(),
             task_selected: 0,
+            activity_tab: ActivityTab::Tasks,
+            extension_tab: ExtensionTab::Mcp,
+            notices: NoticeCenter::default(),
+            notice_selected: 0,
+            confirm: None,
+            help_filter: String::new(),
+            help_selected: 0,
             i18n,
             transcript_cache: None,
             transcript_dirty: true,
@@ -474,6 +489,96 @@ impl App {
         }
     }
 
+    fn push_notice(&mut self, level: NoticeLevel, notice: &Notice) {
+        self.notices
+            .push_coded(level, notice.text(), Some(notice.code().as_str()), now_ms());
+    }
+
+    fn push_notice_text(&mut self, level: NoticeLevel, message: String) {
+        self.notices.push(level, message, now_ms());
+    }
+
+    /// Help rows generated from the action catalog and visible commands.
+    #[must_use]
+    pub fn help_entries(&self) -> Vec<(String, Option<String>, Action)> {
+        let running = matches!(self.status, AgentStatus::Running | AgentStatus::Maintenance);
+        let mut entries = crate::actions::ui_actions()
+            .into_iter()
+            .map(|action| {
+                (
+                    self.i18n.text(action.label_key),
+                    Some(action.shortcut.to_string()),
+                    action.action,
+                )
+            })
+            .collect::<Vec<_>>();
+        for command in self.commands.visible_commands(running) {
+            entries.push((
+                format!("/{}", command.name),
+                Some(command.description.clone()),
+                Action::RunCommand(command.name.clone()),
+            ));
+        }
+        entries
+    }
+
+    #[must_use]
+    pub fn filtered_help_entries(&self) -> Vec<(String, Option<String>, Action)> {
+        let filter = self.help_filter.trim().to_lowercase();
+        self.help_entries()
+            .into_iter()
+            .filter(|(label, detail, _)| {
+                filter.is_empty()
+                    || label.to_lowercase().contains(&filter)
+                    || detail
+                        .as_ref()
+                        .is_some_and(|detail| detail.to_lowercase().contains(&filter))
+            })
+            .collect()
+    }
+
+    fn handle_help_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Help),
+            Action::Up => {
+                self.help_selected = self.help_selected.saturating_sub(1);
+            }
+            Action::Down => {
+                let count = self.filtered_help_entries().len();
+                if count > 0 {
+                    self.help_selected = (self.help_selected + 1).min(count - 1);
+                }
+            }
+            Action::Backspace => {
+                self.help_filter.pop();
+                self.help_selected = 0;
+            }
+            Action::Char(character) => {
+                self.help_filter.push(character);
+                self.help_selected = 0;
+            }
+            Action::Submit => {
+                if let Some((_, _, action)) = self
+                    .filtered_help_entries()
+                    .get(self.help_selected)
+                    .cloned()
+                {
+                    self.close_surface(Surface::Help);
+                    self.handle_action(action);
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    pub fn open_notifications(&mut self) {
+        self.close_surface(Surface::Help);
+        self.notice_selected = self.notices.items().len().saturating_sub(1);
+        self.notices.mark_read();
+        self.open_surface(Surface::Notifications);
+    }
+
     fn observe_notifications(&mut self, had_approval: bool, had_question: bool) {
         let fresh = self
             .messages
@@ -537,6 +642,7 @@ impl App {
         match surface {
             Surface::Approval => self.pending_approval.is_some(),
             Surface::Question => self.pending_question.is_some(),
+            Surface::Confirm => self.confirm.is_some(),
             Surface::DirectoryPicker => self.directory_picker.is_some(),
             Surface::Sessions => self.picker.is_some(),
             Surface::ModelPicker => self.model_picker.is_some(),
@@ -656,20 +762,20 @@ impl App {
                 self.handle_palette_action(action);
                 return;
             }
-            Some(Surface::Queue) => {
-                self.handle_queue_action(action);
+            Some(Surface::Confirm) => {
+                self.handle_confirm_action(action);
                 return;
             }
-            Some(Surface::Discover) => {
-                self.handle_discover_action(action);
+            Some(Surface::Activity) => {
+                self.handle_activity_action(action);
                 return;
             }
-            Some(Surface::Mcp) => {
-                self.handle_mcp_action(action);
+            Some(Surface::Extensions) => {
+                self.handle_extensions_action(action);
                 return;
             }
-            Some(Surface::Plugins) => {
-                self.handle_plugins_action(action);
+            Some(Surface::Notifications) => {
+                self.handle_notifications_action(action);
                 return;
             }
             Some(Surface::Settings) => {
@@ -680,24 +786,27 @@ impl App {
                 self.handle_info_action(action);
                 return;
             }
-            Some(Surface::Tasks) => {
-                self.handle_tasks_action(action);
-                return;
-            }
-            Some(Surface::Jobs) => {
-                self.handle_jobs_action(action);
-                return;
-            }
-            Some(Surface::Schedule) => {
-                self.handle_schedule_action(action);
-                return;
-            }
             Some(Surface::ErrorDetails) => {
                 self.handle_error_details_action(action);
                 return;
             }
             Some(Surface::InfoPanel) => {
                 self.handle_info_panel_action(action);
+                return;
+            }
+            Some(Surface::Help)
+                if matches!(
+                    &action,
+                    Action::Char(_)
+                        | Action::Backspace
+                        | Action::Up
+                        | Action::Down
+                        | Action::Submit
+                        | Action::Escape
+                        | Action::CloseHelp
+                ) =>
+            {
+                self.handle_help_action(action);
                 return;
             }
             Some(Surface::Search) | Some(Surface::Mention) | Some(Surface::Help) | None => {}
@@ -755,8 +864,11 @@ impl App {
             | Action::QuestionNext
             | Action::QuestionSkip
             | Action::QuestionCancel
-            | Action::QuestionScroll(_) => {}
+            | Action::QuestionScroll(_)
+            | Action::TabNext
+            | Action::TabPrev => {}
             Action::OpenModelPicker => self.open_model_picker(),
+            Action::OpenNotifications => self.open_notifications(),
             Action::OpenSessions => {
                 self.close_surface(Surface::Help);
                 self.open_sessions();
@@ -770,48 +882,14 @@ impl App {
                 self.close_surface(Surface::Help);
                 self.open_surface(Surface::Diagnostics);
                 self.close_surface(Surface::Settings);
-                self.close_surface(Surface::Tasks);
-                self.close_surface(Surface::Jobs);
-                self.close_surface(Surface::Schedule);
+                self.close_surface(Surface::Activity);
+                self.close_surface(Surface::Extensions);
                 self.diagnostics_notice = None;
             }
-            Action::QueueOpen => self.open_queue(),
-            Action::TasksOpen => {
-                self.close_surface(Surface::Help);
-                self.open_surface(Surface::Tasks);
-                self.close_surface(Surface::Jobs);
-                self.close_surface(Surface::Schedule);
-                self.close_surface(Surface::Settings);
-                self.close_surface(Surface::Diagnostics);
-                self.task_selected = 0;
-                self.tasks = self
-                    .ui
-                    .as_ref()
-                    .and_then(UiController::core)
-                    .map_or_else(Vec::new, CoreHandle::tasks);
-            }
-            Action::JobsOpen => {
-                self.close_surface(Surface::Help);
-                self.open_surface(Surface::Jobs);
-                self.close_surface(Surface::Tasks);
-                self.close_surface(Surface::Schedule);
-                self.close_surface(Surface::Settings);
-                self.close_surface(Surface::Diagnostics);
-                self.job_selected = 0;
-                self.refresh_jobs();
-            }
-            Action::ScheduleOpen => {
-                self.close_surface(Surface::Help);
-                self.open_surface(Surface::Schedule);
-                self.close_surface(Surface::Tasks);
-                self.close_surface(Surface::Jobs);
-                self.close_surface(Surface::Settings);
-                self.close_surface(Surface::Diagnostics);
-                self.schedule_selected = 0;
-                self.schedule_notice = None;
-                self.schedule_error = None;
-                self.refresh_schedules();
-            }
+            Action::QueueOpen => self.open_activity(ActivityTab::Queue),
+            Action::TasksOpen => self.open_activity(ActivityTab::Tasks),
+            Action::JobsOpen => self.open_activity(ActivityTab::Jobs),
+            Action::ScheduleOpen => self.open_activity(ActivityTab::Schedules),
             Action::ErrorDetails => {
                 if self.error.is_some() {
                     self.open_surface(Surface::ErrorDetails);
@@ -988,7 +1066,7 @@ impl App {
             KeyContext::Mention
         } else if top == Some(Surface::Palette) {
             KeyContext::Palette
-        } else if top == Some(Surface::Queue) {
+        } else if top == Some(Surface::Activity) && self.activity_tab == ActivityTab::Queue {
             KeyContext::Queue
         } else if self.vim_enabled && self.vim_mode == VimMode::Normal && self.composer_active() {
             KeyContext::VimNormal
@@ -1003,13 +1081,15 @@ impl App {
     pub fn accepts_paste(&self) -> bool {
         self.pending_approval.is_none()
             && self.pending_question.is_none()
-            && !self.surface_open(Surface::Help)
+            && self
+                .active_surface()
+                .is_none_or(|surface| !surface.kind().blocks_input())
     }
 
     #[must_use]
     pub fn accepts_mouse(&self) -> bool {
-        self.model_picker.is_some()
-            || self.surface_open(Surface::Providers)
+        self.active_surface().is_some()
+            || self.model_picker.is_some()
             || (self.composer_active() && self.search.is_none() && self.mention.is_none())
     }
 
@@ -1103,6 +1183,24 @@ impl App {
             }
             HitAction::Stop => self.cancel_turn(),
             HitAction::OpenSettings => self.handle_action(Action::SettingsOpen),
+            HitAction::SelectActivityTab(index) => {
+                if let Some(tab) = ActivityTab::from_index(index) {
+                    self.open_activity(tab);
+                }
+            }
+            HitAction::SelectExtensionTab(index) => {
+                if let Some(tab) = ExtensionTab::from_index(index) {
+                    self.open_extensions(tab);
+                }
+            }
+            HitAction::PickNotice(index) => {
+                self.notice_selected = index;
+                self.notices.mark_read();
+            }
+            HitAction::OpenNotifications => self.open_notifications(),
+            HitAction::OpenErrorDetails => self.handle_action(Action::ErrorDetails),
+            HitAction::ConfirmAccept => self.accept_confirm(),
+            HitAction::ConfirmCancel => self.confirm = None,
         }
     }
 
@@ -2041,7 +2139,15 @@ impl App {
     }
 
     pub fn drain_events(&mut self) -> bool {
-        if self.surface_open(Surface::Mcp)
+        let notices_before = self.notices.items().len();
+        self.notices.prune(now_ms());
+        if self.notices.items().len() != notices_before {
+            self.notice_selected = self
+                .notice_selected
+                .min(self.notices.items().len().saturating_sub(1));
+            self.dirty = true;
+        }
+        if self.surface_open(Surface::Extensions)
             && self.mcp_refresh_at.elapsed() >= std::time::Duration::from_millis(750)
         {
             self.mcp_refresh_at = std::time::Instant::now();
@@ -2130,6 +2236,9 @@ impl App {
                 self.status = view.status;
                 // An event notice (session memory, lag) has no conversation
                 // snapshot of its own; keep it until the next user action.
+                if let Some(notice) = &view.last_error {
+                    self.push_notice(NoticeLevel::Error, notice);
+                }
                 if view.last_error.is_some() {
                     self.error = view.last_error;
                     self.error_from_event = false;
@@ -2146,6 +2255,10 @@ impl App {
                 if !had_approval && self.pending_approval.is_some() {
                     self.approval_choice = 0;
                     self.close_surface(Surface::ErrorDetails);
+                    self.push_notice_text(
+                        NoticeLevel::Warning,
+                        self.i18n.text("notice-approval-required"),
+                    );
                 }
                 let had_question = self.pending_question.is_some();
                 let previous_question = self
@@ -2153,8 +2266,18 @@ impl App {
                     .as_ref()
                     .map(|question| question.call_id.clone());
                 self.pending_question = view.pending_question;
+                let fresh_question = self
+                    .pending_question
+                    .as_ref()
+                    .is_some_and(|question| previous_question.as_ref() != Some(&question.call_id));
+                if fresh_question {
+                    self.push_notice_text(
+                        NoticeLevel::Warning,
+                        self.i18n.text("notice-question-waiting"),
+                    );
+                }
                 match &self.pending_question {
-                    Some(question) if previous_question.as_ref() != Some(&question.call_id) => {
+                    Some(question) if fresh_question => {
                         self.question_index = 0;
                         self.question_selected =
                             question.questions.iter().map(|_| BTreeSet::new()).collect();
@@ -2194,13 +2317,14 @@ impl App {
                 }
             }
             CoreEvent::Error(notice) => {
+                self.push_notice(NoticeLevel::Error, &notice);
                 self.error = Some(notice);
                 self.error_from_event = true;
                 self.clear_stream();
             }
             CoreEvent::QueueChanged(count) => {
                 self.queued_inputs = count;
-                if self.surface_open(Surface::Queue) {
+                if self.surface_open(Surface::Activity) {
                     self.refresh_queue();
                 }
             }
@@ -2649,9 +2773,9 @@ impl App {
                 self.diagnostics_notice = None;
             }
             Builtin::Providers => self.open_providers(),
-            Builtin::Plugin => self.open_plugins(),
-            Builtin::Mcp => self.open_mcp(),
-            Builtin::Discover => self.open_discover(),
+            Builtin::Plugin => self.open_extensions(ExtensionTab::Plugins),
+            Builtin::Mcp => self.open_extensions(ExtensionTab::Mcp),
+            Builtin::Discover => self.open_extensions(ExtensionTab::Market),
             Builtin::Compact => self.handle_action(Action::CompactSession),
             Builtin::Help => self.toggle_surface(Surface::Help),
             Builtin::Cancel => self.cancel_turn(),
@@ -2918,8 +3042,8 @@ impl App {
         self.settings_edit = None;
         self.settings_notice = None;
         self.close_surface(Surface::Diagnostics);
-        self.close_surface(Surface::Jobs);
-        self.close_surface(Surface::Schedule);
+        self.close_surface(Surface::Activity);
+        self.close_surface(Surface::Activity);
         self.refresh_settings();
     }
 
@@ -3220,10 +3344,177 @@ impl App {
             .min(self.schedules.len().saturating_sub(1));
     }
 
+    fn handle_activity_action(&mut self, action: Action) {
+        if self.queue_edit.is_none() {
+            match &action {
+                Action::TabNext => {
+                    self.open_activity(self.activity_tab.next());
+                    return;
+                }
+                Action::TabPrev => {
+                    self.open_activity(self.activity_tab.prev());
+                    return;
+                }
+                Action::Char(character @ '1'..='4') => {
+                    if let Some(tab) = ActivityTab::from_index(*character as usize - '1' as usize) {
+                        self.open_activity(tab);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matches!(action, Action::Escape | Action::CloseHelp) && self.queue_edit.is_none() {
+            self.close_surface(Surface::Activity);
+            return;
+        }
+        match self.activity_tab {
+            ActivityTab::Tasks => self.handle_tasks_action(action),
+            ActivityTab::Jobs => self.handle_jobs_action(action),
+            ActivityTab::Schedules => self.handle_schedule_action(action),
+            ActivityTab::Queue => self.handle_queue_action(action),
+        }
+    }
+
+    fn handle_extensions_action(&mut self, action: Action) {
+        if self.plugin_input.is_none() {
+            match &action {
+                Action::TabNext => {
+                    self.open_extensions(self.extension_tab.next());
+                    return;
+                }
+                Action::TabPrev => {
+                    self.open_extensions(self.extension_tab.prev());
+                    return;
+                }
+                Action::Char(character @ '1'..='3') => {
+                    if let Some(tab) = ExtensionTab::from_index(*character as usize - '1' as usize)
+                    {
+                        self.open_extensions(tab);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.plugin_input.is_some() {
+            self.handle_plugins_action(action);
+            return;
+        }
+        if matches!(action, Action::Escape | Action::CloseHelp) {
+            self.close_surface(Surface::Extensions);
+            return;
+        }
+        match self.extension_tab {
+            ExtensionTab::Mcp => self.handle_mcp_action(action),
+            ExtensionTab::Plugins => self.handle_plugins_action(action),
+            ExtensionTab::Market => self.handle_discover_action(action),
+        }
+    }
+
+    fn handle_notifications_action(&mut self, action: Action) {
+        match action {
+            Action::Up => {
+                self.notice_selected = self.notice_selected.saturating_sub(1);
+            }
+            Action::Down => {
+                if !self.notices.is_empty() {
+                    self.notice_selected =
+                        (self.notice_selected + 1).min(self.notices.items().len() - 1);
+                }
+            }
+            Action::Char('x') | Action::Char('X') if !self.notices.items().is_empty() => {
+                let ids = self
+                    .notices
+                    .items()
+                    .iter()
+                    .map(|item| item.id)
+                    .collect::<Vec<_>>();
+                if let Some(id) = ids.get(self.notice_selected).copied() {
+                    self.notices.dismiss(id);
+                }
+                self.notice_selected = self
+                    .notice_selected
+                    .min(self.notices.items().len().saturating_sub(1));
+            }
+            Action::Char('c') if !self.notices.is_empty() => {
+                self.notices.dismiss_all();
+                self.notice_selected = 0;
+            }
+            Action::Escape | Action::CloseHelp => {
+                self.close_surface(Surface::Notifications);
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn handle_confirm_action(&mut self, action: Action) {
+        match action {
+            Action::Submit | Action::Char('y') | Action::Char('Y') | Action::ApprovalAllowOnce => {
+                self.accept_confirm()
+            }
+            Action::Escape
+            | Action::CloseHelp
+            | Action::Char('n')
+            | Action::Char('N')
+            | Action::Cancel
+            | Action::ApprovalDeny => self.confirm = None,
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn accept_confirm(&mut self) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        match confirm.confirm.id.as_str() {
+            "job.kill" => {
+                let Some(id) = confirm
+                    .context
+                    .as_deref()
+                    .and_then(|value| value.parse::<aox_api::JobId>().ok())
+                else {
+                    return;
+                };
+                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
+                    let _ = core
+                        .jobs()
+                        .kill(id, Some("stopped from the activity panel"));
+                }
+                self.activity_tab = ActivityTab::Jobs;
+                self.refresh_jobs();
+            }
+            "schedule.delete" => {
+                let Some(context) = confirm.context.as_deref() else {
+                    return;
+                };
+                let (id, updated) = context.split_once('|').unwrap_or((context, ""));
+                let Ok(id) = id.parse::<aox_api::ScheduleId>() else {
+                    return;
+                };
+                let updated = updated.parse::<i64>().ok();
+                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
+                    match core.schedule().delete(id, updated) {
+                        Ok(()) => {
+                            self.schedule_notice = Some(self.i18n.text("schedule-deleted"));
+                        }
+                        Err(error) => self.schedule_error = Some(error.to_string()),
+                    }
+                }
+                self.activity_tab = ActivityTab::Schedules;
+                self.refresh_schedules();
+            }
+            _ => {}
+        }
+    }
+
     fn handle_schedule_action(&mut self, action: Action) {
         match action {
             Action::Escape | Action::CloseHelp | Action::ScheduleOpen => {
-                self.close_surface(Surface::Schedule);
+                self.close_surface(Surface::Activity);
             }
             Action::Up => {
                 self.schedule_selected = self.schedule_selected.saturating_sub(1);
@@ -3266,21 +3557,25 @@ impl App {
                 }
             }
             Action::Char('d') => {
-                if let (Some(core), Some(task)) = (
-                    self.ui.as_ref().and_then(UiController::core),
-                    self.schedules.get(self.schedule_selected),
-                ) {
-                    match core.schedule().delete(task.id, Some(task.updated_at_ms)) {
-                        Ok(()) => self.schedule_notice = Some("deleted".to_string()),
-                        Err(error) => self.schedule_notice = Some(error.to_string()),
-                    }
-                    self.refresh_schedules();
+                if let Some(task) = self.schedules.get(self.schedule_selected) {
+                    self.confirm = Some(
+                        ConfirmModel::new(
+                            "confirm-delete-schedule-title",
+                            self.i18n.text_args(
+                                "confirm-delete-schedule-message",
+                                &[("title", task.title.as_str())],
+                            ),
+                            aox_ui::ActionRef::new(aox_ui::ActionId::new("schedule.delete")),
+                        )
+                        .destructive()
+                        .with_context(format!("{}|{}", task.id, task.updated_at_ms)),
+                    );
                 }
             }
             Action::Quit => self.should_quit = true,
             Action::Cancel => {
                 self.cancel_turn();
-                self.close_surface(Surface::Schedule);
+                self.close_surface(Surface::Activity);
             }
             _ => {}
         }
@@ -3298,7 +3593,7 @@ impl App {
     fn handle_jobs_action(&mut self, action: Action) {
         match action {
             Action::Escape | Action::CloseHelp | Action::JobsOpen => {
-                self.close_surface(Surface::Jobs);
+                self.close_surface(Surface::Activity);
             }
             Action::Up => {
                 self.job_selected = self.job_selected.saturating_sub(1);
@@ -3309,20 +3604,25 @@ impl App {
                 }
             }
             Action::Char('k') => {
-                if let (Some(core), Some(job)) = (
-                    self.ui.as_ref().and_then(UiController::core),
-                    self.jobs.get(self.job_selected),
-                ) {
-                    let _ = core
-                        .jobs()
-                        .kill(job.id, Some("stopped from the jobs panel"));
-                    self.refresh_jobs();
+                if let Some(job) = self.jobs.get(self.job_selected) {
+                    self.confirm = Some(
+                        ConfirmModel::new(
+                            "confirm-kill-job-title",
+                            self.i18n.text_args(
+                                "confirm-kill-job-message",
+                                &[("name", job.label_line().as_str())],
+                            ),
+                            aox_ui::ActionRef::new(aox_ui::ActionId::new("job.kill")),
+                        )
+                        .destructive()
+                        .with_context(job.id.to_string()),
+                    );
                 }
             }
             Action::Quit => self.should_quit = true,
             Action::Cancel => {
                 self.cancel_turn();
-                self.close_surface(Surface::Jobs);
+                self.close_surface(Surface::Activity);
             }
             _ => {}
         }
@@ -3331,7 +3631,7 @@ impl App {
     fn handle_tasks_action(&mut self, action: Action) {
         match action {
             Action::Escape | Action::CloseHelp | Action::TasksOpen => {
-                self.close_surface(Surface::Tasks);
+                self.close_surface(Surface::Activity);
             }
             Action::Up => {
                 self.task_selected = self.task_selected.saturating_sub(1);
@@ -3355,41 +3655,38 @@ impl App {
             Action::Quit => self.should_quit = true,
             Action::Cancel => {
                 self.cancel_turn();
-                self.close_surface(Surface::Tasks);
+                self.close_surface(Surface::Activity);
             }
             _ => {}
         }
     }
 
-    fn open_plugins(&mut self) {
+    pub fn open_extensions(&mut self, tab: ExtensionTab) {
         self.close_surface(Surface::Help);
         self.close_surface(Surface::Settings);
         self.close_surface(Surface::Diagnostics);
-        self.close_surface(Surface::Tasks);
-        self.close_surface(Surface::Jobs);
-        self.close_surface(Surface::Schedule);
-        self.close_surface(Surface::Mcp);
-        self.close_surface(Surface::Discover);
-        self.open_surface(Surface::Plugins);
-        self.plugin_input = None;
-        self.plugin_error = None;
-        self.plugin_notice = None;
-        self.refresh_plugins();
-    }
-
-    fn open_discover(&mut self) {
-        self.close_surface(Surface::Help);
-        self.close_surface(Surface::Settings);
-        self.close_surface(Surface::Diagnostics);
-        self.close_surface(Surface::Tasks);
-        self.close_surface(Surface::Jobs);
-        self.close_surface(Surface::Schedule);
-        self.close_surface(Surface::Plugins);
-        self.close_surface(Surface::Mcp);
-        self.open_surface(Surface::Discover);
-        self.discover_notice = None;
-        self.discover_error = None;
-        self.refresh_discover();
+        self.close_surface(Surface::Activity);
+        self.extension_tab = tab;
+        self.open_surface(Surface::Extensions);
+        match tab {
+            ExtensionTab::Mcp => {
+                self.mcp_notice = None;
+                self.mcp_error = None;
+                self.mcp_refresh_at = std::time::Instant::now();
+                self.refresh_mcp();
+            }
+            ExtensionTab::Plugins => {
+                self.plugin_input = None;
+                self.plugin_error = None;
+                self.plugin_notice = None;
+                self.refresh_plugins();
+            }
+            ExtensionTab::Market => {
+                self.discover_notice = None;
+                self.discover_error = None;
+                self.refresh_discover();
+            }
+        }
     }
 
     fn refresh_discover(&mut self) {
@@ -3416,7 +3713,7 @@ impl App {
 
     fn handle_discover_action(&mut self, action: Action) {
         match action {
-            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Discover),
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Extensions),
             Action::Quit => self.should_quit = true,
             Action::Up => self.discover_selected = self.discover_selected.saturating_sub(1),
             Action::Down => {
@@ -3490,22 +3787,6 @@ impl App {
         }
     }
 
-    fn open_mcp(&mut self) {
-        self.close_surface(Surface::Help);
-        self.close_surface(Surface::Settings);
-        self.close_surface(Surface::Diagnostics);
-        self.close_surface(Surface::Tasks);
-        self.close_surface(Surface::Jobs);
-        self.close_surface(Surface::Schedule);
-        self.close_surface(Surface::Plugins);
-        self.close_surface(Surface::Discover);
-        self.open_surface(Surface::Mcp);
-        self.mcp_notice = None;
-        self.mcp_error = None;
-        self.mcp_refresh_at = std::time::Instant::now();
-        self.refresh_mcp();
-    }
-
     fn refresh_mcp(&mut self) {
         let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.mcp_servers.clear();
@@ -3525,7 +3806,7 @@ impl App {
 
     fn handle_mcp_action(&mut self, action: Action) {
         match action {
-            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Mcp),
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Extensions),
             Action::Quit => self.should_quit = true,
             Action::Up => {
                 self.mcp_selected = self.mcp_selected.saturating_sub(1);
@@ -3679,19 +3960,39 @@ impl App {
         }
     }
 
-    fn open_queue(&mut self) {
+    pub fn open_activity(&mut self, tab: ActivityTab) {
         self.close_surface(Surface::Help);
-        self.close_surface(Surface::Plugins);
         self.close_surface(Surface::Settings);
         self.close_surface(Surface::Diagnostics);
-        self.close_surface(Surface::Tasks);
-        self.close_surface(Surface::Jobs);
-        self.close_surface(Surface::Schedule);
-        self.open_surface(Surface::Queue);
-        self.queue_edit = None;
-        self.queue_edit_id = None;
-        self.queue_notice = None;
-        self.refresh_queue();
+        self.close_surface(Surface::Extensions);
+        self.activity_tab = tab;
+        self.open_surface(Surface::Activity);
+        match tab {
+            ActivityTab::Tasks => {
+                self.task_selected = 0;
+                self.tasks = self
+                    .ui
+                    .as_ref()
+                    .and_then(UiController::core)
+                    .map_or_else(Vec::new, CoreHandle::tasks);
+            }
+            ActivityTab::Jobs => {
+                self.job_selected = 0;
+                self.refresh_jobs();
+            }
+            ActivityTab::Schedules => {
+                self.schedule_selected = 0;
+                self.schedule_notice = None;
+                self.schedule_error = None;
+                self.refresh_schedules();
+            }
+            ActivityTab::Queue => {
+                self.queue_edit = None;
+                self.queue_edit_id = None;
+                self.queue_notice = None;
+                self.refresh_queue();
+            }
+        }
     }
 
     fn refresh_queue(&mut self) {
@@ -3802,10 +4103,10 @@ impl App {
                     self.refresh_queue();
                 }
             }
-            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Queue),
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Activity),
             Action::Cancel => {
                 self.cancel_turn();
-                self.close_surface(Surface::Queue);
+                self.close_surface(Surface::Activity);
             }
             Action::Quit => self.should_quit = true,
             _ => {}
@@ -3842,7 +4143,7 @@ impl App {
             return;
         }
         match action {
-            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Plugins),
+            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Extensions),
             Action::Up => self.plugin_selected = self.plugin_selected.saturating_sub(1),
             Action::Down => {
                 if !self.plugins.is_empty() {
@@ -3870,7 +4171,7 @@ impl App {
             }
             Action::Cancel => {
                 self.cancel_turn();
-                self.close_surface(Surface::Plugins);
+                self.close_surface(Surface::Extensions);
             }
             Action::Quit => self.should_quit = true,
             _ => {}
@@ -4015,8 +4316,8 @@ impl App {
         }
         self.picker = Some(SessionPicker::default());
         self.picker_filter.clear();
-        self.close_surface(Surface::Jobs);
-        self.close_surface(Surface::Schedule);
+        self.close_surface(Surface::Activity);
+        self.close_surface(Surface::Activity);
     }
 
     fn reload_sessions(&mut self) -> bool {
@@ -4495,6 +4796,14 @@ fn parse_bool(value: &str) -> Option<bool> {
         "false" | "off" | "no" | "0" => Some(false),
         _ => None,
     }
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 fn sanitize_filter(text: &str) -> String {

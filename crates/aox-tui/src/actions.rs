@@ -35,5 +35,40 @@ pub fn ui_actions() -> Vec<UiAction> {
             action: Action::QueueOpen,
             shortcut: "Ctrl+U",
         },
+        UiAction {
+            label_key: "action-tasks",
+            action: Action::TasksOpen,
+            shortcut: "F5",
+        },
+        UiAction {
+            label_key: "action-jobs",
+            action: Action::JobsOpen,
+            shortcut: "Ctrl+B",
+        },
+        UiAction {
+            label_key: "action-schedules",
+            action: Action::ScheduleOpen,
+            shortcut: "F7",
+        },
+        UiAction {
+            label_key: "action-mcp",
+            action: Action::RunCommand("mcp".to_string()),
+            shortcut: "/mcp",
+        },
+        UiAction {
+            label_key: "action-plugins",
+            action: Action::RunCommand("plugin".to_string()),
+            shortcut: "/plugin",
+        },
+        UiAction {
+            label_key: "action-market",
+            action: Action::RunCommand("discover".to_string()),
+            shortcut: "/discover",
+        },
+        UiAction {
+            label_key: "action-notifications",
+            action: Action::OpenNotifications,
+            shortcut: "",
+        },
     ]
 }

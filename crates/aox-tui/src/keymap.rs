@@ -52,6 +52,9 @@ pub enum Action {
     JobsOpen,
     ScheduleOpen,
     QueueOpen,
+    TabNext,
+    TabPrev,
+    OpenNotifications,
     ErrorDetails,
     CompactSession,
     RunCommand(String),
@@ -192,19 +195,20 @@ pub fn map_key_with_question_mode(
         }
         KeyCode::Up => Action::Up,
         KeyCode::Down => Action::Down,
+        KeyCode::Tab => Action::TabNext,
+        KeyCode::BackTab => Action::TabPrev,
         KeyCode::PageUp => Action::Up,
         KeyCode::PageDown => Action::Down,
-        KeyCode::Backspace if !help_open => Action::Backspace,
+        KeyCode::Backspace => Action::Backspace,
         KeyCode::Delete if !help_open => Action::Delete,
         KeyCode::Left if !help_open => Action::CursorLeft,
         KeyCode::Right if !help_open => Action::CursorRight,
         KeyCode::Home if !help_open => Action::CursorHome,
         KeyCode::End if !help_open => Action::CursorEnd,
         KeyCode::Enter if ctrl && !alt && !help_open => Action::SubmitNow,
+        KeyCode::Enter if help_open => Action::Submit,
         KeyCode::Enter if !help_open => Action::Submit,
-        KeyCode::Char(character) if inserts_text(ctrl, alt) && !help_open => {
-            Action::Char(character)
-        }
+        KeyCode::Char(character) if inserts_text(ctrl, alt) => Action::Char(character),
         _ => Action::None,
     }
 }
