@@ -16,6 +16,7 @@ pub mod controller;
 pub mod host;
 pub mod intent;
 pub mod list;
+pub mod model_picker;
 pub mod overlay;
 pub mod picker;
 pub mod preferences;
