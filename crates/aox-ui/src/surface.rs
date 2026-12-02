@@ -2,10 +2,13 @@
 //! route input to the top blocking entry; the order is shared so render and
 //! input cannot disagree.
 
+use serde::{Deserialize, Serialize};
+
 use crate::overlay::{OverlayId, OverlayKind};
 
 /// Listed from highest priority (top of the stack) to lowest.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Surface {
     Approval,
     Question,

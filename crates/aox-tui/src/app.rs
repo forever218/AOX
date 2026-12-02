@@ -706,6 +706,18 @@ impl App {
         &self.focus
     }
 
+    /// Renderer-neutral view used by the future GUI contract and parity tests.
+    #[must_use]
+    pub fn surface_view(&self) -> aox_ui::SurfaceView {
+        aox_ui::SurfaceView::from_parts(
+            &self.overlays,
+            Some(&self.focus),
+            self.notices.items().len(),
+            self.pending_approval.is_some(),
+            self.pending_question.is_some(),
+        )
+    }
+
     #[must_use]
     pub fn active_surface(&self) -> Option<Surface> {
         self.overlays

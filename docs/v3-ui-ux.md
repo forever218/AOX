@@ -1786,6 +1786,18 @@ the empty transcript is a first-run checklist. Remaining divergence: queue
 removal stays immediate (it only discards unsent input), and a failed turn is
 retried by sending again rather than by an inline retry button.
 
+V3b-06 implementation note: `aox-ui` now exposes `SurfaceView`, a serializable
+renderer-neutral description of the active surface, stack, focus, unread
+notices, and pending prompts, plus `HeadlessSurface`, an overlay/focus adapter
+without geometry. The TUI composes the same view from its stack and focus
+manager, and a parity test opens and closes surfaces through both to assert
+equality. `FrontendRegistry` implements the single-interactive-frontend policy:
+the first attach is interactive, later ones are observers, and a non-owner
+mutation returns `Locked`. `aox-gui` depends only on `aox-api` and `aox-ui`,
+with a dependency gate rejecting TUI or renderer imports. Divergence: session
+parking still lives in the TUI host; adopting `UiHost` across frontends is
+deferred with the GUI implementation.
+
 V3b-05 implementation note: the SDK exposes `models/list`, `models/select`
 (session or default scope), `models/default/set`, `session/model/get`, and a
 `session/model/changed` notification; initialize advertises the capability and

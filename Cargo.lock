@@ -224,8 +224,7 @@ name = "aox-gui"
 version = "0.1.1"
 dependencies = [
  "aox-api",
- "aox-config",
- "aox-i18n",
+ "aox-ui",
 ]
 
 [[package]]

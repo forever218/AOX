@@ -16,6 +16,8 @@ pub mod component;
 pub mod composer;
 pub mod controller;
 pub mod focus;
+pub mod frontend;
+pub mod headless;
 pub mod host;
 pub mod intent;
 pub mod list;
@@ -40,6 +42,8 @@ pub use focus::{
     FocusChange, FocusError, FocusId, FocusManager, FocusRole, FocusScope, FocusScopeId,
     FocusScopeKind, FocusTarget, RestorePolicy,
 };
+pub use frontend::{FrontendError, FrontendLease, FrontendRegistry, FrontendRole};
+pub use headless::{HeadlessSurface, SurfaceView};
 pub use host::{Attention, ComposerDraft, SessionsView, UiHost};
 pub use intent::{UiError, UiIntent, UiOutcome};
 pub use list::{ListId, ListModel};

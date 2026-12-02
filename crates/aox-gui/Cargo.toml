@@ -8,8 +8,7 @@ description = "Native egui GUI skeleton (P6)"
 
 [dependencies]
 aox-api.workspace = true
-aox-config.workspace = true
-aox-i18n.workspace = true
+aox-ui.workspace = true
 
 [lints]
 workspace = true
