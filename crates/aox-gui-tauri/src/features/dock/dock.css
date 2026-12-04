@@ -1,0 +1,161 @@
+/*
+ * Dockview theme: every value is a shell token. The chat group has no header
+ * and is locked against tab drops; pane groups use a 44px header.
+ */
+.dockview-theme-aox {
+  --dv-tabs-and-actions-container-height: var(--pane-header-h);
+  --dv-tabs-and-actions-container-font-size: var(--text-base);
+  --dv-tabs-and-actions-container-font-weight: 500;
+  --dv-tabs-and-actions-container-background-color: var(--bg-pane);
+  --dv-group-view-background-color: var(--bg-pane);
+  --dv-activegroup-visiblepanel-tab-background-color: var(--bg-selected);
+  --dv-activegroup-visiblepanel-tab-color: var(--text-primary);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--bg-pane);
+  --dv-activegroup-hiddenpanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--bg-pane);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--bg-pane);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--text-tertiary);
+  --dv-tab-divider-color: var(--border-subtle);
+  --dv-separator-border: var(--border-subtle);
+  --dv-paneview-header-border-color: var(--border-subtle);
+  --dv-sash-color: transparent;
+  --dv-active-sash-color: var(--accent-focus);
+  --dv-active-sash-transition-duration: 0.08s;
+  --dv-active-sash-transition-delay: 0s;
+  --dv-drag-over-background-color: color-mix(in srgb, var(--accent-focus) 18%, transparent);
+  --dv-drag-over-border-color: var(--accent-focus);
+  --dv-drag-over-border: 2px solid var(--accent-focus);
+  --dv-edge-dock-indicator-color: var(--accent-focus);
+  --dv-edge-drop-strip-size: calc(var(--space) * 6);
+  --dv-icon-hover-background-color: var(--bg-hover);
+  --dv-tabs-container-scrollbar-color: var(--border-default);
+  --dv-floating-box-shadow: var(--shadow-popover);
+  --dv-floating-border: 1px solid var(--border-default);
+  --dv-floating-group-border: 1px solid var(--border-default);
+  --dv-floating-titlebar-height: var(--pane-header-h);
+  --dv-floating-titlebar-background-color: var(--bg-pane);
+  --dv-floating-titlebar-border-bottom: 1px solid var(--border-subtle);
+  --dv-floating-group-dragging-opacity: 0.85;
+  --dv-overlay-z-index: 55;
+  --dv-border-radius: var(--r-lg);
+  --dv-tab-font-size: var(--text-base);
+  --dv-tab-border-radius: var(--r-md);
+  --dv-tab-margin: 0;
+  --dv-dropdown-border-radius: var(--r-md);
+  --dv-tab-close-icon-size: calc(var(--space) * 3.5);
+  --dv-max-tab-rows: 1;
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] .dockview-theme-aox {
+  color-scheme: light;
+}
+
+.dockview-theme-aox .dv-groupview {
+  border-radius: 0;
+  border: 0;
+}
+
+.dockview-theme-aox .dv-split-view-container.dv-separator-border .dv-view:not(:first-child)::before {
+  background-color: var(--border-subtle);
+}
+
+.dockview-theme-aox .dv-tabs-and-actions-container {
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 var(--gap-1);
+}
+
+.dockview-theme-aox .dv-tabs-container {
+  gap: 2px;
+}
+
+.dockview-theme-aox .dv-tab {
+  height: calc(var(--pane-header-h) - var(--space) * 3);
+  margin: calc(var(--space) * 1.5) calc(var(--space) * 0.25);
+  padding: 0 var(--gap-2);
+  border-radius: var(--r-md);
+  font-size: var(--text-base);
+  transition: background-color 120ms ease-out;
+}
+
+.dockview-theme-aox .dv-tab .dv-default-tab {
+  gap: var(--gap-1);
+}
+
+.dockview-theme-aox .dv-tab .dv-default-tab .dv-default-tab-action {
+  display: none;
+}
+
+.dockview-theme-aox .dv-tab.dv-active-tab {
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.dockview-theme-aox .dv-tab:hover {
+  background-color: var(--bg-hover);
+}
+
+.dockview-theme-aox .dv-sash-container .dv-sash {
+  transition: background-color 120ms ease-out;
+}
+
+.dockview-theme-aox .dv-sash-container .dv-sash:not(.dv-sash-disabled):hover {
+  background-color: var(--accent-focus);
+}
+
+.dockview-theme-aox .dv-resize-container {
+  border-radius: var(--r-lg);
+  overflow: hidden;
+  box-shadow: var(--shadow-popover);
+}
+
+.dockview-theme-aox .dv-floating-titlebar {
+  padding: 0 var(--gap-2);
+  display: flex;
+  align-items: center;
+  gap: var(--gap-1);
+}
+
+.dockview-theme-aox .dv-resize-container .dv-resize-handle-top,
+.dockview-theme-aox .dv-resize-container .dv-resize-handle-bottom {
+  height: calc(var(--space) * 1.5);
+}
+
+.dockview-theme-aox .dv-resize-container .dv-resize-handle-left,
+.dockview-theme-aox .dv-resize-container .dv-resize-handle-right {
+  width: calc(var(--space) * 1.5);
+}
+
+.dockview-theme-aox .dv-resize-container .dv-resize-handle-topleft,
+.dockview-theme-aox .dv-resize-container .dv-resize-handle-topright,
+.dockview-theme-aox .dv-resize-container .dv-resize-handle-bottomleft,
+.dockview-theme-aox .dv-resize-container .dv-resize-handle-bottomright {
+  width: calc(var(--space) * 3);
+  height: calc(var(--space) * 3);
+}
+
+.dockview-theme-aox .dv-drop-target > .dv-drop-target-dropzone > .dv-drop-target-selection {
+  border: calc(var(--hairline) * 2) solid var(--accent-focus);
+  border-radius: var(--r-lg);
+  background-color: color-mix(in srgb, var(--accent-focus) 18%, transparent);
+  transition:
+    top 80ms ease-out,
+    left 80ms ease-out,
+    width 80ms ease-out,
+    height 80ms ease-out;
+}
+
+.dockview-theme-aox .dv-drag-over-background,
+.dockview-theme-aox .dv-drop-target-anchor {
+  border-radius: var(--r-lg);
+}
+
+.dockview-theme-aox .dv-floating-overlay-host > .dv-resize-container {
+  z-index: 55;
+}
+
+.dockview-aox {
+  background: var(--bg-canvas);
+  height: 100%;
+  width: 100%;
+}

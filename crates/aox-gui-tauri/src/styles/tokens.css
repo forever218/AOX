@@ -1,0 +1,144 @@
+/*
+ * Defaults only. The theme engine (src/core/theme.ts) writes every token
+ * below as an inline custom property from the persisted ThemeConfig. Feature
+ * code must read tokens, never literal colors, font sizes, or spacing.
+ */
+
+:root,
+:root[data-theme='dark'] {
+  --bg-canvas: #1a1a1a;
+  --bg-sidebar: #1c1c1c;
+  --bg-pane: #1c1c1c;
+  --bg-raised: #2a2a2a;
+  --bg-hover: #242424;
+  --bg-selected: #2d2d2d;
+  --bg-popover: #222222;
+  --bg-inline-code: #2a2a2a;
+  --scrim: rgb(0 0 0 / 0.5);
+  --border-subtle: #2b2b2b;
+  --border-default: #383838;
+  --border-strong: #4a4a4a;
+  --text-primary: #ececec;
+  --text-secondary: #a6a6a6;
+  --text-tertiary: #7d7d7d;
+  --accent-focus: #3b82f6;
+  --accent-mode: #7b8cff;
+  --brand: #d97757;
+  --diff-add: #4cc46a;
+  --diff-del: #f26d6d;
+  --diff-add-bg: rgb(46 160 67 / 0.18);
+  --diff-del-bg: rgb(248 81 73 / 0.2);
+  --ctx-messages: #3b82f6;
+  --ctx-mcp: #f2711c;
+  --ctx-system-tools: #16a394;
+  --ctx-prompt: #e0a21b;
+  --ctx-neutral: #8a8a8a;
+  --ctx-buffer: #5a5a5a;
+  --ctx-free: #303030;
+  --shadow-popover: 0 8px 32px rgb(0 0 0 / 0.45);
+  --window-close: #e81123;
+  --selection: rgb(59 130 246 / 0.32);
+  --shadow-inset: 0 1px 0 rgb(0 0 0 / 0.18);
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  --bg-canvas: #faf9f5;
+  --bg-sidebar: #f4f3ee;
+  --bg-pane: #faf9f5;
+  --bg-raised: #ffffff;
+  --bg-hover: #efede6;
+  --bg-selected: #e8e6dc;
+  --bg-popover: #ffffff;
+  --bg-inline-code: #efede6;
+  --scrim: rgb(20 20 19 / 0.35);
+  --border-subtle: #ece9df;
+  --border-default: #ddd9cc;
+  --border-strong: #c4bfae;
+  --text-primary: #141413;
+  --text-secondary: #5e5d59;
+  --text-tertiary: #87867f;
+  --accent-focus: #2563eb;
+  --accent-mode: #5a6bd8;
+  --brand: #d97757;
+  --diff-add: #1a7f37;
+  --diff-del: #cf222e;
+  --diff-add-bg: rgb(46 160 67 / 0.14);
+  --diff-del-bg: rgb(248 81 73 / 0.14);
+  --ctx-messages: #2563eb;
+  --ctx-mcp: #c2410c;
+  --ctx-system-tools: #0f766e;
+  --ctx-prompt: #b45309;
+  --ctx-neutral: #6b6b6b;
+  --ctx-buffer: #a8a8a8;
+  --ctx-free: #e5e2d8;
+  --shadow-popover: 0 8px 28px rgb(20 20 19 / 0.14);
+  --window-close: #e81123;
+  --selection: rgb(37 99 235 / 0.22);
+  --shadow-inset: 0 1px 0 rgb(0 0 0 / 0.08);
+  color-scheme: light;
+}
+
+:root {
+  --font-ui: 'Inter Variable', 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI',
+    'PingFang SC', 'Noto Sans SC', system-ui, sans-serif;
+  --font-prose: 'Source Serif 4 Variable', 'Noto Serif SC', Georgia, 'Songti SC', SimSun, serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', Consolas, 'Microsoft YaHei UI',
+    monospace;
+
+  --text-xs: 11px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-lg: 15px;
+  --text-xl: 17px;
+  --ui-leading: 20px;
+  --prose-size: 15px;
+  --prose-leading: 22px;
+  --code-size: 13px;
+  --code-leading: 18px;
+
+  --density: 1;
+  --space: calc(4px * var(--density));
+  --pad-panel: calc(10px * var(--density));
+  --pad-row-x: calc(10px * var(--density));
+  --pad-composer: calc(10px * var(--density));
+  --gap-1: calc(4px * var(--density));
+  --gap-2: calc(8px * var(--density));
+  --gap-3: calc(12px * var(--density));
+  --gap-4: calc(16px * var(--density));
+  --gap-5: calc(20px * var(--density));
+  --gap-6: calc(24px * var(--density));
+  --gap-7: calc(32px * var(--density));
+  --gap-block: var(--gap-4);
+  --gap-turn: var(--gap-6);
+  --row-h: calc(34px * var(--density));
+  --icon-btn: calc(28px * var(--density));
+  --pane-header-h: calc(44px * var(--density));
+  --file-row-h: calc(32px * var(--density));
+  --tree-row-h: calc(28px * var(--density));
+  --toolbar-h: calc(36px * var(--density));
+  --statusbar-h: calc(28px * var(--density));
+  --sidebar-row-h: calc(34px * var(--density));
+  --menu-row-h: calc(32px * var(--density));
+  --settings-row-py: calc(20px * var(--density));
+
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-xl: 16px;
+
+  --titlebar-h: 36px;
+  --sidebar-w: 272px;
+  --composer-max: 960px;
+  --composer-min-h: calc(44px * var(--density));
+  --composer-max-h: 240px;
+  --activity-btn: calc(44px * var(--density));
+  --sidebar-footer-h: calc(56px * var(--density));
+  --modal-header-h: calc(64px * var(--density));
+  --settings-nav-w: calc(212px * var(--density));
+  --window-btn-w: calc(46px * var(--density));
+  --chat-min: 420px;
+  --scrollbar-w: 8px;
+  --hairline: 1px;
+}

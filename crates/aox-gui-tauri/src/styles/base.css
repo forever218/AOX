@@ -1,0 +1,511 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 20px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: default;
+}
+
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  outline: none;
+}
+
+::selection {
+  background: var(--selection);
+}
+
+::-webkit-scrollbar {
+  width: var(--scrollbar-w);
+  height: var(--scrollbar-w);
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+*:hover::-webkit-scrollbar-thumb,
+.scrollbar-visible::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong) !important;
+  background-clip: content-box !important;
+}
+
+:focus {
+  outline: none;
+}
+
+button:focus-visible,
+a:focus-visible,
+[role='button']:focus-visible,
+[role='menuitem']:focus-visible,
+[role='tab']:focus-visible,
+[role='switch']:focus-visible,
+[role='checkbox']:focus-visible,
+[role='option']:focus-visible,
+[tabindex]:not(input):not(textarea):not(select):focus-visible {
+  outline: 1.5px solid var(--accent-focus);
+  outline-offset: 0;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: none;
+}
+
+/* The dialog itself receives initial focus; the ring belongs to its controls. */
+[role='dialog']:focus-visible {
+  outline: none !important;
+}
+
+/* The status bar is measured against the composer, not the window, because
+   side panes squeeze the chat column. */
+.statusbar {
+  container-type: inline-size;
+}
+
+@container (max-width: 480px) {
+  .statusbar .statusbar-optional,
+  .statusbar .statusbar-provider {
+    display: none;
+  }
+
+  .statusbar .statusbar-model {
+    max-width: calc(var(--space) * 38);
+  }
+}
+
+.transcript-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 90px;
+}
+
+/* One line of composer text fills the icon-button height at any density, so
+   the text, "+", and send/stop centers coincide inside the 44px minimum. */
+.composer-input {
+  padding-top: calc((var(--icon-btn) - var(--ui-leading)) / 2);
+  padding-bottom: calc((var(--icon-btn) - var(--ui-leading)) / 2);
+}
+
+.no-select {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.text-xs-ui {
+  font-size: var(--text-xs);
+  line-height: var(--ui-leading);
+}
+
+.text-sm-ui {
+  font-size: var(--text-sm);
+  line-height: var(--ui-leading);
+}
+
+.text-base-ui {
+  font-size: var(--text-base);
+  line-height: var(--ui-leading);
+}
+
+.text-lg-ui {
+  font-size: var(--text-lg);
+  line-height: var(--ui-leading);
+}
+
+.text-xl-ui {
+  font-size: var(--text-xl);
+  line-height: calc(var(--ui-leading) + 4px);
+}
+
+.text-prose {
+  font-family: var(--font-prose);
+  font-size: var(--prose-size);
+  line-height: var(--prose-leading);
+}
+
+.text-code {
+  font-family: var(--font-mono);
+  font-size: var(--code-size);
+  line-height: var(--code-leading);
+  font-variant-ligatures: none;
+}
+
+.prose-aox {
+  font-family: var(--font-prose);
+  font-size: var(--prose-size);
+  line-height: var(--prose-leading);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.prose-aox > :first-child {
+  margin-top: 0;
+}
+
+.prose-aox > :last-child {
+  margin-bottom: 0;
+}
+
+.prose-aox p {
+  margin: var(--gap-2) 0;
+}
+
+.prose-aox h1,
+.prose-aox h2,
+.prose-aox h3,
+.prose-aox h4,
+.prose-aox h5,
+.prose-aox h6 {
+  font-family: var(--font-ui);
+  font-size: var(--text-base);
+  line-height: var(--ui-leading);
+  font-weight: 650;
+  margin: var(--gap-block) 0 var(--gap-2);
+}
+
+.prose-aox h1 {
+  font-size: var(--text-xl);
+}
+
+.prose-aox h2 {
+  font-size: var(--text-lg);
+}
+
+.prose-aox ul,
+.prose-aox ol {
+  margin: var(--gap-2) 0;
+  padding-left: var(--gap-turn);
+}
+
+.prose-aox ul {
+  list-style: disc;
+}
+
+.prose-aox ol {
+  list-style: decimal;
+}
+
+.prose-aox li {
+  margin: calc(var(--gap-1) + 2px) 0;
+  padding-left: 2px;
+}
+
+.prose-aox li::marker {
+  color: var(--text-tertiary);
+}
+
+.prose-aox blockquote {
+  border-left: 1px solid var(--border-default);
+  padding-left: var(--gap-3);
+  color: var(--text-secondary);
+  margin: var(--gap-3) 0;
+}
+
+.prose-aox a {
+  color: var(--accent-focus);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.prose-aox code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  background: var(--bg-inline-code);
+  border-radius: var(--r-xs);
+  padding: 1px 5px;
+  overflow-wrap: anywhere;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.prose-aox code.inline-code-short {
+  white-space: nowrap;
+}
+
+.prose-aox pre {
+  margin: var(--gap-3) 0;
+}
+
+.prose-aox table {
+  border-collapse: collapse;
+  margin: var(--gap-3) 0;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  line-height: var(--ui-leading);
+  width: 100%;
+}
+
+.prose-aox th,
+.prose-aox td {
+  border: 1px solid var(--border-subtle);
+  padding: var(--gap-1) var(--gap-2);
+  text-align: left;
+}
+
+.prose-aox th {
+  background: var(--bg-raised);
+  font-weight: 600;
+}
+
+.prose-aox hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: var(--gap-block) 0;
+}
+
+.shiki,
+.shiki code {
+  background: transparent !important;
+}
+
+.code-preview .shiki {
+  padding: var(--gap-2) 0;
+  font-size: var(--code-size);
+}
+
+.code-preview .shiki code {
+  counter-reset: line;
+}
+
+.code-preview .line {
+  display: block;
+  padding-right: var(--gap-3);
+}
+
+.code-preview .line::before {
+  counter-increment: line;
+  content: counter(line);
+  display: inline-block;
+  width: 2.4em;
+  margin-right: var(--gap-2);
+  padding-right: var(--gap-1);
+  text-align: right;
+  color: var(--text-tertiary);
+  border-right: 1px solid var(--border-subtle);
+}
+
+.file-code .shiki {
+  min-width: max-content;
+  padding: var(--gap-2) 0;
+}
+
+.file-code .line {
+  padding-right: var(--gap-4);
+}
+
+.file-plain-code {
+  counter-reset: line;
+}
+
+.file-plain-code .line {
+  display: block;
+}
+
+.file-plain-code pre {
+  min-width: max-content;
+  padding: var(--gap-2) 0;
+}
+
+@container (max-width: 380px) {
+  .file-preview .file-code .shiki,
+  .file-preview .file-code .shiki code {
+    min-width: 0;
+  }
+
+  .file-preview .file-code .line,
+  .file-preview .file-plain-code pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .file-preview .file-plain-code pre {
+    min-width: 0;
+  }
+}
+
+.file-preview {
+  container-type: inline-size;
+}
+
+@container (max-width: 380px) {
+  .file-preview .preview-meta {
+    display: none;
+  }
+}
+
+@container (max-width: 160px) {
+  .file-preview .preview-copy {
+    display: none;
+  }
+}
+
+@container (max-width: 120px) {
+  .file-preview .preview-refresh {
+    display: none;
+  }
+}
+
+.files-tree {
+  container-type: inline-size;
+}
+
+@container (max-width: 128px) {
+  .files-tree .files-tree-view {
+    display: none;
+  }
+}
+
+.shiki {
+  padding: var(--gap-2) var(--gap-3);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--code-size);
+  line-height: var(--code-leading);
+}
+
+.hairline-b {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.hairline-t {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.hairline-r {
+  border-right: 1px solid var(--border-subtle);
+}
+
+.hairline-l {
+  border-left: 1px solid var(--border-subtle);
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Dialogs keep their centering transform, so the entrance animates the
+   compositor-only `translate` property instead of overriding `transform`. */
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    translate: 0 6px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+.animate-pop-in {
+  animation: pop-in 150ms ease-out;
+}
+
+.animate-dialog-in {
+  animation: dialog-in 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.animate-fade-in {
+  animation: fade-in 120ms ease-out;
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

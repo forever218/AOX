@@ -14,3 +14,12 @@
 
 # Tool-result artifacts written by tests with a relative spill root.
 artifacts/
+
+# tauri-gui
+/crates/aox-gui-tauri/node_modules/
+/crates/aox-gui-tauri/dist/
+/crates/aox-gui-tauri/src-tauri/gen/
+/crates/aox-gui-tauri/src-tauri/target/
+/crates/aox-gui-tauri/*.log
+/crates/aox-gui-tauri/.DS_Store
+/crates/aox-gui-tauri/docs/
