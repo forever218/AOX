@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aox_agent::{AbortReasonHandle, Agent, AgentSession, Inbox, TurnOutcome};
+use aox_agent::{AbortReasonHandle, Agent, AgentSession, EventObserver, Inbox, TurnOutcome};
 use aox_session::{
     try_derive_messages, NewSessionEvent, Projection, SessionEventData, SessionHeader,
     TurnEndReason, UsageProjection,
@@ -226,6 +226,9 @@ pub struct SubagentTaskView {
     pub usage: TokenUsage,
     pub tool_uses: usize,
     pub duration_ms: u128,
+    pub last_activity: Option<String>,
+    pub recent_tools: Vec<String>,
+    pub interrupted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -238,6 +241,9 @@ struct TaskRecord {
     usage: TokenUsage,
     tool_uses: usize,
     duration: Option<Duration>,
+    last_activity: Option<String>,
+    recent_tools: Vec<String>,
+    interrupted: bool,
 }
 
 pub struct ChildSession {
@@ -337,6 +343,9 @@ impl InProcessSubagentProvider {
                     duration: Some(Duration::from_millis(
                         u64::try_from(view.duration_ms).unwrap_or(0),
                     )),
+                    last_activity: view.last_activity,
+                    recent_tools: view.recent_tools,
+                    interrupted: view.interrupted,
                 },
             );
         }
@@ -413,6 +422,9 @@ impl InProcessSubagentProvider {
                     .duration
                     .unwrap_or_else(|| record.started.elapsed())
                     .as_millis(),
+                last_activity: record.last_activity.clone(),
+                recent_tools: record.recent_tools.clone(),
+                interrupted: record.interrupted,
             })
             .collect()
     }
@@ -583,6 +595,9 @@ impl InProcessSubagentProvider {
                     usage: TokenUsage::default(),
                     tool_uses: 0,
                     duration: None,
+                    last_activity: None,
+                    recent_tools: Vec::new(),
+                    interrupted: false,
                 },
             );
             prune_records(&mut records);
@@ -598,6 +613,39 @@ impl InProcessSubagentProvider {
         let run_name = name.clone();
         let run_cancel = cancel.clone();
         let records = self.records.clone();
+        let progress_records = records.clone();
+        let progress: EventObserver = Arc::new(move |event| {
+            let Ok(mut records) = progress_records.lock() else {
+                return;
+            };
+            let Some(record) = records.get_mut(&child_id) else {
+                return;
+            };
+            match &event.data {
+                SessionEventData::ToolCall { name, .. } => {
+                    record.last_activity = Some(format!("tool {name}"));
+                    record.recent_tools.push(name.clone());
+                    if record.recent_tools.len() > 5 {
+                        record.recent_tools.remove(0);
+                    }
+                }
+                SessionEventData::ToolResult { result, .. } => {
+                    record.last_activity = Some(if result.is_error {
+                        "tool failed".to_string()
+                    } else {
+                        "tool finished".to_string()
+                    });
+                }
+                SessionEventData::AssistantMessage { message, .. } => {
+                    let text = message.text();
+                    if !text.trim().is_empty() {
+                        record.last_activity =
+                            Some(truncate(&aox_types::redact_secrets(&text), 160));
+                    }
+                }
+                _ => {}
+            }
+        });
         self.spawn(async move {
             let result = run_child(
                 child,
@@ -608,6 +656,7 @@ impl InProcessSubagentProvider {
                 child_id,
                 run_name,
                 output_schema,
+                Some(progress),
             )
             .await;
             if let Some(record) = records
@@ -789,6 +838,7 @@ async fn run_child(
     child_id: SessionId,
     name: String,
     output_schema: Option<Value>,
+    observer: Option<EventObserver>,
 ) -> SubagentResult {
     let start = Instant::now();
     let abort_reason: AbortReasonHandle = Arc::new(Mutex::new(AbortReason::UserCancel));
@@ -799,7 +849,7 @@ async fn run_child(
             Message::user(prompt),
             cancel.clone(),
             abort_reason,
-            None,
+            observer,
         )
         .await;
     let _ = child.session.flush();
@@ -911,6 +961,36 @@ fn generated_name(id: SessionId) -> String {
         .rev()
         .collect::<String>();
     format!("agent-{tail}")
+}
+
+/// Builds the durable settlement notice for a catalogued task. The message id
+/// is stable, so a reopened core can requeue a notice exactly once.
+#[must_use]
+pub fn recovery_notice(view: &SubagentTaskView) -> Message {
+    let stop_reason = match view.status {
+        SubagentTaskStatus::Completed => SubagentStopReason::Completed,
+        SubagentTaskStatus::Aborted | SubagentTaskStatus::Running => SubagentStopReason::Aborted,
+        SubagentTaskStatus::Error => SubagentStopReason::Error {
+            code: ErrorCode::SubagentFailed,
+            message: "the child session did not settle".to_string(),
+        },
+        SubagentTaskStatus::Blocked => {
+            SubagentStopReason::Blocked("the child session was blocked".to_string())
+        }
+        SubagentTaskStatus::MaxTokens => SubagentStopReason::MaxTokens,
+        SubagentTaskStatus::MaxTurns => SubagentStopReason::MaxTurns,
+    };
+    let result = SubagentResult {
+        child_id: view.id,
+        name: view.name.clone(),
+        output: view.output.clone(),
+        structured: None,
+        usage: view.usage,
+        tool_uses: view.tool_uses,
+        stop_reason,
+        duration: Duration::from_millis(u64::try_from(view.duration_ms).unwrap_or(0)),
+    };
+    notification_message(&result)
 }
 
 fn notification_message(result: &SubagentResult) -> Message {
@@ -1295,6 +1375,30 @@ mod tests {
                 .push(parent.cwd.clone());
             Err(SubagentError::Invalid("recording only".to_string()))
         }
+    }
+
+    #[test]
+    fn recovery_notice_has_a_stable_message_id() {
+        let id = SessionId::new();
+        let view = SubagentTaskView {
+            id,
+            name: "scout".to_string(),
+            prompt: "inspect".to_string(),
+            status: SubagentTaskStatus::Completed,
+            output: "done".to_string(),
+            usage: TokenUsage::default(),
+            tool_uses: 1,
+            duration_ms: 25,
+            last_activity: None,
+            recent_tools: Vec::new(),
+            interrupted: false,
+        };
+        let message = recovery_notice(&view);
+        assert_eq!(
+            message.id,
+            MessageId::from_seed(format!("subagent-notice:{id}"))
+        );
+        assert!(message.text().contains(&id.to_string()));
     }
 
     #[tokio::test]

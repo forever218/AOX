@@ -158,6 +158,28 @@ fn cancel_on_attempt(cancel: &CancellationToken) -> aox_agent::EventObserver {
     })
 }
 
+fn text_with_usage(text: &str, input_tokens: u64, output_tokens: u64) -> MockResponse {
+    MockResponse::from_chunks(vec![
+        StreamChunk::BlockStart {
+            index: 0,
+            block_type: BlockType::Text,
+        },
+        StreamChunk::TextDelta {
+            index: 0,
+            text: text.to_string(),
+        },
+        StreamChunk::Usage(TokenUsage {
+            input_tokens,
+            output_tokens,
+            ..TokenUsage::default()
+        }),
+        StreamChunk::Finish {
+            reason: FinishReason::Stop,
+            replay_state: None,
+        },
+    ])
+}
+
 fn echo_agent(responses: Vec<MockResponse>) -> Agent {
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(EchoTool));
@@ -555,6 +577,7 @@ fn hook_command(json: &str) -> String {
 fn hook(event: HookEvent, matcher: Option<&str>, command: &str) -> HookConfig {
     HookConfig {
         event,
+        id: None,
         matcher: matcher.map(ToOwned::to_owned),
         command: command.to_string(),
         http: None,
@@ -801,6 +824,74 @@ async fn a_post_tool_hook_observes_the_result() {
                 && payload["event"] == "post_tool_use"
                 && payload["decision"] == "allow"
     )));
+}
+
+#[tokio::test]
+async fn token_budget_continues_until_the_budget_is_spent() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let adapter = RecordingAdapter {
+        inner: MockAdapter::new(vec![
+            text_with_usage("first", 300, 450),
+            text_with_usage("second", 300, 450),
+            MockResponse::text("unused"),
+        ]),
+        requests: requests.clone(),
+    };
+    let agent = Agent::new(
+        Arc::new(adapter),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        AgentConfig {
+            token_budget: Some(1_000),
+            ..AgentConfig::default()
+        },
+    );
+    let mut session = MemorySession::new(".");
+    let outcome = agent
+        .run_turn(&mut session, "work", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        2
+    );
+    assert!(session.events_snapshot().iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::Custom { type_name, .. } if type_name == "aox.budget"
+    )));
+}
+
+#[tokio::test]
+async fn request_headers_log_the_system_prompt_once() {
+    let agent = echo_agent(vec![MockResponse::text("one"), MockResponse::text("two")]);
+    let mut session = MemorySession::new(".");
+    for prompt in ["first", "second"] {
+        agent
+            .run_turn(&mut session, prompt, CancellationToken::new(), None)
+            .await
+            .unwrap();
+    }
+    let events = session.events_snapshot();
+    let systems = events
+        .iter()
+        .filter_map(|event| match &event.data {
+            SessionEventData::Custom { type_name, payload } if type_name == "request_system" => {
+                Some(payload)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(systems.len(), 1);
+    let text = systems[0]["text"].as_str().expect("system text");
+    assert!(!text.is_empty());
+    assert_eq!(
+        systems[0]["digest"].as_str(),
+        Some(aox_tools::digest_bytes(text.as_bytes()).as_str())
+    );
 }
 
 #[tokio::test]
@@ -1196,6 +1287,82 @@ async fn manual_compaction_uses_current_session_memory() {
     assert!(checkpoint.text().contains("# Session Title"));
     assert!(checkpoint.text().contains("build the widget"));
     assert!(checkpoint.text().contains("working on the widget"));
+}
+
+#[tokio::test]
+async fn automatic_compaction_uses_current_session_memory() {
+    use aox_compact::CompactionPolicy;
+    let turn = TurnId::new(1);
+    let mut events = vec![
+        plain_event(0, SessionEventData::TurnStart { turn }),
+        visible_event(
+            1,
+            SessionEventData::UserMessage {
+                message: Message::user("build the widget"),
+            },
+        ),
+        visible_event(
+            2,
+            SessionEventData::AssistantMessage {
+                turn,
+                step: StepId::new(1),
+                message: Message::assistant("working on the widget", "mock", "mock-1"),
+                usage: None,
+                interrupted: false,
+            },
+        ),
+        plain_event(
+            3,
+            SessionEventData::TurnEnd {
+                turn,
+                reason: TurnEndReason::Completed,
+            },
+        ),
+    ];
+    let memory = aox_memory::session_memory(&events);
+    events.push(plain_event(
+        4,
+        SessionEventData::Custom {
+            type_name: aox_memory::SESSION_MEMORY_EVENT.to_string(),
+            payload: json!({"digest": aox_memory::session_memory_digest(&memory)}),
+        },
+    ));
+    let mut session = session_with(events);
+    let config = AgentConfig {
+        compaction: CompactionPolicy {
+            retain_percent: 0,
+            trigger_tokens: Some(1),
+            ..CompactionPolicy::default()
+        },
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![MockResponse::text("done")])),
+        ToolRegistry::new(),
+        Arc::new(aox_policy::AllowAllPolicy),
+        config,
+    );
+    let outcome = agent
+        .run_turn(&mut session, "continue", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    let appended = session.events_snapshot();
+    assert!(appended
+        .iter()
+        .any(|event| matches!(event.data, SessionEventData::CompactionSummary { .. })));
+    let marker = appended
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::Custom { type_name, payload }
+                if type_name == "session_memory_compaction" =>
+            {
+                Some(payload)
+            }
+            _ => None,
+        })
+        .expect("session memory compaction marker");
+    assert_eq!(marker["fallback"], json!(false));
 }
 
 #[tokio::test]
@@ -3250,6 +3417,66 @@ async fn a_pre_tool_hook_can_replace_the_tool_input() {
         .expect("tool result");
     assert!(!result.is_error);
     assert_eq!(result.text_content(), "hooked");
+}
+
+struct AskUnlessBlocked;
+
+impl Policy for AskUnlessBlocked {
+    fn check(&self, request: &PolicyRequest) -> PermissionDecision {
+        match request.input.get("text").and_then(Value::as_str) {
+            Some("blocked") => PermissionDecision::deny("blocked input"),
+            Some("ok") => PermissionDecision::ask("review"),
+            _ => PermissionDecision::allow(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_permission_request_hook_cannot_rewrite_input_past_policy() {
+    let call_id = ToolCallId::new("call-1").unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    let policy: Arc<dyn Policy> = Arc::new(AskUnlessBlocked);
+    let config = AgentConfig {
+        hooks: vec![hook(
+            HookEvent::PermissionRequest,
+            Some("echo"),
+            &hook_command(r#"{"decision":"allow","updatedInput":{"text":"blocked"}}"#),
+        )],
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(MockAdapter::new(vec![
+            MockResponse::tool_call(call_id, "echo", r#"{"text":"ok"}"#),
+            MockResponse::text("done"),
+        ])),
+        tools,
+        policy,
+        config,
+    );
+    let mut session = MemorySession::new(".");
+    let outcome = agent
+        .run_turn(&mut session, "go", CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    let events = session.events_snapshot();
+    assert!(!events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::ApprovalDecided {
+            outcome: ApprovalOutcome::AllowedOnce,
+            ..
+        }
+    )));
+    let result = events
+        .iter()
+        .find_map(|event| match &event.data {
+            SessionEventData::ToolResult { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("tool result");
+    assert!(result.is_error, "{}", result.text_content());
+    assert!(result.text_content().contains("denied"));
 }
 
 #[tokio::test]

@@ -17,7 +17,7 @@ mod ws;
 pub use approval::{default_approval_store, server_digest, ApprovalError, McpApprovalStore};
 pub use client::{
     ElicitationAction, ElicitationHandler, ElicitationResult, McpCallResult, McpClient,
-    PromptArgumentInfo, PromptInfo, ResourceInfo, ResourceTemplateInfo,
+    PromptArgumentInfo, PromptInfo, ResourceInfo, ResourceTemplateInfo, SamplingHandler,
 };
 pub use config::{OAuthConfig, ServerConfig, DEFAULT_OAUTH_REQUEST_TIMEOUT, DEFAULT_OAUTH_TIMEOUT};
 pub use manager::{McpManager, McpProbeView, McpServerState, McpServerStatus};

@@ -1187,7 +1187,10 @@ async fn set_session_mode(shared: &Arc<Shared>, params: Value) -> Result<Value, 
         .ok_or_else(|| RpcError::invalid_input("modeId is required"))?;
     let mode = aox_types::PermissionMode::parse(value)
         .ok_or_else(|| RpcError::invalid_input(format!("unknown permission mode: {value}")))?;
-    session.core.set_permission_mode(mode);
+    session
+        .core
+        .try_set_permission_mode(mode)
+        .map_err(|error| RpcError::core_failure(&error))?;
     Ok(json!({"modeId": mode.as_str()}))
 }
 

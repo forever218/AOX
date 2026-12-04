@@ -135,11 +135,28 @@ impl Tool for WaitAgentTool {
                     }
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    return Ok(ToolResult::error(
+                    let task = self.provider.tasks().into_iter().find(|task| task.id == id);
+                    let mut result = ToolResult::text(
                         context.call_id,
-                        ErrorCode::Timeout,
-                        format!("subagent {target} is still running"),
-                    ));
+                        format!(
+                            "Subagent {target} is still running in the background; its report will arrive as a notice."
+                        ),
+                        false,
+                    );
+                    if let Some(task) = task {
+                        result.meta = Some(json!({
+                            "subagent": {
+                                "id": task.id,
+                                "name": task.name,
+                                "status": task.status.label(),
+                                "usage": task.usage,
+                                "tool_uses": task.tool_uses,
+                                "duration_ms": task.duration_ms
+                            },
+                            "backgrounded": true
+                        }));
+                    }
+                    return Ok(result);
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }

@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aox_tools::{
-    digest_bytes, FileState, Tool, ToolCapabilities, ToolContext, ToolError, ToolInvocation,
-    ToolPipeline, ToolProgress, ToolRegistry, ToolResultSpiller, ToolScheduler, ToolSpec,
+    digest_bytes, ContentReplacementState, FileState, Tool, ToolCapabilities, ToolContext,
+    ToolError, ToolInvocation, ToolPipeline, ToolProgress, ToolRegistry, ToolResultSpiller,
+    ToolScheduler, ToolSpec,
 };
 use aox_types::{ContentBlock, ToolCallId, ToolResult, ToolSchema};
 use futures_util::future::BoxFuture;
@@ -475,6 +476,31 @@ fn aggregate_plan_replaces_the_largest_results() {
         assert!(replacement.text_content().contains("[full result:"));
     }
     assert!(total <= 300, "aggregate budget still exceeded: {total}");
+}
+
+#[test]
+fn aggregate_plan_skips_frozen_results() {
+    let temp = TempDir::new().unwrap();
+    let spiller = ToolResultSpiller::new(
+        temp.path(),
+        aox_tools::SpillPolicy {
+            threshold_chars: 1_000,
+            preview_bytes: 10,
+            tail_bytes: 5,
+            aggregate_chars: 300,
+        },
+    );
+    let first = ToolResult::text(ToolCallId::new("call-a").unwrap(), "a".repeat(400), false);
+    let second = ToolResult::text(ToolCallId::new("call-b").unwrap(), "b".repeat(400), false);
+    let mut state = ContentReplacementState::default();
+    state.freeze(ToolCallId::new("call-a").unwrap());
+    let results = vec![first, second];
+    let replacements = spiller.plan_batch_with_state(&results, &state);
+    assert_eq!(replacements.len(), 1);
+    assert_eq!(
+        replacements[0].0, 1,
+        "the frozen result must not be rewritten"
+    );
 }
 
 #[test]

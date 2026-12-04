@@ -10,7 +10,7 @@ mod spill;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -200,6 +200,8 @@ pub struct ToolContext {
     /// The host content-addressed attachment sink. Tools that receive images
     /// store them here instead of logging inline bytes.
     pub attachment_sink: Option<Arc<dyn AttachmentSink>>,
+    /// The host file-history sink. Mutating text tools record the prior bytes.
+    pub file_history: Option<Arc<dyn FileHistorySink>>,
     /// Authority observed in the open turn for goal mutations.
     pub goal_authority: GoalAuthority,
     progress: ProgressSink,
@@ -229,6 +231,7 @@ impl ToolContext {
             job_control: None,
             schedule_control: None,
             attachment_sink: None,
+            file_history: None,
             goal_authority: GoalAuthority::None,
             progress: ProgressSink::default(),
         }
@@ -351,6 +354,12 @@ impl ToolContext {
     }
 
     #[must_use]
+    pub fn with_file_history(mut self, sink: Arc<dyn FileHistorySink>) -> Self {
+        self.file_history = Some(sink);
+        self
+    }
+
+    #[must_use]
     pub fn with_goal_authority(mut self, authority: GoalAuthority) -> Self {
         self.goal_authority = authority;
         self
@@ -443,6 +452,32 @@ pub trait JobControl: Send + Sync + std::fmt::Debug {
     /// Blocks until settlement or the timeout, without cancelling the job.
     fn wait(&self, id: JobId, timeout: Duration) -> Result<JobView, JobError>;
     fn kill(&self, id: JobId, reason: Option<&str>) -> Result<JobKillOutcome, JobError>;
+
+    /// Forgets a settled job whose result was already returned inline.
+    fn remove(&self, _id: JobId) -> Result<(), JobError> {
+        Err(JobError::new(
+            ErrorCode::JobUnavailable,
+            "this job service cannot forget records",
+        ))
+    }
+}
+
+/// The pre-write state of a file. `Unavailable` records that the file exists
+/// but its bytes could not be captured, so a rewind must refuse it rather than
+/// treat it as absent and delete it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileSnapshot<'a> {
+    Absent,
+    Bytes(&'a [u8]),
+    Unavailable,
+}
+
+/// Captures a file's bytes before a mutating tool changes it.
+pub trait FileHistorySink: Send + Sync + std::fmt::Debug {
+    fn record(&self, turn: Option<TurnId>, path: &Path, before: FileSnapshot<'_>);
+    /// Records the bytes the tool just wrote, so a later rewind can refuse to
+    /// overwrite a file that changed outside AOX.
+    fn record_after(&self, turn: Option<TurnId>, path: &Path, after: Option<&[u8]>);
 }
 
 /// Host storage for attachments produced by tools, such as images returned by
@@ -468,6 +503,11 @@ pub trait ScheduleControl: Send + Sync + std::fmt::Debug {
         actor: Option<SessionId>,
     ) -> Result<ScheduleView, ScheduleError>;
     fn list(&self) -> Vec<ScheduleView>;
+    /// Like [`Self::list`], but reports an unavailable store instead of
+    /// returning an empty list.
+    fn list_result(&self) -> Result<Vec<ScheduleView>, ScheduleError> {
+        Ok(self.list())
+    }
     fn view(&self, id: ScheduleId) -> Result<ScheduleView, ScheduleError>;
     fn edit(
         &self,

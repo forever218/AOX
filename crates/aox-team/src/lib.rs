@@ -102,11 +102,16 @@ pub enum TeamError {
     Store(String),
 }
 
+pub trait TeamObserver: Send + Sync + std::fmt::Debug {
+    fn event(&self, action: &str, payload: Value);
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TeamHandle {
     inner: Arc<Mutex<Board>>,
     path: Option<Arc<PathBuf>>,
     store_error: Arc<Mutex<Option<String>>>,
+    observer: Arc<Mutex<Option<Arc<dyn TeamObserver>>>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -184,6 +189,22 @@ impl TeamHandle {
             inner: Arc::new(Mutex::new(Board::default())),
             path: Some(Arc::new(path.into())),
             store_error: Arc::new(Mutex::new(None)),
+            observer: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_observer(&self, observer: Arc<dyn TeamObserver>) {
+        *self
+            .observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    fn notify(&self, action: &str, payload: Value) {
+        if let Ok(observer) = self.observer.lock() {
+            if let Some(observer) = observer.as_ref() {
+                observer.event(action, payload);
+            }
         }
     }
 
@@ -231,6 +252,11 @@ impl TeamHandle {
         };
         board.version = board.version.saturating_add(1);
         board.tasks.insert(id.to_string(), task.clone());
+        drop(board);
+        self.notify(
+            "task_added",
+            serde_json::json!({"task_id": id, "version": task.version}),
+        );
         Ok(task)
     }
 
@@ -321,6 +347,11 @@ impl TeamHandle {
         task.version = task.version.saturating_add(1);
         let updated = task.clone();
         board.version = board.version.saturating_add(1);
+        drop(board);
+        self.notify(
+            "task_claimed",
+            serde_json::json!({"task_id": id, "owner": owner, "version": updated.version}),
+        );
         Ok(updated)
     }
 
@@ -359,6 +390,11 @@ impl TeamHandle {
         task.version = task.version.saturating_add(1);
         let updated = task.clone();
         board.version = board.version.saturating_add(1);
+        drop(board);
+        self.notify(
+            "task_completed",
+            serde_json::json!({"task_id": id, "owner": owner, "version": updated.version}),
+        );
         Ok(updated)
     }
 
@@ -426,7 +462,13 @@ impl TeamHandle {
         validate_owner(to)?;
         validate_text(body, MAX_BODY_CHARS, "body")?;
         let mut board = self.lock()?;
-        push_message(&mut board, from, to, body, TeamMessageKind::Message, None)
+        let message = push_message(&mut board, from, to, body, TeamMessageKind::Message, None)?;
+        drop(board);
+        self.notify(
+            "message",
+            serde_json::json!({"message_id": message.id, "from": from, "to": to}),
+        );
+        Ok(message)
     }
 
     #[must_use]
@@ -604,12 +646,38 @@ fn push_message(
     Ok(message)
 }
 
+fn journal_path(path: &Path) -> PathBuf {
+    path.with_extension("journal.jsonl")
+}
+
 fn load_board(path: &Path) -> Result<Board, TeamError> {
-    let Ok(bytes) = fs::read(path) else {
-        return Ok(Board::default());
+    let snapshot = match fs::read(path) {
+        Ok(bytes) => Some(
+            serde_json::from_slice::<Board>(&bytes)
+                .map_err(|error| TeamError::Store(format!("team board is corrupt: {error}")))?,
+        ),
+        Err(_) => None,
     };
-    serde_json::from_slice(&bytes)
-        .map_err(|error| TeamError::Store(format!("team board is corrupt: {error}")))
+    let journaled = fs::read_to_string(journal_path(path))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .rev()
+                .filter_map(|line| serde_json::from_str::<Board>(line).ok())
+                .max_by_key(|board| board.version)
+        });
+    Ok(match (snapshot, journaled) {
+        (Some(snapshot), Some(journaled)) => {
+            if journaled.version >= snapshot.version {
+                journaled
+            } else {
+                snapshot
+            }
+        }
+        (Some(snapshot), None) => snapshot,
+        (None, Some(journaled)) => journaled,
+        (None, None) => Board::default(),
+    })
 }
 
 fn save_board(path: &Path, board: &Board) -> Result<(), TeamError> {
@@ -630,7 +698,35 @@ fn save_board(path: &Path, board: &Board) -> Result<(), TeamError> {
     if path.exists() {
         fs::remove_file(path).map_err(|error| TeamError::Store(error.to_string()))?;
     }
-    fs::rename(&temp, path).map_err(|error| TeamError::Store(error.to_string()))
+    fs::rename(&temp, path).map_err(|error| TeamError::Store(error.to_string()))?;
+    append_journal(path, board)
+}
+
+/// Appends one complete board snapshot. The journal is replayed only when it
+/// is at least as new as the snapshot; a >2 MiB journal is compacted to the
+/// latest board so it cannot grow without bound.
+fn append_journal(path: &Path, board: &Board) -> Result<(), TeamError> {
+    let journal = journal_path(path);
+    let line = serde_json::to_string(board).map_err(|error| TeamError::Store(error.to_string()))?;
+    let too_large = fs::metadata(&journal).is_ok_and(|metadata| metadata.len() > 2 * 1024 * 1024);
+    if too_large {
+        fs::write(
+            &journal,
+            format!(
+                "{line}
+"
+            ),
+        )
+        .map_err(|error| TeamError::Store(error.to_string()))?;
+        return Ok(());
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&journal)
+        .map_err(|error| TeamError::Store(error.to_string()))?;
+    use std::io::Write;
+    writeln!(file, "{line}").map_err(|error| TeamError::Store(error.to_string()))
 }
 
 fn validate_task_id(id: &str) -> Result<(), TeamError> {
@@ -1097,5 +1193,41 @@ mod tests {
         assert_eq!(decision.kind, TeamMessageKind::PermissionDecision);
         assert_eq!(decision.in_reply_to, Some(request));
         assert_eq!(decision.body, "allow");
+    }
+}
+
+#[cfg(test)]
+mod observer_tests {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct Lifecycle {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl TeamObserver for Lifecycle {
+        fn event(&self, action: &str, _payload: Value) {
+            self.events.lock().unwrap().push(action.to_string());
+        }
+    }
+
+    #[test]
+    fn team_mutations_emit_lifecycle_actions() {
+        let team = TeamHandle::new();
+        let lifecycle = Arc::new(Lifecycle::default());
+        team.set_observer(lifecycle.clone());
+        let task = team.add("t1", "Subject", "Description", &[]).unwrap();
+        team.claim(&task.id, "owner", task.version).unwrap();
+        team.complete("t1", "owner", task.version + 1).unwrap();
+        team.send("owner", "parent", "done").unwrap();
+        assert_eq!(
+            lifecycle.events.lock().unwrap().as_slice(),
+            &[
+                "task_added".to_string(),
+                "task_claimed".to_string(),
+                "task_completed".to_string(),
+                "message".to_string(),
+            ]
+        );
     }
 }

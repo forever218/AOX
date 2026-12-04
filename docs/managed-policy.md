@@ -23,13 +23,23 @@ never creates or edits this file.
 [permissions]
 deny = ["shell(rm -rf *)", "mcp__browser"]
 ask = ["write_file", "shell(git push*)"]
+
+[modes]
+allow_bypass = false
+allow_auto = false
 ```
 
 Rules use the same parser as every other permission source. `deny` produces a
-deny decision even when a user or project rule allows the same tool. `ask`
-requires approval unless the session is in `bypassPermissions`; that mode keeps
-its documented ability to bypass interactive approval. A malformed rule is a
-configuration error, never an ignored rule.
+deny decision even when a user or project rule allows the same tool. A managed
+`ask` requires approval in every mode, including `bypassPermissions`; bypass
+still skips ordinary user ask rules. A malformed rule is a configuration
+error, never an ignored rule.
+
+`[modes]` locks are optional and default to `true`. When `allow_auto` or
+`allow_bypass` is false, configuration, resume, reload, the settings panel,
+the SDK, and ACP clamp the requested mode to `default` and cannot enter the
+locked mode. The diagnostics panel reports which mode is locked and names the
+policy source.
 
 The JSON Schema artifact is [schemas/managed-policy.schema.json](schemas/managed-policy.schema.json).
 

@@ -117,7 +117,8 @@ tools enter the normal deny-first policy pipeline; `mcp__<server>` and
 `mcp__<server>__*` rules are supported. Servers receive an allowlisted
 environment plus explicit config values, and their process trees are terminated
 on shutdown. Project `.aox/config.toml` cannot define or enable MCP servers,
-grant allow rules, switch to bypass/accept-edits mode, or interpolate arbitrary
+define hooks, LSP servers, ACP subagent commands, or a plugin market, grant
+allow rules, switch to bypass/accept-edits mode, or interpolate arbitrary
 parent secrets; it may add deny rules. A server defaults to a restricted-token
 `read-only` child; `workspace-write` pre-creates `.aox` and adds deny ACEs to
 `.aox` and `.git` control paths, and `off` is an explicit opt-out. The child has

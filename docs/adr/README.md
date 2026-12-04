@@ -16,6 +16,7 @@ These files are the canonical English ADRs. The implementation checklist
 - [ADR-010: Fail-closed defaults everywhere](0010-fail-closed.md)
 - [ADR-011: Dynamic plugins use out-of-process JSON-RPC](0011-dynamic-plugins.md)
 - [ADR-012: Auto default supersedes approval-required](0012-auto-default-supersedes-approval.md)
+- [ADR-013: Product non-goals for the TUI surface](0013-product-non-goals.md)
 
 Intentional behavioral differences from the reference implementations (D-15
 interactive trust, D-18 subagent scope, D-20 Windows partial sandbox, D-21

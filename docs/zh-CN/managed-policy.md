@@ -20,11 +20,20 @@
 [permissions]
 deny = ["shell(rm -rf *)", "mcp__browser"]
 ask = ["write_file", "shell(git push*)"]
+
+[modes]
+allow_bypass = false
+allow_auto = false
 ```
 
 规则与其他权限来源使用同一个解析器。`deny` 即使用户或项目规则允许同一工具
-也会拒绝；`ask` 要求审批，`bypassPermissions` 模式保留其跳过交互审批的既定
-语义。格式错误的规则是配置错误，绝不会被静默忽略。
+也会拒绝；托管 `ask` 在所有模式下都要求审批，包括 `bypassPermissions`；
+bypass 仍会跳过普通用户 ask 规则。格式错误的规则是配置错误，绝不会被静默
+忽略。
+
+`[modes]` 锁定可选且默认为 `true`。当 `allow_auto` 或 `allow_bypass` 为
+false 时，配置、恢复、重新加载、设置面板、SDK 和 ACP 都会把请求的模式收敛
+到 `default`，无法进入被锁定的模式。诊断面板会显示锁定项和策略来源。
 
 JSON Schema 位于 [../schemas/managed-policy.schema.json](../schemas/managed-policy.schema.json)。
 

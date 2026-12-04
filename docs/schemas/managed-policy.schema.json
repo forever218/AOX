@@ -24,6 +24,20 @@
           }
         }
       }
+    },
+    "modes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow_bypass": {
+          "type": "boolean",
+          "default": true
+        },
+        "allow_auto": {
+          "type": "boolean",
+          "default": true
+        }
+      }
     }
   }
 }

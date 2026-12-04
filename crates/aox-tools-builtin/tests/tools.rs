@@ -10,7 +10,7 @@ use aox_tools::CancellationToken;
 use aox_tools::{Tool, ToolContext, ToolPipeline, ToolRegistry};
 use aox_tools_builtin::{
     register_builtins, register_read_only_builtins, EditFileTool, GlobTool, GrepTool, ListDirTool,
-    MemoryWriteTool, ReadFileTool, ShellTool, TodoWriteTool, WriteFileTool,
+    MemoryRecallTool, MemoryWriteTool, ReadFileTool, ShellTool, TodoWriteTool, WriteFileTool,
 };
 use aox_types::SessionId;
 use aox_types::{ErrorCode, ToolCallId};
@@ -633,6 +633,31 @@ name: reply_language.md
     assert!(
         index.contains("- [reply_language](reply_language.md) — The user prefers Chinese replies")
     );
+}
+
+#[test]
+fn memory_recall_returns_the_matching_project_memory() {
+    let dir = TempDir::new().unwrap();
+    run(
+        &MemoryWriteTool,
+        json!({
+            "name": "deploy_window",
+            "description": "Deployment window policy",
+            "type": "project",
+            "content": "Deployments run on Tuesdays."
+        }),
+        context(&dir),
+    )
+    .unwrap();
+    let result = run(
+        &MemoryRecallTool,
+        json!({"query": "deployment policy"}),
+        context(&dir),
+    )
+    .unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    assert!(result.text.contains("[project] deploy_window"));
+    assert!(result.text.contains("Deployments run on Tuesdays."));
 }
 
 #[test]

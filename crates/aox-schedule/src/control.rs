@@ -20,6 +20,10 @@ impl ScheduleControl for ScheduleService {
         ScheduleService::list(self)
     }
 
+    fn list_result(&self) -> Result<Vec<ScheduleView>, ScheduleError> {
+        ScheduleService::list_result(self)
+    }
+
     fn view(&self, id: ScheduleId) -> Result<ScheduleView, ScheduleError> {
         ScheduleService::view(self, id)
     }

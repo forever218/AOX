@@ -5,17 +5,23 @@ mod goal;
 mod job;
 #[cfg(test)]
 mod job_tests;
+mod notebook;
+mod pdf;
 mod present;
 #[cfg(test)]
 mod present_tests;
 mod schedule;
 #[cfg(test)]
 mod schedule_tests;
+mod web;
 
 pub use goal::{CreateGoalTool, GetGoalTool, UpdateGoalTool};
 pub use job::{JobKillTool, JobListTool, JobOutputTool};
+pub use notebook::{NotebookEditTool, NotebookReadTool};
+pub use pdf::PdfReadTool;
 pub use present::PresentTool;
 pub use schedule::{ScheduleCreateTool, ScheduleEditTool, ScheduleListTool};
+pub use web::{WebConfig, WebFetchTool, WebSearchTool};
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -26,8 +32,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use aox_sandbox::{ConfinedArgv, SandboxOutcome, SandboxPolicy, SandboxProvider};
 use aox_tools::{
-    digest_bytes, digest_file, FileStateError, JobRequest, Tool, ToolCapabilities, ToolContext,
-    ToolError, ToolRegistry, ToolScopeContext, ToolSpec,
+    digest_bytes, digest_file, FileSnapshot, FileStateError, JobRequest, Tool, ToolCapabilities,
+    ToolContext, ToolError, ToolRegistry, ToolScopeContext, ToolSpec,
 };
 use aox_types::{
     plan_review_question, redact_secrets, ErrorCode, PermissionMode, QuestionIntent,
@@ -565,8 +571,23 @@ impl Tool for WriteFileTool {
                 None
             };
             check_write(&context, &path, current_digest.as_deref())?;
+            if let Some(history) = &context.file_history {
+                if current {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            history.record(context.turn, &path, FileSnapshot::Bytes(&bytes));
+                        }
+                        Err(_) => history.record(context.turn, &path, FileSnapshot::Unavailable),
+                    }
+                } else {
+                    history.record(context.turn, &path, FileSnapshot::Absent);
+                }
+            }
             let bytes = content.as_bytes().to_vec();
             atomic_write(&path, &bytes)?;
+            if let Some(history) = &context.file_history {
+                history.record_after(context.turn, &path, Some(&bytes));
+            }
             let digest = digest_bytes(&bytes);
             mark_written(&context, &path, digest, bytes.len() as u64);
             let action = if current { "Updated" } else { "Created" };
@@ -628,6 +649,60 @@ impl Tool for MemoryWriteTool {
                 required_str(&input, "type")?,
                 required_str(&input, "content")?,
             )
+        })
+    }
+}
+
+pub struct MemoryRecallTool;
+
+impl Tool for MemoryRecallTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "memory_recall",
+            "Search durable managed, user, and project memory for facts relevant to a query. Returns the matched memory text with its level.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "query": {"type": "string", "minLength": 1}
+                },
+                "required": ["query"]
+            }),
+            read_only(),
+        )
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let query = required_str(&input, "query")?;
+            let workspace = if context.workspace.as_os_str().is_empty() {
+                context.cwd.clone()
+            } else {
+                context.workspace.clone()
+            };
+            let matches = aox_memory::MemoryStore::new(&workspace).recall(query);
+            if matches.is_empty() {
+                return Ok(text_result(&context, "No matching memories.", false));
+            }
+            let text = matches
+                .iter()
+                .map(|matched| {
+                    let description = matched.header.description.as_deref().unwrap_or_default();
+                    format!(
+                        "- [{}] {}: {}\n{}",
+                        matched.header.level.label(),
+                        matched.header.name,
+                        description,
+                        matched.content.trim()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Ok(text_result(&context, text, false))
         })
     }
 }
@@ -880,7 +955,18 @@ impl Tool for EditFileTool {
             };
             let restored = restore_line_endings(&updated, current.line_endings);
             let bytes = with_bom(restored, current.bom);
+            if let Some(history) = &context.file_history {
+                match std::fs::read(&path) {
+                    Ok(before) => {
+                        history.record(context.turn, &path, FileSnapshot::Bytes(&before));
+                    }
+                    Err(_) => history.record(context.turn, &path, FileSnapshot::Unavailable),
+                }
+            }
             atomic_write(&path, &bytes)?;
+            if let Some(history) = &context.file_history {
+                history.record_after(context.turn, &path, Some(&bytes));
+            }
             mark_written(&context, &path, digest_bytes(&bytes), bytes.len() as u64);
             Ok(text_result(
                 &context,
@@ -1377,7 +1463,7 @@ impl Tool for ShellTool {
                     label: command.trim().to_string(),
                     argv: confined.argv.clone(),
                     cwd: context.cwd.clone(),
-                    env: safe_environment(),
+                    env: shell_environment(),
                 };
                 return Ok(match control.start(request) {
                     Ok(view) => {
@@ -1403,6 +1489,116 @@ impl Tool for ShellTool {
                     }
                     Err(error) => tool_error(&context, error.code, error.message),
                 });
+            }
+            if let Some(control) = context.job_control.clone() {
+                let request = JobRequest {
+                    kind: "shell".to_string(),
+                    label: command.trim().to_string(),
+                    argv: confined.argv.clone(),
+                    cwd: context.cwd.clone(),
+                    env: shell_environment(),
+                };
+                let view = match control.start(request) {
+                    Ok(view) => view,
+                    Err(error) => {
+                        return Ok(tool_error(&context, error.code, error.message));
+                    }
+                };
+                let job_id = view.id;
+                let wait_control = control.clone();
+                let waited = tokio::select! {
+                    result = tokio::task::spawn_blocking(move || wait_control.wait(job_id, timeout)) => {
+                        match result {
+                            Ok(Ok(view)) => view,
+                            Ok(Err(error)) => {
+                                return Ok(tool_error(&context, error.code, error.message));
+                            }
+                            Err(error) => {
+                                return Ok(tool_error(
+                                    &context,
+                                    ErrorCode::JobUnavailable,
+                                    format!("job wait failed: {error}"),
+                                ));
+                            }
+                        }
+                    }
+                    _ = context.cancel.cancelled() => {
+                        let _ = control.kill(job_id, Some("cancelled"));
+                        return Ok(shell_error(
+                            &context,
+                            &confined,
+                            ErrorCode::Aborted,
+                            "command cancelled",
+                        ));
+                    }
+                };
+                if !waited.status.is_terminal() {
+                    let mut result = text_result(
+                        &context,
+                        format!(
+                            "command is still running as background job {job_id}\n{}",
+                            waited.status_line()
+                        ),
+                        false,
+                    );
+                    result.meta = Some(json!({
+                        "job_id": job_id.to_string(),
+                        "kind": waited.kind,
+                        "label": waited.label,
+                        "sandbox": self.sandbox.name(),
+                        "enforcement": format!("{:?}", confined.enforcement),
+                        "unenforced": confined
+                            .unenforced
+                            .iter()
+                            .map(|dimension| dimension.as_str())
+                            .collect::<Vec<_>>(),
+                        "session": context.session_id.map(|session| session.to_string()),
+                        "backgrounded": true,
+                    }));
+                    return Ok(result);
+                }
+                let read = match control.read(job_id) {
+                    Ok(read) => read,
+                    Err(error) => {
+                        return Ok(tool_error(&context, error.code, error.message));
+                    }
+                };
+                let stdout = read
+                    .chunks
+                    .iter()
+                    .filter(|chunk| chunk.channel == aox_types::JobChannel::Stdout)
+                    .map(|chunk| chunk.text.as_str())
+                    .collect::<String>();
+                let stderr = read
+                    .chunks
+                    .iter()
+                    .filter(|chunk| chunk.channel == aox_types::JobChannel::Stderr)
+                    .map(|chunk| chunk.text.as_str())
+                    .collect::<String>();
+                let mut text = stdout;
+                if !stderr.is_empty() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str("[stderr]\n");
+                    text.push_str(&stderr);
+                }
+                let outcome = confined.classify(waited.exit_code, &stderr);
+                let mut result = shell_result(&context, command, waited.exit_code, text, outcome);
+                result.meta = Some(json!({
+                    "exit_code": waited.exit_code,
+                    "sandbox": self.sandbox.name(),
+                    "enforcement": format!("{:?}", confined.enforcement),
+                    "unenforced": confined
+                        .unenforced
+                        .iter()
+                        .map(|dimension| dimension.as_str())
+                        .collect::<Vec<_>>(),
+                    "session": context.session_id.map(|session| session.to_string()),
+                    "outcome": format!("{outcome:?}"),
+                }));
+                let _ = control.remove(job_id);
+                return Ok(result);
             }
             let mut process = tokio::process::Command::new(&confined.argv[0]);
             process
@@ -1572,17 +1768,25 @@ fn safe_environment() -> Vec<(OsString, OsString)> {
         .collect()
 }
 
+fn shell_environment() -> Vec<(OsString, OsString)> {
+    let mut environment = safe_environment();
+    for (key, value) in [
+        ("NO_COLOR", "1"),
+        ("PAGER", "cat"),
+        ("GIT_PAGER", "cat"),
+        ("GIT_EDITOR", "true"),
+        ("TERM", "dumb"),
+    ] {
+        environment.push((OsString::from(key), OsString::from(value)));
+    }
+    environment
+}
+
 fn apply_environment(process: &mut tokio::process::Command) {
     process.env_clear();
-    for (key, value) in safe_environment() {
+    for (key, value) in shell_environment() {
         process.env(key, value);
     }
-    process
-        .env("NO_COLOR", "1")
-        .env("PAGER", "cat")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_EDITOR", "true")
-        .env("TERM", "dumb");
 }
 
 fn validate_pattern(pattern: &str) -> Result<(), ToolError> {
@@ -1643,6 +1847,8 @@ fn truncate_line(line: &str) -> String {
 
 pub fn register_read_only_builtins(registry: &mut ToolRegistry) {
     registry.register(Arc::new(ReadFileTool));
+    registry.register(Arc::new(NotebookReadTool));
+    registry.register(Arc::new(PdfReadTool));
     registry.register(Arc::new(ListDirTool));
     registry.register(Arc::new(GlobTool));
     registry.register(Arc::new(GrepTool));
@@ -1892,6 +2098,9 @@ impl Tool for ExitPlanModeTool {
 
 pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxProvider>) {
     registry.register(Arc::new(ReadFileTool));
+    registry.register(Arc::new(NotebookReadTool));
+    registry.register(Arc::new(PdfReadTool));
+    registry.register(Arc::new(NotebookEditTool));
     registry.register(Arc::new(WriteFileTool));
     registry.register(Arc::new(EditFileTool));
     registry.register(Arc::new(ListDirTool));

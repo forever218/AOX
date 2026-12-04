@@ -49,6 +49,8 @@ pub struct Skill {
     pub allowed_tools: Vec<String>,
     /// Model override declared by the skill; `None` inherits the session.
     pub model: Option<String>,
+    /// Reasoning effort override declared by the skill.
+    pub effort: Option<String>,
     pub disable_model_invocation: bool,
     pub user_invocable: bool,
     pub context: SkillContext,
@@ -91,6 +93,8 @@ struct FileStamp {
 pub struct SkillRegistry {
     workspace: PathBuf,
     include_project: bool,
+    extra_roots: Vec<PathBuf>,
+    selection: Option<Vec<String>>,
     state: RwLock<RegistryState>,
 }
 
@@ -99,24 +103,73 @@ impl SkillRegistry {
     /// A project skill with the same name replaces the user skill.
     #[must_use]
     pub fn discover(workspace: &Path, include_project: bool) -> Self {
-        let (available, conditional) = split_skills(collect(workspace, include_project), |_| false);
+        Self::discover_with_roots(workspace, include_project, &[])
+    }
+
+    /// Discovers the standard roots plus plugin-provided skill directories.
+    /// Plugin skills sit below user and project skills, so an installed user
+    /// skill can shadow a plugin contribution with the same name.
+    #[must_use]
+    pub fn discover_with_roots(
+        workspace: &Path,
+        include_project: bool,
+        extra_roots: &[PathBuf],
+    ) -> Self {
+        Self::build(workspace, include_project, extra_roots, None)
+            .expect("an unfiltered catalog cannot fail validation")
+    }
+
+    /// Discovers the merged catalog and keeps only the selected names, in the
+    /// selected order. Unknown names and an over-cap selection fail closed.
+    pub fn discover_selected(
+        workspace: &Path,
+        include_project: bool,
+        extra_roots: &[PathBuf],
+        selection: Option<&[String]>,
+    ) -> Result<Self, String> {
+        Self::build(workspace, include_project, extra_roots, selection)
+    }
+
+    fn build(
+        workspace: &Path,
+        include_project: bool,
+        extra_roots: &[PathBuf],
+        selection: Option<&[String]>,
+    ) -> Result<Self, String> {
+        let mut skills = collect_with_roots(workspace, include_project, extra_roots, selection);
+        if let Some(selection) = selection {
+            if selection.len() > MAX_SKILLS {
+                return Err(format!(
+                    "a skill selection may name at most {MAX_SKILLS} skills"
+                ));
+            }
+            let known = skills.keys().cloned().collect::<BTreeSet<_>>();
+            if let Some(missing) = selection.iter().find(|name| !known.contains(*name)) {
+                return Err(format!("unknown selected skill: {missing}"));
+            }
+            skills.retain(|name, _| selection.iter().any(|selected| selected == name));
+        }
+        let (available, conditional) = split_skills(skills, |_| false);
         let state = RegistryState {
             available,
             conditional,
             activated: BTreeSet::new(),
-            stamps: watch_stamps(workspace, include_project),
+            stamps: watch_stamps_with_roots(workspace, include_project, extra_roots),
         };
-        Self {
+        Ok(Self {
             workspace: workspace.to_path_buf(),
             include_project,
+            extra_roots: extra_roots.to_vec(),
+            selection: selection.map(<[String]>::to_vec),
             state: RwLock::new(state),
-        }
+        })
     }
 
     /// Rebuilds the catalog when a watched SKILL.md or skill directory
     /// changed. Returns `true` when the catalog was rebuilt.
     pub fn refresh(&self) -> bool {
-        let stamps = watch_stamps(&self.workspace, self.include_project);
+        let stamps =
+            watch_stamps_with_roots(&self.workspace, self.include_project, &self.extra_roots);
         {
             let state = self
                 .state
@@ -126,7 +179,15 @@ impl SkillRegistry {
                 return false;
             }
         }
-        let skills = collect(&self.workspace, self.include_project);
+        let mut skills = collect_with_roots(
+            &self.workspace,
+            self.include_project,
+            &self.extra_roots,
+            self.selection.as_deref(),
+        );
+        if let Some(selection) = &self.selection {
+            skills.retain(|name, _| selection.iter().any(|selected| selected == name));
+        }
         let mut state = self
             .state
             .write()
@@ -154,7 +215,9 @@ impl SkillRegistry {
         let matched = state
             .conditional
             .iter()
-            .filter(|(_, skill)| skill_matches_paths(skill, &self.workspace, paths))
+            .filter(|(name, skill)| {
+                self.selected(name) && skill_matches_paths(skill, &self.workspace, paths)
+            })
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
         for name in matched {
@@ -169,14 +232,15 @@ impl SkillRegistry {
         activated
     }
 
-    /// Skills currently in the model catalog, in name order.
+    /// Skills currently in the model catalog, in profile order when a
+    /// selection is present and name order otherwise.
     #[must_use]
     pub fn skills(&self) -> Vec<Skill> {
         let state = self
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.available.values().cloned().collect()
+        ordered_skills(&state.available, self.selection.as_deref())
     }
 
     /// Every discovered skill, including conditional ones not yet activated.
@@ -186,12 +250,22 @@ impl SkillRegistry {
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .available
-            .values()
-            .chain(state.conditional.values())
-            .cloned()
-            .collect()
+        let mut known = state.available.clone();
+        for (name, skill) in &state.conditional {
+            known.entry(name.clone()).or_insert_with(|| skill.clone());
+        }
+        ordered_skills(&known, self.selection.as_deref())
+    }
+
+    #[must_use]
+    pub fn selection(&self) -> Option<&[String]> {
+        self.selection.as_deref()
+    }
+
+    fn selected(&self, name: &str) -> bool {
+        self.selection
+            .as_ref()
+            .is_none_or(|selection| selection.iter().any(|selected| selected == name))
     }
 
     #[must_use]
@@ -206,6 +280,9 @@ impl SkillRegistry {
     /// The body of an available skill without its frontmatter.
     #[must_use]
     pub fn body(&self, name: &str) -> Option<String> {
+        if !self.selected(name) {
+            return None;
+        }
         let state = self
             .state
             .read()
@@ -261,6 +338,7 @@ pub trait SkillForker: Send + Sync {
 pub struct SkillTool {
     registry: std::sync::Arc<SkillRegistry>,
     forker: Option<std::sync::Arc<dyn SkillForker>>,
+    allowed: Option<Vec<String>>,
 }
 
 impl SkillTool {
@@ -269,12 +347,20 @@ impl SkillTool {
         Self {
             registry,
             forker: None,
+            allowed: None,
         }
     }
 
     #[must_use]
     pub fn with_forker(mut self, forker: std::sync::Arc<dyn SkillForker>) -> Self {
         self.forker = Some(forker);
+        self
+    }
+
+    /// Restricts the tool to an explicit skill-name allowlist.
+    #[must_use]
+    pub fn with_allowed(mut self, names: Vec<String>) -> Self {
+        self.allowed = Some(names);
         self
     }
 }
@@ -326,6 +412,16 @@ impl Tool for SkillTool {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
+            if self
+                .allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed.iter().any(|allowed| allowed == name))
+            {
+                return Err(
+                    ToolError::new(format!("skill {name} is not available to this agent"))
+                        .with_code(ErrorCode::InvalidArguments),
+                );
+            }
             self.registry.refresh();
             let skill = self
                 .registry
@@ -413,6 +509,18 @@ fn expand_arguments(body: &str, args: &str) -> String {
     }
 }
 
+fn ordered_skills(skills: &BTreeMap<String, Skill>, selection: Option<&[String]>) -> Vec<Skill> {
+    selection.map_or_else(
+        || skills.values().cloned().collect(),
+        |selection| {
+            selection
+                .iter()
+                .filter_map(|name| skills.get(name).cloned())
+                .collect()
+        },
+    )
+}
+
 fn split_skills(
     skills: BTreeMap<String, Skill>,
     activated: impl Fn(&str) -> bool,
@@ -429,23 +537,37 @@ fn split_skills(
     (available, conditional)
 }
 
-fn collect(workspace: &Path, include_project: bool) -> BTreeMap<String, Skill> {
+fn collect_with_roots(
+    workspace: &Path,
+    include_project: bool,
+    extra_roots: &[PathBuf],
+    selection: Option<&[String]>,
+) -> BTreeMap<String, Skill> {
     let mut by_name = BTreeMap::new();
+    for root in extra_roots {
+        collect_root(root, &mut by_name);
+    }
     if let Some(root) = user_skills_root() {
         collect_root(&root, &mut by_name);
     }
     if include_project {
         collect_root(&workspace.join(".aox").join("skills"), &mut by_name);
     }
-    let mut skills = by_name.into_values().collect::<Vec<_>>();
-    skills.truncate(MAX_SKILLS);
-    skills
-        .into_iter()
-        .map(|skill| (skill.name.clone(), skill))
-        .collect()
+    if selection.is_none() && by_name.len() > MAX_SKILLS {
+        by_name = by_name.into_iter().take(MAX_SKILLS).collect();
+    }
+    by_name
 }
 
 fn collect_root(root: &Path, by_name: &mut BTreeMap<String, Skill>) {
+    // A plugin contributes a direct skill directory; user and project roots
+    // are catalogs whose children each hold a SKILL.md.
+    let direct = root.join("SKILL.md");
+    if let Ok(text) = fs::read_to_string(&direct) {
+        if let Some(skill) = parse_skill(&direct, &text) {
+            by_name.insert(skill.name.clone(), skill);
+        }
+    }
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -501,6 +623,10 @@ fn parse_skill(path: &Path, text: &str) -> Option<Skill> {
         .map(str::trim)
         .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"))
         .map(ToString::to_string);
+    let effort = frontmatter_value(frontmatter, &["effort"])
+        .map(str::trim)
+        .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "max"))
+        .map(ToString::to_string);
     let disable_model_invocation = frontmatter_value(
         frontmatter,
         &["disable-model-invocation", "disable_model_invocation"],
@@ -530,6 +656,7 @@ fn parse_skill(path: &Path, text: &str) -> Option<Skill> {
         path: path.to_path_buf(),
         allowed_tools,
         model,
+        effort,
         disable_model_invocation,
         user_invocable,
         context,
@@ -657,8 +784,12 @@ fn user_skills_root() -> Option<PathBuf> {
     Some(home.join(".config").join("aox").join("skills"))
 }
 
-fn watch_stamps(workspace: &Path, include_project: bool) -> Vec<FileStamp> {
-    let mut roots = Vec::new();
+fn watch_stamps_with_roots(
+    workspace: &Path,
+    include_project: bool,
+    extra_roots: &[PathBuf],
+) -> Vec<FileStamp> {
+    let mut roots = extra_roots.to_vec();
     if let Some(root) = user_skills_root() {
         roots.push(root);
     }
@@ -762,6 +893,52 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_skill_directory_is_read_directly() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let plugin_skill = temp.path().join("plugin-skills").join("example");
+        fs::create_dir_all(&plugin_skill).unwrap();
+        fs::write(
+            plugin_skill.join("SKILL.md"),
+            skill("plugin-example", "A plugin skill", "plugin body"),
+        )
+        .unwrap();
+        let registry = SkillRegistry::discover_with_roots(
+            temp.path(),
+            false,
+            std::slice::from_ref(&plugin_skill),
+        );
+        assert_eq!(registry.skills().len(), 1);
+        assert_eq!(registry.skills()[0].name, "plugin-example");
+        assert_eq!(
+            registry.body("plugin-example").as_deref(),
+            Some("plugin body")
+        );
+    }
+
+    #[test]
+    fn plugin_skill_roots_join_below_user_and_project_roots() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let plugin_root = temp.path().join("plugin-skills");
+        write_skill(
+            &plugin_root,
+            "example",
+            &skill("same", "Plugin version", "plugin body"),
+        );
+        write_skill(
+            &temp.path().join(".aox/skills"),
+            "project",
+            &skill("same", "Project version", "project body"),
+        );
+        let registry = SkillRegistry::discover_with_roots(
+            temp.path(),
+            true,
+            std::slice::from_ref(&plugin_root),
+        );
+        assert_eq!(registry.skills().len(), 1);
+        assert_eq!(registry.skills()[0].description, "Project version");
+    }
+
+    #[test]
     fn invalid_skills_are_skipped() {
         let temp = tempfile::TempDir::new().unwrap();
         let dir = temp.path().join(".aox/skills/bad");
@@ -792,13 +969,15 @@ mod tests {
             "deploy",
             "---\nname: deploy\ndescription: Deploy the service\n\
              allowed-tools: read_file, shell(git:*)\nmodel: claude-sonnet-5-5\n\
-             context: fork\nagent: review\ndisable-model-invocation: true\n\
-             user-invocable: false\n---\nShip it.\n",
+             effort: high\ncontext: fork\nagent: review\n\
+             disable-model-invocation: true\nuser-invocable: false\n\
+             ---\nShip it.\n",
         );
         let registry = SkillRegistry::discover(temp.path(), true);
         let skill = &registry.skills()[0];
         assert_eq!(skill.allowed_tools, ["read_file", "shell(git:*)"]);
         assert_eq!(skill.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(skill.effort.as_deref(), Some("high"));
         assert_eq!(skill.context, SkillContext::Fork);
         assert_eq!(skill.agent.as_deref(), Some("review"));
         assert!(!skill.model_invocable());
@@ -890,5 +1069,74 @@ mod tests {
             ))
             .unwrap_err();
         assert!(error.to_string().contains("disable-model-invocation"));
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn write_skill(root: &Path, directory: &str, name: &str) {
+        let dir = root.join(directory);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} skill\n---\n\nbody\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn selection_filters_and_orders_the_catalog() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let plugin_root = temp.path().join("plugin-skills");
+        write_skill(&plugin_root, "a", "alpha");
+        write_skill(&plugin_root, "b", "beta");
+        write_skill(&plugin_root, "c", "gamma");
+        let selection = vec!["gamma".to_string(), "alpha".to_string()];
+        let registry =
+            SkillRegistry::discover_selected(temp.path(), false, &[plugin_root], Some(&selection))
+                .unwrap();
+        assert_eq!(
+            registry
+                .skills()
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect::<Vec<_>>(),
+            vec!["gamma", "alpha"]
+        );
+        assert!(registry.body("beta").is_none());
+        assert!(registry.body("alpha").is_some());
+    }
+
+    #[test]
+    fn unknown_and_over_cap_selections_fail_closed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let plugin_root = temp.path().join("plugin-skills");
+        write_skill(&plugin_root, "a", "alpha");
+        let error = match SkillRegistry::discover_selected(
+            temp.path(),
+            false,
+            std::slice::from_ref(&plugin_root),
+            Some(&["missing".to_string()]),
+        ) {
+            Ok(_) => panic!("unknown skill must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("unknown selected skill"), "{error}");
+
+        let too_many = (0..=MAX_SKILLS)
+            .map(|index| format!("skill-{index}"))
+            .collect::<Vec<_>>();
+        let error = match SkillRegistry::discover_selected(
+            temp.path(),
+            false,
+            &[plugin_root],
+            Some(&too_many),
+        ) {
+            Ok(_) => panic!("over-cap selection must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("at most"), "{error}");
     }
 }

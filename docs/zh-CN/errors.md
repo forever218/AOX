@@ -125,6 +125,7 @@
 | `INVALID_BASE_URL` | `error-invalid-base-url` | 模型提供方 Base URL 无效。 |
 | `INVALID_REQUEST` | `error-invalid-request` | 模型提供方拒绝了该请求。 |
 | `MALFORMED_RESPONSE` | `error-malformed-response` | 模型提供方返回了格式错误的响应。 |
+| `MEDIA_TOO_LARGE` | `error-media-too-large` | 请求中的媒体超过服务商限制。 |
 | `MODEL_NOT_FOUND` | `error-model-not-found` | 未找到模型。 |
 | `OVERLOADED` | `error-overloaded` | 模型提供方过载。 |
 | `QUOTA_EXHAUSTED` | `error-quota-exhausted` | 模型提供方配额已用尽。 |

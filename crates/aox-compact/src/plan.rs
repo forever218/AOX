@@ -35,11 +35,10 @@ pub fn plan_compaction(rows: &[SurfaceRow], retain_tokens: u64) -> Option<Compac
         return None;
     }
     let selected = &rows[first..cut];
-    let mut prefix = selected
+    let prefix = selected
         .iter()
         .map(|row| row.message.clone())
         .collect::<Vec<_>>();
-    prune_tool_results(&mut prefix, KEEP_RECENT_TOOL_RESULTS);
     let tokens = prefix
         .iter()
         .map(estimate_message)
@@ -383,6 +382,37 @@ mod plan_tests {
             seq: EventSeq::new(seq),
             message,
         }
+    }
+
+    #[test]
+    fn the_summary_prefix_keeps_full_tool_results() {
+        let call = ToolCallId::new("call-1").unwrap();
+        let mut assistant = Message::assistant("using a tool", "mock", "mock-1");
+        assistant.content.push(ContentBlock::ToolCall {
+            id: call.clone(),
+            name: "echo".to_string(),
+            arguments: "{}".to_string(),
+        });
+        let full = "x".repeat(PRUNE_THRESHOLD_CHARS + 100);
+        let tool = Message::new(
+            MessageRole::Tool,
+            MessageSource::Tool { call_id: call },
+            vec![ContentBlock::text(full.clone())],
+        );
+        let rows = vec![
+            row(0, Message::user("start")),
+            row(1, assistant),
+            row(2, tool),
+            row(3, Message::user("tail")),
+        ];
+        let plan = plan_compaction(&rows, 0).expect("plan");
+        let prefix_tool = plan
+            .prefix
+            .iter()
+            .find(|message| message.role == MessageRole::Tool)
+            .expect("tool message");
+        assert_eq!(prefix_tool.text(), full);
+        assert!(!prefix_tool.text().contains("pruned before compaction"));
     }
 
     #[test]

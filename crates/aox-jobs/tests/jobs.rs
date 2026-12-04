@@ -75,6 +75,7 @@ fn wait_status(service: &JobService, id: aox_types::JobId, status: JobStatus) ->
 #[derive(Default)]
 struct Capture {
     notices: Mutex<Vec<(JobView, Option<String>)>>,
+    lifecycle: Mutex<Vec<(String, JobView)>>,
 }
 
 impl JobNotifier for Capture {
@@ -83,6 +84,13 @@ impl JobNotifier for Capture {
             .lock()
             .unwrap()
             .push((view.clone(), inline_output.map(str::to_string)));
+    }
+
+    fn lifecycle(&self, action: &str, view: &JobView) {
+        self.lifecycle
+            .lock()
+            .unwrap()
+            .push((action.to_string(), view.clone()));
     }
 }
 
@@ -237,4 +245,35 @@ fn an_unknown_job_reports_not_found() {
         service.wait(id, Duration::from_millis(1)).unwrap_err().code,
         ErrorCode::JobNotFound
     );
+}
+
+#[test]
+fn lifecycle_actions_cover_start_and_settlement() {
+    let temp = TempDir::new().unwrap();
+    let capture = Arc::new(Capture::default());
+    let service = JobService::new(
+        temp.path().join("spill"),
+        Some(capture.clone() as Arc<dyn JobNotifier>),
+    );
+    let job = service.start(request("echo lifecycle")).unwrap();
+    service.wait(job.id, Duration::from_secs(10)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let actions = capture
+            .lifecycle
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(action, _)| action.clone())
+            .collect::<Vec<_>>();
+        if actions.iter().any(|action| action == "started")
+            && actions.iter().any(|action| action == "settled")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing lifecycle: {actions:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(capture.lifecycle.lock().unwrap()[0].1.id, job.id);
+    service.shutdown();
 }

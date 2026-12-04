@@ -13,16 +13,15 @@ use aox_llm::LlmAdapter;
 use aox_mcp::McpManager;
 use aox_memory::{LocalMemory, MemoryProvider};
 use aox_policy::{ApprovalPolicy, ApprovalService, PolicyEngine};
-use aox_prompt::{ContextItem, ContextSource, PromptProvider, StandardPrompt};
+use aox_prompt::{ContextSource, PromptProvider, StandardPrompt};
 use aox_sandbox::SandboxProvider;
-use aox_session::ContextItemKind;
 use aox_skills::{SkillForkFuture, SkillForkRequest, SkillForker, SkillRegistry, SkillTool};
 use aox_tools::ToolRegistry;
-use aox_tools_builtin::{register_builtins, MemoryWriteTool};
+use aox_tools_builtin::{register_builtins, MemoryRecallTool, MemoryWriteTool};
 
 use crate::{
-    agent_config, local_rules, mcp_instruction_text, provider_adapter, CoreError, CoreSettings,
-    ProjectContextSource, SessionContextSource,
+    agent_config, local_rules, provider_adapter, CoreError, CoreSettings, ProjectContextSource,
+    SessionContextSource,
 };
 
 /// Resolves the project root for a new session. The resolved root is written
@@ -145,10 +144,11 @@ impl RuntimeBuilder {
 
     pub fn build(&self, settings: &CoreSettings, start_mcp: bool) -> Result<Runtime, CoreError> {
         let mut settings = settings.clone();
+        settings.workspace = self.providers.workspace.project_root(&settings.workspace);
         let requested = self.profile.clone().or_else(|| settings.profile.clone());
         crate::profiles::apply_profile(&mut settings, requested.as_deref())?;
         let settings = &settings;
-        let workspace = self.providers.workspace.project_root(&settings.workspace);
+        let workspace = settings.workspace.clone();
         let adapter = self.resolve_adapter(settings)?;
         self.build_with_adapter(settings, &workspace, start_mcp, adapter)
     }
@@ -166,8 +166,24 @@ impl RuntimeBuilder {
         let workspace = root.to_path_buf();
         let mut registry = ToolRegistry::new();
         register_builtins(&mut registry, self.providers.sandbox.clone());
+        if settings.web.enabled {
+            let config = aox_tools_builtin::WebConfig {
+                allowed_hosts: settings.web.allowed_hosts.clone(),
+                max_bytes: settings.web.max_bytes,
+                search_endpoint: settings.web.search_endpoint.clone(),
+                search_api_key_env: settings.web.search_api_key_env.clone(),
+                request_timeout_ms: settings.web.request_timeout_ms,
+            };
+            registry.register(Arc::new(aox_tools_builtin::WebFetchTool::new(
+                config.clone(),
+            )));
+            if config.search_endpoint.is_some() {
+                registry.register(Arc::new(aox_tools_builtin::WebSearchTool::new(config)));
+            }
+        }
         if settings.trust_project {
             registry.register(Arc::new(MemoryWriteTool));
+            registry.register(Arc::new(MemoryRecallTool));
         }
         let mcp = if start_mcp && !settings.mcp_servers.is_empty() {
             let manager = McpManager::start_with_sandbox_and_session(
@@ -206,7 +222,15 @@ impl RuntimeBuilder {
         let mut effective = settings.clone();
         effective.workspace = workspace.clone();
         let config = agent_config(&effective);
-        let skills = Arc::new(SkillRegistry::discover(&workspace, settings.trust_project));
+        let skills = Arc::new(
+            SkillRegistry::discover_selected(
+                &workspace,
+                settings.trust_project,
+                &settings.plugin_skill_roots,
+                settings.profile_selection.skills.as_deref(),
+            )
+            .map_err(CoreError::Config)?,
+        );
         let skill_forks = Arc::new(SkillForkSlot::default());
         if !skills.is_empty() {
             registry.register(Arc::new(
@@ -231,23 +255,6 @@ impl RuntimeBuilder {
             )));
             admission
         });
-        let mcp_instructions = mcp
-            .as_ref()
-            .map(|manager| {
-                manager
-                    .instructions()
-                    .into_iter()
-                    .map(|(server, text)| {
-                        ContextItem::new(
-                            format!("mcp:{server}"),
-                            220,
-                            ContextItemKind::McpServer,
-                            mcp_instruction_text(&server, &text),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
         let project_source = settings.trust_project.then(|| ProjectContextSource {
             workspace: workspace.clone(),
             memory: self.providers.memory.clone(),
@@ -255,7 +262,8 @@ impl RuntimeBuilder {
         let context_source = SessionContextSource {
             project: project_source,
             skills: skills.clone(),
-            mcp: mcp_instructions,
+            mcp: mcp.clone(),
+            plugin_sections: settings.plugin_prompt_sections.clone(),
         };
         let mut agent = Agent::new(adapter.clone(), registry, Arc::new(policy), config)
             .with_approval(Arc::new(approval))

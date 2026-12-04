@@ -31,6 +31,30 @@ pub struct AnthropicConfig {
     pub beta: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub request_timeout: Option<Duration>,
+    pub cache: CachePolicy,
+}
+
+/// Provider-side prompt-cache behavior. `ttl_1h` requests Anthropic's extended
+/// cache TTL; the scope is recorded for future providers but is not sent today.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CachePolicy {
+    pub enabled: bool,
+    pub ttl_1h: bool,
+    /// Anthropic's `scope: "global"` is only valid for first-party global
+    /// caching; org scope degrades to a plain ephemeral marker.
+    pub global_scope: bool,
+    pub message_breakpoint: bool,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ttl_1h: false,
+            global_scope: false,
+            message_breakpoint: true,
+        }
+    }
 }
 
 impl AnthropicConfig {
@@ -43,7 +67,14 @@ impl AnthropicConfig {
             beta: None,
             headers: BTreeMap::new(),
             request_timeout: None,
+            cache: CachePolicy::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_cache(mut self, cache: CachePolicy) -> Self {
+        self.cache = cache;
+        self
     }
 
     #[must_use]
@@ -127,7 +158,7 @@ impl LlmAdapter for AnthropicAdapter {
         cancel: CancellationToken,
     ) -> BoxStream<'a, Result<StreamChunk, LlmError>> {
         Box::pin(try_stream! {
-            let body = request_body(request);
+            let body = request_body(request, &self.config.cache);
             let mut builder = self
                 .client
                 .post(self.endpoint.clone())
@@ -447,7 +478,7 @@ impl LlmAdapter for AnthropicAdapter {
     }
 }
 
-fn request_body(request: &ModelRequest) -> Value {
+fn request_body(request: &ModelRequest, cache: &CachePolicy) -> Value {
     let mut system_parts: Vec<Value> = Vec::new();
     if let Some(system) = request.system.as_deref().filter(|text| !text.is_empty()) {
         match request
@@ -456,27 +487,37 @@ fn request_body(request: &ModelRequest) -> Value {
         {
             Some(boundary) => {
                 let (stable, dynamic) = system.split_at(boundary);
-                system_parts.push(json!({
-                    "type": "text",
-                    "text": stable,
-                    "cache_control": {"type": "ephemeral"},
-                }));
+                let mut stable = json!({"type": "text", "text": stable});
+                if cache.enabled {
+                    stable["cache_control"] = cache_control(cache);
+                }
+                system_parts.push(stable);
                 if !dynamic.trim().is_empty() {
                     system_parts.push(json!({"type": "text", "text": dynamic}));
                 }
             }
-            None => system_parts.push(json!({"type": "text", "text": system})),
+            None => {
+                let mut block = json!({"type": "text", "text": system});
+                if cache.enabled {
+                    block["cache_control"] = cache_control(cache);
+                }
+                system_parts.push(block);
+            }
         }
     }
+    let mut extra_system = Vec::new();
     for message in request.messages.iter() {
         if matches!(message.role, MessageRole::System | MessageRole::Developer) {
             let text = text_content(&message.content);
             if !text.is_empty() {
-                system_parts.push(json!({"type": "text", "text": text}));
+                extra_system.push(text);
             }
         }
     }
-    let messages = api_messages(&request.messages, &excess_media(&request.messages));
+    if !extra_system.is_empty() {
+        system_parts.push(json!({"type": "text", "text": extra_system.join("\n\n")}));
+    }
+    let messages = api_messages(&request.messages, &excess_media(&request.messages), cache);
     let tools = request
         .tools
         .iter()
@@ -547,7 +588,11 @@ fn extra_headers(
     Ok(result)
 }
 
-fn api_messages(messages: &[Message], omitted: &BTreeMap<usize, BTreeSet<usize>>) -> Vec<Value> {
+fn api_messages(
+    messages: &[Message],
+    omitted: &BTreeMap<usize, BTreeSet<usize>>,
+    cache: &CachePolicy,
+) -> Vec<Value> {
     let mut out: Vec<(String, Vec<Value>)> = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let skipped = omitted.get(&index);
@@ -573,9 +618,55 @@ fn api_messages(messages: &[Message], omitted: &BTreeMap<usize, BTreeSet<usize>>
             _ => out.push((role.to_string(), blocks)),
         }
     }
+    if cache.enabled && cache.message_breakpoint {
+        if let Some((_, blocks)) = out.last_mut() {
+            mark_message_cache(blocks, cache);
+        }
+    }
     out.into_iter()
         .map(|(role, content)| json!({"role": role, "content": content}))
         .collect()
+}
+
+/// Marks the conversation prefix with one message-level cache breakpoint.
+/// Anthropic caches everything before the breakpoint, so the next turn reuses
+/// the conversation instead of only the system/tool prefix.
+fn mark_message_cache(blocks: &mut [Value], cache: &CachePolicy) {
+    let Some(last) = blocks.last_mut() else {
+        return;
+    };
+    let control = cache_control(cache);
+    if last.get("type").and_then(Value::as_str) == Some("tool_result") {
+        match last.get_mut("content") {
+            Some(Value::String(text)) => {
+                let text = text.clone();
+                last["content"] = json!([{
+                    "type": "text",
+                    "text": text,
+                    "cache_control": control,
+                }]);
+            }
+            Some(Value::Array(content)) => {
+                if let Some(inner) = content.last_mut() {
+                    inner["cache_control"] = control;
+                }
+            }
+            _ => {}
+        }
+    } else {
+        last["cache_control"] = control;
+    }
+}
+
+fn cache_control(cache: &CachePolicy) -> Value {
+    let mut control = json!({"type": "ephemeral"});
+    if cache.ttl_1h {
+        control["ttl"] = json!("1h");
+    }
+    if cache.global_scope {
+        control["scope"] = json!("global");
+    }
+    control
 }
 
 fn user_blocks(content: &[ContentBlock], skipped: Option<&BTreeSet<usize>>) -> Vec<Value> {
@@ -798,6 +889,9 @@ fn api_error(error: &Value) -> LlmError {
         "authentication_error" | "permission_error" => (ApiErrorClass::Fatal, ErrorCode::Auth),
         "not_found_error" => (ApiErrorClass::Fallback, ErrorCode::ModelNotFound),
         "request_too_large" => (ApiErrorClass::Fallback, ErrorCode::ContextWindowExceeded),
+        "invalid_request_error" if is_media_too_large(message) => {
+            (ApiErrorClass::Fallback, ErrorCode::MediaTooLarge)
+        }
         "invalid_request_error" if is_context_overflow(message) => {
             (ApiErrorClass::Fallback, ErrorCode::ContextWindowExceeded)
         }
@@ -805,6 +899,15 @@ fn api_error(error: &Value) -> LlmError {
         _ => (ApiErrorClass::Fatal, ErrorCode::LlmError),
     };
     LlmError::new(class, message.to_string()).with_code(code)
+}
+
+fn is_media_too_large(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    (message.contains("image") || message.contains("media"))
+        && (message.contains("too large")
+            || message.contains("exceeds")
+            || message.contains("maximum")
+            || message.contains("invalid_image"))
 }
 
 fn http_error(status: StatusCode, headers: &HeaderMap, body: &str) -> LlmError {
@@ -823,6 +926,9 @@ fn http_error(status: StatusCode, headers: &HeaderMap, body: &str) -> LlmError {
             ToOwned::to_owned,
         );
     let (class, code) = match status.as_u16() {
+        400 | 413 if is_media_too_large(&message) => {
+            (ApiErrorClass::Fallback, ErrorCode::MediaTooLarge)
+        }
         408 => (ApiErrorClass::Retryable, ErrorCode::Timeout),
         409 => (ApiErrorClass::Retryable, ErrorCode::Conflict),
         429 => (ApiErrorClass::Retryable, ErrorCode::RateLimit),
@@ -911,6 +1017,107 @@ fn truncate(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_message_carries_one_cache_breakpoint() {
+        let messages = vec![
+            Message::user("first"),
+            Message::assistant("answer", "anthropic", "claude-sonnet-5-5"),
+        ];
+        let api = api_messages(
+            &messages,
+            &std::collections::BTreeMap::new(),
+            &CachePolicy::default(),
+        );
+        let last = api.last().expect("message");
+        assert_eq!(
+            last["content"][0]["cache_control"]["type"].as_str(),
+            Some("ephemeral")
+        );
+    }
+
+    #[test]
+    fn a_string_tool_result_gets_a_nested_cache_breakpoint() {
+        let call_id = ToolCallId::new("call-1").unwrap();
+        let mut message = Message::new(
+            MessageRole::Tool,
+            MessageSource::Tool { call_id },
+            vec![ContentBlock::text("tool output")],
+        );
+        message.is_error = false;
+        let api = api_messages(
+            &[message],
+            &std::collections::BTreeMap::new(),
+            &CachePolicy::default(),
+        );
+        assert_eq!(
+            api[0]["content"][0]["content"][0]["cache_control"]["type"].as_str(),
+            Some("ephemeral")
+        );
+    }
+
+    #[test]
+    fn disabled_cache_emits_no_breakpoints() {
+        let messages = vec![Message::user("hello")];
+        let policy = CachePolicy {
+            enabled: false,
+            ..CachePolicy::default()
+        };
+        let api = api_messages(&messages, &std::collections::BTreeMap::new(), &policy);
+        assert!(api[0]["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn the_system_block_is_marked_without_a_cache_boundary() {
+        let request = ModelRequest {
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            system: Some("stable system text".to_string()),
+            cache_boundary: None,
+            messages: std::sync::Arc::new(Vec::new()),
+            tools: Vec::new(),
+            max_output_tokens: 1024,
+            reasoning_effort: None,
+        };
+        let body = request_body(&request, &CachePolicy::default());
+        assert_eq!(
+            body["system"][0]["cache_control"]["type"].as_str(),
+            Some("ephemeral")
+        );
+        let body = request_body(
+            &request,
+            &CachePolicy {
+                ttl_1h: true,
+                global_scope: true,
+                ..CachePolicy::default()
+            },
+        );
+        assert_eq!(
+            body["system"][0]["cache_control"]["ttl"].as_str(),
+            Some("1h")
+        );
+        assert_eq!(
+            body["system"][0]["cache_control"]["scope"].as_str(),
+            Some("global")
+        );
+    }
+
+    #[test]
+    fn extra_system_messages_merge_into_one_block() {
+        let request = ModelRequest {
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            system: Some("stable system text".to_string()),
+            cache_boundary: None,
+            messages: std::sync::Arc::new(vec![Message::system("one"), Message::system("two")]),
+            tools: Vec::new(),
+            max_output_tokens: 1024,
+            reasoning_effort: None,
+        };
+        let body = request_body(&request, &CachePolicy::default());
+        assert_eq!(body["system"].as_array().unwrap().len(), 2);
+        assert_eq!(body["system"][1]["text"].as_str(), Some("one\n\ntwo"));
+    }
 
     #[test]
     fn forbidden_provider_headers_are_rejected() {

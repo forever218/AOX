@@ -584,6 +584,9 @@ impl SubagentProvider for AcpSubagentProvider {
                     .duration
                     .unwrap_or_else(|| record.started.elapsed())
                     .as_millis(),
+                last_activity: None,
+                recent_tools: Vec::new(),
+                interrupted: false,
             })
             .collect()
     }

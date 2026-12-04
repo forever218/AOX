@@ -16,6 +16,8 @@ use aox_types::redact_value;
 use serde_json::{json, Value};
 
 pub const TRACE_FILE_ENV: &str = "AOX_DIAGNOSTICS_FILE";
+pub const TRACE_LEVEL_ENV: &str = "AOX_DIAGNOSTICS_LEVEL";
+const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Default)]
 pub struct TraceSink {
@@ -25,6 +27,8 @@ pub struct TraceSink {
 struct TraceInner {
     path: PathBuf,
     file: Mutex<Option<File>>,
+    min_level: u8,
+    max_bytes: u64,
 }
 
 impl std::fmt::Debug for TraceSink {
@@ -47,12 +51,17 @@ impl TraceSink {
         } else {
             path
         };
-        Self::open(path)
+        let level = std::env::var(TRACE_LEVEL_ENV).unwrap_or_else(|_| "info".to_string());
+        Self::open_with_limits(path, &level, DEFAULT_MAX_BYTES)
     }
 
     /// Opens an explicit trace path. A failure disables tracing.
     #[must_use]
     pub fn open(path: impl Into<PathBuf>) -> Self {
+        Self::open_with_limits(path, "info", DEFAULT_MAX_BYTES)
+    }
+
+    fn open_with_limits(path: impl Into<PathBuf>, level: &str, max_bytes: u64) -> Self {
         let path = path.into();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && fs::create_dir_all(parent).is_err() {
@@ -66,6 +75,8 @@ impl TraceSink {
             inner: Some(Arc::new(TraceInner {
                 path,
                 file: Mutex::new(Some(file)),
+                min_level: level_rank(level),
+                max_bytes,
             })),
         }
     }
@@ -84,6 +95,9 @@ impl TraceSink {
         let Some(inner) = &self.inner else {
             return;
         };
+        if level_rank(level) > inner.min_level {
+            return;
+        }
         redact_value(&mut fields);
         let record = json!({
             "ts": now_millis(),
@@ -97,6 +111,7 @@ impl TraceSink {
             .file
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rotate_if_needed(inner, &mut slot, line.len());
         if let Some(file) = slot.as_mut() {
             if let Err(error) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
                 let _ = error;
@@ -114,6 +129,46 @@ impl TraceSink {
             start: Instant::now(),
             closed: false,
         }
+    }
+}
+
+fn rotate_if_needed(inner: &TraceInner, slot: &mut Option<File>, incoming: usize) {
+    let Some(file) = slot.as_mut() else {
+        return;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return;
+    };
+    if metadata.len() + incoming as u64 <= inner.max_bytes {
+        return;
+    }
+    let rotated = match inner.path.file_name() {
+        Some(name) => {
+            let mut name = name.to_os_string();
+            name.push(".1");
+            inner.path.with_file_name(name)
+        }
+        None => return,
+    };
+    let _ = fs::remove_file(&rotated);
+    if fs::rename(&inner.path, &rotated).is_err() {
+        return;
+    }
+    *slot = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&inner.path)
+        .ok();
+}
+
+fn level_rank(level: &str) -> u8 {
+    match level.to_ascii_lowercase().as_str() {
+        "error" => 1,
+        "warn" | "warning" => 2,
+        "info" => 3,
+        "debug" => 4,
+        "trace" => 5,
+        _ => 3,
     }
 }
 
@@ -188,5 +243,32 @@ mod tests {
         assert!(text
             .lines()
             .all(|line| serde_json::from_str::<Value>(line).is_ok()));
+    }
+
+    #[test]
+    fn trace_level_filters_lower_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let sink = TraceSink::open_with_limits(&path, "warn", DEFAULT_MAX_BYTES);
+        sink.record("info", "hidden", json!({}));
+        sink.record("warn", "visible", json!({}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("hidden"));
+        assert!(text.contains("visible"));
+    }
+
+    #[test]
+    fn trace_rotates_when_the_file_reaches_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let sink = TraceSink::open_with_limits(&path, "info", 512);
+        for index in 0..64 {
+            sink.record("info", "tick", json!({"index": index}));
+        }
+        let rotated = dir.path().join("trace.jsonl.1");
+        assert!(rotated.exists());
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"event\":\"tick\""));
     }
 }

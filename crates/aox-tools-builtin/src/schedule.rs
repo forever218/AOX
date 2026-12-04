@@ -175,8 +175,11 @@ impl Tool for ScheduleListTool {
                 Err(result) => return Ok(result),
             };
             let active = input.get("active").and_then(Value::as_bool);
-            let tasks = control
-                .list()
+            let tasks = match control.list_result() {
+                Ok(tasks) => tasks,
+                Err(error) => return Ok(tool_error(&context, error.code, error.message)),
+            };
+            let tasks = tasks
                 .into_iter()
                 .filter(|task| {
                     active.is_none_or(|active| {

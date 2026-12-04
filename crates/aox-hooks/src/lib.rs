@@ -12,12 +12,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aox_types::{is_private_address, normalized_host};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +41,7 @@ pub const DEFAULT_ASYNC_TIMEOUT_MS: u64 = 15_000;
 pub enum HookEvent {
     PreToolUse,
     PostToolUse,
+    PostToolUseFailure,
     UserPromptSubmit,
     SessionStart,
     SessionEnd,
@@ -64,6 +67,11 @@ pub struct HttpHook {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_env_vars: Vec<String>,
+    /// Permit loopback, private, link-local, and unspecified addresses. Off by
+    /// default so a managed hook cannot be pointed at an internal metadata
+    /// service.
+    #[serde(default)]
+    pub allow_private: bool,
 }
 
 /// A prompt hook evaluated by the host model. `$ARGUMENTS` is replaced with
@@ -81,6 +89,10 @@ pub struct PromptHook {
 #[serde(deny_unknown_fields)]
 pub struct HookConfig {
     pub event: HookEvent,
+    /// Stable identity used by profile capability lists. Plugin hooks receive
+    /// a host-assigned `plugin:<id>/<path>#<index>` id and cannot override it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Tool name, a `prefix*` pattern, or `*`; unset matches every tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
@@ -138,6 +150,10 @@ pub struct HookReport {
     pub updated_input: Option<Value>,
     /// Absolute paths whose changes should fire FileChanged hooks.
     pub watch_paths: Vec<PathBuf>,
+    /// A Stop hook can forbid closing the turn while work remains; the budget
+    /// continuation must then leave the turn open.
+    pub prevent_continuation: bool,
+    pub stop_reason: Option<String>,
     pub runs: Vec<HookRun>,
 }
 
@@ -239,6 +255,12 @@ impl HookRegistry {
                     });
                     if result.output.is_some() {
                         report.output = result.output;
+                    }
+                    if result.prevent_continuation {
+                        report.prevent_continuation = true;
+                    }
+                    if result.stop_reason.is_some() {
+                        report.stop_reason = result.stop_reason;
                     }
                     if let Some(context) = result.additional_context {
                         if used_context.saturating_add(context.len()) <= MAX_REPORT_CONTEXT_BYTES {
@@ -483,6 +505,8 @@ struct HookOutcome {
     additional_context: Option<String>,
     updated_input: Option<Value>,
     watch_paths: Vec<PathBuf>,
+    prevent_continuation: bool,
+    stop_reason: Option<String>,
 }
 
 enum Executor<'a> {
@@ -663,6 +687,15 @@ fn parse_response(value: &Value) -> HookOutcome {
                 .collect()
         })
         .unwrap_or_default();
+    let prevent_continuation = value
+        .get("preventContinuation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || value.get("continue").and_then(Value::as_bool) == Some(false);
+    let stop_reason = value
+        .get("stopReason")
+        .and_then(Value::as_str)
+        .map(|reason| truncate(reason, MAX_ADDITIONAL_CONTEXT_BYTES));
     HookOutcome {
         decision,
         reason,
@@ -670,7 +703,73 @@ fn parse_response(value: &Value) -> HookOutcome {
         additional_context,
         updated_input,
         watch_paths,
+        prevent_continuation,
+        stop_reason,
     }
+}
+
+fn validate_http_hook_url(value: &str, allow_private: bool) -> Result<(), String> {
+    let url =
+        reqwest::Url::parse(value).map_err(|_| "HTTP hook url is not a valid URL".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("HTTP hook url must start with http:// or https://".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("HTTP hook url must not contain credentials".to_string());
+    }
+    if allow_private {
+        return Ok(());
+    }
+    let host = url
+        .host_str()
+        .map(normalized_host)
+        .ok_or_else(|| "HTTP hook url has no host".to_string())?;
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err("HTTP hook url targets a private address".to_string());
+    }
+    if let Ok(address) = host.parse::<IpAddr>() {
+        if is_private_address(address) {
+            return Err("HTTP hook url targets a private address".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the hook host once and return the addresses to pin, so the socket
+/// connects to the same address that was checked. Loopback is blocked unless
+/// `allow_private` is set, matching the documented stricter AOX policy.
+fn validate_http_hook_resolution(url: &reqwest::Url) -> Result<Option<Vec<SocketAddr>>, String> {
+    let host = url
+        .host_str()
+        .map(normalized_host)
+        .ok_or_else(|| "HTTP hook url has no host".to_string())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "HTTP hook url has no known port".to_string())?;
+    if let Ok(address) = host.parse::<IpAddr>() {
+        if is_private_address(address) {
+            return Err("HTTP hook url targets a private address".to_string());
+        }
+        return Ok(None);
+    }
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| format!("HTTP hook host lookup failed: {error}"))?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err("HTTP hook host did not resolve".to_string());
+    }
+    if let Some(blocked) = addresses
+        .iter()
+        .find(|address| is_private_address(address.ip()))
+    {
+        return Err(format!(
+            "HTTP hook blocked: {host} resolves to {} (private/link-local address)",
+            blocked.ip()
+        ));
+    }
+    Ok(Some(addresses))
 }
 
 fn execute_http(
@@ -680,12 +779,24 @@ fn execute_http(
     index: usize,
     payload: &Value,
 ) -> Result<HookOutcome, String> {
-    if !(hook.url.starts_with("http://") || hook.url.starts_with("https://")) {
-        return Err("HTTP hook url must start with http:// or https://".to_string());
-    }
-    let client = reqwest::blocking::Client::builder()
+    validate_http_hook_url(&hook.url, hook.allow_private)?;
+    let url = reqwest::Url::parse(&hook.url)
+        .map_err(|_| "HTTP hook url is not a valid URL".to_string())?;
+    let resolution = if hook.allow_private {
+        None
+    } else {
+        validate_http_hook_resolution(&url)?
+    };
+    let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(timeout_ms.clamp(1, MAX_TIMEOUT_MS)))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(addresses) = &resolution {
+        let host = url
+            .host_str()
+            .ok_or_else(|| "HTTP hook url has no host".to_string())?;
+        builder = builder.resolve_to_addrs(host, addresses);
+    }
+    let client = builder
         .build()
         .map_err(|error| format!("HTTP hook client failed: {error}"))?;
     let body = serde_json::to_vec(&serde_json::json!({
@@ -857,6 +968,7 @@ mod tests {
     fn hook(command: &str, matcher: Option<&str>, timeout_ms: u64) -> HookConfig {
         HookConfig {
             event: HookEvent::PreToolUse,
+            id: None,
             matcher: matcher.map(ToOwned::to_owned),
             command: command.to_string(),
             http: None,
@@ -877,6 +989,7 @@ mod tests {
     fn a_hook_output_resolves_an_elicitation() {
         let registry = HookRegistry::new(vec![HookConfig {
             event: HookEvent::Elicitation,
+            id: None,
             matcher: Some("fixture".to_string()),
             command: json_command(
                 r#"{"decision":"allow","output":{"action":"accept","content":{"answer":"yes"}}}"#,
@@ -1011,6 +1124,7 @@ mod tests {
         });
         let registry = HookRegistry::new(vec![HookConfig {
             event: HookEvent::UserPromptSubmit,
+            id: None,
             matcher: None,
             command: String::new(),
             http: None,
@@ -1034,6 +1148,36 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_deref()
             .is_some_and(|condition| condition.contains("deploy")));
+    }
+
+    #[test]
+    fn http_hook_urls_reject_private_targets_unless_allowed() {
+        for url in [
+            "http://127.0.0.1/hook",
+            "http://127.0.0.1./hook",
+            "http://169.254.169.254/latest",
+            "http://[::1]/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://100.100.100.200/hook",
+            "http://localhost/hook",
+            "http://user:x@example.com/hook",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_http_hook_url(url, false).is_err(),
+                "{url} must be rejected"
+            );
+        }
+        assert!(validate_http_hook_url("https://example.com/hook", false).is_ok());
+        assert!(validate_http_hook_url("http://127.0.0.1/hook", true).is_ok());
+    }
+
+    #[test]
+    fn http_hook_resolution_rejects_private_literals() {
+        let url = reqwest::Url::parse("http://127.0.0.1/hook").unwrap();
+        assert!(validate_http_hook_resolution(&url).is_err());
+        let url = reqwest::Url::parse("http://[::ffff:169.254.169.254]/hook").unwrap();
+        assert!(validate_http_hook_resolution(&url).is_err());
     }
 
     #[test]
@@ -1064,12 +1208,14 @@ mod tests {
         });
         let registry = HookRegistry::new(vec![HookConfig {
             event: HookEvent::SessionStart,
+            id: None,
             matcher: None,
             command: String::new(),
             http: Some(HttpHook {
                 url: format!("http://{address}/hook"),
                 headers: BTreeMap::new(),
                 allowed_env_vars: Vec::new(),
+                allow_private: true,
             }),
             prompt: None,
             timeout_ms: 5_000,
@@ -1121,6 +1267,7 @@ mod tests {
     fn a_hook_with_no_executor_is_a_warning() {
         let registry = HookRegistry::new(vec![HookConfig {
             event: HookEvent::Stop,
+            id: None,
             matcher: None,
             command: String::new(),
             http: None,
@@ -1134,5 +1281,32 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("exactly one"));
+    }
+}
+
+#[cfg(test)]
+mod hook_id_tests {
+    use super::*;
+
+    #[test]
+    fn hook_id_is_optional_and_survives_round_trip() {
+        let value = serde_json::json!({
+            "event": "pre_tool_use",
+            "command": "true",
+            "timeout_ms": 1000
+        });
+        let hook: HookConfig = serde_json::from_value(value).unwrap();
+        assert!(hook.id.is_none());
+        let text = serde_json::to_string(&hook).unwrap();
+        assert!(!text.contains("\"id\""));
+
+        let value = serde_json::json!({
+            "event": "pre_tool_use",
+            "id": "plugin:demo/hooks.json#0",
+            "command": "true",
+            "timeout_ms": 1000
+        });
+        let hook: HookConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(hook.id.as_deref(), Some("plugin:demo/hooks.json#0"));
     }
 }

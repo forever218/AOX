@@ -49,7 +49,9 @@ provider、模型和 API key 环境变量。
 
 - 项目 `.aox/config.toml` 只在工作区受信任后生效；它只能增加拒绝规则和
   调整非能力设置，不能授予 allow 规则、切换 bypass/accept-edits、定义或
-  启用 MCP 服务器。git 命令需要审批，不再自动按只读放行。
+  启用 MCP 服务器，也不能定义 hooks、LSP 服务器、ACP 子代理命令或插件
+  市场。hook 改写的工具输入会重新经过策略评估。git 命令需要审批，不再
+  自动按只读放行。
 - P8 的 MCP 客户端目前只支持本地 stdio 服务器；MCP 工具按
   `mcp__<server>__<tool>` 命名，默认需要审批，annotations 不参与授权。
   服务器是受信任的可执行文件，项目配置不能定义；默认使用 `read-only`

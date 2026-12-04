@@ -15,7 +15,9 @@ use aox_i18n::I18n;
 use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::commands::{Builtin, CommandRegistry, Panel, ParsedCommand};
+pub const DEFAULT_APPROVAL_ARM_MS: u64 = 750;
+
+use crate::commands::{Builtin, CommandRegistry, McpPromptCommand, Panel, ParsedCommand};
 use crate::hits::{HitAction, HitMap, HitRegion};
 use crate::input::{self, Pasted};
 use crate::keybindings::{Context as KeyContext, KeyBindings, Resolved};
@@ -204,6 +206,9 @@ pub struct App {
     pub recovery_banner: bool,
     pub pending_approval: Option<ApprovalView>,
     pub approval_choice: usize,
+    approval_arm_ms: u64,
+    approval_armed_at: u64,
+    pending_bypass: Option<String>,
     pub pending_question: Option<QuestionView>,
     pub question_index: usize,
     pub question_selected: Vec<BTreeSet<String>>,
@@ -274,6 +279,8 @@ pub struct App {
     pub discover_error: Option<String>,
     pub plugins: Vec<PluginView>,
     pub plugin_selected: usize,
+    pub plugin_grant_edit: Option<aox_api::PluginSurfaceView>,
+    pub plugin_grant_focus: usize,
     pub plugin_input: Option<String>,
     pub plugin_error: Option<String>,
     pub plugin_notice: Option<String>,
@@ -347,6 +354,9 @@ impl App {
             recovery_banner: false,
             pending_approval: None,
             approval_choice: 0,
+            approval_arm_ms: 0,
+            approval_armed_at: 0,
+            pending_bypass: None,
             pending_question: None,
             question_index: 0,
             question_selected: Vec::new(),
@@ -417,6 +427,8 @@ impl App {
             discover_error: None,
             plugins: Vec::new(),
             plugin_selected: 0,
+            plugin_grant_edit: None,
+            plugin_grant_focus: 0,
             plugin_input: None,
             plugin_error: None,
             plugin_notice: None,
@@ -626,6 +638,12 @@ impl App {
         }
     }
 
+    /// Sets how long a new approval ignores confirm keys. The production host
+    /// uses a short delay; tests leave it at zero.
+    pub fn set_approval_arm_ms(&mut self, milliseconds: u64) {
+        self.approval_arm_ms = milliseconds;
+    }
+
     pub fn with_core(mut self, core: CoreHandle) -> Self {
         self.messages = core.initial_messages();
         self.usage = core.initial_usage();
@@ -636,9 +654,23 @@ impl App {
         self.diagnostics = core.diagnostics();
         self.goal = core.goal();
         self.working_directory = core.working_directory();
-        self.commands = CommandRegistry::discover(
+        let mcp_prompts = core
+            .mcp_prompts()
+            .into_iter()
+            .map(|prompt| McpPromptCommand {
+                server: prompt.server,
+                name: prompt.name,
+                description: prompt.description,
+            })
+            .collect::<Vec<_>>();
+        let assembly = core.assembly().clone();
+        self.commands = CommandRegistry::discover_with_mcp_prompts_selected(
             std::path::Path::new(&self.diagnostics.workspace),
             self.diagnostics.workspace_trusted,
+            &assembly.command_files,
+            &assembly.skill_roots,
+            &mcp_prompts,
+            assembly.skill_selection.as_deref(),
         );
         self.tasks = core.tasks();
         self.metrics = core.metrics();
@@ -2111,18 +2143,35 @@ impl App {
                 name: skill_name,
                 text,
                 allowed_tools,
+                model,
+                effort,
+                fork,
+                agent,
             } => {
-                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
-                    if let Err(error) = core.grant_tools(&allowed_tools) {
-                        self.error = Some(error.notice());
-                        return;
-                    }
-                    if let Err(error) = core.record_skill(&skill_name, &text) {
-                        self.error = Some(error.notice());
-                        return;
-                    }
+                if self.invoke_skill(
+                    &skill_name,
+                    &text,
+                    &allowed_tools,
+                    model,
+                    effort,
+                    fork,
+                    agent,
+                ) {
+                    self.remember_input(&input);
+                    self.clear_composer();
+                    return;
                 }
                 message_text = text;
+            }
+            ParsedCommand::McpPrompt {
+                server,
+                name,
+                arguments,
+            } => {
+                self.remember_input(&input);
+                self.clear_composer();
+                self.run_mcp_prompt(&server, &name, &arguments);
+                return;
             }
             ParsedCommand::Unknown(name) => {
                 self.error = Some(Notice::new(
@@ -2443,6 +2492,7 @@ impl App {
                 self.goal = view.goal.clone();
                 if !had_approval && self.pending_approval.is_some() {
                     self.approval_choice = 0;
+                    self.approval_armed_at = now_ms().saturating_add(self.approval_arm_ms);
                     self.close_surface(Surface::ErrorDetails);
                     self.push_notice_text(
                         NoticeLevel::Warning,
@@ -2641,19 +2691,20 @@ impl App {
                 name,
                 text,
                 allowed_tools,
+                model,
+                effort,
+                fork,
+                agent,
             } => {
-                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
-                    if let Err(error) = core.grant_tools(&allowed_tools) {
-                        self.error = Some(error.notice());
-                        return;
-                    }
-                    if let Err(error) = core.record_skill(&name, &text) {
-                        self.error = Some(error.notice());
-                        return;
-                    }
+                if !self.invoke_skill(&name, &text, &allowed_tools, model, effort, fork, agent) {
+                    self.submit_message_text(&format!("/{name}"), &text, QueuePriority::Next);
                 }
-                self.submit_message_text(&format!("/{name}"), &text, QueuePriority::Next);
             }
+            ParsedCommand::McpPrompt {
+                server,
+                name,
+                arguments,
+            } => self.run_mcp_prompt(&server, &name, &arguments),
             ParsedCommand::Unknown(name) => {
                 self.error = Some(Notice::new(
                     aox_api::ErrorCode::InvalidInput,
@@ -2662,6 +2713,63 @@ impl App {
             }
             ParsedCommand::None => {}
         }
+    }
+
+    fn run_mcp_prompt(&mut self, server: &str, name: &str, arguments: &str) {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        match core.invoke_mcp_prompt(server, name, arguments) {
+            Ok(()) => self.push_notice_text(
+                NoticeLevel::Info,
+                self.i18n
+                    .text_args("mcp-prompt-submitted", &[("name", name)]),
+            ),
+            Err(error) => self.error = Some(error.notice()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_skill(
+        &mut self,
+        name: &str,
+        text: &str,
+        allowed_tools: &[String],
+        model: Option<String>,
+        effort: Option<String>,
+        fork: bool,
+        agent: Option<String>,
+    ) -> bool {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return true;
+        };
+        if fork {
+            match core.fork_skill(name, text, agent) {
+                Ok(()) => self.push_notice_text(
+                    NoticeLevel::Info,
+                    self.i18n.text_args("skill-forked", &[("name", name)]),
+                ),
+                Err(error) => self.error = Some(error.notice()),
+            }
+            return true;
+        }
+        if let Err(error) = core.grant_tools(allowed_tools) {
+            self.error = Some(error.notice());
+            return true;
+        }
+        if model.is_some() || effort.is_some() {
+            if let Err(error) = core.set_model_override(model, effort) {
+                self.error = Some(error.notice());
+                return true;
+            }
+        }
+        if let Err(error) = core.record_skill(name, text) {
+            self.error = Some(error.notice());
+            return true;
+        }
+        false
     }
 
     fn run_panel(&mut self, panel: Panel, args: &str) {
@@ -2818,6 +2926,27 @@ impl App {
                     .map(|(bucket, count)| format!("{bucket}: {count}"))
                     .collect::<Vec<_>>()
                     .join(" · ");
+                let latency = self.i18n.text_args(
+                    "panel-latency",
+                    &[
+                        ("llm", &self.metrics.llm_ms.to_string()),
+                        ("tool", &self.metrics.tool_ms.to_string()),
+                        ("turn", &self.metrics.turn_ms.to_string()),
+                    ],
+                );
+                let window = self
+                    .metrics
+                    .context_window
+                    .map_or_else(|| "—".to_string(), |window| window.to_string());
+                let percent = format!("{:.1}", self.metrics.context_percent);
+                let context = self.i18n.text_args(
+                    "panel-context",
+                    &[
+                        ("used", &self.metrics.context_tokens.to_string()),
+                        ("window", &window),
+                        ("percent", &percent),
+                    ],
+                );
                 let lines = vec![
                     format!("{}: {usage}", self.i18n.text("diagnostics-usage")),
                     format!("{}: {cost}", self.i18n.text("panel-cost-estimate")),
@@ -2830,6 +2959,8 @@ impl App {
                     cache,
                     auto,
                     breaks,
+                    latency,
+                    context,
                     format!("{}: {sizes}", self.i18n.text("panel-token-sizes")),
                     format!("{}: {}", self.i18n.text("panel-steps"), self.metrics.steps),
                     format!(
@@ -2969,9 +3100,29 @@ impl App {
             Builtin::Mcp => self.open_extensions(ExtensionTab::Mcp),
             Builtin::Discover => self.open_extensions(ExtensionTab::Market),
             Builtin::Compact => self.handle_action(Action::CompactSession),
+            Builtin::Rewind => self.rewind_files(),
             Builtin::Help => self.toggle_surface(Surface::Help),
             Builtin::Cancel => self.cancel_turn(),
             Builtin::Quit => self.should_quit = true,
+        }
+    }
+
+    fn rewind_files(&mut self) {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        match core.rewind_last_turn() {
+            Ok(count) => self.push_notice_text(
+                NoticeLevel::Success,
+                self.i18n
+                    .text_args("rewind-done", &[("count", &count.to_string())]),
+            ),
+            Err(error) => self.push_notice_text(
+                NoticeLevel::Error,
+                self.i18n
+                    .text_args("rewind-failed", &[("error", &error.to_string())]),
+            ),
         }
     }
 
@@ -3328,6 +3479,16 @@ impl App {
                             .position(|choice| choice == &current)
                             .map_or(0, |position| (position + 1) % setting.choices.len());
                         if let Some(choice) = setting.choices.get(next).cloned() {
+                            if setting.key == "permissions.mode"
+                                && choice.eq_ignore_ascii_case("bypass_permissions")
+                                && self.pending_bypass.as_deref() != Some(choice.as_str())
+                            {
+                                self.pending_bypass = Some(choice);
+                                self.settings_notice =
+                                    Some(self.i18n.text("settings-bypass-confirm"));
+                                return;
+                            }
+                            self.pending_bypass = None;
                             self.apply_setting(&setting.key, aox_api::SettingValue::Enum(choice));
                         }
                     }
@@ -3347,6 +3508,16 @@ impl App {
         let Some(setting) = self.settings_option(self.settings_selected).cloned() else {
             return;
         };
+        if setting.key == "permissions.mode"
+            && input.trim().eq_ignore_ascii_case("bypass_permissions")
+            && self.pending_bypass.as_deref() != Some(input.trim())
+        {
+            self.pending_bypass = Some(input.trim().to_string());
+            self.settings_notice = Some(self.i18n.text("settings-bypass-confirm"));
+            self.settings_edit = Some(input);
+            return;
+        }
+        self.pending_bypass = None;
         let value = match setting.kind {
             aox_config::options::SettingKind::Integer => match input.trim().parse::<i64>() {
                 Ok(value) => aox_api::SettingValue::Integer(value),
@@ -4073,6 +4244,25 @@ impl App {
                 }
                 self.refresh_mcp();
             }
+            Action::Char('x') | Action::Char('X') => {
+                let Some(server) = self.selected_mcp() else {
+                    return;
+                };
+                match self
+                    .ui
+                    .as_ref()
+                    .and_then(UiController::core)
+                    .map(|core| core.mcp_remove_server(&server.name))
+                {
+                    Some(Ok(())) => {
+                        self.mcp_notice = Some(format!("{} removed", server.name));
+                        self.mcp_error = None;
+                    }
+                    Some(Err(error)) => self.mcp_error = Some(error.to_string()),
+                    None => self.mcp_error = Some("no core is attached".to_string()),
+                }
+                self.refresh_mcp();
+            }
             Action::Char('b') | Action::Char('B') => {
                 match self
                     .ui
@@ -4171,6 +4361,65 @@ impl App {
                 self.plugin_selected = 0;
                 self.plugin_error = Some(error.to_string());
             }
+        }
+        self.reset_plugin_grant_edit();
+    }
+
+    fn reset_plugin_grant_edit(&mut self) {
+        self.plugin_grant_edit = self.plugins.get(self.plugin_selected).map(|plugin| {
+            plugin
+                .grant
+                .clone()
+                .unwrap_or_else(|| plugin.declared.clone())
+        });
+        self.plugin_grant_focus = self.plugin_grant_focus.min(9);
+    }
+
+    fn toggle_plugin_surface(&mut self) {
+        let focus = self.plugin_grant_focus;
+        let Some(surfaces) = &mut self.plugin_grant_edit else {
+            return;
+        };
+        match focus {
+            0 => surfaces.tools = !surfaces.tools,
+            1 => surfaces.resources = !surfaces.resources,
+            2 => surfaces.instructions = !surfaces.instructions,
+            3 => surfaces.commands = !surfaces.commands,
+            4 => surfaces.skills = !surfaces.skills,
+            5 => surfaces.agents = !surfaces.agents,
+            6 => surfaces.hooks = !surfaces.hooks,
+            7 => surfaces.lsp = !surfaces.lsp,
+            8 => surfaces.prompt_sections = !surfaces.prompt_sections,
+            9 => {
+                surfaces.sandbox = match surfaces.sandbox.as_str() {
+                    "read-only" => "workspace-write",
+                    "workspace-write" => "off",
+                    _ => "read-only",
+                }
+                .to_string();
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_plugin_grant(&mut self) {
+        let Some(surfaces) = self.plugin_grant_edit.clone() else {
+            return;
+        };
+        let Some(id) = self
+            .plugins
+            .get(self.plugin_selected)
+            .map(|plugin| plugin.id.clone())
+        else {
+            return;
+        };
+        self.plugin_error = None;
+        match aox_api::enable_plugin_with_surfaces(&id, surfaces) {
+            Ok(_) => {
+                self.refresh_plugins();
+                self.plugin_notice = Some(self.i18n.text("plugins-grant-saved"));
+            }
+            Err(error) => self.plugin_error = Some(error.to_string()),
         }
     }
 
@@ -4358,12 +4607,24 @@ impl App {
         }
         match action {
             Action::Escape | Action::CloseHelp => self.close_surface(Surface::Extensions),
-            Action::Up => self.plugin_selected = self.plugin_selected.saturating_sub(1),
+            Action::Up => {
+                self.plugin_selected = self.plugin_selected.saturating_sub(1);
+                self.reset_plugin_grant_edit();
+            }
             Action::Down => {
                 if !self.plugins.is_empty() {
                     self.plugin_selected = (self.plugin_selected + 1).min(self.plugins.len() - 1);
                 }
+                self.reset_plugin_grant_edit();
             }
+            Action::Char('[') => {
+                self.plugin_grant_focus = self.plugin_grant_focus.saturating_sub(1);
+            }
+            Action::Char(']') => {
+                self.plugin_grant_focus = (self.plugin_grant_focus + 1).min(9);
+            }
+            Action::Char(' ') => self.toggle_plugin_surface(),
+            Action::Char('g') | Action::Char('G') => self.apply_plugin_grant(),
             Action::Char('e') | Action::Char('E') => {
                 self.run_plugin_action(|id| aox_api::enable_plugin(id).map(|_| ()));
             }
@@ -4448,6 +4709,7 @@ impl App {
                 self.refresh_plugins();
                 if let Some(index) = self.plugins.iter().position(|view| view.id == plugin.id) {
                     self.plugin_selected = index;
+                    self.reset_plugin_grant_edit();
                 }
             }
             Err(error) => {
@@ -4842,6 +5104,13 @@ impl App {
         let Some(approval) = self.pending_approval.clone() else {
             return;
         };
+        if outcome.is_allowed() && now_ms() < self.approval_armed_at {
+            self.push_notice_text(
+                NoticeLevel::Warning,
+                self.i18n.text("notice-approval-arming"),
+            );
+            return;
+        }
         let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
             self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
             return;
@@ -5084,6 +5353,77 @@ mod tests {
         );
         app.handle_action(Action::Escape);
         assert!(app.directory_picker.is_none());
+    }
+
+    #[test]
+    fn plugin_grant_editor_toggles_surfaces() {
+        let mut app = app();
+        app.plugin_grant_edit = Some(aox_api::PluginSurfaceView {
+            sandbox: "read-only".to_string(),
+            ..aox_api::PluginSurfaceView::default()
+        });
+        app.plugin_grant_focus = 0;
+        app.toggle_plugin_surface();
+        assert!(app.plugin_grant_edit.as_ref().unwrap().tools);
+        app.plugin_grant_focus = 9;
+        app.toggle_plugin_surface();
+        assert_eq!(
+            app.plugin_grant_edit.as_ref().unwrap().sandbox,
+            "workspace-write"
+        );
+        app.toggle_plugin_surface();
+        assert_eq!(app.plugin_grant_edit.as_ref().unwrap().sandbox, "off");
+    }
+
+    #[test]
+    fn a_new_approval_ignores_confirm_keys_until_armed() {
+        let mut app = app();
+        app.set_approval_arm_ms(10_000);
+        app.pending_approval = Some(ApprovalView {
+            id: aox_api::ApprovalId::new(),
+            call_id: aox_api::ToolCallId::new("call-1").unwrap(),
+            tool_name: "write_file".to_string(),
+            reason: "test".to_string(),
+            input: serde_json::json!({}),
+            rule_preview: String::new(),
+        });
+        app.approval_armed_at = now_ms().saturating_add(10_000);
+        app.respond_approval(ApprovalOutcome::AllowedOnce);
+        assert!(app.pending_approval.is_some());
+        assert!(app
+            .notices
+            .items()
+            .iter()
+            .any(|notice| notice.message.contains("unlock")));
+    }
+
+    #[test]
+    fn bypass_mode_needs_a_second_confirmation() {
+        let mut app = app();
+        app.settings_view = Some(aox_api::SettingsView {
+            settings: vec![aox_api::SettingView {
+                key: "permissions.mode".to_string(),
+                group: "permissions".to_string(),
+                label_key: "settings-permission".to_string(),
+                description_key: "settings-permission-desc".to_string(),
+                kind: aox_config::options::SettingKind::Enum,
+                hot: aox_config::options::SettingHot::Live,
+                value: aox_api::SettingValue::Enum("auto".to_string()),
+                choices: vec!["auto".to_string(), "bypass_permissions".to_string()],
+                min: None,
+                max: None,
+                advanced: false,
+            }],
+        });
+        app.settings_selected = 2;
+        app.settings_edit = Some("bypass_permissions".to_string());
+        app.apply_settings_edit();
+        assert_eq!(app.pending_bypass.as_deref(), Some("bypass_permissions"));
+        assert!(app
+            .settings_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Enter again")));
+        assert!(app.settings_edit.is_some());
     }
 
     #[test]

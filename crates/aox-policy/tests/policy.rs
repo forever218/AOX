@@ -192,6 +192,34 @@ fn bypass_allows_ordinary_shell_but_not_protected_paths() {
 }
 
 #[test]
+fn bypass_still_honors_managed_ask_rules() {
+    let temp = TempDir::new().unwrap();
+    let mut rules = RuleSet::default();
+    rules.add(rule(
+        PermissionRuleSource::Policy,
+        PermissionBehavior::Ask,
+        "shell",
+    ));
+    let engine = PolicyEngine::new(PermissionMode::BypassPermissions, rules, temp.path());
+    let request = PolicyRequest::new(
+        "shell",
+        json!({"command": "echo hi"}),
+        temp.path().to_string_lossy(),
+    )
+    .with_content("echo hi");
+    assert_eq!(engine.check(&request).behavior(), PermissionBehavior::Ask);
+
+    let mut rules = RuleSet::default();
+    rules.add(rule(
+        PermissionRuleSource::User,
+        PermissionBehavior::Ask,
+        "shell",
+    ));
+    let engine = PolicyEngine::new(PermissionMode::BypassPermissions, rules, temp.path());
+    assert_eq!(engine.check(&request).behavior(), PermissionBehavior::Allow);
+}
+
+#[test]
 fn path_policy_boundaries_and_protected_paths() {
     let workspace = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
@@ -404,6 +432,18 @@ fn shell_read_only_allowlist_is_flag_aware() {
     ));
     assert!(matches!(
         ShellPolicy.check("git status && ls", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("cat note.txt > out.txt", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("ls 2>/dev/null", cwd, cwd),
+        SafetyVerdict::Ask(_)
+    ));
+    assert!(matches!(
+        ShellPolicy.check("cat note.txt < other.txt", cwd, cwd),
         SafetyVerdict::Ask(_)
     ));
     assert!(matches!(

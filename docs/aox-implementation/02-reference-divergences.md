@@ -3192,3 +3192,348 @@ without adding an in-process browser stack.
 Reason: V2-41 requires ordered id-addressed patch layers, named profiles,
 durable selection, reversible entries, fail-closed unknown ids, and no plugin
 runtime.
+
+## D-107 Wave 1 capability isolation and replay fixes (2026-12-02)
+
+- Project config capability isolation. `reject_project_widening` now rejects
+  project-defined `[[hooks]]`, `[lsp]` servers, `[subagent.acp]`, and
+  `[plugins].market_index`, in addition to providers, allow rules, relaxed
+  modes, MCP servers, and profiles. These keys are code-execution or
+  distribution surfaces and must stay user-level or `--config`-level. Trust
+  remains an explicit grant; the guard removes the undocumented capability
+  widening that trust used to carry.
+- Hook-rewritten input is re-policed. A `PermissionRequest` hook may return
+  `updatedInput`, but the updated input is now re-evaluated through the policy
+  engine. A new deny refuses the call, a new ask requires the approval gate, and
+  the hook's allow cannot bypass either. The re-evaluation records a
+  `PolicyDecided` event when the engine produces an audit.
+- Automatic compaction prefers session memory. Both automatic paths pass
+  `prefer_session_memory = true`; a current session-memory digest is used
+  directly, and an LLM summary is the fallback. The compaction marker's
+  `fallback` field now reports whether memory was a fallback (`true`) or the
+  preferred source (`false`), not the caller's preference flag.
+- The summary prefix is no longer excerpted. `plan_compaction` keeps the full
+  summarized messages, so `summary_request` reuses a byte-identical
+  conversation prefix and only appends the instruction. Tool-result pruning
+  remains a separate pre-request/compaction step.
+- Approval decisions are flushed before an always-allow session rule is
+  installed, so a later writer failure cannot leave an active unlogged rule.
+- Plugin contribution consumers are wired. Enabled, granted plugin manifests
+  now load command markdown, skill directories, agent markdown, hook JSON,
+  LSP JSON, and prompt sections into the runtime. Commands/skills/agents are
+  below user/project precedence; prompt sections are framed untrusted context;
+  hooks and LSP servers execute at user trust; plugin LSP env values are literal
+  and cannot resolve credential references. This supersedes D-54's deferred
+  consumers.
+- Tool-result replacements are frozen once sent. The aggregate budget builds a
+  `ContentReplacementState` from results earlier than the latest
+  `RequestHeader` and skips those call ids. Results that were already visible
+  to a dispatched request keep their text; only fresh results are replaced.
+
+Reason: close the audit's high-severity trust finding and the three context
+fidelity gaps without changing the log-truth, deny-first, or fail-closed
+architecture.
+
+## D-108 Wave 2 observability, cache, and scheduling (2026-12-02)
+
+- Anthropic requests now carry one message-level `cache_control` breakpoint on
+  the last message (inside the last text/tool-result content block), in addition
+  to the stable system/tools prefix. A long session reuses its conversation
+  prefix instead of only the instruction prefix.
+- Metrics gained LLM/tool/turn wall times, timed-turn counts, latest context
+  tokens/window/occupancy, and an input/output/cache breakdown. F3 shows the
+  latency and occupancy inline with the runtime and usage rows.
+- `TelemetrySink`/`JsonlTelemetry` provide an optional, redacted copy-consumer
+  for committed session events. The session log stays authoritative; there is
+  still no OTLP/remote collector or durable outbox.
+- The schedule store takes a lifetime owner lock (`<store>.lock`). A second
+  process fails closed instead of firing and rewriting the same durable tasks;
+  `shutdown` releases the lock so an in-process restart can reopen it.
+- MCP instructions are read from the live manager on every context build, so
+  connect/disconnect changes produce context-snapshot deltas instead of a
+  construction-time snapshot.
+- Bypass permission mode still honors managed-policy tool ask rules; user ask
+  rules remain bypassable by the explicit bypass mode.
+
+Reason: close the audit's observability, cache, and scheduling gaps without
+adding a second store, a remote collector, or a new runtime.
+
+## D-109 Nested delegation and file rewind (2026-12-02)
+
+- Nested delegation. The CC reference exposes its task/agent tools to children
+  subject to the delegation depth limit. AOX now registers the task tool, the
+  durable agent catalog tools, and a session-scoped `task` allow rule in a
+  child whose depth is below `[subagent] max-depth`; the child's prompt states
+  whether it may delegate further. The rule is created only for that child
+  policy, so a preset that disallows `task` never gains delegation by being
+  spawned. Unlike CC's global tool pool, a child still assembles from the
+  in-process provider registry, so an ACP provider remains unavailable below
+  the root unless it is registered for that child.
+- File rewind. The CC reference stores file-history backups under the user
+  configuration directory and records a `file-history-snapshot` message in the
+  transcript. AOX keeps snapshots in a per-session sidecar,
+  `<session>.file-history/history.jsonl` plus content-addressed `blobs/`, so the
+  session log remains the only message store and rewind state never enters the
+  model surface. `write_file`/`edit_file` record prior bytes after policy and
+  approval; `/rewind` restores the contiguous records of the latest turn
+  newest-first and deletes files the turn created. Divergences: only one turn
+  can be rewound (no checkpoint picker), shell mutations are not snapshotted,
+  and a child session keeps its own history rather than sharing the parent's
+  checkpoint.
+
+Reason: add CC's rewind and nested-delegation capabilities without introducing
+a second mutable message store or widening a preset's tool scope.
+
+## D-110 Managed mode locks, observability, and live progress (2026-12-02)
+
+- Managed policy `[modes]` locks. A policy file may set `allow_bypass = false`
+  or `allow_auto = false`. The core clamps a configured, resumed, or reloaded
+  mode to `default`, hides locked choices from settings, and rejects a locked
+  transition through the settings, SDK, and ACP boundaries. Managed ask rules
+  still apply in bypass. Diagnostics names the locking policy source.
+- Approval arming and bypass confirmation. A new approval ignores approving
+  keys (Enter, `y`, `a`) for `ui.approval_arming_ms` (default 750); deny keys
+  stay immediate. Repeated key events never approve. Selecting bypass in
+  settings or the permission row requires a second confirmation.
+- OTLP telemetry. `OtlpTelemetry` maps redacted session events to OTLP/HTTP
+  JSON logs with a bounded queue and batch/time flush. It is opt-in through
+  `AOX_OTLP_ENDPOINT`; the session log remains authoritative and no durable
+  outbox is added. Headers come from `AOX_OTLP_HEADERS` and reject line breaks.
+- Session query. `JsonlSessionStore::query` filters summaries by cwd/model and
+  scans message text with bounded snippets; the SDK exposes `sessions/query`.
+  This is deliberately a streaming scan, not a second full-text index.
+- Request prompt logging. Every system prompt is logged once per digest as an
+  ignorable `request_system` custom event, so a request can be reconstructed
+  from the log without logging credentials. Compaction summaries already log
+  their envelope.
+- Full policy ledger. `PolicyEngine::decision_with_audit` now returns an audit
+  for every mode, not only Auto; `PolicyDecided` carries the mode, reason, and
+  signals. Decision ordering is unchanged.
+- Trace rotation. `AOX_DIAGNOSTICS_LEVEL` filters by severity, the JSONL trace
+  rotates at 8 MiB to `<name>.1`, and request/compaction lifecycle events are
+  recorded as metadata only.
+- Live child progress. The task registry records the last tool/assistant
+  activity and recent tools while a child runs; a durable child with an open
+  turn is marked interrupted. The parent model still receives only the
+  settlement notice, matching the CC sidechain boundary.
+
+Reason: close the managed-policy, observability, and progress gaps without a
+second message store, a full-text index, or exposing child transcripts to the
+parent model.
+
+## D-111 Prompt cache, web tools, hook SSRF, and budget continuation (2026-12-02)
+
+- Prompt cache policy. `[cache]` selects enabled, TTL (`5m`/`1h`), the global
+  scope, and the message breakpoint. The Anthropic adapter marks the whole
+  system block when there is no cache boundary (previously such a request
+  emitted no marker) and never emits a marker when caching is disabled.
+- Web tools. `[web] enabled = true` registers `web_fetch`; a configured
+  `search_endpoint` additionally registers `web_search`. Both are open-world
+  tools. A hostname is resolved once, every resolved address must be public,
+  and the resolved addresses are pinned for the connection; a trailing root
+  dot is stripped, single-label hosts and URL credentials are refused, and
+  IPv4-mapped/CGNAT/reserved literals are rejected. Redirects are followed only
+  within the same scheme, port, and host (with or without `www.`); a cross-host
+  redirect returns a `REDIRECT DETECTED` result so the model must make a new,
+  separately approved call, matching the reference. HTML conversion removes
+  active and hidden elements and decodes entities, and every fetched or
+  searched result is prefixed with an untrusted-content notice and a truncation
+  footer. AOX does not run a secondary summarization model; it returns bounded
+  extracted text. They are absent by default.
+- Hook SSRF. HTTP hooks reject loopback, private, link-local, CGNAT, reserved,
+  multicast, and IPv4-mapped targets unless `allow_private = true`; hostnames
+  are resolved and pinned after the check, and redirects are never followed.
+  Tool failures fire the new `PostToolUseFailure` event in addition to
+  `PostToolUse`; the hook protocol is unchanged.
+- Crash notice requeue. A reopened core builds a stable settlement notice for
+  every catalogued child that settled or was interrupted without a matching
+  notice message id (`subagent-notice:<child>`), so the parent learns about a
+  child once without a second store.
+- Token-budget continuation. `[agent] token_budget` counts only generated
+  output tokens, continues a finished no-tool-call response below 90% of the
+  budget, records an `aox.budget` custom event and a plugin nudge, and relies
+  on the reference's diminishing-returns rule instead of a fixed continuation
+  cap. Stop/SubagentStop hooks run at each no-tool completion before the
+  budget decision; `preventContinuation` or `continue: false` ends the turn.
+  Subagents do not inherit the budget.
+
+Reason: close CC's cache/web/hook-surface gaps and the long-task budget gap
+without adding a second store, an in-process plugin runtime, or unvalidated
+network access.
+
+## D-112 MCP prompt commands and forked skills (2026-12-02)
+
+- MCP prompts. `prompts/list` is captured at connect and refreshed on
+  reconnect. Each prompt becomes a `server:prompt` slash command; its arguments
+  are `key=value` pairs, or the prompt's single declared argument when the user
+  supplies bare text. The TUI fetches the prompt off-thread and submits the
+  rendered text as an `aox.mcp` notice; the SDK exposes the same action as
+  `kind: "mcp_prompt"`. Prompt names are sanitized to lowercase command
+  components. Unlike the reference's client-side prompt picker, AOX has one
+  command registry shared by the TUI and SDK.
+- Forked skills. `SKILL.md` now parses `effort`. An inline slash invocation
+  grants the declared tools and applies `model`/`effort` before running;
+  `context: fork` starts a child through the subagent provider and delivers the
+  report as an `aox.skill` notice instead of inlining the body. A fork never
+  mutates the parent session's grants or model route. An inline invocation
+  still records the body for post-compaction restoration. The parent turn does
+  not wait for the fork. Passing the skill's tools/model to the fork child is
+  not yet wired; the child uses its agent preset.
+
+Reason: expose the reference's MCP prompt and forked-skill surfaces without a
+second command system or a blocking child call in the TUI.
+
+## D-113 Foreground conversion and per-surface grants (2026-12-02)
+
+- Foreground-to-background conversion. A foreground shell with an attached job
+  service starts in the same registry as a background job; if it is still
+  running when the tool timeout expires, the tool returns a successful "still
+  running as job <id>" result and the job keeps its output ring. A terminal
+  foreground wait consumes and removes the record, so `job_list` does not show
+  commands whose result already returned. `wait_agent` detaches on timeout
+  instead of returning `Timeout`, leaving the child running until its
+  settlement notice.
+- Per-surface plugin grants. The TUI plugin panel edits a grant surface by
+  surface (including the sandbox mode) and applies it through
+  `enable_plugin_with_surfaces`; the registry still rejects any surface the
+  manifest did not declare, and an unsandboxed grant needs the explicit
+  acknowledgement. This replaces the previous all-or-nothing enable path for
+  hosts that can present the details.
+
+Reason: close the long-task conversion and grant-visibility gaps without a
+second job store or a broader plugin authority.
+
+## D-114 MCP sampling, roots, and removal (2026-12-02)
+
+- The MCP client advertises `sampling` and `roots`. `sampling/createMessage`
+  is routed to a host handler backed by the current LLM adapter; text content
+  is mapped to a `ModelRequest` and the result is returned as an assistant
+  text block. `roots/list` returns one file root for the session workspace.
+  Neither the request nor the response enters the session surface.
+- `remove_server` closes the connection, removes the configuration from the
+  live manager, drops its prompts, and republishes the tool snapshot; the TUI
+  MCP panel binds `x`. The reference exposes the same removal surface.
+- AOX remains an MCP client. MCP server mode and the legacy HTTP+SSE client
+  transport are explicit non-goals in ADR-013; stdio, Streamable HTTP, and
+  WebSocket remain supported.
+
+Reason: complete the client-side MCP parity that does not require AOX to host
+MCP servers or keep a superseded transport.
+
+## D-115 Memory hierarchy and age (2026-12-02)
+
+- `MemoryStore` merges managed (`%PROGRAMDATA%/AOX/memory`), user
+  (`~/.config/aox/memory`), and project (`<workspace>/.aox/memory`) roots.
+  Levels are ordered managed > user > project in the merged index and recall
+  scoring; only the project level is writable. A multi-level index carries a
+  per-level age heading. The default roots participate only when the directory
+  exists, so an unprovisioned machine keeps the previous project-only behavior.
+- This is a lexical, deterministic hierarchy rather than the reference's
+  model-selected memory recall and background consolidation. The provider seam
+  is unchanged, so an embedder can still replace recall and post-compaction
+  restoration.
+
+Reason: add the reference's memory levels and freshness without adding a
+second index store or a background model call.
+
+## D-116 Fidelity review corrections (2026-12-03)
+
+- File rewind. The sidecar record distinguishes `Absent`, `Stored`, and
+  `Unavailable` pre-write states. A failed read or blob write is recorded as
+  unavailable and makes rewind refuse that path before mutating anything; a
+  missing blob must never be read as "the file did not exist". The newest
+  after-digest for a path is used for the external-change check, the earliest
+  before-image is restored, all paths are validated before the first mutation,
+  and the caller passes the session's latest completed turn so a turn that
+  changed nothing cannot rewind an older one. This is the per-turn equivalent
+  of the reference's one-backup-per-file snapshot.
+- Managed mode gate. The agent holds a host-installed mode gate backed by the
+  live managed-mode set. Plan approval, resume, and direct mode changes consult
+  it, so a locked Auto/Bypass mode cannot return through plan approval after a
+  policy reload; plan approval falls back to Default. Subagent factories share
+  the parent's live mode instead of the mode captured at session open.
+- Nested delegation. A child's `task` catalog is filtered to presets within the
+  child's effective capabilities: a read-only child sees only read-only
+  presets, and a child without shell cannot launch a shell preset. Built-in
+  explore/review/plan presets explicitly disallow `task`, `write_file`,
+  `edit_file`, and `shell`. This is the reference's tool-intersection rule.
+- MCP prompts. A fetched prompt is delivered through the host notice path as
+  `aox.mcp`; the previous user-message path was rejected by the queue's source
+  check, so successful prompts were discarded.
+- Plugin skills. `SkillRegistry` reads `SKILL.md` directly from a root as well
+  as scanning child directories, so a granted plugin skill directory is
+  discoverable while catalog roots keep working.
+- Context pressure. Metrics keep provider prompt pressure and signed surface
+  movement separately, sample the surface at each usage event, add assistant
+  output tokens, reset on compaction summaries, and clamp the displayed
+  percentage. A resumed session therefore does not show a frozen last-response
+  total.
+- OTLP. When the host opens a core without a Tokio runtime (the TUI main
+  thread), the telemetry sink receives its own thread and current-thread
+  runtime instead of being silently dropped.
+- Schedules. A read-only core never opens the store, takes the owner lock, runs
+  catch-up, or starts the timer. A failed delivery is not retried on every
+  tick; the failed occurrence is remembered, recurring tasks advance, one-shot
+  tasks end, and only `run_now` or the next natural occurrence retries.
+  Deliveries reserve their message id before the attempt, so a retry reuses the
+  same identity and the target inbox deduplicates it. `list` reports an
+  unavailable store instead of showing an empty list.
+- Budget continuation and Stop hooks. Stop/SubagentStop hooks run at every
+  no-tool completion before the budget decision, and `preventContinuation` or
+  `continue: false` ends the turn. Output-token accounting, the nudge wording,
+  and the removal of a fixed continuation cap follow the reference.
+- Frozen replacement ledger. One `ContentReplacementState` lives for the
+  conversation; once a request containing a result is dispatched, that result
+  is frozen and cannot be replaced retroactively. The previous header-only
+  heuristic is used only to seed a resumed conversation.
+
+Reason: align the reviewed subsystems with the reference implementations'
+actual state models and failure behavior instead of effect-equivalent
+approximations.
+
+## D-117 Attachment taxonomy and at-mentions (2026-12-03)
+
+- `AttachmentSource` distinguishes mentioned files, IDE selections,
+  diagnostics, changed files, and task status. `render_context_attachments`
+  renders whole entries under one 32 KiB budget and sixteen-entry cap; a
+  per-request image cap remains `MAX_MEDIA_PER_REQUEST`.
+- A user message's `@path` mentions are expanded into bounded, workspace-only
+  text. Absolute paths outside the workspace, binary files, and missing files
+  are ignored. `CoreHandle::submit_message_with_attachments` lets an IDE,
+  diagnostics source, changed-file list, or task board supply the remaining
+  sources through the same renderer.
+- Unlike the reference, AOX does not parse IDE-specific protocols; it exposes
+  one typed host seam, and the TUI only produces mentioned-file context today.
+
+Reason: add the reference's attachment sources without coupling the core to a
+specific editor protocol or a second message store.
+
+## D-118 Profile capability composition (2026-12-03)
+
+- A named profile keeps its ordered Rust patch ids and may add five optional
+  ordered capability lists: plugins, MCP servers, hooks, skills, and agent
+  presets. Absent means "leave as assembled"; present (including empty) is an
+  exact allowlist. Existing patch semantics are unchanged.
+- Capability references are identities already present in the assembled
+  session: plugin manifest ids, MCP server names, skill names, preset names,
+  config hook ids, and host-assigned plugin hook ids. Plugin contributions are
+  attributed with their plugin id at load, so a profile can rebuild the
+  plugin-derived set without re-reading the registry or duplicating hooks/LSP/
+  MCP servers/roots/files/sections.
+- Selection can only narrow. It cannot enable a disabled plugin, install or
+  approve a market/MCP item, define a hook/skill/preset, or widen a plugin
+  grant. Unknown, duplicate, disabled-plugin, unselected-plugin, and over-cap
+  references fail the open before the session directory is created; reopening
+  fails closed if a referenced item disappeared.
+- Ordering: plugin list order is contribution flattening order; MCP list order
+  is the configured vector order (the manager still keys by name); hook list
+  order is hook execution order; skill and agent list order is catalog order.
+  Config hooks without an explicit id are not addressable and are dropped when
+  a hooks list is present.
+
+Reason: DSH composes capabilities from bundle packages and executable
+configuration; CC merges plugin contributions implicitly by source. AOX keeps
+profiles data-only and the Rust patch registry closed, but exposes the same
+selection/ordering freedom over the already-authorized set, with fail-closed
+validation instead of warn-and-skip. There are no bundle packages, config
+expressions, groups/includes, or live recomposition.

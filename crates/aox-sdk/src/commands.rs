@@ -11,9 +11,10 @@ pub(crate) fn sdk_command(command: &CommandSpec) -> bool {
     match &command.action {
         CommandAction::Prompt(_) => true,
         CommandAction::Local(LocalCommand::Skill { .. }) => true,
+        CommandAction::Local(LocalCommand::McpPrompt { .. }) => true,
         CommandAction::Local(LocalCommand::Builtin(builtin)) => matches!(
             builtin,
-            Builtin::Plan | Builtin::Goal | Builtin::Compact | Builtin::Cancel
+            Builtin::Plan | Builtin::Goal | Builtin::Compact | Builtin::Rewind | Builtin::Cancel
         ),
         CommandAction::Panel(_) => false,
     }
@@ -23,6 +24,7 @@ pub(crate) fn describe(command: &CommandSpec) -> Value {
     let kind = match &command.action {
         CommandAction::Prompt(_) => "prompt",
         CommandAction::Local(LocalCommand::Skill { .. }) => "skill",
+        CommandAction::Local(LocalCommand::McpPrompt { .. }) => "mcp_prompt",
         CommandAction::Local(LocalCommand::Builtin(_)) => "native",
         CommandAction::Panel(_) => "panel",
     };

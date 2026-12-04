@@ -177,6 +177,7 @@ error_taxonomy! {
     ContentFilter => "CONTENT_FILTER" : ErrorContentFilter => "error-content-filter", "The model provider filtered the content.";
     ContentRefused => "CONTENT_REFUSED" : ErrorContentRefused => "error-content-refused", "The model refused the request.";
     ContextWindowExceeded => "CONTEXT_WINDOW_EXCEEDED" : ErrorContextWindowExceeded => "error-context-window-exceeded", "The request exceeds the model context window.";
+    MediaTooLarge => "MEDIA_TOO_LARGE" : ErrorMediaTooLarge => "error-media-too-large", "The request media is too large for the provider.";
     EmptyResponse => "EMPTY_RESPONSE" : ErrorEmptyResponse => "error-empty-response", "The model returned an empty response.";
     HttpClient => "HTTP_CLIENT" : ErrorHttpClient => "error-http-client", "The model provider client could not be created.";
     HttpError => "HTTP_ERROR" : ErrorHttpError => "error-http-error", "The model provider returned an HTTP error.";
@@ -543,6 +544,7 @@ mod tests {
             "CONTENT_FILTER",
             "CONTENT_REFUSED",
             "CONTEXT_WINDOW_EXCEEDED",
+            "MEDIA_TOO_LARGE",
             "EMPTY_RESPONSE",
             "HTTP_CLIENT",
             "HTTP_ERROR",
@@ -693,6 +695,7 @@ mod tests {
             "error-content-filter",
             "error-content-refused",
             "error-context-window-exceeded",
+            "error-media-too-large",
             "error-empty-response",
             "error-http-client",
             "error-http-error",

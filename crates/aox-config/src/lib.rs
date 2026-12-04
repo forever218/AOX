@@ -23,6 +23,10 @@ pub struct AoxConfig {
     #[serde(default)]
     pub tools: ToolSettings,
     #[serde(default)]
+    pub cache: CacheSettings,
+    #[serde(default)]
+    pub web: WebSettings,
+    #[serde(default)]
     pub compaction: CompactionSettings,
     #[serde(default)]
     pub session: SessionSettings,
@@ -42,6 +46,85 @@ pub struct AoxConfig {
     pub profiles: ProfilesSettings,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheTtl {
+    #[default]
+    FiveMinutes,
+    OneHour,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheScope {
+    #[default]
+    Org,
+    Global,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CacheSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ttl: CacheTtl,
+    #[serde(default)]
+    pub scope: CacheScope,
+    #[serde(default = "default_true")]
+    pub message_breakpoint: bool,
+}
+
+impl Default for CacheSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ttl: CacheTtl::FiveMinutes,
+            scope: CacheScope::Org,
+            message_breakpoint: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WebSettings {
+    /// Web tools are absent unless the host enables this table.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default = "default_web_max_bytes")]
+    pub max_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_api_key_env: Option<String>,
+    #[serde(default = "default_web_timeout_ms")]
+    pub request_timeout_ms: u64,
+}
+
+const fn default_web_max_bytes() -> usize {
+    1024 * 1024
+}
+
+const fn default_web_timeout_ms() -> u64 {
+    30_000
+}
+
+impl Default for WebSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_hosts: Vec::new(),
+            max_bytes: default_web_max_bytes(),
+            search_endpoint: None,
+            search_api_key_env: None,
+            request_timeout_ms: default_web_timeout_ms(),
+        }
+    }
+}
+
 /// Named, ordered profile definitions over registered patch ids.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -59,13 +142,53 @@ pub struct ProfileDefinition {
     /// Patch ids applied in order; ids are resolved by the runtime registry.
     #[serde(default)]
     pub patches: Vec<String>,
+    /// Ordered plugin ids; `None` keeps every enabled plugin, `Some([])` keeps
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<String>>,
+    /// Ordered MCP server names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<String>>,
+    /// Ordered hook ids. Plugin hooks use `plugin:<id>/<path>#<index>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<Vec<String>>,
+    /// Ordered skill names from the merged skill catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+    /// Ordered agent preset names from the merged preset catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
 }
 
-/// One resolved profile: its name and ordered patch ids.
+/// Ordered, optional capability selections. Absent means "leave this kind as
+/// assembled"; present means an exact allowlist in the listed order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileCapabilities {
+    pub plugins: Option<Vec<String>>,
+    pub mcp_servers: Option<Vec<String>>,
+    pub hooks: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
+    pub agents: Option<Vec<String>>,
+}
+
+impl ProfileCapabilities {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_none()
+            && self.mcp_servers.is_none()
+            && self.hooks.is_none()
+            && self.skills.is_none()
+            && self.agents.is_none()
+    }
+}
+
+/// One resolved profile: its name, ordered patch ids, and ordered capability
+/// selections.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfilePlan {
     pub name: String,
     pub patches: Vec<String>,
+    pub capabilities: ProfileCapabilities,
 }
 
 /// Resolves the requested profile, or the configured active profile.
@@ -89,11 +212,18 @@ pub fn resolve_profile(
             message: format!("unknown profile: {name}"),
         });
     };
-    if definition.patches.is_empty() {
+    let capabilities = ProfileCapabilities {
+        plugins: definition.plugins.clone(),
+        mcp_servers: definition.mcp_servers.clone(),
+        hooks: definition.hooks.clone(),
+        skills: definition.skills.clone(),
+        agents: definition.agents.clone(),
+    };
+    if definition.patches.is_empty() && capabilities.is_empty() {
         return Err(ConfigError {
             origin: ConfigSource::User,
-            key: format!("profiles.definitions.{name}.patches"),
-            message: "a profile must name at least one patch".to_string(),
+            key: format!("profiles.definitions.{name}"),
+            message: "a profile must name at least one patch or capability list".to_string(),
         });
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -113,10 +243,60 @@ pub fn resolve_profile(
             });
         }
     }
+    for (field, refs) in [
+        ("plugins", &capabilities.plugins),
+        ("mcp_servers", &capabilities.mcp_servers),
+        ("hooks", &capabilities.hooks),
+        ("skills", &capabilities.skills),
+        ("agents", &capabilities.agents),
+    ] {
+        validate_profile_refs(&name, field, refs.as_deref())?;
+    }
     Ok(Some(ProfilePlan {
         name,
         patches: definition.patches.clone(),
+        capabilities,
     }))
+}
+
+fn validate_profile_refs(
+    profile: &str,
+    field: &str,
+    refs: Option<&[String]>,
+) -> Result<(), ConfigError> {
+    let Some(refs) = refs else {
+        return Ok(());
+    };
+    if refs.len() > 64 {
+        return Err(ConfigError {
+            origin: ConfigSource::User,
+            key: format!("profiles.definitions.{profile}.{field}"),
+            message: "a capability list may name at most 64 references".to_string(),
+        });
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for reference in refs {
+        if reference.is_empty()
+            || reference.chars().count() > 128
+            || reference
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(ConfigError {
+                origin: ConfigSource::User,
+                key: format!("profiles.definitions.{profile}.{field}"),
+                message: format!("invalid capability reference: {reference:?}"),
+            });
+        }
+        if !seen.insert(reference) {
+            return Err(ConfigError {
+                origin: ConfigSource::User,
+                key: format!("profiles.definitions.{profile}.{field}"),
+                message: format!("duplicate capability reference: {reference}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Resolves the legacy route or validates the named provider catalog.
@@ -736,6 +916,9 @@ pub struct AgentSettings {
     /// Unset selects the model catalog default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Continue a finished turn while it stays below this token budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u64>,
     #[serde(default = "default_idle_timeout_ms")]
     pub idle_timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -760,6 +943,7 @@ impl Default for AgentSettings {
             max_retries: default_max_retries(),
             reasoning_effort: None,
             max_output_tokens: None,
+            token_budget: None,
             idle_timeout_ms: default_idle_timeout_ms(),
             fallback_model: None,
             fallback_provider: None,
@@ -880,6 +1064,25 @@ pub struct UiSettings {
     /// Monochrome output with text markers instead of color-only state.
     #[serde(default)]
     pub plain: bool,
+    /// How long a new approval ignores approving keys. Zero disables the gate.
+    #[serde(default = "default_approval_arming_ms")]
+    pub approval_arming_ms: u64,
+}
+
+const fn default_approval_arming_ms() -> u64 {
+    750
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            locale: default_locale(),
+            notifications: NotificationMode::default(),
+            theme: UiTheme::default(),
+            plain: false,
+            approval_arming_ms: default_approval_arming_ms(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -990,17 +1193,6 @@ pub struct McpOAuthSettings {
     pub request_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_path: Option<String>,
-}
-
-impl Default for UiSettings {
-    fn default() -> Self {
-        Self {
-            locale: default_locale(),
-            notifications: NotificationMode::Bell,
-            theme: UiTheme::Auto,
-            plain: false,
-        }
-    }
 }
 
 fn default_provider() -> String {
@@ -1117,6 +1309,39 @@ impl ConfigSource {
 pub struct ManagedPolicy {
     #[serde(default)]
     pub permissions: ManagedPermissions,
+    #[serde(default)]
+    pub modes: ManagedModes,
+}
+
+/// Managed mode locks. A policy file may disable a mode; the core refuses to
+/// enter it and reports the lock in diagnostics.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedModes {
+    #[serde(default = "default_true")]
+    pub allow_bypass: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto: bool,
+}
+
+impl Default for ManagedModes {
+    fn default() -> Self {
+        Self {
+            allow_bypass: true,
+            allow_auto: true,
+        }
+    }
+}
+
+impl ManagedModes {
+    #[must_use]
+    pub fn allows(&self, mode: PermissionMode) -> bool {
+        match mode {
+            PermissionMode::BypassPermissions => self.allow_bypass,
+            PermissionMode::Auto => self.allow_auto,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -1621,6 +1846,7 @@ impl AoxConfig {
         ]
         .iter()
         .any(|key| origins.contains_key(*key));
+        validate_hook_ids(&config)?;
         Ok((config, origins))
     }
 
@@ -1628,6 +1854,41 @@ impl AoxConfig {
     pub fn schema() -> serde_json::Value {
         serde_json::to_value(schemars::schema_for!(AoxConfig)).unwrap_or_default()
     }
+}
+
+fn validate_hook_ids(config: &AoxConfig) -> Result<(), ConfigError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for hook in &config.hooks {
+        let Some(id) = hook.id.as_deref() else {
+            continue;
+        };
+        if id.is_empty()
+            || id.chars().count() > 128
+            || id.starts_with("plugin:")
+            || id.chars().any(|character| {
+                !(character.is_ascii_alphanumeric()
+                    || character == '.'
+                    || character == '_'
+                    || character == '-')
+            })
+        {
+            return Err(ConfigError {
+                origin: ConfigSource::User,
+                key: "hooks.id".to_string(),
+                message: format!(
+                    "invalid hook id {id:?}; use 1-128 characters from [A-Za-z0-9._-] and do not use the reserved plugin: prefix"
+                ),
+            });
+        }
+        if !seen.insert(id) {
+            return Err(ConfigError {
+                origin: ConfigSource::User,
+                key: "hooks.id".to_string(),
+                message: format!("duplicate hook id: {id}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn deep_merge(base: &mut toml::Table, incoming: toml::Table) {
@@ -1817,6 +2078,53 @@ fn reject_project_widening(table: &toml::Table, path: &Path) -> Result<(), Confi
         return Err(project_error(
             "mcp.servers",
             "project config cannot define MCP servers; move them to user config or --config",
+        ));
+    }
+    if table
+        .get("hooks")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|hooks| !hooks.is_empty())
+    {
+        return Err(project_error(
+            "hooks",
+            "project config cannot define hooks; move them to user config or --config",
+        ));
+    }
+    let lsp = table.get("lsp").and_then(toml::Value::as_table);
+    if lsp
+        .and_then(|lsp| lsp.get("enabled"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+        || lsp
+            .and_then(|lsp| lsp.get("servers"))
+            .and_then(toml::Value::as_table)
+            .is_some_and(|servers| !servers.is_empty())
+    {
+        return Err(project_error(
+            "lsp",
+            "project config cannot define LSP servers; move them to user config or --config",
+        ));
+    }
+    if table
+        .get("subagent")
+        .and_then(toml::Value::as_table)
+        .and_then(|subagent| subagent.get("acp"))
+        .is_some()
+    {
+        return Err(project_error(
+            "subagent.acp",
+            "project config cannot define an ACP subagent; move it to user config or --config",
+        ));
+    }
+    if table
+        .get("plugins")
+        .and_then(toml::Value::as_table)
+        .and_then(|plugins| plugins.get("market_index"))
+        .is_some()
+    {
+        return Err(project_error(
+            "plugins.market_index",
+            "project config cannot select a plugin market; move it to user config or --config",
         ));
     }
     Ok(())

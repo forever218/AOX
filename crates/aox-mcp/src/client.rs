@@ -61,6 +61,19 @@ enum Command {
 /// Shared, late-bound elicitation handler for every MCP connection.
 pub(crate) type ElicitationSlot = Arc<RwLock<Option<Arc<dyn ElicitationHandler>>>>;
 
+/// Host callback for `sampling/createMessage`.
+pub trait SamplingHandler: Send + Sync {
+    fn sample<'a>(
+        &'a self,
+        server: &'a str,
+        params: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, String>>;
+}
+
+pub(crate) type SamplingSlot = Arc<RwLock<Option<Arc<dyn SamplingHandler>>>>;
+pub(crate) type RootsSlot = Arc<RwLock<Vec<Value>>>;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ElicitationAction {
     Accept,
@@ -213,6 +226,7 @@ impl McpError {
 }
 
 impl McpClient {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn connect(
         config: &ServerConfig,
         workspace: &Path,
@@ -220,6 +234,8 @@ impl McpClient {
         sandbox: &Arc<dyn SandboxProvider>,
         auth: Option<Arc<dyn TokenSource>>,
         elicitation: ElicitationSlot,
+        sampling: SamplingSlot,
+        roots: RootsSlot,
     ) -> Result<(Self, InitializeResult, Vec<ToolDef>), McpError> {
         let transport = if let Some(url) = config.url.as_deref() {
             if url.starts_with("ws://") || url.starts_with("wss://") {
@@ -257,6 +273,8 @@ impl McpClient {
             server.clone(),
             tx.clone(),
             elicitation.clone(),
+            sampling,
+            roots,
         ));
         let inner = Arc::new(ClientInner {
             server: server.clone(),
@@ -274,7 +292,11 @@ impl McpClient {
                 "initialize",
                 Some(json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {"elicitation": {}},
+                    "capabilities": {
+                        "elicitation": {},
+                        "sampling": {},
+                        "roots": {"listChanged": false}
+                    },
                     "clientInfo": {
                         "name": "aox",
                         "version": env!("CARGO_PKG_VERSION")
@@ -708,6 +730,8 @@ async fn run_connection(
     server: String,
     command_tx: mpsc::Sender<Command>,
     elicitation: ElicitationSlot,
+    sampling: SamplingSlot,
+    roots: RootsSlot,
 ) {
     let mut pending: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>> = HashMap::new();
     loop {
@@ -768,6 +792,50 @@ async fn run_connection(
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {"action": "cancel"}
+                            });
+                            if transport.send(&response).await.is_err() {
+                                break;
+                            }
+                        } else if method == "sampling/createMessage" {
+                            let handler = sampling
+                                .read()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            if let Some(handler) = handler {
+                                let sender = command_tx.clone();
+                                let server = server.clone();
+                                let cancel = shutdown.clone();
+                                tokio::spawn(async move {
+                                    let response = match handler.sample(&server, params, cancel).await
+                                    {
+                                        Ok(result) => serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": result
+                                        }),
+                                        Err(message) => error_response(&id, -32603, &message),
+                                    };
+                                    let _ = sender.send(Command::Send(response)).await;
+                                });
+                                continue;
+                            }
+                            let response = error_response(
+                                &id,
+                                -32601,
+                                "sampling is not available",
+                            );
+                            if transport.send(&response).await.is_err() {
+                                break;
+                            }
+                        } else if method == "roots/list" {
+                            let list = roots
+                                .read()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            let response = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"roots": list}
                             });
                             if transport.send(&response).await.is_err() {
                                 break;

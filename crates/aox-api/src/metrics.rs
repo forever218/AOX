@@ -63,6 +63,30 @@ pub struct MetricsView {
     /// Observed from model turns, never an active network probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_reachable: Option<bool>,
+    /// Wall time spent waiting for assistant responses.
+    #[serde(default)]
+    pub llm_ms: u64,
+    /// Wall time spent in tools.
+    #[serde(default)]
+    pub tool_ms: u64,
+    /// Wall time across completed turns.
+    #[serde(default)]
+    pub turn_ms: u64,
+    /// Turns that contributed a turn duration.
+    #[serde(default)]
+    pub turns_timed: u64,
+    /// Total tokens of the latest assistant response.
+    #[serde(default)]
+    pub context_tokens: u64,
+    /// Context window of the latest request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Latest context occupancy as a percentage of the window.
+    #[serde(default)]
+    pub context_percent: f64,
+    /// Latest usage split into input/output/cache buckets.
+    #[serde(default)]
+    pub context_breakdown: BTreeMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -73,6 +97,15 @@ pub(crate) struct Metrics {
 struct MetricsInner {
     view: MetricsView,
     price: Option<ModelPrice>,
+    turn_started_at: Option<i64>,
+    step_started_at: Option<i64>,
+    tool_started_at: BTreeMap<aox_types::ToolCallId, i64>,
+    /// Provider-reported prompt pressure at the latest usage sample.
+    pressure_tokens: u64,
+    /// Estimated tokens added to the model-visible surface so far.
+    surface_tokens: u64,
+    /// `surface_tokens` when the latest usage sample was taken.
+    sampled_surface_tokens: u64,
 }
 
 impl Default for Metrics {
@@ -81,6 +114,12 @@ impl Default for Metrics {
             inner: Arc::new(Mutex::new(MetricsInner {
                 view: MetricsView::default(),
                 price: None,
+                turn_started_at: None,
+                step_started_at: None,
+                tool_started_at: BTreeMap::new(),
+                pressure_tokens: 0,
+                surface_tokens: 0,
+                sampled_surface_tokens: 0,
             })),
         }
     }
@@ -111,20 +150,45 @@ impl Metrics {
         match &event.data {
             SessionEventData::TurnStart { .. } => {
                 inner.view.turns_started = inner.view.turns_started.saturating_add(1);
+                inner.turn_started_at = Some(event.time);
             }
             SessionEventData::TurnEnd { .. } => {
                 inner.view.turns_completed = inner.view.turns_completed.saturating_add(1);
+                if let Some(start) = inner.turn_started_at.take() {
+                    inner.view.turn_ms = inner
+                        .view
+                        .turn_ms
+                        .saturating_add(elapsed_ms(start, event.time));
+                    inner.view.turns_timed = inner.view.turns_timed.saturating_add(1);
+                }
             }
             SessionEventData::StepStart { .. } => {
                 inner.view.steps = inner.view.steps.saturating_add(1);
+                inner.step_started_at = Some(event.time);
             }
             SessionEventData::ToolCall { .. } => {
                 inner.view.tool_calls = inner.view.tool_calls.saturating_add(1);
+            }
+            SessionEventData::ToolStarted { call_id, .. } => {
+                inner.tool_started_at.insert(call_id.clone(), event.time);
             }
             SessionEventData::ToolResult { result, .. } => {
                 if result.is_error {
                     inner.view.tool_failures = inner.view.tool_failures.saturating_add(1);
                 }
+                if let Some(start) = inner.tool_started_at.remove(&result.call_id) {
+                    inner.view.tool_ms = inner
+                        .view
+                        .tool_ms
+                        .saturating_add(elapsed_ms(start, event.time));
+                }
+                let tokens = result
+                    .content
+                    .iter()
+                    .map(aox_compact::estimate_block)
+                    .fold(4, u64::saturating_add);
+                inner.surface_tokens = inner.surface_tokens.saturating_add(tokens);
+                refresh_context(&mut inner);
             }
             SessionEventData::ApprovalAsked { .. } => {
                 inner.view.approvals_asked = inner.view.approvals_asked.saturating_add(1);
@@ -153,6 +217,11 @@ impl Metrics {
                 }
             }
             SessionEventData::RequestHeader { header, reason, .. } => {
+                if let Some(window) = header.context_window {
+                    inner.view.context_window = Some(window);
+                    inner.view.context_percent =
+                        context_percent(inner.view.context_tokens, inner.view.context_window);
+                }
                 inner.price = header
                     .route
                     .as_ref()
@@ -168,12 +237,64 @@ impl Metrics {
                     inner.view.last_cache_break = Some(reason.as_str().to_string());
                 }
             }
-            SessionEventData::AssistantMessage { usage, .. } => {
+            SessionEventData::UserMessage { message } => {
+                inner.surface_tokens = inner
+                    .surface_tokens
+                    .saturating_add(aox_compact::estimate_message(message));
+                refresh_context(&mut inner);
+            }
+            SessionEventData::DeveloperMessage { message, .. } => {
+                inner.surface_tokens = inner
+                    .surface_tokens
+                    .saturating_add(aox_compact::estimate_message(message));
+                refresh_context(&mut inner);
+            }
+            SessionEventData::AssistantMessage { message, usage, .. } => {
                 inner.view.provider_reachable = Some(true);
+                if let Some(start) = inner.step_started_at.take() {
+                    inner.view.llm_ms = inner
+                        .view
+                        .llm_ms
+                        .saturating_add(elapsed_ms(start, event.time));
+                }
                 if let Some(usage) = usage {
                     let price = inner.price;
                     add_usage(&mut inner.view, price, usage);
+                    // The prompt pressure excludes this response; sample the
+                    // surface before adding the assistant message so its own
+                    // growth is part of the next projection.
+                    inner.pressure_tokens = usage.context_tokens();
+                    inner.sampled_surface_tokens = inner.surface_tokens;
+                    inner.view.context_breakdown.clear();
+                    inner
+                        .view
+                        .context_breakdown
+                        .insert("input".to_string(), usage.input_tokens);
+                    inner
+                        .view
+                        .context_breakdown
+                        .insert("output".to_string(), usage.output_tokens);
+                    inner
+                        .view
+                        .context_breakdown
+                        .insert("cache_read".to_string(), usage.cache_read_input_tokens);
+                    inner.view.context_breakdown.insert(
+                        "cache_creation".to_string(),
+                        usage.cache_creation_input_tokens,
+                    );
                 }
+                let output = usage.map_or_else(
+                    || aox_compact::estimate_message(message),
+                    |usage| usage.output_tokens,
+                );
+                inner.surface_tokens = inner.surface_tokens.saturating_add(output);
+                refresh_context(&mut inner);
+            }
+            SessionEventData::CompactionSummary { tokens, .. } => {
+                inner.pressure_tokens = *tokens;
+                inner.surface_tokens = 0;
+                inner.sampled_surface_tokens = 0;
+                refresh_context(&mut inner);
             }
             SessionEventData::CompactionEnd { .. } => {
                 inner.view.compactions = inner.view.compactions.saturating_add(1);
@@ -193,6 +314,26 @@ impl Metrics {
             inner.view.provider_reachable = Some(false);
         }
     }
+}
+
+fn elapsed_ms(start: i64, end: i64) -> u64 {
+    u64::try_from(end.saturating_sub(start)).unwrap_or(0)
+}
+
+fn context_percent(tokens: u64, window: Option<u64>) -> f64 {
+    window.filter(|window| *window > 0).map_or(0.0, |window| {
+        (tokens as f64 / window as f64 * 100.0).clamp(0.0, 100.0)
+    })
+}
+
+fn refresh_context(inner: &mut MetricsInner) {
+    inner.view.context_tokens = inner.pressure_tokens.saturating_add(
+        inner
+            .surface_tokens
+            .saturating_sub(inner.sampled_surface_tokens),
+    );
+    inner.view.context_percent =
+        context_percent(inner.view.context_tokens, inner.view.context_window);
 }
 
 fn add_usage(view: &mut MetricsView, price: Option<ModelPrice>, usage: &TokenUsage) {
@@ -311,6 +452,93 @@ mod tests {
         assert_eq!(view.auto_denied, 1);
         let total = view.token_histogram.values().sum::<u64>();
         assert_eq!(total, 1);
+    }
+
+    fn event_at(seq: u64, time: i64, data: SessionEventData) -> SessionEvent {
+        SessionEvent {
+            seq: EventSeq::new(seq),
+            time,
+            data,
+            surface: None,
+            ignorable: false,
+        }
+    }
+
+    #[test]
+    fn timing_and_context_pressure_follow_the_log() {
+        let metrics = Metrics::default();
+        let turn = aox_types::TurnId::new(1);
+        let step = aox_types::StepId::new(1);
+        let call = aox_types::ToolCallId::new("call-1").unwrap();
+        let mut request = header("claude-sonnet-5-5");
+        request.context_window = Some(1_000);
+        metrics.apply(&event_at(1, 100, SessionEventData::TurnStart { turn }));
+        metrics.apply(&event_at(
+            2,
+            105,
+            SessionEventData::RequestHeader {
+                header: request,
+                reason: RequestHeaderReason::Initial,
+            },
+        ));
+        metrics.apply(&event_at(
+            3,
+            110,
+            SessionEventData::StepStart { turn, step },
+        ));
+        metrics.apply(&event_at(
+            4,
+            120,
+            SessionEventData::ToolStarted {
+                turn,
+                step,
+                call_id: call.clone(),
+            },
+        ));
+        metrics.apply(&event_at(
+            5,
+            145,
+            SessionEventData::ToolResult {
+                turn,
+                step,
+                result: aox_types::ToolResult::text(call, "ok", false),
+            },
+        ));
+        metrics.apply(&event_at(
+            6,
+            200,
+            SessionEventData::AssistantMessage {
+                turn,
+                step,
+                message: Message::assistant("ok", "mock", "mock-1"),
+                usage: Some(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_creation_input_tokens: 10,
+                    cache_read_input_tokens: 20,
+                    reasoning_tokens: 0,
+                }),
+                interrupted: false,
+            },
+        ));
+        metrics.apply(&event_at(
+            7,
+            250,
+            SessionEventData::TurnEnd {
+                turn,
+                reason: aox_session::TurnEndReason::Completed,
+            },
+        ));
+        let view = metrics.view();
+        assert_eq!(view.tool_ms, 25);
+        assert_eq!(view.llm_ms, 90);
+        assert_eq!(view.turn_ms, 150);
+        assert_eq!(view.turns_timed, 1);
+        assert_eq!(view.context_tokens, 180);
+        assert_eq!(view.context_window, Some(1_000));
+        assert!((view.context_percent - 18.0).abs() < 1e-9);
+        assert_eq!(view.context_breakdown.get("input"), Some(&100));
+        assert_eq!(view.context_breakdown.get("cache_read"), Some(&20));
     }
 
     #[test]

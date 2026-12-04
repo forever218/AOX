@@ -319,6 +319,13 @@ turn，相对路径按工作目录解析，并且只在工具成功后追加仅�
 行数以及二进制/过大标记，并保留完整文件数与总计。两个事件都不进入模型
 输入。TUI 在回合结束后渲染最新的交付与变更卡片（D-92）。
 
+`write_file` 与 `edit_file` 还会在策略与审批之后，把变更前的字节报告给可选的
+`FileHistorySink`。核心安装 `SessionFileHistory` 到 `<session>.file-history/`：
+`history.jsonl` 记录会话回合、路径和内容寻址 blob 摘要，`blobs/` 按不同历史
+内容保存副本。`/rewind` 按从新到旧恢复最近一个回合的连续记录，重建旧内容并
+删除该回合新建的文件。快照是 sidecar，不是消息存储；会话工作区之外的路径会被
+拒绝，回合运行中或只读会话不可回退。shell 造成的修改不会生成快照（D-109）。
+
 ## 4. Agent 循环
 
 每个 turn 开始前，agent 组装分节系统提示：身份、工作规则、工具指引、
@@ -497,7 +504,8 @@ TUI 渲染问题弹窗，SDK 提供 `userQuestions` 能力与 `user-questions/re
   可非交互授权，授权写入 `~/.config/aox/trust.json`。项目配置不能
   自行授予信任；受信任的项目配置也只能增加拒绝规则和调整非能力
   设置，不能增加 allow 规则、启用 bypass/accept-edits、定义或启用
-  MCP 服务器，也不能任意插值父进程密钥。
+  MCP 服务器，也不能定义 hooks、LSP 服务器、ACP 子代理命令或插件
+  市场，或任意插值父进程密钥。hook 改写的工具输入会重新经过策略评估。
 - 未受信任的运行不使用项目 `.aox/config.toml`，避免仓库请求 bypass
   权限或重定向 provider 凭据；只有受信任的工作区才加载项目配置、
   `.git` 边界内的 `AGENTS.md` 链、`.aox/rules`（含 `paths:` 条件规则）
@@ -523,8 +531,13 @@ TUI 渲染问题弹窗，SDK 提供 `userQuestions` 能力与 `user-questions/re
 
 `aox-subagent` 提供进程内子代理：同步创建子会话，在专用 Tokio
 运行时上执行，子会话拥有自己的 JSONL 日志、取消 token 和受限工具集
-（`read_file`、`list_dir`、`glob`、`grep`、`todo_write`）。子代理
-默认不能写文件、运行 shell 或再派生 `task`。`AgentCatalog` 提供内置
+（`read_file`、`list_dir`、`glob`、`grep`、`todo_write`）。深度小于
+`[subagent] max-depth` 的子代理还会获得 `task`、`list_agents`、`wait_agent`、
+`interrupt_agent` 与 `send_message`，因此委派可以嵌套；`task` 的 allow 规则只
+写入该子代理自己的策略，达到深度上限的子代理会被明确告知不能继续委派。带有
+技能或 MCP provider 的子代理还会获得 `skill` 工具和父级 MCP 工具，并像其他
+工具一样受预设过滤。除预设明确允许外，子代理不能写文件或运行 shell。
+`AgentCatalog` 提供内置
 （`explore`、`review`、`plan`）、用户和受信任项目预设，`task.agent`
 选择预设；预设通常只能收窄只读工具集、选择模型、收紧权限模式或降低
 step 上限。声明 `write` 或 shell 前缀的预设可以增加工作区写入/编辑工具和

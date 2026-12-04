@@ -62,20 +62,87 @@ impl AgentCatalog {
         }
     }
 
+    /// Presets a child may delegate to without exceeding its own effective
+    /// capabilities. A read-only child can only launch read-only presets.
+    #[must_use]
+    pub fn restrict_capabilities(&self, allow_write: bool, allow_shell: bool) -> Self {
+        Self {
+            presets: self
+                .presets
+                .iter()
+                .filter(|preset| {
+                    (!preset.workspace_write || allow_write)
+                        && (preset.shell_prefixes.is_empty() || allow_shell)
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Discovers user presets and, when `include_project`, workspace presets.
     /// Later sources override built-ins; project presets require trust.
     #[must_use]
     pub fn discover(workspace: &Path, include_project: bool) -> Self {
+        Self::discover_with_files(workspace, include_project, &[])
+    }
+
+    /// Discovers the standard roots plus plugin-provided agent markdown files.
+    /// Plugin presets sit below user and project presets with the same name.
+    #[must_use]
+    pub fn discover_with_files(
+        workspace: &Path,
+        include_project: bool,
+        extra_files: &[PathBuf],
+    ) -> Self {
+        Self::build(workspace, include_project, extra_files, None)
+            .expect("an unfiltered catalog cannot fail validation")
+    }
+
+    /// Discovers the merged preset catalog and keeps only the selected names, in
+    /// the selected order. Unknown names and an over-cap selection fail closed.
+    pub fn discover_selected(
+        workspace: &Path,
+        include_project: bool,
+        extra_files: &[PathBuf],
+        selection: Option<&[String]>,
+    ) -> Result<Self, String> {
+        Self::build(workspace, include_project, extra_files, selection)
+    }
+
+    fn build(
+        workspace: &Path,
+        include_project: bool,
+        extra_files: &[PathBuf],
+        selection: Option<&[String]>,
+    ) -> Result<Self, String> {
         let builtins = builtin_presets();
         let mut by_name: BTreeMap<String, AgentPreset> = builtins
             .into_iter()
             .map(|preset| (preset.name.clone(), preset))
             .collect();
+        for path in extra_files {
+            collect_file(path, &mut by_name);
+        }
         if let Some(root) = user_agents_root() {
             collect(&root, &mut by_name);
         }
         if include_project {
             collect(&workspace.join(".aox").join("agents"), &mut by_name);
+        }
+        if let Some(selection) = selection {
+            if selection.len() > MAX_PRESETS {
+                return Err(format!(
+                    "an agent selection may name at most {MAX_PRESETS} presets"
+                ));
+            }
+            let mut presets = Vec::with_capacity(selection.len());
+            for name in selection {
+                let preset = by_name
+                    .get(&name.to_ascii_lowercase())
+                    .ok_or_else(|| format!("unknown selected agent preset: {name}"))?;
+                presets.push(preset.clone());
+            }
+            return Ok(Self { presets });
         }
         let mut presets = Vec::new();
         for preset in builtin_names()
@@ -90,7 +157,7 @@ impl AgentCatalog {
             }
         }
         presets.truncate(MAX_PRESETS);
-        Self { presets }
+        Ok(Self { presets })
     }
 
     #[must_use]
@@ -150,7 +217,12 @@ fn builtin_presets() -> Vec<AgentPreset> {
                      the parent needs to continue. Stay within the delegated task."
                 .to_string(),
             tools: None,
-            disallowed_tools: Vec::new(),
+            disallowed_tools: vec![
+                "task".to_string(),
+                "write_file".to_string(),
+                "edit_file".to_string(),
+                "shell".to_string(),
+            ],
             model: None,
             permission_mode: None,
             max_steps: None,
@@ -165,7 +237,12 @@ fn builtin_presets() -> Vec<AgentPreset> {
                      numbers. Separate confirmed problems from speculation."
                 .to_string(),
             tools: None,
-            disallowed_tools: Vec::new(),
+            disallowed_tools: vec![
+                "task".to_string(),
+                "write_file".to_string(),
+                "edit_file".to_string(),
+                "shell".to_string(),
+            ],
             model: None,
             permission_mode: None,
             max_steps: None,
@@ -180,7 +257,12 @@ fn builtin_presets() -> Vec<AgentPreset> {
                      verify. Do not attempt edits."
                 .to_string(),
             tools: None,
-            disallowed_tools: Vec::new(),
+            disallowed_tools: vec![
+                "task".to_string(),
+                "write_file".to_string(),
+                "edit_file".to_string(),
+                "shell".to_string(),
+            ],
             model: None,
             permission_mode: None,
             max_steps: None,
@@ -221,14 +303,18 @@ fn collect(root: &Path, presets: &mut BTreeMap<String, AgentPreset>) {
         .collect::<Vec<_>>();
     files.sort();
     for path in files {
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(preset) = parse_preset(&path, &text) else {
-            continue;
-        };
-        presets.insert(preset.name.clone(), preset);
+        collect_file(&path, presets);
     }
+}
+
+fn collect_file(path: &Path, presets: &mut BTreeMap<String, AgentPreset>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Some(preset) = parse_preset(path, &text) else {
+        return;
+    };
+    presets.insert(preset.name.clone(), preset);
 }
 
 fn parse_preset(path: &Path, text: &str) -> Option<AgentPreset> {
@@ -414,6 +500,25 @@ mod tests {
     }
 
     #[test]
+    fn plugin_agent_files_join_below_user_and_project_presets() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let plugin = temp.path().join("plugin/agents/audit.md");
+        write_preset(
+            plugin.parent().unwrap(),
+            "audit.md",
+            "---\nname: audit\ndescription: Plugin audit\n---\nPlugin prompt.\n",
+        );
+        write_preset(
+            &temp.path().join(".aox/agents"),
+            "audit.md",
+            "---\nname: audit\ndescription: Project audit\n---\nProject prompt.\n",
+        );
+        let catalog = AgentCatalog::discover_with_files(temp.path(), true, &[plugin]);
+        assert_eq!(catalog.get("audit").unwrap().description, "Project audit");
+        assert_eq!(catalog.get("audit").unwrap().prompt, "Project prompt.");
+    }
+
+    #[test]
     fn project_presets_require_trust_and_shadow_builtins() {
         let temp = tempfile::TempDir::new().unwrap();
         write_preset(
@@ -492,5 +597,64 @@ mod tests {
         assert!(catalog
             .render_catalog()
             .contains("plugin-agent: From a plugin"));
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn write_preset(root: &Path, name: &str, description: &str) {
+        fs::create_dir_all(root).unwrap();
+        fs::write(
+            root.join(format!("{name}.md")),
+            format!("---\nname: {name}\ndescription: {description}\n---\nBody\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn selection_filters_and_orders_and_can_remove_builtins() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let agents = temp.path().join(".aox/agents");
+        write_preset(&agents, "audit", "Audit preset");
+        write_preset(&agents, "release", "Release preset");
+        let selection = vec!["release".to_string(), "audit".to_string()];
+        let catalog =
+            AgentCatalog::discover_selected(temp.path(), true, &[], Some(&selection)).unwrap();
+        assert_eq!(
+            catalog
+                .presets()
+                .iter()
+                .map(|preset| preset.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["release", "audit"]
+        );
+        assert!(catalog.get("explore").is_none());
+    }
+
+    #[test]
+    fn unknown_and_over_cap_selections_fail_closed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let error = match AgentCatalog::discover_selected(
+            temp.path(),
+            false,
+            &[],
+            Some(&["missing".to_string()]),
+        ) {
+            Ok(_) => panic!("unknown preset must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("unknown selected agent preset"), "{error}");
+
+        let too_many = (0..=MAX_PRESETS)
+            .map(|index| format!("agent-{index}"))
+            .collect::<Vec<_>>();
+        let error = match AgentCatalog::discover_selected(temp.path(), false, &[], Some(&too_many))
+        {
+            Ok(_) => panic!("over-cap selection must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("at most"), "{error}");
     }
 }

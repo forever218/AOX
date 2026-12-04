@@ -2,6 +2,7 @@
 //! the request schema until a search admits it for later steps.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aox_types::{ContentBlock, ToolResult, ToolSchema};
@@ -15,6 +16,7 @@ pub const MAX_SEARCH_RESULTS: usize = 20;
 #[derive(Debug, Default)]
 pub struct ToolAdmission {
     admitted: Mutex<BTreeSet<String>>,
+    generation: AtomicU64,
 }
 
 impl ToolAdmission {
@@ -28,10 +30,22 @@ impl ToolAdmission {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.admitted
+        let mut admitted = self
+            .admitted
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extend(names.into_iter().map(Into::into));
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = admitted.len();
+        admitted.extend(names.into_iter().map(Into::into));
+        if admitted.len() != before {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Monotonic count of admissions. The agent recomputes tool schemas when
+    /// this changes in the middle of a turn.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     #[must_use]
@@ -288,6 +302,18 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, aox_types::ErrorCode::InvalidArguments);
+    }
+
+    #[test]
+    fn admission_generation_counts_only_new_names() {
+        let admission = ToolAdmission::new();
+        assert_eq!(admission.generation(), 0);
+        admission.admit(["echo"]);
+        assert_eq!(admission.generation(), 1);
+        admission.admit(["echo"]);
+        assert_eq!(admission.generation(), 1);
+        admission.admit(["other"]);
+        assert_eq!(admission.generation(), 2);
     }
 
     #[test]

@@ -9,6 +9,7 @@ description = "Durable scheduled instructions with recurrence, delivery history,
 [dependencies]
 aox-tools.workspace = true
 aox-types.workspace = true
+fs2.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -313,6 +313,31 @@ command = \"x.exe\"
 ",
             "mcp.servers",
         ),
+        (
+            "[[hooks]]
+event = \"pre_tool_use\"
+command = \"x\"
+",
+            "hooks",
+        ),
+        (
+            "[lsp]
+enabled = true
+",
+            "lsp",
+        ),
+        (
+            "[subagent.acp]
+command = \"x.exe\"
+",
+            "subagent.acp",
+        ),
+        (
+            "[plugins]
+market_index = \"market.json\"
+",
+            "plugins.market_index",
+        ),
     ] {
         let project = temp.path().join("project.toml");
         std::fs::write(&project, body).unwrap();
@@ -483,9 +508,9 @@ reasoning_effort = \"bogus\"
 #[test]
 fn declarative_hooks_parse_and_validate_events() {
     let temp = TempDir::new().unwrap();
-    let project = temp.path().join("project.toml");
+    let user = temp.path().join("user.toml");
     std::fs::write(
-        &project,
+        &user,
         "[[hooks]]
 event = \"pre_tool_use\"
 matcher = \"mcp__*\"
@@ -499,7 +524,7 @@ timeout_ms = 2000
     )
     .unwrap();
     let (config, _) = AoxConfig::load(&ConfigSources {
-        project: Some(project.clone()),
+        user: Some(user.clone()),
         ..ConfigSources::default()
     })
     .unwrap();
@@ -509,7 +534,7 @@ timeout_ms = 2000
     assert_eq!(config.hooks[1].timeout_ms, 2000);
 
     std::fs::write(
-        &project,
+        &user,
         "[[hooks]]
 event = \"turn_start\"
 command = \"echo hi\"
@@ -517,7 +542,7 @@ command = \"echo hi\"
     )
     .unwrap();
     assert!(AoxConfig::load(&ConfigSources {
-        project: Some(project),
+        user: Some(user),
         ..ConfigSources::default()
     })
     .is_err());
@@ -707,12 +732,20 @@ fn managed_policy_file_parses_and_rejects_unknown_fields() {
         "[permissions]
 deny = [\"shell(rm *)\"]
 ask = [\"write_file\"]
+
+[modes]
+allow_bypass = false
+allow_auto = false
 ",
     )
     .unwrap();
     let policy = aox_config::load_managed_policy_file(&path).unwrap();
     assert_eq!(policy.permissions.deny, vec!["shell(rm *)"]);
     assert_eq!(policy.permissions.ask, vec!["write_file"]);
+    assert!(!policy.modes.allow_bypass);
+    assert!(!policy.modes.allow_auto);
+    assert!(aox_config::ManagedModes::default().allow_bypass);
+    assert!(aox_config::ManagedModes::default().allow_auto);
 
     std::fs::write(&path, "[permissions]\nallow = [\"shell\"]\n").unwrap();
     let error = aox_config::load_managed_policy_file(&path).unwrap_err();
@@ -845,4 +878,35 @@ fn provider_updates_round_trip_through_the_catalog() {
     .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("[providers.local]"));
+}
+
+#[test]
+fn hook_ids_are_validated_at_config_load() {
+    let temp = TempDir::new().unwrap();
+    let duplicate = temp.path().join("duplicate.toml");
+    std::fs::write(
+        &duplicate,
+        "[[hooks]]\nevent = \"pre_tool_use\"\nid = \"fmt\"\ncommand = \"true\"\n\
+         [[hooks]]\nevent = \"pre_tool_use\"\nid = \"fmt\"\ncommand = \"true\"\n",
+    )
+    .unwrap();
+    let error = AoxConfig::load(&ConfigSources {
+        user: Some(duplicate),
+        ..ConfigSources::default()
+    })
+    .unwrap_err();
+    assert!(error.message.contains("duplicate hook id"), "{error}");
+
+    let reserved = temp.path().join("reserved.toml");
+    std::fs::write(
+        &reserved,
+        "[[hooks]]\nevent = \"pre_tool_use\"\nid = \"plugin:fake/hooks.json#0\"\ncommand = \"true\"\n",
+    )
+    .unwrap();
+    let error = AoxConfig::load(&ConfigSources {
+        user: Some(reserved),
+        ..ConfigSources::default()
+    })
+    .unwrap_err();
+    assert!(error.message.contains("reserved plugin: prefix"), "{error}");
 }

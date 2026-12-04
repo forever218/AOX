@@ -410,6 +410,39 @@ impl PluginRegistry {
             .collect()
     }
 
+    /// MCP configs paired with their owning plugin ids.
+    pub fn server_configs_by_plugin(
+        &self,
+    ) -> Result<Vec<(String, aox_mcp::ServerConfig)>, PluginError> {
+        let mut out = Vec::new();
+        for plugin in self.load_enabled()? {
+            if plugin.is_executable() {
+                out.push((
+                    plugin.identity().id.clone(),
+                    crate::host::server_config(
+                        plugin.loaded(),
+                        plugin.grant(),
+                        &plugin.user_config,
+                        false,
+                    )?,
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// MCP config for one loaded plugin, when it exposes an executable surface.
+    pub fn server_config_for(
+        &self,
+        plugin: &TrustedPlugin,
+    ) -> Result<Option<aox_mcp::ServerConfig>, PluginError> {
+        if !plugin.is_executable() {
+            return Ok(None);
+        }
+        crate::host::server_config(plugin.loaded(), plugin.grant(), &plugin.user_config, false)
+            .map(Some)
+    }
+
     pub fn is_enabled(&self, id: &str) -> Result<bool, PluginError> {
         Ok(self
             .read_file()?

@@ -25,6 +25,9 @@ const MAX_SETTLED_JOBS: usize = 32;
 /// how a notice reaches the agent; this service only reports it once.
 pub trait JobNotifier: Send + Sync {
     fn settled(&self, view: &JobView, inline_output: Option<&str>);
+    /// Log-only lifecycle observation. The default keeps existing notifiers
+    /// source-compatible.
+    fn lifecycle(&self, _action: &str, _view: &JobView) {}
 }
 
 pub(crate) struct Shared {
@@ -222,6 +225,9 @@ impl JobService {
             },
         );
         drop(state);
+        if let Some(notifier) = &self.shared.notifier {
+            notifier.lifecycle("started", &view);
+        }
 
         let mut readers = Vec::new();
         if let Some(stdout) = stdout {
@@ -290,6 +296,26 @@ impl JobService {
             .filter_map(|id| state.jobs.get(id))
             .map(|record| record.view.clone())
             .collect()
+    }
+
+    /// Forgets a settled job whose result was already returned inline.
+    pub fn remove(&self, id: JobId) -> Result<(), JobError> {
+        let mut state = self.lock();
+        let terminal = state
+            .jobs
+            .get(&id)
+            .is_some_and(|record| record.view.status.is_terminal());
+        if !terminal {
+            return Err(JobError::new(ErrorCode::JobInvalid, "job is still running"));
+        }
+        let view = state.jobs.get(&id).map(|record| record.view.clone());
+        state.jobs.remove(&id);
+        state.order.retain(|job| *job != id);
+        drop(state);
+        if let (Some(notifier), Some(view)) = (&self.shared.notifier, view) {
+            notifier.lifecycle("removed", &view);
+        }
+        Ok(())
     }
 
     pub fn read(&self, id: JobId) -> Result<JobRead, JobError> {
@@ -667,10 +693,11 @@ fn settle(shared: &Shared, id: JobId, exit: Exit) {
     let view = record.view.clone();
     shared.wake.notify_all();
     drop(state);
-    if notify {
-        if let Some(notifier) = &shared.notifier {
+    if let Some(notifier) = &shared.notifier {
+        if notify {
             notifier.settled(&view, inline.as_deref());
         }
+        notifier.lifecycle("settled", &view);
     }
 }
 
@@ -758,5 +785,9 @@ impl JobControl for JobService {
 
     fn kill(&self, id: JobId, reason: Option<&str>) -> Result<JobKillOutcome, JobError> {
         JobService::kill(self, id, reason)
+    }
+
+    fn remove(&self, id: JobId) -> Result<(), JobError> {
+        JobService::remove(self, id)
     }
 }

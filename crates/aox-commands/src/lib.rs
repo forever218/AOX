@@ -27,6 +27,7 @@ pub enum Builtin {
     Mcp,
     Discover,
     Compact,
+    Rewind,
     Help,
     Cancel,
     Quit,
@@ -51,6 +52,7 @@ impl Builtin {
             Self::Mcp => "mcp",
             Self::Discover => "discover",
             Self::Compact => "compact",
+            Self::Rewind => "rewind",
             Self::Help => "help",
             Self::Cancel => "cancel",
             Self::Quit => "quit",
@@ -75,6 +77,7 @@ impl Builtin {
             Self::Mcp => "Manage MCP servers, OAuth, and probes",
             Self::Discover => "Search and install plugins from the market",
             Self::Compact => "Compact the current session",
+            Self::Rewind => "Restore files changed in the last turn",
             Self::Help => "Show keyboard help",
             Self::Cancel => "Cancel the running turn",
             Self::Quit => "Quit AOX",
@@ -168,6 +171,15 @@ pub enum LocalCommand {
     Skill {
         path: PathBuf,
         allowed_tools: Vec<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        fork: bool,
+        agent: Option<String>,
+    },
+    /// An MCP prompt exposed as a slash command.
+    McpPrompt {
+        server: String,
+        name: String,
     },
 }
 
@@ -232,6 +244,7 @@ impl CommandSpec {
         match &self.action {
             CommandAction::Prompt(prompt) => prompt.argument_hint.as_deref(),
             CommandAction::Local(LocalCommand::Skill { .. }) => Some("$ARGUMENTS"),
+            CommandAction::Local(LocalCommand::McpPrompt { .. }) => Some("[arguments]"),
             CommandAction::Local(LocalCommand::Builtin(_)) | CommandAction::Panel(_) => None,
         }
     }
@@ -255,6 +268,14 @@ pub struct CommandRegistry {
     commands: Vec<CommandSpec>,
 }
 
+/// Prompt metadata an MCP server advertised at connect time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpPromptCommand {
+    pub server: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PromptInvocation {
     pub text: String,
@@ -276,6 +297,15 @@ pub enum ParsedCommand {
         name: String,
         text: String,
         allowed_tools: Vec<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        fork: bool,
+        agent: Option<String>,
+    },
+    McpPrompt {
+        server: String,
+        name: String,
+        arguments: String,
     },
     Panel {
         panel: Panel,
@@ -305,6 +335,7 @@ impl CommandRegistry {
             Builtin::Mcp,
             Builtin::Discover,
             Builtin::Compact,
+            Builtin::Rewind,
             Builtin::Help,
             Builtin::Cancel,
             Builtin::Quit,
@@ -324,7 +355,7 @@ impl CommandRegistry {
             };
             if matches!(
                 builtin,
-                Builtin::New | Builtin::Cd | Builtin::AddDir | Builtin::Sessions
+                Builtin::New | Builtin::Cd | Builtin::AddDir | Builtin::Sessions | Builtin::Rewind
             ) {
                 spec = spec.idle_only();
             }
@@ -388,7 +419,56 @@ impl CommandRegistry {
     /// user-invocable skills. Built-ins always take precedence.
     #[must_use]
     pub fn discover(workspace: &Path, include_project: bool) -> Self {
+        Self::discover_with_contributions(workspace, include_project, &[], &[])
+    }
+
+    /// Discovers standard roots plus plugin command files and skill roots.
+    /// Plugin commands are lower precedence than user and project commands.
+    #[must_use]
+    pub fn discover_with_contributions(
+        workspace: &Path,
+        include_project: bool,
+        command_files: &[PathBuf],
+        skill_roots: &[PathBuf],
+    ) -> Self {
+        Self::discover_with_mcp_prompts(workspace, include_project, command_files, skill_roots, &[])
+    }
+
+    /// Discovers standard roots plus plugin contributions and MCP prompts.
+    /// MCP prompts are appended after skills and use `server:prompt` names.
+    #[must_use]
+    pub fn discover_with_mcp_prompts(
+        workspace: &Path,
+        include_project: bool,
+        command_files: &[PathBuf],
+        skill_roots: &[PathBuf],
+        mcp_prompts: &[McpPromptCommand],
+    ) -> Self {
+        Self::discover_with_mcp_prompts_selected(
+            workspace,
+            include_project,
+            command_files,
+            skill_roots,
+            mcp_prompts,
+            None,
+        )
+    }
+
+    /// Discovers commands with an ordered skill selection. The runtime has
+    /// already validated the selection; a missing name is skipped here.
+    #[must_use]
+    pub fn discover_with_mcp_prompts_selected(
+        workspace: &Path,
+        include_project: bool,
+        command_files: &[PathBuf],
+        skill_roots: &[PathBuf],
+        mcp_prompts: &[McpPromptCommand],
+        skill_selection: Option<&[String]>,
+    ) -> Self {
         let mut prompt: BTreeMap<String, CommandSpec> = BTreeMap::new();
+        for path in command_files {
+            collect_file(path, &mut prompt);
+        }
         if let Some(root) = user_commands_root() {
             collect(&root, &mut prompt);
         }
@@ -399,7 +479,23 @@ impl CommandRegistry {
         for (_, command) in prompt {
             registry.push(command);
         }
-        for skill in aox_skills::SkillRegistry::discover(workspace, include_project).skills() {
+        let skill_registry = aox_skills::SkillRegistry::discover_selected(
+            workspace,
+            include_project,
+            skill_roots,
+            skill_selection,
+        )
+        .unwrap_or_else(|_| {
+            aox_skills::SkillRegistry::discover_with_roots(workspace, include_project, skill_roots)
+        });
+        let mut skills = skill_registry.skills();
+        if let Some(selection) = skill_selection {
+            skills = selection
+                .iter()
+                .filter_map(|name| skills.iter().find(|skill| skill.name == *name).cloned())
+                .collect();
+        }
+        for skill in skills {
             if !skill.user_invocable {
                 continue;
             }
@@ -409,6 +505,30 @@ impl CommandRegistry {
                 CommandAction::Local(LocalCommand::Skill {
                     path: skill.path.clone(),
                     allowed_tools: skill.allowed_tools.clone(),
+                    model: skill.model.clone(),
+                    effort: skill.effort.clone(),
+                    fork: skill.context == aox_skills::SkillContext::Fork,
+                    agent: skill.agent.clone(),
+                }),
+            ));
+        }
+        for prompt in mcp_prompts {
+            let name = format!(
+                "{}:{}",
+                command_component(&prompt.server),
+                command_component(&prompt.name)
+            );
+            let description = prompt
+                .description
+                .clone()
+                .filter(|description| !description.trim().is_empty())
+                .unwrap_or_else(|| format!("MCP prompt {} from {}", prompt.name, prompt.server));
+            registry.push(CommandSpec::new(
+                name,
+                description,
+                CommandAction::Local(LocalCommand::McpPrompt {
+                    server: prompt.server.clone(),
+                    name: prompt.name.clone(),
                 }),
             ));
         }
@@ -496,6 +616,10 @@ impl CommandRegistry {
             CommandAction::Local(LocalCommand::Skill {
                 path,
                 allowed_tools,
+                model,
+                effort,
+                fork,
+                agent,
             }) => {
                 let Ok(text) = fs::read_to_string(path) else {
                     return ParsedCommand::Unknown(command.name.clone());
@@ -508,6 +632,17 @@ impl CommandRegistry {
                     name: command.name.clone(),
                     text: expand(truncate_utf8(body.trim(), MAX_BODY_BYTES).as_str(), args),
                     allowed_tools: allowed_tools.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    fork: *fork,
+                    agent: agent.clone(),
+                }
+            }
+            CommandAction::Local(LocalCommand::McpPrompt { server, name }) => {
+                ParsedCommand::McpPrompt {
+                    server: server.clone(),
+                    name: name.clone(),
+                    arguments: args.to_string(),
                 }
             }
         }
@@ -609,14 +744,18 @@ fn collect(root: &Path, commands: &mut BTreeMap<String, CommandSpec>) {
         .collect::<Vec<_>>();
     files.sort();
     for path in files {
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(spec) = parse_command(&path, &text) else {
-            continue;
-        };
-        commands.insert(spec.name.clone(), spec);
+        collect_file(&path, commands);
     }
+}
+
+fn collect_file(path: &Path, commands: &mut BTreeMap<String, CommandSpec>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Some(spec) = parse_command(path, &text) else {
+        return;
+    };
+    commands.insert(spec.name.clone(), spec);
 }
 
 fn parse_command(path: &Path, text: &str) -> Option<CommandSpec> {
@@ -760,6 +899,23 @@ fn user_commands_root() -> Option<PathBuf> {
     Some(home.join(".config").join("aox").join("commands"))
 }
 
+fn command_component(value: &str) -> String {
+    let mut output = String::new();
+    for character in value.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            output.push(character.to_ascii_lowercase());
+        } else if !output.ends_with('-') {
+            output.push('-');
+        }
+    }
+    let output = output.trim_matches('-').to_string();
+    if output.is_empty() {
+        "mcp".to_string()
+    } else {
+        output
+    }
+}
+
 fn truncate_utf8(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_string();
@@ -784,6 +940,10 @@ mod tests {
         assert_eq!(
             registry.parse("/compact"),
             ParsedCommand::Builtin(Builtin::Compact)
+        );
+        assert_eq!(
+            registry.parse("/rewind"),
+            ParsedCommand::Builtin(Builtin::Rewind)
         );
         assert_eq!(
             registry.parse("  /model claude-opus-5-5"),
@@ -828,6 +988,7 @@ mod tests {
         assert!(idle.iter().any(|command| command.name == "new"));
         let running = registry.visible_commands(true);
         assert!(!running.iter().any(|command| command.name == "new"));
+        assert!(!running.iter().any(|command| command.name == "rewind"));
         assert!(running.iter().any(|command| command.name == "cost"));
         assert!(registry
             .command("cost")
@@ -916,6 +1077,51 @@ mod tests {
     }
 
     #[test]
+    fn plugin_commands_and_skill_roots_join_with_lower_precedence() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let plugin_command = temp.path().join("plugin/commands/custom.md");
+        std::fs::create_dir_all(plugin_command.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plugin_command,
+            "---\ndescription: Plugin custom\n---\nPlugin custom body.",
+        )
+        .unwrap();
+        let plugin_only = temp.path().join("plugin/commands/extra.md");
+        std::fs::write(
+            &plugin_only,
+            "---\ndescription: Plugin extra\n---\nExtra body.",
+        )
+        .unwrap();
+        let project = temp.path().join(".aox/commands");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("custom.md"),
+            "---\ndescription: Project custom\n---\nProject custom body.",
+        )
+        .unwrap();
+        let skill_root = temp.path().join("plugin-skills");
+        let skill = skill_root.join("auditor");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: plugin-audit\ndescription: Plugin audit skill\n---\nAudit.",
+        )
+        .unwrap();
+        let registry = CommandRegistry::discover_with_contributions(
+            temp.path(),
+            true,
+            &[plugin_command, plugin_only],
+            std::slice::from_ref(&skill_root),
+        );
+        assert_eq!(
+            registry.command("custom").unwrap().description,
+            "Project custom"
+        );
+        assert!(registry.command("extra").is_some());
+        assert!(registry.command("plugin-audit").is_some());
+    }
+
+    #[test]
     fn user_invocable_skills_become_prompt_commands() {
         let temp = tempfile::TempDir::new().unwrap();
         let dir = temp.path().join(".aox/skills/auditor");
@@ -923,7 +1129,8 @@ mod tests {
         std::fs::write(
             dir.join("SKILL.md"),
             "---\nname: audit-skill\ndescription: Audit a change\n\
-             allowed-tools: read_file, shell(git:*)\n---\nAudit $ARGUMENTS.\n",
+             allowed-tools: read_file, shell(git:*)\nmodel: model-x\n\
+             effort: high\ncontext: fork\nagent: reviewer\n---\nAudit $ARGUMENTS.\n",
         )
         .unwrap();
         let hidden = temp.path().join(".aox/skills/hidden");
@@ -948,6 +1155,35 @@ mod tests {
                 name: "audit-skill".to_string(),
                 text: "Audit the patch.".to_string(),
                 allowed_tools: vec!["read_file".to_string(), "shell(git:*)".to_string()],
+                model: Some("model-x".to_string()),
+                effort: Some("high".to_string()),
+                fork: true,
+                agent: Some("reviewer".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn mcp_prompts_become_slash_commands() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let registry = CommandRegistry::discover_with_mcp_prompts(
+            temp.path(),
+            false,
+            &[],
+            &[],
+            &[McpPromptCommand {
+                server: "github".to_string(),
+                name: "review".to_string(),
+                description: Some("Review a pull request".to_string()),
+            }],
+        );
+        assert!(registry.command("github:review").is_some());
+        assert_eq!(
+            registry.parse("/github:review pr=42"),
+            ParsedCommand::McpPrompt {
+                server: "github".to_string(),
+                name: "review".to_string(),
+                arguments: "pr=42".to_string(),
             }
         );
     }
@@ -1045,5 +1281,44 @@ mod tests {
             CommandRegistry::builtins().parse("/add-dir --trust nested"),
             ParsedCommand::AddDir("--trust nested".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn write_skill(root: &Path, directory: &str, name: &str) {
+        let dir = root.join(directory);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} skill\n---\nBody\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn skill_selection_filters_and_orders_commands() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let roots = temp.path().join("skills");
+        write_skill(&roots, "alpha", "alpha");
+        write_skill(&roots, "beta", "beta");
+        let selection = vec!["beta".to_string(), "alpha".to_string()];
+        let registry = CommandRegistry::discover_with_mcp_prompts_selected(
+            temp.path(),
+            false,
+            &[],
+            &[roots],
+            &[],
+            Some(&selection),
+        );
+        let names = registry
+            .commands()
+            .iter()
+            .filter(|command| matches!(command.name.as_str(), "alpha" | "beta"))
+            .map(|command| command.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["beta", "alpha"]);
     }
 }

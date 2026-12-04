@@ -11,6 +11,8 @@ truth; metrics and traces are auxiliary views.
 Set `AOX_DIAGNOSTICS_FILE` to enable tracing. A relative path is resolved under
 the session directory; an absolute path is used as written. If the file cannot
 be opened, tracing is disabled and the session continues.
+`AOX_DIAGNOSTICS_LEVEL` sets the minimum level (`error`, `warn`, `info`,
+`debug`, `trace`; default `info`). The file rotates at 8 MiB to `<name>.1`.
 
 Each line is one JSON object:
 
@@ -29,6 +31,8 @@ Recorded events:
 | `turn.failed` | error code | no provider message |
 | `session.recovered` | interrupted turn, closed tools/approvals/compaction, truncated bytes | no paths or content |
 | `cwd.changed` / `cwd.rejected` | inside/trusted/granted booleans or rejection reason | no paths |
+| `request.header` | reason, tool count | level `debug`, no prompt text |
+| `compaction.started` / `compaction.finished` | turn, ok, tokens | no summary text |
 
 Every field passes through `aox_types::redact_value`, so credential-shaped
 keys and bearer/private-key material become `[REDACTED]` even if a future
@@ -78,8 +82,9 @@ Review an export before sharing it.
 
 ## Limits
 
-- No OpenTelemetry/remote collector, log rotation, or retention policy exists;
-  the trace file grows while enabled.
+- The trace rotates once at 8 MiB; there is no multi-file retention policy.
+  OTLP export is opt-in through `AOX_OTLP_ENDPOINT` and has no durable outbox
+  or delivery acknowledgement.
 - Cost uses a static advisory price table; unknown or private models report no
   cost, and provider discounts or price changes are not reflected.
 - Metrics are reconstructed from the session log at open; live metrics cover
@@ -87,3 +92,24 @@ Review an export before sharing it.
 - Provider reachability is observed, not actively probed.
 - The trace records event metadata only; reproducing a model/tool failure may
   still require the session log and provider request IDs.
+
+## Latency and context pressure
+
+Runtime metrics now include LLM wall time, tool wall time, completed-turn wall
+time, and a timed-turn count, derived from the timestamps of `StepStart`,
+`AssistantMessage`, `ToolStarted`, `ToolResult`, `TurnStart`, and `TurnEnd`.
+They also carry the latest assistant total-token count, the latest request's
+context window, the resulting occupancy percentage, and an input/output/
+cache-read/cache-creation breakdown. The F3 diagnostics panel renders the
+latency and occupancy inline with the runtime and usage rows.
+
+## Telemetry sink
+
+`TelemetrySink` is the optional copy-consumer seam. `JsonlTelemetry` appends one
+redacted JSON object per committed `SessionEvent`; `OtlpTelemetry` maps the
+same events to OTLP/HTTP JSON logs when `AOX_OTLP_ENDPOINT` is set (headers in
+`AOX_OTLP_HEADERS`). Both use a bounded or streamed local path;
+`CoreHandle::with_telemetry_sink` subscribes a sink to the core event stream.
+The session log remains the source of truth: a sink cannot mutate it, and a
+slow or failed sink does not block a turn. There is no durable outbox or
+delivery acknowledgement; a full OTLP queue drops records.

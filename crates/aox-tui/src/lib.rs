@@ -197,6 +197,7 @@ pub fn run(args: LaunchArgs) -> Result<()> {
                                 app.cursor = draft_input.len();
                                 app.input = std::mem::take(&mut draft_input);
                             }
+                            app.set_approval_arm_ms(config.ui.approval_arming_ms.min(5_000));
                             app
                         }
                         Err(error) => {
@@ -268,6 +269,7 @@ fn run_picker(
         app.error = Some(notice);
     }
     app.diagnostics.read_only = read_only;
+    app.set_approval_arm_ms(crate::app::DEFAULT_APPROVAL_ARM_MS);
     app.open_sessions();
     event_loop(terminal, &mut app)
 }

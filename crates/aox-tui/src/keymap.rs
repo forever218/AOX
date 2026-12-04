@@ -99,6 +99,14 @@ pub fn map_key_with_question_mode(
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     if approval_open {
+        if key.kind == KeyEventKind::Repeat
+            && matches!(
+                key.code,
+                KeyCode::Enter | KeyCode::Char('y' | 'Y' | 'a' | 'A')
+            )
+        {
+            return Action::None;
+        }
         return match key.code {
             KeyCode::Char('q') if ctrl && !alt => Action::Quit,
             KeyCode::Char('c') if ctrl && !alt => Action::Cancel,

@@ -342,8 +342,13 @@ impl Session {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .is_some_and(|factory| factory.settings.trust_project);
-        let commands =
-            CommandRegistry::discover(Path::new(&core.working_directory()), include_project);
+        let assembly = core.assembly();
+        let commands = CommandRegistry::discover_with_contributions(
+            Path::new(&core.working_directory()),
+            include_project,
+            &assembly.command_files,
+            &assembly.skill_roots,
+        );
         let session = Arc::new(Self {
             id: id.clone(),
             core: core.clone(),
@@ -799,6 +804,7 @@ async fn handle_request(
         "session/working-directory/get" => working_directory(shared, params).await,
         "session/working-directory/set" => set_working_directory(shared, params).await,
         "session/query" => session_query(shared, params).await,
+        "sessions/query" => sessions_query(shared, params).await,
         "models/list" => models_list(shared, params).await,
         "models/select" => models_select(shared, params).await,
         "models/default/set" => models_default_set(shared, params).await,
@@ -1202,6 +1208,52 @@ async fn session_query(shared: &Arc<Shared>, params: Value) -> Result<Value, Rpc
     Ok(json!({"content": [{"type": "text", "text": text}]}))
 }
 
+async fn sessions_query(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    let factory = shared.factory()?;
+    let string = |key: &str| -> Result<Option<String>, RpcError> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) if !value.trim().is_empty() => {
+                Ok(Some(value.trim().to_string()))
+            }
+            Some(_) => Err(RpcError::invalid_input(format!(
+                "{key} must be a non-empty string"
+            ))),
+        }
+    };
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => 20,
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| (1..=200).contains(value))
+            .ok_or_else(|| RpcError::invalid_input("limit must be between 1 and 200"))?,
+    };
+    let store = JsonlSessionStore::new(factory.session_root.clone());
+    let hits = store
+        .query(&aox_session_jsonl::SessionQuery {
+            text: string("text")?,
+            cwd: string("cwd")?,
+            model: string("model")?,
+            limit,
+        })
+        .map_err(|error| RpcError::internal_error(error.to_string()))?;
+    let sessions = hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "sessionId": hit.summary.id.to_string(),
+                "cwd": hit.summary.cwd.clone(),
+                "title": hit.summary.title.clone(),
+                "createdAt": hit.summary.created_at,
+                "updatedAt": hit.summary.updated_at,
+                "snippet": hit.snippet.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"sessions": sessions}))
+}
+
 async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
     let factory = shared.factory()?;
     let session_id = session_id(&params)?;
@@ -1590,10 +1642,25 @@ async fn commands_list(shared: &Arc<Shared>, params: Value) -> Result<Value, Rpc
         let session = shared
             .session(id)
             .ok_or_else(|| RpcError::invalid_input("unknown session"))?;
-        let registry = session
-            .commands
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prompts = session
+            .core
+            .mcp_prompts()
+            .into_iter()
+            .map(|prompt| aox_commands::McpPromptCommand {
+                server: prompt.server,
+                name: prompt.name,
+                description: prompt.description,
+            })
+            .collect::<Vec<_>>();
+        let assembly = session.core.assembly();
+        let registry = CommandRegistry::discover_with_mcp_prompts_selected(
+            Path::new(&session.core.working_directory()),
+            session.core.diagnostics().workspace_trusted,
+            &assembly.command_files,
+            &assembly.skill_roots,
+            &prompts,
+            assembly.skill_selection.as_deref(),
+        );
         registry
             .commands()
             .iter()
@@ -1601,7 +1668,12 @@ async fn commands_list(shared: &Arc<Shared>, params: Value) -> Result<Value, Rpc
             .map(crate::commands::describe)
             .collect::<Vec<_>>()
     } else {
-        let registry = CommandRegistry::discover(&factory.cwd, factory.settings.trust_project);
+        let registry = CommandRegistry::discover_with_contributions(
+            &factory.cwd,
+            factory.settings.trust_project,
+            &aox_api::plugin_command_files(),
+            &aox_api::plugin_skill_roots(),
+        );
         registry
             .commands()
             .iter()
@@ -1613,14 +1685,28 @@ async fn commands_list(shared: &Arc<Shared>, params: Value) -> Result<Value, Rpc
 }
 
 async fn commands_reload(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
-    let factory = shared.factory()?;
     let id = session_id(&params)?;
     let session = shared
         .session(&id)
         .ok_or_else(|| RpcError::invalid_input("unknown session"))?;
-    let registry = CommandRegistry::discover(
+    let prompts = session
+        .core
+        .mcp_prompts()
+        .into_iter()
+        .map(|prompt| aox_commands::McpPromptCommand {
+            server: prompt.server,
+            name: prompt.name,
+            description: prompt.description,
+        })
+        .collect::<Vec<_>>();
+    let assembly = session.core.assembly();
+    let registry = CommandRegistry::discover_with_mcp_prompts_selected(
         Path::new(&session.core.working_directory()),
-        factory.settings.trust_project,
+        session.core.diagnostics().workspace_trusted,
+        &assembly.command_files,
+        &assembly.skill_roots,
+        &prompts,
+        assembly.skill_selection.as_deref(),
     );
     let count = registry.commands().len();
     *session
@@ -1700,11 +1786,32 @@ async fn commands_dispatch(shared: &Arc<Shared>, params: Value) -> Result<Value,
             name,
             text,
             allowed_tools,
+            model,
+            effort,
+            fork,
+            agent,
         } => {
+            if fork {
+                session
+                    .core
+                    .fork_skill(&name, &text, agent)
+                    .map_err(|error| RpcError::core_failure(&error))?;
+                return Ok(json!({
+                    "kind": "skill",
+                    "name": name,
+                    "forked": true,
+                }));
+            }
             session
                 .core
                 .grant_tools(&allowed_tools)
                 .map_err(|error| RpcError::core_failure(&error))?;
+            if model.is_some() || effort.is_some() {
+                session
+                    .core
+                    .set_model_override(model, effort)
+                    .map_err(|error| RpcError::core_failure(&error))?;
+            }
             session
                 .core
                 .record_skill(&name, &text)
@@ -1712,12 +1819,30 @@ async fn commands_dispatch(shared: &Arc<Shared>, params: Value) -> Result<Value,
             let message_id = session.prompt(Message::user(text)).await?;
             Ok(json!({"kind": "prompt", "messageId": message_id.to_string()}))
         }
+        ParsedCommand::McpPrompt {
+            server,
+            name,
+            arguments,
+        } => {
+            session
+                .core
+                .invoke_mcp_prompt(&server, &name, &arguments)
+                .map_err(|error| RpcError::core_failure(&error))?;
+            Ok(json!({"kind": "mcp_prompt", "server": server, "name": name}))
+        }
         ParsedCommand::Builtin(Builtin::Compact) => {
             session
                 .core
                 .compact()
                 .map_err(|error| RpcError::core_failure(&error))?;
             Ok(json!({"kind": "native", "command": "compact"}))
+        }
+        ParsedCommand::Builtin(Builtin::Rewind) => {
+            let restored = session
+                .core
+                .rewind_last_turn()
+                .map_err(|error| RpcError::core_failure(&error))?;
+            Ok(json!({"kind": "native", "command": "rewind", "restored": restored}))
         }
         ParsedCommand::Builtin(Builtin::Cancel) => {
             session
@@ -1733,10 +1858,9 @@ async fn commands_dispatch(shared: &Arc<Shared>, params: Value) -> Result<Value,
 }
 
 async fn plugins_reload(shared: &Arc<Shared>, _params: Value) -> Result<Value, RpcError> {
-    let factory = shared.factory()?;
     let mut errors = Vec::new();
     let mut plugins = Vec::new();
-    let mut servers = Vec::new();
+    let mut plugin_servers = Vec::new();
     if let Some(registry) = aox_plugin::default_plugin_registry() {
         match registry.list() {
             Ok(installed) => {
@@ -1750,8 +1874,8 @@ async fn plugins_reload(shared: &Arc<Shared>, _params: Value) -> Result<Value, R
             }
             Err(error) => errors.push(error.to_string()),
         }
-        match registry.server_configs() {
-            Ok(configs) => servers = configs,
+        match registry.server_configs_by_plugin() {
+            Ok(configs) => plugin_servers = configs,
             Err(error) => errors.push(error.to_string()),
         }
     }
@@ -1763,21 +1887,31 @@ async fn plugins_reload(shared: &Arc<Shared>, _params: Value) -> Result<Value, R
         .cloned()
         .collect::<Vec<_>>();
     for session in &sessions {
-        let registry = CommandRegistry::discover(
+        let assembly = session.core.assembly();
+        let registry = CommandRegistry::discover_with_contributions(
             Path::new(&session.core.working_directory()),
-            factory.settings.trust_project,
+            session.core.diagnostics().workspace_trusted,
+            &assembly.command_files,
+            &assembly.skill_roots,
         );
         *session
             .commands
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = registry;
-        for server in &servers {
+        for (plugin_id, server) in &plugin_servers {
+            if !assembly
+                .plugins
+                .iter()
+                .any(|selected| selected == plugin_id)
+            {
+                continue;
+            }
             if let Err(error) = session.core.mcp_upsert_plugin_server(server.clone()) {
                 errors.push(format!("{}: {error}", server.name));
             }
         }
     }
-    Ok(json!({"plugins": plugins, "servers": servers.len(), "errors": errors}))
+    Ok(json!({"plugins": plugins, "servers": plugin_servers.len(), "errors": errors}))
 }
 
 struct HostPromptHookRunner {

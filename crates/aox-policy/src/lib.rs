@@ -40,6 +40,8 @@ pub struct AutoAudit {
     pub behavior: PermissionBehavior,
     pub signals: Vec<String>,
     pub fallback: bool,
+    /// The matched rule or decision reason, when one exists.
+    pub rule: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

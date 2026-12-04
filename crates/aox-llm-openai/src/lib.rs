@@ -779,6 +779,7 @@ fn http_error(status: StatusCode, headers: &HeaderMap, body: &str) -> LlmError {
         401 | 403 => ApiErrorClass::Fatal,
         404 => ApiErrorClass::Fallback,
         413 => ApiErrorClass::Fallback,
+        400 if is_media_too_large(&message) => ApiErrorClass::Fallback,
         400 if is_context_overflow(error_type, error_code, &message) => ApiErrorClass::Fallback,
         _ => ApiErrorClass::Fatal,
     };
@@ -787,10 +788,12 @@ fn http_error(status: StatusCode, headers: &HeaderMap, body: &str) -> LlmError {
         404 => ErrorCode::ModelNotFound,
         408 => ErrorCode::Timeout,
         409 => ErrorCode::Conflict,
+        413 if is_media_too_large(&message) => ErrorCode::MediaTooLarge,
         413 => ErrorCode::ContextWindowExceeded,
         429 if quota_exhausted => ErrorCode::QuotaExhausted,
         429 => ErrorCode::RateLimit,
         500..=599 => ErrorCode::Server,
+        400 if is_media_too_large(&message) => ErrorCode::MediaTooLarge,
         400 if is_context_overflow(error_type, error_code, &message) => {
             ErrorCode::ContextWindowExceeded
         }
@@ -878,6 +881,15 @@ fn value_error(error: &Value) -> LlmError {
         ErrorCode::LlmError
     };
     LlmError::new(class, message.to_string()).with_code(code)
+}
+
+fn is_media_too_large(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    (message.contains("image") || message.contains("media"))
+        && (message.contains("too large")
+            || message.contains("exceeds")
+            || message.contains("maximum")
+            || message.contains("invalid_image"))
 }
 
 fn is_context_overflow(error_type: &str, error_code: &str, message: &str) -> bool {

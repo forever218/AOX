@@ -86,18 +86,26 @@ async fn a_background_shell_job_notifies_the_idle_agent() {
         .await
         .expect("notice turn")
         .unwrap();
-    core.shutdown().unwrap();
-
-    let events = read_events(&root, id);
-    let notice = events.iter().find_map(|event| match &event.data {
-        SessionEventData::UserMessage { message }
-            if matches!(&message.source, MessageSource::Plugin { name } if name == "jobs") =>
-        {
-            Some(message.text())
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let notice = loop {
+        let events = read_events(&root, id);
+        if let Some(notice) = events.iter().find_map(|event| match &event.data {
+            SessionEventData::UserMessage { message }
+                if matches!(&message.source, MessageSource::Plugin { name } if name == "jobs") =>
+            {
+                Some(message.text())
+            }
+            _ => None,
+        }) {
+            break notice;
         }
-        _ => None,
-    });
-    let notice = notice.expect("a completion notice was logged");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a completion notice was logged"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    core.shutdown().unwrap();
     assert!(notice.contains("background job"), "{notice}");
     assert!(notice.contains("hello-from-job"), "{notice}");
 }

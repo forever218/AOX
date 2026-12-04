@@ -146,3 +146,106 @@ async fn attachments_are_logged_as_refs_and_projected_for_the_request() {
     assert!(json.contains("image_ref"));
     assert!(json.contains("file_ref"));
 }
+
+#[tokio::test]
+async fn an_at_mentioned_workspace_file_is_rendered_as_context() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("notes.txt"), "mentioned body\n").unwrap();
+    let root = temp.path().join("sessions");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(CaptureAdapter {
+        requests: requests.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let agent = aox_api::local_agent(adapter, &settings(&workspace)).unwrap();
+    let store = JsonlSessionStore::new(&root);
+    let header = aox_session::SessionHeader::new(workspace.to_string_lossy());
+    let id = header.id;
+    store.create(header).unwrap();
+    let core = CoreHandle::open_jsonl(store, id, agent).unwrap();
+    core.set_goal_round_driver(false);
+    core.submit_with_receipt("read @notes.txt and answer")
+        .unwrap();
+    core.when_idle().await.unwrap();
+    core.shutdown().unwrap();
+
+    let requests = requests.lock().unwrap();
+    let text = requests[0]
+        .last()
+        .unwrap()
+        .content
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("[mentioned file] notes.txt"), "{text}");
+    assert!(text.contains("mentioned body"), "{text}");
+}
+
+#[tokio::test]
+async fn host_context_attachments_render_every_source() {
+    use aox_types::{AttachmentSource, ContextAttachment};
+
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let root = temp.path().join("sessions");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(CaptureAdapter {
+        requests: requests.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let agent = aox_api::local_agent(adapter, &settings(&workspace)).unwrap();
+    let store = JsonlSessionStore::new(&root);
+    let header = aox_session::SessionHeader::new(workspace.to_string_lossy());
+    let id = header.id;
+    store.create(header).unwrap();
+    let core = CoreHandle::open_jsonl(store, id, agent).unwrap();
+    core.set_goal_round_driver(false);
+    let attachments = [
+        AttachmentSource::MentionedFile,
+        AttachmentSource::IdeSelection,
+        AttachmentSource::Diagnostics,
+        AttachmentSource::ChangedFile,
+        AttachmentSource::TaskStatus,
+    ]
+    .into_iter()
+    .map(|source| ContextAttachment {
+        source,
+        label: "fixture".to_string(),
+        text: format!("{} body", source.label()),
+    })
+    .collect::<Vec<_>>();
+    core.submit_message_with_attachments(
+        Message::new(
+            MessageRole::User,
+            MessageSource::User,
+            vec![ContentBlock::text("use the context")],
+        ),
+        attachments,
+    )
+    .unwrap();
+    core.when_idle().await.unwrap();
+    core.shutdown().unwrap();
+
+    let requests = requests.lock().unwrap();
+    let text = requests[0]
+        .last()
+        .unwrap()
+        .content
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for label in [
+        "mentioned file",
+        "IDE selection",
+        "diagnostics",
+        "changed file",
+        "task status",
+    ] {
+        assert!(text.contains(label), "missing {label}: {text}");
+    }
+}

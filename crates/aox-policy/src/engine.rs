@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::classifier::{RiskAction, RiskClassifier, RiskRequest};
 use crate::path::PathPolicy;
-use crate::rules::{content_matches, PermissionRule, RuleSet};
+use crate::rules::{content_matches, PermissionRule, PermissionRuleSource, RuleSet};
 use crate::shell::ShellPolicy;
 use crate::{AutoAudit, Policy, PolicyRequest, SafetyVerdict};
 
@@ -207,7 +207,15 @@ impl PolicyEngine {
             .last_audit
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+            .take()
+            .or_else(|| {
+                Some(AutoAudit {
+                    behavior: decision.behavior(),
+                    signals: vec![format!("mode:{}", self.mode().as_str())],
+                    fallback: false,
+                    rule: decision_reason(&decision),
+                })
+            });
         (decision, audit)
     }
 
@@ -248,7 +256,12 @@ impl PolicyEngine {
             .iter()
             .chain(restricted.iter())
             .any(|rule| rule.behavior == PermissionBehavior::Ask && rule.content.is_none());
-        if tool_ask && mode != PermissionMode::BypassPermissions {
+        let managed_tool_ask = matching.iter().chain(restricted.iter()).any(|rule| {
+            rule.behavior == PermissionBehavior::Ask
+                && rule.content.is_none()
+                && rule.source == PermissionRuleSource::Policy
+        });
+        if tool_ask && (mode != PermissionMode::BypassPermissions || managed_tool_ask) {
             return self.finalize(PermissionDecision::ask("tool requires approval"));
         }
 
@@ -386,7 +399,17 @@ impl PolicyEngine {
             behavior,
             signals,
             fallback,
+            rule: None,
         });
+    }
+}
+
+fn decision_reason(decision: &PermissionDecision) -> Option<String> {
+    match decision {
+        PermissionDecision::Ask { reason } | PermissionDecision::Deny { reason } => {
+            Some(reason.clone())
+        }
+        PermissionDecision::Allow { .. } | PermissionDecision::Passthrough => None,
     }
 }
 

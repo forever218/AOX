@@ -11,6 +11,7 @@ mod timing;
 
 pub use control::control;
 pub use service::{
-    Clock, DeliveryAck, ManualClock, ScheduleConfig, ScheduleDelivery, ScheduleService, SystemClock,
+    Clock, DeliveryAck, ManualClock, ScheduleConfig, ScheduleDelivery, ScheduleObserver,
+    ScheduleService, SystemClock,
 };
 pub use timing::format_instant;

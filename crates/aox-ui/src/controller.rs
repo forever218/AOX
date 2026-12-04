@@ -329,7 +329,7 @@ impl UiController {
                 core.respond_question(call, answer)?;
             }
             UiIntent::SetPermissionMode(mode) => {
-                core.set_permission_mode(mode);
+                core.try_set_permission_mode(mode)?;
             }
             UiIntent::SelectModel { selection, scope } => match scope {
                 aox_api::SelectionScope::Session => {

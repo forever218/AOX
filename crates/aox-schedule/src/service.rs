@@ -73,6 +73,10 @@ pub struct DeliveryAck {
 
 /// Host destination adapter. The service owns timing and task state; the host
 /// owns session creation and durable inbox insertion.
+pub trait ScheduleObserver: Send + Sync {
+    fn event(&self, action: &str, view: &ScheduleView);
+}
+
 pub trait ScheduleDelivery: Send + Sync {
     fn deliver(
         &self,
@@ -107,6 +111,7 @@ struct Shared {
     wake: Condvar,
     clock: Arc<dyn Clock>,
     delivery: Arc<dyn ScheduleDelivery>,
+    observer: Mutex<Option<Arc<dyn ScheduleObserver>>>,
     store_path: Option<PathBuf>,
     config: ScheduleConfig,
 }
@@ -124,6 +129,7 @@ struct Inner {
 pub struct ScheduleService {
     shared: Arc<Shared>,
     timer: Mutex<Option<JoinHandle<()>>>,
+    store_lock: Mutex<Option<std::fs::File>>,
 }
 
 impl fmt::Debug for ScheduleService {
@@ -148,11 +154,16 @@ impl ScheduleService {
         clock: Arc<dyn Clock>,
         config: ScheduleConfig,
     ) -> Result<Self, ScheduleError> {
+        let lock = match &store_path {
+            Some(path) => Some(store::acquire_lock(path)?),
+            None => None,
+        };
         let tasks = match &store_path {
             Some(path) => store::load(path)?,
             None => Vec::new(),
         };
         let service = Self {
+            store_lock: Mutex::new(lock),
             shared: Arc::new(Shared {
                 inner: Mutex::new(Inner {
                     tasks,
@@ -164,6 +175,7 @@ impl ScheduleService {
                 wake: Condvar::new(),
                 clock,
                 delivery,
+                observer: Mutex::new(None),
                 store_path,
                 config,
             }),
@@ -177,6 +189,7 @@ impl ScheduleService {
     #[must_use]
     pub fn failed(error: ScheduleError) -> Self {
         Self {
+            store_lock: Mutex::new(None),
             shared: Arc::new(Shared {
                 inner: Mutex::new(Inner {
                     tasks: Vec::new(),
@@ -188,6 +201,7 @@ impl ScheduleService {
                 wake: Condvar::new(),
                 clock: Arc::new(SystemClock),
                 delivery: Arc::new(NoDelivery),
+                observer: Mutex::new(None),
                 store_path: None,
                 config: ScheduleConfig::default(),
             }),
@@ -227,6 +241,23 @@ impl ScheduleService {
         }
     }
 
+    /// Installs a log-only lifecycle observer. It runs outside the task lock.
+    pub fn set_observer(&self, observer: Arc<dyn ScheduleObserver>) {
+        *self
+            .shared
+            .observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    fn notify(&self, action: &str, view: &ScheduleView) {
+        if let Ok(observer) = self.shared.observer.lock() {
+            if let Some(observer) = observer.as_ref() {
+                observer.event(action, view);
+            }
+        }
+    }
+
     /// Delivers every task that is due at the current clock time.
     pub fn tick(&self) {
         tick(&self.shared);
@@ -246,6 +277,11 @@ impl ScheduleService {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
+        let _ = self
+            .store_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
     }
 
     pub fn create(
@@ -276,22 +312,29 @@ impl ScheduleService {
             earlier_records_pruned: false,
             last_error: None,
             retry_at_ms: None,
+            failed_occurrence_at_ms: None,
+            pending_delivery: None,
         };
         let view = task.view();
         inner.tasks.push(task);
         save(&self.shared, &mut inner)?;
         self.shared.wake.notify_all();
+        drop(inner);
+        self.notify("created", &view);
         Ok(view)
     }
 
-    #[must_use]
-    pub fn list(&self) -> Vec<ScheduleView> {
-        let mut tasks = self
-            .lock()
-            .tasks
-            .iter()
-            .map(StoredTask::view)
-            .collect::<Vec<_>>();
+    /// Lists tasks, or reports why the store is unavailable instead of
+    /// presenting an empty list as "no schedules".
+    pub fn list_result(&self) -> Result<Vec<ScheduleView>, ScheduleError> {
+        let inner = self.lock();
+        if let Some(message) = &inner.store_error {
+            return Err(ScheduleError::new(
+                ErrorCode::ScheduleStore,
+                message.clone(),
+            ));
+        }
+        let mut tasks = inner.tasks.iter().map(StoredTask::view).collect::<Vec<_>>();
         tasks.sort_by(|left, right| {
             let left_active = left.status == ScheduleStatus::Active;
             let right_active = right.status == ScheduleStatus::Active;
@@ -303,11 +346,25 @@ impl ScheduleService {
                 }
             })
         });
-        tasks
+        Ok(tasks)
+    }
+
+    /// Convenience for passive surfaces; the schedule list tool uses
+    /// [`Self::list_result`] so a broken store is not shown as empty.
+    #[must_use]
+    pub fn list(&self) -> Vec<ScheduleView> {
+        self.list_result().unwrap_or_default()
     }
 
     pub fn view(&self, id: ScheduleId) -> Result<ScheduleView, ScheduleError> {
-        self.lock()
+        let inner = self.lock();
+        if let Some(message) = &inner.store_error {
+            return Err(ScheduleError::new(
+                ErrorCode::ScheduleStore,
+                message.clone(),
+            ));
+        }
+        inner
             .tasks
             .iter()
             .find(|task| task.id == id)
@@ -415,6 +472,8 @@ impl ScheduleService {
         inner.tasks[index] = task;
         save(&self.shared, &mut inner)?;
         self.shared.wake.notify_all();
+        drop(inner);
+        self.notify("edited", &view);
         Ok(view)
     }
 
@@ -438,9 +497,12 @@ impl ScheduleService {
                 ));
             }
         }
+        let view = inner.tasks[index].view();
         inner.tasks.remove(index);
         save(&self.shared, &mut inner)?;
         self.shared.wake.notify_all();
+        drop(inner);
+        self.notify("deleted", &view);
         Ok(())
     }
 
@@ -464,7 +526,7 @@ impl ScheduleService {
     pub fn run_now(&self, id: ScheduleId) -> Result<ScheduleView, ScheduleError> {
         let now = self.shared.clock.now_ms();
         {
-            let inner = self.lock();
+            let mut inner = self.lock();
             refuse_write(&inner)?;
             let task = inner
                 .tasks
@@ -487,6 +549,9 @@ impl ScheduleService {
                     ));
                 }
             }
+            if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) {
+                task.failed_occurrence_at_ms = None;
+            }
         }
         fire(&self.shared, id, Some(now), false)
     }
@@ -498,6 +563,14 @@ impl ScheduleService {
             .last_error
             .clone()
             .or_else(|| inner.store_error.clone())
+    }
+}
+
+fn notify_shared(shared: &Shared, action: &str, view: &ScheduleView) {
+    if let Ok(observer) = shared.observer.lock() {
+        if let Some(observer) = observer.as_ref() {
+            observer.event(action, view);
+        }
     }
 }
 
@@ -550,6 +623,7 @@ fn tick(shared: &Shared) {
                     task.status == ScheduleStatus::Active
                         && task.scheduled_at_ms <= now
                         && task.retry_at_ms.is_none_or(|retry| retry <= now)
+                        && task.failed_occurrence_at_ms != Some(task.scheduled_at_ms)
                         && !inner.firing.contains(&task.id)
                         && !tried.contains(&task.id)
                 })
@@ -572,7 +646,7 @@ fn fire(
     advance: bool,
 ) -> Result<ScheduleView, ScheduleError> {
     let now = shared.clock.now_ms();
-    let (occurrence, target, prompt) = {
+    let (occurrence, target, prompt, message_id) = {
         let mut inner = shared
             .inner
             .lock()
@@ -621,10 +695,29 @@ fn fire(
         let occurrence = occurrence_override.unwrap_or(task.scheduled_at_ms);
         let target = task.target.clone();
         let prompt = task.prompt.clone();
+        let message_id = task
+            .pending_delivery
+            .as_ref()
+            .filter(|pending| pending.occurrence_at_ms == occurrence)
+            .map_or_else(MessageId::new, |pending| pending.message_id);
         inner.firing.insert(id);
-        (occurrence, target, prompt)
+        if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) {
+            if task.pending_delivery.as_ref().is_none_or(|pending| {
+                pending.occurrence_at_ms != occurrence || pending.message_id != message_id
+            }) {
+                task.pending_delivery = Some(store::PendingDelivery {
+                    occurrence_at_ms: occurrence,
+                    message_id,
+                });
+                if let Err(error) = save(shared, &mut inner) {
+                    inner.firing.remove(&id);
+                    return Err(error);
+                }
+            }
+        }
+        (occurrence, target, prompt, message_id)
     };
-    let message = Message::new(
+    let mut message = Message::new(
         MessageRole::User,
         MessageSource::Schedule {
             schedule_id: id,
@@ -632,7 +725,7 @@ fn fire(
         },
         vec![ContentBlock::text(schedule_reminder_text(&prompt))],
     );
-    let message_id = message.id;
+    message.id = message_id;
     let delivered = shared.delivery.deliver(&target, message);
     let mut inner = shared
         .inner
@@ -643,11 +736,36 @@ fn fire(
         Err(error) => {
             if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) {
                 task.last_error = Some(error.message.clone());
-                task.retry_at_ms = Some(now + shared.config.retry_ms.max(1));
+                task.retry_at_ms = None;
+                task.failed_occurrence_at_ms = Some(occurrence);
+                if advance {
+                    let advance_at = occurrence.max(now);
+                    if task.timing.is_recurring() {
+                        match advance_occurrence(task, advance_at, now) {
+                            Ok(Some(next)) => task.scheduled_at_ms = next,
+                            Ok(None) => task.status = ScheduleStatus::Ended,
+                            Err(advance_error) => {
+                                task.last_error = Some(advance_error.message);
+                                task.status = ScheduleStatus::Ended;
+                            }
+                        }
+                    } else {
+                        task.status = ScheduleStatus::Ended;
+                    }
+                }
                 task.updated_at_ms = now.max(task.updated_at_ms.saturating_add(1));
             }
             inner.last_error = Some(format!("schedule {id} was not delivered: {error}"));
             let _ = save(shared, &mut inner);
+            let view = inner
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .map(StoredTask::view);
+            drop(inner);
+            if let Some(view) = view {
+                notify_shared(shared, "failed", &view);
+            }
             Err(error)
         }
         Ok(ack) => {
@@ -676,6 +794,8 @@ fn fire(
                 };
             }
             task.retry_at_ms = None;
+            task.failed_occurrence_at_ms = None;
+            task.pending_delivery = None;
             task.last_error = None;
             if advance {
                 let advance_at = occurrence.max(now);
@@ -699,6 +819,8 @@ fn fire(
                 return Err(error);
             }
             shared.wake.notify_all();
+            drop(inner);
+            notify_shared(shared, "delivered", &view);
             Ok(view)
         }
     }

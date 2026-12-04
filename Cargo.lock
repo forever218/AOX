@@ -231,6 +231,7 @@ dependencies = [
 name = "aox-hooks"
 version = "0.1.1"
 dependencies = [
+ "aox-types",
  "reqwest",
  "schemars",
  "serde",
@@ -439,6 +440,7 @@ version = "0.1.1"
 dependencies = [
  "aox-tools",
  "aox-types",
+ "fs2",
  "jiff",
  "serde",
  "serde_json",
@@ -573,13 +575,16 @@ name = "aox-tools-builtin"
 version = "0.1.1"
 dependencies = [
  "aox-goal",
+ "aox-memory",
  "aox-sandbox",
  "aox-tools",
  "aox-types",
+ "flate2",
  "futures-util",
  "globset",
  "ignore",
  "regex",
+ "reqwest",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",

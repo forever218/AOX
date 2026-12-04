@@ -2,16 +2,20 @@
 #![forbid(unsafe_code)]
 
 mod acp_subagent;
+mod capabilities;
 mod cards;
 pub mod catalog;
+mod file_history;
 mod mcp_elicitation;
 mod metrics;
+pub mod plugin_contrib;
 mod profiles;
 mod projections;
 mod runtime;
 mod snapshot;
 mod subagents;
 mod team_gate;
+mod telemetry;
 mod trace;
 pub mod trust;
 mod view;
@@ -21,6 +25,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use aox_skills::SkillForker;
 
 pub use acp_subagent::AcpSubagentProvider;
 use aox_agent::{
@@ -91,10 +97,12 @@ pub use catalog::{
     build_catalog, catalog_from_config, CatalogFailure, ModelPriceView, ModelSource, ModelStatus,
     ModelView, ProviderCatalogView, ProviderStatus, ProviderView,
 };
+pub use file_history::SessionFileHistory;
 pub use metrics::MetricsView;
 pub use profiles::{apply_profile, AppliedProfile, ProfileRegistry, SettingsPatch};
 pub use runtime::{Runtime, RuntimeBuilder, RuntimeProviders, SessionWorkspace, WorkspaceProvider};
 pub use snapshot::{CoreSnapshot, TypedProjections};
+pub use telemetry::{JsonlTelemetry, OtlpTelemetry, TelemetrySink};
 
 use crate::metrics::Metrics;
 pub use projections::{
@@ -149,6 +157,10 @@ pub struct DiagnosticsView {
     pub policy_source: String,
     #[serde(default)]
     pub policy_rules: usize,
+    #[serde(default)]
+    pub policy_bypass_locked: bool,
+    #[serde(default)]
+    pub policy_auto_locked: bool,
     #[serde(default)]
     pub credential_present: bool,
     #[serde(default)]
@@ -627,6 +639,7 @@ pub struct CoreSettings {
     pub max_steps: u32,
     pub max_retries: u32,
     pub max_output_tokens: u32,
+    pub token_budget: Option<u64>,
     /// Set when the user did not configure an output budget; the agent then
     /// follows the model catalog per active model.
     pub max_output_tokens_explicit: bool,
@@ -642,6 +655,8 @@ pub struct CoreSettings {
     pub fallback_provider: Option<String>,
     pub fallback_base_url: Option<String>,
     pub fallback_api_key_env: Option<String>,
+    pub cache: aox_config::CacheSettings,
+    pub web: aox_config::WebSettings,
     pub compaction: CompactionPolicy,
     pub sandbox_mode: SandboxMode,
     /// Read confinement requested for tool calls; strict values fail closed on
@@ -692,8 +707,35 @@ pub struct CoreSettings {
     pub managed_policy: aox_config::ManagedPolicy,
     pub managed_policy_source: Option<String>,
     pub managed_policy_error: Option<String>,
+    /// Plugin-provided skill directories, loaded below user/project roots.
+    pub plugin_skill_roots: Vec<PathBuf>,
+    /// Plugin-provided agent preset markdown files.
+    pub plugin_agent_files: Vec<PathBuf>,
+    /// Plugin-provided prompt command markdown files.
+    pub plugin_command_files: Vec<PathBuf>,
+    /// Plugin-provided model-visible prompt sections.
+    pub plugin_prompt_sections: Vec<aox_plugin::PluginPromptSection>,
+    /// Attributed plugin contributions used to rebuild a profiled selection.
+    pub plugin_contributions: Vec<plugin_contrib::PluginContribution>,
+    /// Enabled plugin ids observed at assembly time.
+    pub enabled_plugin_ids: Vec<String>,
+    /// Load state per installed plugin, including disabled and failed loads.
+    pub plugin_states: Vec<plugin_contrib::PluginState>,
+    /// Ordered capability selection applied by the active profile.
+    pub profile_selection: ProfileSelection,
     /// Whether an active armed goal automatically starts the next round.
     pub goal_round_driver: bool,
+}
+
+/// The ordered capability selection a profile applied. `None` means the kind
+/// was left as assembled; `Some` is an exact allowlist in listed order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProfileSelection {
+    pub plugins: Option<Vec<String>>,
+    pub mcp_servers: Option<Vec<String>>,
+    pub hooks: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
+    pub agents: Option<Vec<String>>,
 }
 
 impl Default for CoreSettings {
@@ -714,6 +756,7 @@ impl Default for CoreSettings {
             max_steps: agent.max_steps,
             max_retries: agent.max_retries,
             max_output_tokens: agent.max_output_tokens,
+            token_budget: agent.token_budget,
             max_output_tokens_explicit: true,
             context_window: agent.context_window,
             context_window_explicit: true,
@@ -726,6 +769,8 @@ impl Default for CoreSettings {
             fallback_provider: agent.fallback_provider,
             fallback_base_url: None,
             fallback_api_key_env: None,
+            cache: aox_config::CacheSettings::default(),
+            web: aox_config::WebSettings::default(),
             compaction: agent.compaction,
             sandbox_mode: agent.sandbox_mode,
             sandbox_read: agent.sandbox_read,
@@ -761,6 +806,14 @@ impl Default for CoreSettings {
             managed_policy: aox_config::ManagedPolicy::default(),
             managed_policy_source: None,
             managed_policy_error: None,
+            plugin_skill_roots: Vec::new(),
+            plugin_agent_files: Vec::new(),
+            plugin_command_files: Vec::new(),
+            plugin_prompt_sections: Vec::new(),
+            plugin_contributions: Vec::new(),
+            enabled_plugin_ids: Vec::new(),
+            plugin_states: Vec::new(),
+            profile_selection: ProfileSelection::default(),
             goal_round_driver: true,
         }
     }
@@ -813,12 +866,19 @@ impl CoreSettings {
         let mut settings = Self {
             user_config_path: aox_config::default_user_config_path(),
             workspace,
-            permission_mode: if config.permissions.mode == PermissionMode::Auto
-                && !aox_config::auto_mode_enabled(&config.permissions.auto)
-            {
-                PermissionMode::Default
-            } else {
-                config.permissions.mode
+            permission_mode: {
+                let configured = if config.permissions.mode == PermissionMode::Auto
+                    && !aox_config::auto_mode_enabled(&config.permissions.auto)
+                {
+                    PermissionMode::Default
+                } else {
+                    config.permissions.mode
+                };
+                if managed_policy.modes.allows(configured) {
+                    configured
+                } else {
+                    PermissionMode::Default
+                }
             },
             allow,
             deny,
@@ -834,6 +894,7 @@ impl CoreSettings {
                 .agent
                 .max_output_tokens
                 .unwrap_or_else(|| aox_types::model_max_output_tokens(&config.provider.model)),
+            token_budget: config.agent.token_budget,
             max_output_tokens_explicit: config.agent.max_output_tokens.is_some(),
             context_window: config
                 .provider
@@ -842,7 +903,7 @@ impl CoreSettings {
             context_window_explicit: config.provider.context_window.is_some(),
             reasoning_effort: config.agent.reasoning_effort.clone(),
             provider_headers: config.provider.headers.clone(),
-            credentials: Some(credentials),
+            credentials: Some(credentials.clone()),
             request_timeout_ms: config.provider.request_timeout_ms,
             idle_timeout_ms: config.agent.idle_timeout_ms,
             fallback_model: config.agent.fallback_model.clone(),
@@ -850,6 +911,8 @@ impl CoreSettings {
             fallback_base_url: config.agent.fallback_base_url.clone(),
             fallback_api_key_env: config.agent.fallback_api_key_env.clone(),
             system_prompt: config.agent.system_prompt.clone(),
+            cache: config.cache.clone(),
+            web: config.web.clone(),
             compaction: CompactionPolicy {
                 enabled: config.compaction.enabled,
                 trigger_tokens: config.compaction.trigger_tokens,
@@ -894,12 +957,8 @@ impl CoreSettings {
             Err(error) => settings.provider_catalog_error = Some(error.to_string()),
         }
         settings.plugin_errors.extend(mcp_errors);
-        if config.mcp.enabled {
-            settings
-                .plugin_errors
-                .append(&mut append_enabled_plugin_servers(
-                    &mut settings.mcp_servers,
-                ));
+        if let Some(registry) = aox_plugin::default_plugin_registry() {
+            plugin_contrib::apply(&mut settings, &registry, config.mcp.enabled);
         }
         settings
     }
@@ -996,6 +1055,22 @@ pub fn append_plugin_servers(
         Err(error) => errors.push(format!("plugin registry was not loaded: {error}")),
     }
     errors
+}
+
+/// Prompt-command markdown files contributed by enabled plugins.
+#[must_use]
+pub fn plugin_command_files() -> Vec<PathBuf> {
+    aox_plugin::default_plugin_registry()
+        .map(|registry| plugin_contrib::command_files(&registry))
+        .unwrap_or_default()
+}
+
+/// Skill directories contributed by enabled plugins.
+#[must_use]
+pub fn plugin_skill_roots() -> Vec<PathBuf> {
+    aox_plugin::default_plugin_registry()
+        .map(|registry| plugin_contrib::skill_roots(&registry))
+        .unwrap_or_default()
 }
 
 /// Lists installed plugins with redacted diagnostics. Environment values and
@@ -1176,6 +1251,37 @@ pub fn enable_plugin_with_grant(
     let registry = aox_plugin::default_plugin_registry().ok_or_else(|| {
         CoreError::Plugin("no home directory for the plugin registry".to_string())
     })?;
+    enable_plugin_with_grant_in(&registry, id, grant)
+}
+
+/// Enables a plugin with a per-surface grant chosen by a host. The grant is
+/// still validated against the manifest; a wider surface or a different
+/// sandbox fails closed.
+pub fn enable_plugin_with_surfaces(
+    id: &str,
+    surfaces: PluginSurfaceView,
+) -> Result<PluginView, CoreError> {
+    let registry = aox_plugin::default_plugin_registry().ok_or_else(|| {
+        CoreError::Plugin("no home directory for the plugin registry".to_string())
+    })?;
+    let sandbox = match surfaces.sandbox.as_str() {
+        "workspace-write" => aox_plugin::PluginSandbox::WorkspaceWrite,
+        "off" => aox_plugin::PluginSandbox::Off,
+        _ => aox_plugin::PluginSandbox::ReadOnly,
+    };
+    let grant = aox_plugin::PluginGrant {
+        tools: surfaces.tools,
+        resources: surfaces.resources,
+        instructions: surfaces.instructions,
+        commands: surfaces.commands,
+        skills: surfaces.skills,
+        agents: surfaces.agents,
+        hooks: surfaces.hooks,
+        lsp: surfaces.lsp,
+        prompt_sections: surfaces.prompt_sections,
+        sandbox,
+        allow_unsandboxed: matches!(sandbox, aox_plugin::PluginSandbox::Off),
+    };
     enable_plugin_with_grant_in(&registry, id, grant)
 }
 
@@ -1493,6 +1599,69 @@ pub fn revoke_mcp_server(workspace: &Path, name: &str) -> Result<(), CoreError> 
         .map_err(|error| CoreError::Plugin(error.to_string()))
 }
 
+fn mcp_prompt_arguments(args: &str, prompt: Option<&aox_mcp::PromptInfo>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for part in args.split_whitespace() {
+        if let Some((key, value)) = part.split_once('=') {
+            if !key.is_empty() {
+                map.insert(key.to_string(), serde_json::json!(value));
+            }
+        }
+    }
+    let args = args.trim();
+    if map.is_empty() && !args.is_empty() {
+        let key = prompt
+            .and_then(|prompt| prompt.arguments.first())
+            .map_or("input", |argument| argument.name.as_str());
+        map.insert(key.to_string(), serde_json::json!(args));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn mcp_prompt_text(value: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(description) = value.get("description").and_then(serde_json::Value::as_str) {
+        if !description.trim().is_empty() {
+            parts.push(description.trim().to_string());
+        }
+    }
+    if let Some(messages) = value.get("messages").and_then(serde_json::Value::as_array) {
+        for message in messages {
+            let role = message
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("user");
+            let content = message.get("content");
+            let text = match content {
+                Some(serde_json::Value::String(text)) => text.clone(),
+                Some(serde_json::Value::Object(object)) => object
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                Some(serde_json::Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            if !text.trim().is_empty() {
+                parts.push(format!("{role}: {text}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        value.to_string()
+    } else {
+        parts.join("\n\n")
+    }
+}
+
 fn mcp_server_views(manager: &Option<McpManager>) -> Vec<McpServerView> {
     let Some(manager) = manager else {
         return Vec::new();
@@ -1591,6 +1760,7 @@ fn agent_config(settings: &CoreSettings) -> AgentConfig {
         max_steps: settings.max_steps,
         max_retries: settings.max_retries,
         max_output_tokens: settings.max_output_tokens,
+        token_budget: settings.token_budget,
         max_output_tokens_explicit: settings.max_output_tokens_explicit,
         context_window: settings.context_window,
         context_window_explicit: settings.context_window_explicit,
@@ -1802,6 +1972,7 @@ pub fn provider_adapter(settings: &CoreSettings) -> Result<Arc<dyn LlmAdapter>, 
         return Ok(Arc::new(CatalogAdapter::build(
             plan.providers.clone(),
             credentials.as_ref(),
+            settings.cache.clone(),
         )));
     }
     let headers = expand_provider_headers(&settings.provider_headers, credentials.as_ref())?;
@@ -1812,6 +1983,7 @@ pub fn provider_adapter(settings: &CoreSettings) -> Result<Arc<dyn LlmAdapter>, 
         credentials.as_ref(),
         headers,
         settings.request_timeout_ms,
+        &settings.cache,
     )?;
     let fallback_provider = settings
         .fallback_provider
@@ -1831,6 +2003,7 @@ pub fn provider_adapter(settings: &CoreSettings) -> Result<Arc<dyn LlmAdapter>, 
         credentials.as_ref(),
         BTreeMap::new(),
         settings.request_timeout_ms,
+        &settings.cache,
     )?;
     Ok(Arc::new(RoutingAdapter::new(vec![
         (settings.provider.clone(), primary),
@@ -1845,6 +2018,7 @@ fn adapter_for(
     credentials: &dyn aox_credentials::CredentialProvider,
     headers: BTreeMap<String, String>,
     request_timeout_ms: Option<u64>,
+    cache: &aox_config::CacheSettings,
 ) -> Result<Arc<dyn LlmAdapter>, CoreError> {
     match provider {
         "mock" => Ok(Arc::new(MockAdapter::echo())),
@@ -1870,6 +2044,12 @@ fn adapter_for(
             if let Some(base_url) = base_url {
                 config = config.with_base_url(base_url);
             }
+            config = config.with_cache(aox_llm_anthropic::CachePolicy {
+                enabled: cache.enabled,
+                ttl_1h: matches!(cache.ttl, aox_config::CacheTtl::OneHour),
+                global_scope: matches!(cache.scope, aox_config::CacheScope::Global),
+                message_breakpoint: cache.message_breakpoint,
+            });
             let adapter = AnthropicAdapter::new(config)
                 .map_err(|error| CoreError::Config(error.to_string()))?;
             Ok(Arc::new(adapter))
@@ -1980,6 +2160,7 @@ impl CatalogAdapter {
     fn build(
         providers: BTreeMap<String, aox_config::ProviderDefinition>,
         credentials: &dyn aox_credentials::CredentialProvider,
+        cache: aox_config::CacheSettings,
     ) -> Self {
         let routes = providers
             .into_iter()
@@ -1997,6 +2178,7 @@ impl CatalogAdapter {
                             credentials,
                             headers,
                             definition.request_timeout_ms,
+                            &cache,
                         )
                     })
                     .map_err(|error| error.to_string());
@@ -3058,9 +3240,26 @@ fn queue_entry(message: &Message, target: QueueTarget) -> QueueEntry {
 /// a busy agent sees it before its next step.
 struct InboxJobNotifier {
     inbox: Arc<Mutex<Inbox>>,
+    commands: mpsc::UnboundedSender<Command>,
 }
 
 impl JobNotifier for InboxJobNotifier {
+    fn lifecycle(&self, action: &str, view: &JobView) {
+        let _ = self.commands.send(Command::RecordLifecycle {
+            kind: "aox.job".to_string(),
+            payload: serde_json::json!({
+                "action": action,
+                "job_id": view.id.to_string(),
+                "kind": view.kind,
+                "label": view.label,
+                "status": view.status.as_str(),
+                "exit_code": view.exit_code,
+                "started_at": view.started_at,
+                "finished_at": view.finished_at,
+            }),
+        });
+    }
+
     fn settled(&self, view: &JobView, inline_output: Option<&str>) {
         let message = Message::new(
             MessageRole::User,
@@ -3076,6 +3275,46 @@ impl JobNotifier for InboxJobNotifier {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .submit_notice(message);
+    }
+}
+
+#[derive(Debug)]
+struct CoreTeamObserver {
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl aox_team::TeamObserver for CoreTeamObserver {
+    fn event(&self, action: &str, payload: serde_json::Value) {
+        let mut payload = payload;
+        if let serde_json::Value::Object(map) = &mut payload {
+            map.insert(
+                "action".to_string(),
+                serde_json::Value::String(action.to_string()),
+            );
+        }
+        let _ = self.commands.send(Command::RecordLifecycle {
+            kind: "aox.team".to_string(),
+            payload,
+        });
+    }
+}
+
+struct CoreScheduleObserver {
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl aox_schedule::ScheduleObserver for CoreScheduleObserver {
+    fn event(&self, action: &str, view: &ScheduleView) {
+        let _ = self.commands.send(Command::RecordLifecycle {
+            kind: "aox.schedule".to_string(),
+            payload: serde_json::json!({
+                "action": action,
+                "schedule_id": view.id.to_string(),
+                "title": view.title,
+                "status": view.status.as_str(),
+                "scheduled_at_ms": view.scheduled_at_ms,
+            }),
+        });
     }
 }
 
@@ -3291,6 +3530,10 @@ enum Command {
         name: String,
         body: String,
     },
+    RecordLifecycle {
+        kind: String,
+        payload: serde_json::Value,
+    },
     SetModelOverride {
         model: Option<String>,
         effort: Option<String>,
@@ -3328,6 +3571,7 @@ enum Command {
         reason: AbortReason,
         keep_inbox: bool,
     },
+    Notice(Message),
     Shutdown,
     #[cfg(test)]
     Panic,
@@ -3352,6 +3596,21 @@ pub struct RuntimeContext {
     pub pre_plan_mode: Option<PermissionMode>,
     pub approval_policy: ApprovalPolicy,
     pub sandbox_mode: SandboxMode,
+}
+
+async fn consume_telemetry(
+    mut events: tokio::sync::broadcast::Receiver<CoreEvent>,
+    sink: Arc<dyn TelemetrySink>,
+) {
+    loop {
+        match events.recv().await {
+            Ok(CoreEvent::Session(event)) => sink.record(&event),
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    sink.flush();
 }
 
 #[derive(Clone)]
@@ -3379,6 +3638,9 @@ pub struct CoreHandle {
     pending_selection: Arc<Mutex<Option<ModelSelectionRecord>>>,
     runtime_state: Arc<Mutex<RuntimeContext>>,
     trust_store: Option<TrustStore>,
+    managed_modes: Arc<std::sync::RwLock<aox_config::ManagedModes>>,
+    subagent_mode: Option<Arc<Mutex<PermissionMode>>>,
+    skill_forks: Option<Arc<crate::runtime::SkillForkSlot>>,
     approval_gate: Arc<CoreApprovalGate>,
     question_gate: Arc<CoreQuestionGate>,
     goal: Arc<GoalService>,
@@ -3393,10 +3655,23 @@ pub struct CoreHandle {
     plugin_keep_versions: usize,
     user_config_path: Option<PathBuf>,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
+    file_history: Option<Arc<SessionFileHistory>>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     read_only: bool,
     metrics: Metrics,
     trace: TraceSink,
+    assembly: AssemblyPolicy,
+}
+
+/// The plugin and skill selection a session was assembled with, shared by the
+/// TUI/SDK palettes and plugin reload paths.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AssemblyPolicy {
+    pub profile: Option<String>,
+    pub plugins: Vec<String>,
+    pub command_files: Vec<PathBuf>,
+    pub skill_roots: Vec<PathBuf>,
+    pub skill_selection: Option<Vec<String>>,
 }
 
 impl CoreHandle {
@@ -3419,6 +3694,31 @@ impl CoreHandle {
     #[must_use]
     pub fn with_trust_store(mut self, store: TrustStore) -> Self {
         self.trust_store = Some(store);
+        self
+    }
+
+    /// Subscribes a telemetry sink to committed session events. The sink is a
+    /// copy consumer; the JSONL session log remains authoritative.
+    #[must_use]
+    pub fn with_telemetry_sink(self, sink: Arc<dyn TelemetrySink>) -> Self {
+        let events = self.events.subscribe();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(consume_telemetry(events, sink));
+        } else {
+            // The TUI's main thread has no runtime; the sink must not be
+            // silently dropped. Give it its own thread and current-thread
+            // runtime so AOX_OTLP_ENDPOINT works in the product surface.
+            let _ = std::thread::Builder::new()
+                .name("aox-telemetry".to_string())
+                .spawn(move || {
+                    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        runtime.block_on(consume_telemetry(events, sink));
+                    }
+                });
+        }
         self
     }
 
@@ -3523,6 +3823,29 @@ impl CoreHandle {
             });
         let mut owned_settings = settings.clone();
         owned_settings.profile = profile;
+        let cwd = cwd.into();
+        let profile_cwd = match &session {
+            SessionSpec::Open(id) => store
+                .header(*id)
+                .map(|header| header.cwd)
+                .unwrap_or_else(|_| owned_settings.workspace.to_string_lossy().to_string()),
+            SessionSpec::New | SessionSpec::Create(_) => builder
+                .workspace_root(Path::new(&cwd))
+                .to_string_lossy()
+                .to_string(),
+        };
+        owned_settings.workspace = PathBuf::from(&profile_cwd);
+        let profile_workspace = PathBuf::from(&profile_cwd);
+        let trusted_by_store = owned_settings
+            .trust_store
+            .as_ref()
+            .is_some_and(|store| store.is_trusted(&profile_workspace));
+        let trusted_by_launch = owned_settings.trust_project
+            && owned_settings
+                .launch_cwd
+                .as_deref()
+                .is_none_or(|launch| trust::same_workspace(launch, &profile_workspace));
+        owned_settings.trust_project = trusted_by_store || trusted_by_launch;
         let requested = owned_settings.profile.clone();
         crate::profiles::apply_profile(&mut owned_settings, requested.as_deref())?;
         let settings = &owned_settings;
@@ -3531,13 +3854,9 @@ impl CoreHandle {
         }
         let adapter = builder.resolve_adapter(settings)?;
         local_rules(settings)?;
-        let cwd = cwd.into();
         let cwd = match &session {
             SessionSpec::Open(_) => cwd,
-            SessionSpec::New | SessionSpec::Create(_) => builder
-                .workspace_root(Path::new(&cwd))
-                .to_string_lossy()
-                .to_string(),
+            SessionSpec::New | SessionSpec::Create(_) => profile_cwd,
         };
         let access = if read_only {
             Access::Read
@@ -3604,7 +3923,7 @@ impl CoreHandle {
             mcp,
             adapter,
             workspace: runtime_workspace,
-            skills: _skill_registry,
+            skills: skill_registry,
             skill_forks,
             providers,
         } = builder.build_with_adapter(
@@ -3613,6 +3932,15 @@ impl CoreHandle {
             !read_only,
             adapter.clone(),
         )?;
+        let file_history = (!read_only).then(|| {
+            Arc::new(SessionFileHistory::new(
+                handle.path().with_extension("file-history"),
+                PathBuf::from(&workspace),
+            ))
+        });
+        if let Some(history) = &file_history {
+            agent = agent.with_file_history(history.clone());
+        }
         let bootstrap = if settings.trust_project {
             providers
                 .memory
@@ -3639,21 +3967,27 @@ impl CoreHandle {
             handle.flush().map_err(CoreError::Store)?;
         }
         let rules = local_rules(&settings)?;
-        let agent_presets = Arc::new(aox_subagent::AgentCatalog::discover(
-            Path::new(&runtime_workspace),
-            settings.trust_project,
-        ));
+        let agent_presets = Arc::new(
+            aox_subagent::AgentCatalog::discover_selected(
+                Path::new(&runtime_workspace),
+                settings.trust_project,
+                &settings.plugin_agent_files,
+                settings.profile_selection.agents.as_deref(),
+            )
+            .map_err(CoreError::Config)?,
+        );
         let child_context: Option<Arc<dyn ContextSource>> = settings.trust_project.then(|| {
             Arc::new(ProjectContextSource {
                 workspace: runtime_workspace.clone(),
                 memory: providers.memory.clone(),
             }) as Arc<dyn ContextSource>
         });
+        let subagent_mode = Arc::new(Mutex::new(settings.permission_mode));
         let factory = Arc::new(subagents::LocalChildFactory {
             store: store.clone(),
-            llm: adapter,
+            llm: adapter.clone(),
             config: agent_config(&settings),
-            mode: settings.permission_mode,
+            mode: subagent_mode.clone(),
             rules,
             bootstrap,
             context_source: child_context,
@@ -3667,7 +4001,16 @@ impl CoreHandle {
                 memory: providers.memory.clone(),
                 prompt: providers.prompt.clone(),
             },
+            mcp: mcp.clone(),
+            skills: skill_registry.clone(),
+            skill_forks: skill_forks.clone(),
+            subagent_max_depth: settings.subagent_max_depth,
+            subagent_max_active: settings.subagent_max_active,
+            self_ref: Mutex::new(None),
         });
+        if let Ok(mut slot) = factory.self_ref.lock() {
+            *slot = Some(Arc::downgrade(&factory));
+        }
         let provider = Arc::new(InProcessSubagentProvider::new(
             factory,
             handle.header().clone(),
@@ -3703,6 +4046,26 @@ impl CoreHandle {
                 )))
                 .with_tool(Arc::new(aox_subagent::SendMessageTool::new(task)));
         }
+        if !read_only {
+            let notified = existing
+                .iter()
+                .filter_map(|event| match &event.data {
+                    SessionEventData::UserMessage { message } => Some(message.id),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            for task in provider.tasks() {
+                if task.status == SubagentTaskStatus::Running && !task.interrupted {
+                    continue;
+                }
+                let notice = aox_subagent::recovery_notice(&task);
+                if !notified.contains(&notice.id) {
+                    if let Ok(mut inbox) = agent.inbox().lock() {
+                        inbox.submit_notice(notice);
+                    }
+                }
+            }
+        }
         let memory_workspace =
             (!read_only && settings.trust_project).then(|| runtime_workspace.clone());
         let mut core = Self::from_jsonl_handle_with_memory(
@@ -3715,6 +4078,10 @@ impl CoreHandle {
             read_only,
             selection_runtime(&settings),
         )?;
+        *subagent_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = core.permission_mode();
+        core.subagent_mode = Some(subagent_mode);
         if let Some(manager) = &mcp {
             manager.set_elicitation_handler(Some(Arc::new(
                 mcp_elicitation::ApiElicitationHandler::new(
@@ -3722,6 +4089,10 @@ impl CoreHandle {
                     aox_hooks::HookRegistry::new(settings.hooks.clone()),
                 ),
             )));
+            manager.set_sampling_handler(Some(Arc::new(CoreSamplingHandler {
+                adapter: adapter.clone(),
+                model: settings.model.clone(),
+            })));
         }
         // A recorded mode from the log wins over the configured one on resume.
         core.trust_store = settings.trust_store.clone();
@@ -3730,10 +4101,37 @@ impl CoreHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings.provider_catalog.clone();
         core.read_only = read_only;
+        core.file_history = file_history;
+        *core
+            .managed_modes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            settings.managed_policy.modes.clone();
+        core.skill_forks = Some(skill_forks.clone());
+        let current_mode = core.permission_mode();
+        if !core.mode_allowed(current_mode) {
+            core.set_permission_mode(PermissionMode::Default);
+        }
         core.user_config_path = settings.user_config_path.clone();
         core.goal_round_driver
             .store(settings.goal_round_driver, Ordering::Relaxed);
         core.mcp = mcp;
+        if let Some(team) = &settings.team {
+            team.set_observer(Arc::new(CoreTeamObserver {
+                commands: core.commands.clone(),
+            }));
+        }
+        core.assembly = AssemblyPolicy {
+            profile: settings.profile.clone(),
+            plugins: settings
+                .profile_selection
+                .plugins
+                .clone()
+                .unwrap_or_else(|| settings.enabled_plugin_ids.clone()),
+            command_files: settings.plugin_command_files.clone(),
+            skill_roots: settings.plugin_skill_roots.clone(),
+            skill_selection: settings.profile_selection.skills.clone(),
+        };
         core.plugin_market_index = settings.plugin_market_index.clone();
         core.plugin_market_strict = settings.plugin_market_strict;
         core.plugin_keep_versions = settings.plugin_keep_versions;
@@ -3768,12 +4166,17 @@ impl CoreHandle {
                 .unwrap_or_else(|| "none".to_string()),
             policy_rules: settings.managed_policy.permissions.deny.len()
                 + settings.managed_policy.permissions.ask.len(),
+            policy_bypass_locked: !settings.managed_policy.modes.allow_bypass,
+            policy_auto_locked: !settings.managed_policy.modes.allow_auto,
             credential_present: credential_present(&settings),
             sandbox_available: providers.sandbox.available(),
             disk_free_bytes: fs2::available_space(&settings.workspace).ok(),
             locale: settings.locale.clone(),
             trace_path: core.trace_path().map(|path| path.display().to_string()),
         };
+        if let Some(sink) = OtlpTelemetry::from_env() {
+            core = core.with_telemetry_sink(Arc::new(sink));
+        }
         Ok(core)
     }
 
@@ -3891,10 +4294,12 @@ impl CoreHandle {
             || std::env::temp_dir().join("aox-jobs"),
             |dir| dir.join("jobs"),
         );
+        let (commands, command_rx) = mpsc::unbounded_channel();
         let jobs = Arc::new(JobService::new(
             spill_dir,
             Some(Arc::new(InboxJobNotifier {
                 inbox: agent.inbox(),
+                commands: commands.clone(),
             })),
         ));
         if !read_only {
@@ -4000,6 +4405,14 @@ impl CoreHandle {
             approval_policy: approval_policy_for(recorded_mode),
             sandbox_mode: agent.config().sandbox_mode,
         }));
+        let managed_modes = Arc::new(std::sync::RwLock::new(aox_config::ManagedModes::default()));
+        let gate_modes = managed_modes.clone();
+        agent.set_mode_gate(Some(Arc::new(move |mode| {
+            gate_modes
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .allows(mode)
+        })));
         let initial_usage = projections
             .projection::<UsageProjection>("usage")
             .map_or_else(TokenUsage::default, UsageProjection::total);
@@ -4045,7 +4458,6 @@ impl CoreHandle {
         let subagent_handle: Option<Arc<dyn SubagentProvider>> = subagents
             .as_ref()
             .map(|provider| provider.clone() as Arc<dyn SubagentProvider>);
-        let (commands, command_rx) = mpsc::unbounded_channel();
         let stream_events = events.clone();
         agent.set_stream_observer(Some(Arc::new(move |chunk: &StreamChunk| {
             if let Some(delta) = stream_delta(chunk) {
@@ -4079,33 +4491,45 @@ impl CoreHandle {
         let schedule_path = schedule_root
             .as_ref()
             .map(|root| root.join("schedules.json"));
-        let schedule = match ScheduleService::open(
-            schedule_path,
-            Arc::new(CoreScheduleDelivery {
-                current: session_id,
-                session_root: schedule_root,
-                workspace: initial_cwd.clone(),
-                inbox: inbox.clone(),
-                commands: commands.clone(),
-                start_gate: start_gate.clone(),
-                activity: activity.clone(),
-            }),
-            Arc::new(aox_schedule::SystemClock),
-            ScheduleConfig::default(),
-        ) {
-            Ok(service) => Arc::new(service),
-            Err(error) => {
-                let _ = events.send(CoreEvent::Error(Notice::new(
-                    ErrorCode::ScheduleStore,
-                    error.message.clone(),
-                )));
-                Arc::new(ScheduleService::failed(error))
+        let schedule = if read_only {
+            // A passive viewer must not take the store's owner lock, run
+            // catch-up deliveries, or write another session's log.
+            Arc::new(ScheduleService::failed(aox_types::ScheduleError::new(
+                ErrorCode::ScheduleUnavailable,
+                "schedules are unavailable in a read-only session",
+            )))
+        } else {
+            match ScheduleService::open(
+                schedule_path,
+                Arc::new(CoreScheduleDelivery {
+                    current: session_id,
+                    session_root: schedule_root,
+                    workspace: initial_cwd.clone(),
+                    inbox: inbox.clone(),
+                    commands: commands.clone(),
+                    start_gate: start_gate.clone(),
+                    activity: activity.clone(),
+                }),
+                Arc::new(aox_schedule::SystemClock),
+                ScheduleConfig::default(),
+            ) {
+                Ok(service) => Arc::new(service),
+                Err(error) => {
+                    let _ = events.send(CoreEvent::Error(Notice::new(
+                        ErrorCode::ScheduleStore,
+                        error.message.clone(),
+                    )));
+                    Arc::new(ScheduleService::failed(error))
+                }
             }
         };
         if !read_only {
             agent.set_schedule_control(schedule.clone());
+            schedule.set_observer(Arc::new(CoreScheduleObserver {
+                commands: commands.clone(),
+            }));
+            schedule.start_timer();
         }
-        schedule.start_timer();
         trace.record(
             "info",
             "core.start",
@@ -4246,6 +4670,9 @@ impl CoreHandle {
             pending_selection,
             runtime_state,
             trust_store: None,
+            managed_modes,
+            subagent_mode: None,
+            skill_forks: None,
             approval_gate,
             question_gate,
             goal,
@@ -4260,10 +4687,12 @@ impl CoreHandle {
             plugin_keep_versions: 5,
             user_config_path: None,
             compact_requested,
+            file_history: None,
             thread: Arc::new(Mutex::new(Some(thread))),
             read_only: false,
             metrics,
             trace,
+            assembly: AssemblyPolicy::default(),
         })
     }
 
@@ -4370,6 +4799,11 @@ impl CoreHandle {
                 choices: descriptor
                     .choices
                     .iter()
+                    .filter(|choice| {
+                        descriptor.key != "permissions.mode"
+                            || PermissionMode::parse(choice)
+                                .is_none_or(|mode| self.mode_allowed(mode))
+                    })
                     .map(|choice| (*choice).to_string())
                     .collect(),
                 min: descriptor.min,
@@ -4395,7 +4829,8 @@ impl CoreHandle {
             };
             let mode = PermissionMode::parse(&value)
                 .ok_or_else(|| invalid(key, "unknown permission mode"))?;
-            self.set_permission_mode(mode);
+            self.try_set_permission_mode(mode)
+                .map_err(|error| invalid(key, error.to_string()))?;
             return Ok(self.settings_view());
         }
         let options = self.agent_options();
@@ -4923,6 +5358,19 @@ impl CoreHandle {
             |path| path.to_string_lossy().to_string(),
         );
         self.diagnostics.policy_rules = count;
+        {
+            let mut modes = self
+                .managed_modes
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *modes = policy.modes.clone();
+            self.diagnostics.policy_bypass_locked = !modes.allow_bypass;
+            self.diagnostics.policy_auto_locked = !modes.allow_auto;
+        }
+        let current = self.permission_mode();
+        if !self.mode_allowed(current) {
+            self.set_permission_mode(PermissionMode::Default);
+        }
         Ok(())
     }
 
@@ -5025,6 +5473,61 @@ impl CoreHandle {
         mcp_server_views(&self.mcp)
     }
 
+    /// MCP prompts advertised at connect time, for slash-command discovery.
+    #[must_use]
+    pub fn mcp_prompts(&self) -> Vec<aox_mcp::PromptInfo> {
+        self.mcp
+            .as_ref()
+            .map_or_else(Vec::new, aox_mcp::McpManager::prompts)
+    }
+
+    /// Fetches an MCP prompt and submits its rendered text as the next user
+    /// message. The fetch runs off-thread so the TUI event loop stays live.
+    pub fn invoke_mcp_prompt(&self, server: &str, name: &str, args: &str) -> Result<(), CoreError> {
+        let mcp = self
+            .mcp
+            .clone()
+            .ok_or_else(|| CoreError::Config("MCP is not available".to_string()))?;
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| CoreError::Config("MCP prompts require a Tokio runtime".to_string()))?;
+        let prompt = self
+            .mcp_prompts()
+            .into_iter()
+            .find(|prompt| prompt.server == server && prompt.name == name);
+        let arguments = mcp_prompt_arguments(args, prompt.as_ref());
+        let server = server.to_string();
+        let name = name.to_string();
+        let core = self.clone();
+        handle.spawn(async move {
+            match mcp.prompt(&server, &name, arguments).await {
+                Ok(value) => {
+                    let text = mcp_prompt_text(&value);
+                    let message = Message::new(
+                        MessageRole::User,
+                        MessageSource::Plugin {
+                            name: "aox.mcp".to_string(),
+                        },
+                        vec![ContentBlock::text(aox_types::redact_secrets(&text))],
+                    );
+                    let _ = core.commands.send(Command::Notice(message));
+                }
+                Err(error) => {
+                    let message = Message::new(
+                        MessageRole::User,
+                        MessageSource::Plugin {
+                            name: "aox.mcp".to_string(),
+                        },
+                        vec![ContentBlock::text(format!(
+                            "MCP prompt {server}:{name} failed: {error}"
+                        ))],
+                    );
+                    let _ = core.commands.send(Command::Notice(message));
+                }
+            }
+        });
+        Ok(())
+    }
+
     fn mcp_manager(&self) -> Result<&McpManager, CoreError> {
         self.mcp
             .as_ref()
@@ -5065,6 +5568,13 @@ impl CoreHandle {
         self.mcp_manager()?
             .add_server(config)
             .map_err(CoreError::Plugin)
+    }
+
+    /// Removes one MCP server configuration and closes its connection.
+    pub fn mcp_remove_server(&self, server: &str) -> Result<(), CoreError> {
+        self.mcp_manager()?
+            .remove_server(server)
+            .map_err(CoreError::Config)
     }
 
     pub fn mcp_edit_server(&self, mut config: McpServerConfig) -> Result<(), CoreError> {
@@ -5120,6 +5630,13 @@ impl CoreHandle {
         self.attachments.clone()
     }
 
+    /// The plugin/skill selection this session was assembled with. Palettes and
+    /// reload paths use it instead of re-reading the global plugin registry.
+    #[must_use]
+    pub fn assembly(&self) -> &AssemblyPolicy {
+        &self.assembly
+    }
+
     pub fn stop_task(&self, id: SessionId) -> bool {
         self.subagents
             .as_ref()
@@ -5171,6 +5688,47 @@ impl CoreHandle {
             .map_err(|_| CoreError::Closed)
     }
 
+    /// Runs a `context: fork` skill in a child session and delivers its final
+    /// report as a notice. The parent context stays unchanged.
+    pub fn fork_skill(
+        &self,
+        name: &str,
+        prompt: &str,
+        agent: Option<String>,
+    ) -> Result<(), CoreError> {
+        let forker = self.skill_forks.clone().ok_or_else(|| {
+            CoreError::Config("skill forks are unavailable in this session".to_string())
+        })?;
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| CoreError::Config("skill forks require a Tokio runtime".to_string()))?;
+        let name = name.to_string();
+        let prompt = prompt.to_string();
+        let commands = self.commands.clone();
+        handle.spawn(async move {
+            let result = forker
+                .run(aox_skills::SkillForkRequest {
+                    skill: name.clone(),
+                    prompt,
+                    agent,
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                })
+                .await;
+            let text = match result {
+                Ok(output) => format!("Skill \"{name}\" finished:\n{output}"),
+                Err(error) => format!("Skill \"{name}\" failed: {error}"),
+            };
+            let message = Message::new(
+                MessageRole::User,
+                MessageSource::Plugin {
+                    name: "aox.skill".to_string(),
+                },
+                vec![ContentBlock::text(aox_types::redact_secrets(&text))],
+            );
+            let _ = commands.send(Command::Notice(message));
+        });
+        Ok(())
+    }
+
     /// Queues a user message and returns the identity it will carry in the session log.
     pub fn submit_with_receipt(&self, input: impl Into<String>) -> Result<MessageId, CoreError> {
         self.submit_message(Message::user(input))
@@ -5179,6 +5737,18 @@ impl CoreHandle {
     /// Queues a fully formed user message. The inbox splice is written before
     /// this returns, so the identity and the message are durable together.
     pub fn submit_message(&self, message: Message) -> Result<MessageId, CoreError> {
+        self.submit_message_with_attachments(message, Vec::new())
+    }
+
+    /// Queues a user message with host-provided context attachments from an IDE,
+    /// diagnostics source, changed-file list, or task board. The renderer keeps
+    /// whole entries under one byte budget; the image cap is enforced later by
+    /// the request assembler.
+    pub fn submit_message_with_attachments(
+        &self,
+        mut message: Message,
+        attachments: Vec<aox_types::ContextAttachment>,
+    ) -> Result<MessageId, CoreError> {
         queueable(&message)?;
         if let Some(reason) = self
             .selection
@@ -5189,7 +5759,85 @@ impl CoreHandle {
         {
             return Err(CoreError::InvalidInput(reason));
         }
+        if !attachments.is_empty() && message.source != MessageSource::User {
+            return Err(CoreError::InvalidInput(
+                "context attachments require a user message".to_string(),
+            ));
+        }
+        if message.source == MessageSource::User {
+            if let Some(context) = self.mentioned_file_context(&message) {
+                message.content.push(ContentBlock::text(context));
+            }
+            if !attachments.is_empty() {
+                message
+                    .content
+                    .push(ContentBlock::text(aox_types::render_context_attachments(
+                        &attachments,
+                    )));
+            }
+        }
         self.enqueue(message)
+    }
+
+    /// Expands `@path` mentions in a user message into bounded, workspace-only
+    /// file context. Paths outside the workspace, binary files, and missing
+    /// files are ignored. IDE selections, diagnostics, changed files, and task
+    /// status use the same attachment renderer when a host supplies them.
+    fn mentioned_file_context(&self, message: &Message) -> Option<String> {
+        let workspace = PathBuf::from(self.working_directory())
+            .canonicalize()
+            .ok()?;
+        let text = message.text();
+        let mut attachments = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for token in text.split_whitespace() {
+            let Some(mention) = token.strip_prefix('@') else {
+                continue;
+            };
+            let mention = mention.trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+            if mention.is_empty() || mention.len() > 512 || mention.contains("://") {
+                continue;
+            }
+            let path = Path::new(mention);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                workspace.join(path)
+            };
+            let Ok(resolved) = resolved.canonicalize() else {
+                continue;
+            };
+            if !resolved.starts_with(&workspace)
+                || !resolved.is_file()
+                || !seen.insert(resolved.clone())
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&resolved) else {
+                continue;
+            };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.chars().take(8_000).collect::<String>();
+            attachments.push(aox_types::ContextAttachment {
+                source: aox_types::AttachmentSource::MentionedFile,
+                label: resolved
+                    .strip_prefix(&workspace)
+                    .unwrap_or(&resolved)
+                    .display()
+                    .to_string(),
+                text,
+            });
+            if attachments.len() >= 5 {
+                break;
+            }
+        }
+        if attachments.is_empty() {
+            return None;
+        }
+        Some(aox_types::render_context_attachments(&attachments))
     }
 
     /// Queues a message the runtime authored, such as a continuation. Only the
@@ -5501,10 +6149,39 @@ impl CoreHandle {
         canonical.starts_with(origin)
     }
 
-    /// Applies a permission mode to the live policy and publishes it. The
-    /// core loop appends the durable `PermissionModeChanged` event at its
-    /// next command boundary.
+    /// Applies a permission mode to the live policy and publishes it. A mode
+    /// disabled by the managed policy is ignored; hosts that can report the
+    /// refusal should call [`Self::try_set_permission_mode`].
     pub fn set_permission_mode(&self, mode: PermissionMode) {
+        let _ = self.try_set_permission_mode(mode);
+    }
+
+    /// Applies a permission mode unless the managed policy locks it.
+    pub fn try_set_permission_mode(&self, mode: PermissionMode) -> Result<(), CoreError> {
+        if !self.mode_allowed(mode) {
+            let name = mode.as_str();
+            return Err(CoreError::InvalidInput(format!(
+                "the managed policy disables {name} mode"
+            )));
+        }
+        self.apply_permission_mode(mode);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn mode_allowed(&self, mode: PermissionMode) -> bool {
+        self.managed_modes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .allows(mode)
+    }
+
+    fn apply_permission_mode(&self, mode: PermissionMode) {
+        if let Some(subagent_mode) = &self.subagent_mode {
+            *subagent_mode
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+        }
         let _ = self.commands.send(Command::SetPermissionMode(mode));
         {
             let mut state = self
@@ -5549,8 +6226,8 @@ impl CoreHandle {
             return current;
         }
         let target = restore
-            .filter(|mode| *mode != PermissionMode::Plan)
-            .unwrap_or(PermissionMode::Auto);
+            .filter(|mode| *mode != PermissionMode::Plan && self.mode_allowed(*mode))
+            .unwrap_or(PermissionMode::Default);
         self.set_permission_mode(target);
         target
     }
@@ -5619,6 +6296,36 @@ impl CoreHandle {
         self.commands
             .send(Command::Cancel { reason, keep_inbox })
             .map_err(|_| CoreError::Closed)
+    }
+
+    /// Restores the files a write/edit tool changed during the latest turn.
+    /// The sidecar history is written before each mutation; the session log is
+    /// unchanged.
+    pub fn rewind_last_turn(&self) -> Result<usize, CoreError> {
+        if self.read_only {
+            return Err(CoreError::InvalidInput("session is read-only".to_string()));
+        }
+        if matches!(
+            self.status(),
+            AgentStatus::Running | AgentStatus::Maintenance | AgentStatus::Disposed
+        ) {
+            return Err(CoreError::InvalidInput(
+                "rewind is unavailable while a turn is running".to_string(),
+            ));
+        }
+        let history = self.file_history.as_ref().ok_or_else(|| {
+            CoreError::InvalidInput("file history is unavailable for this session".to_string())
+        })?;
+        let projection = self.projections();
+        let last_turn = projection
+            .values
+            .get("turn")
+            .and_then(|value| value.get("last_turn"))
+            .and_then(|value| serde_json::from_value::<TurnId>(value.clone()).ok())
+            .ok_or_else(|| CoreError::InvalidInput("no completed turn to rewind".to_string()))?;
+        history
+            .rewind_turn(last_turn)
+            .map_err(CoreError::InvalidInput)
     }
 
     /// Requests a manual compaction. It runs at the next idle point; the
@@ -5952,7 +6659,8 @@ impl ContextSource for ProjectContextSource {
 struct SessionContextSource {
     project: Option<ProjectContextSource>,
     skills: Arc<aox_skills::SkillRegistry>,
-    mcp: Vec<ContextItem>,
+    mcp: Option<aox_mcp::McpManager>,
+    plugin_sections: Vec<aox_plugin::PluginPromptSection>,
 }
 
 impl ContextSource for SessionContextSource {
@@ -5986,8 +6694,123 @@ impl ContextSource for SessionContextSource {
                 line,
             ));
         }
-        items.extend(self.mcp.iter().cloned());
+        if let Some(manager) = &self.mcp {
+            items.extend(manager.instructions().into_iter().map(|(server, text)| {
+                ContextItem::new(
+                    format!("mcp:{server}"),
+                    220,
+                    ContextItemKind::McpServer,
+                    mcp_instruction_text(&server, &text),
+                )
+            }));
+        }
+        for section in &self.plugin_sections {
+            items.push(ContextItem::new(
+                format!("plugin:{}", section.name),
+                430,
+                ContextItemKind::Instruction,
+                format!(
+                    "Plugin prompt section {} (untrusted plugin data):\n{}",
+                    section.name, section.text
+                ),
+            ));
+        }
         items
+    }
+}
+
+struct CoreSamplingHandler {
+    adapter: Arc<dyn aox_llm::LlmAdapter>,
+    model: String,
+}
+
+impl aox_mcp::SamplingHandler for CoreSamplingHandler {
+    fn sample<'a>(
+        &'a self,
+        _server: &'a str,
+        params: serde_json::Value,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> futures_util::future::BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            use futures_util::StreamExt as _;
+            let mut messages = Vec::new();
+            if let Some(list) = params.get("messages").and_then(serde_json::Value::as_array) {
+                for item in list {
+                    let role = item
+                        .get("role")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("user");
+                    let content = item.get("content");
+                    let text = match content {
+                        Some(serde_json::Value::String(text)) => text.clone(),
+                        Some(serde_json::Value::Object(object)) => object
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        Some(serde_json::Value::Array(items)) => items
+                            .iter()
+                            .filter_map(|item| {
+                                item.get("text")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(ToString::to_string)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    messages.push(if role == "assistant" {
+                        Message::assistant(&text, &self.model, "mcp-sampling")
+                    } else {
+                        Message::user(text)
+                    });
+                }
+            }
+            let model = params
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .filter(|model| !model.trim().is_empty())
+                .unwrap_or(self.model.as_str())
+                .to_string();
+            let request = aox_llm::ModelRequest {
+                provider: String::new(),
+                model: model.clone(),
+                system: params
+                    .get("systemPrompt")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string),
+                cache_boundary: None,
+                messages: std::sync::Arc::new(messages),
+                tools: Vec::new(),
+                max_output_tokens: params
+                    .get("maxTokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or(1_024),
+                reasoning_effort: None,
+            };
+            let mut stream = self.adapter.stream(&request, cancel);
+            let mut text = String::new();
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(aox_llm::StreamChunk::TextDelta { text: delta, .. }) => {
+                        text.push_str(&delta)
+                    }
+                    Ok(aox_llm::StreamChunk::Finish { .. }) => break,
+                    Ok(_) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Ok(serde_json::json!({
+                "role": "assistant",
+                "content": {"type": "text", "text": text},
+                "model": model,
+                "stopReason": "endTurn",
+            }))
+        })
     }
 }
 
@@ -6152,6 +6975,16 @@ struct CoreLoop {
     pending_selection: Arc<Mutex<Option<ModelSelectionRecord>>>,
 }
 
+fn record_lifecycle(session: &mut dyn AgentSession, kind: String, payload: serde_json::Value) {
+    let event = NewSessionEvent::new(SessionEventData::Custom {
+        type_name: kind,
+        payload,
+    })
+    .ignorable();
+    let _ = session.append(&[event]);
+    let _ = session.flush();
+}
+
 async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreLoop) {
     let CoreLoop {
         inbox,
@@ -6224,6 +7057,14 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                     }
                     Some(Command::RecordSkill { name, body }) => {
                         agent.record_invoked_skill(&name, &body);
+                    }
+                    Some(Command::RecordLifecycle { kind, payload }) => {
+                        record_lifecycle(&mut *session, kind, payload);
+                    }
+                    Some(Command::Notice(message)) => {
+                        if let Ok(mut inbox) = agent.inbox().lock() {
+                            inbox.submit_notice(message);
+                        }
                     }
                     Some(Command::SetModelOverride { model, effort }) => {
                         agent.set_model_override(model, effort);
@@ -6442,6 +7283,16 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             agent.record_invoked_skill(&name, &body);
                             continue;
                         }
+                        Some(Command::RecordLifecycle { kind, payload }) => {
+                            record_lifecycle(&mut *session, kind, payload);
+                            continue;
+                        }
+                        Some(Command::Notice(message)) => {
+                            if let Ok(mut inbox) = agent.inbox().lock() {
+                                inbox.submit_notice(message);
+                            }
+                            continue;
+                        }
                         Some(Command::SetModelOverride { model, effort }) => {
                             agent.set_model_override(model, effort);
                             continue;
@@ -6635,6 +7486,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         let goal_round_input = matches!(&input.source, MessageSource::Goal { .. });
         let mut pending_policy_rules: Option<Vec<PermissionRule>> = None;
         let mut pending_mode: Option<PermissionMode> = None;
+        let mut pending_lifecycle = Vec::new();
         let mut shutdown = false;
         let result = {
             let run = agent.run_turn_with_events(
@@ -6681,6 +7533,14 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             }
                             Some(Command::RecordSkill { name, body }) => {
                                 agent.record_invoked_skill(&name, &body);
+                            }
+                            Some(Command::RecordLifecycle { kind, payload }) => {
+                                pending_lifecycle.push((kind, payload));
+                            }
+                            Some(Command::Notice(message)) => {
+                                if let Ok(mut inbox) = agent.inbox().lock() {
+                                    inbox.submit_notice(message);
+                                }
                             }
                             Some(Command::SetModelOverride { model, effort }) => {
                                 agent.set_model_override(model, effort);
@@ -6759,6 +7619,9 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                 }
             }
         };
+        for (kind, payload) in pending_lifecycle.drain(..) {
+            record_lifecycle(&mut *session, kind, payload);
+        }
         if shutdown {
             agent.session_end_hook().await;
             if let Some(mode) = pending_mode.take() {
@@ -6888,6 +7751,34 @@ fn record_event(trace: &TraceSink, event: &SessionEvent) {
                 "info",
                 "turn.ended",
                 serde_json::json!({"reason": name, "code": code}),
+            );
+        }
+        SessionEventData::RequestHeader { header, reason } => {
+            trace.record(
+                "debug",
+                "request.header",
+                serde_json::json!({
+                    "reason": reason.as_str(),
+                    "tools": header.tool_schemas.len(),
+                }),
+            );
+        }
+        SessionEventData::CompactionStart { turn } => {
+            trace.record(
+                "info",
+                "compaction.started",
+                serde_json::json!({"turn": turn.get()}),
+            );
+        }
+        SessionEventData::CompactionEnd { turn, error, usage } => {
+            trace.record(
+                if error.is_some() { "warn" } else { "info" },
+                "compaction.finished",
+                serde_json::json!({
+                    "turn": turn.get(),
+                    "ok": error.is_none(),
+                    "tokens": usage.as_ref().map_or(0, aox_types::TokenUsage::total_tokens),
+                }),
             );
         }
         _ => {}
@@ -7152,6 +8043,14 @@ fn drain_idle_commands(
             }
             Ok(Command::RecordSkill { name, body }) => {
                 agent.record_invoked_skill(&name, &body);
+            }
+            Ok(Command::RecordLifecycle { kind, payload }) => {
+                record_lifecycle(&mut *session, kind, payload);
+            }
+            Ok(Command::Notice(message)) => {
+                if let Ok(mut inbox) = agent.inbox().lock() {
+                    inbox.submit_notice(message);
+                }
             }
             Ok(Command::SetModelOverride { model, effort }) => {
                 agent.set_model_override(model, effort);
@@ -7815,6 +8714,7 @@ mod tests {
                     deny: vec!["shell".to_string()],
                     ask: vec!["memory_write".to_string()],
                 },
+                ..aox_config::ManagedPolicy::default()
             },
             ..CoreSettings::default()
         };
@@ -7866,6 +8766,7 @@ mod tests {
                     deny: vec!["fake_tool".to_string()],
                     ask: Vec::new(),
                 },
+                ..aox_config::ManagedPolicy::default()
             })
             .expect("managed rules"),
         );
@@ -7878,6 +8779,49 @@ mod tests {
             engine.check(&request),
             PermissionDecision::Allow { .. }
         ));
+    }
+
+    #[test]
+    fn managed_mode_locks_refuse_auto_and_bypass() {
+        let core = CoreHandle::mock().expect("core");
+        *core
+            .managed_modes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = aox_config::ManagedModes {
+            allow_bypass: false,
+            allow_auto: false,
+        };
+        assert!(core
+            .try_set_permission_mode(PermissionMode::BypassPermissions)
+            .is_err());
+        assert!(core.try_set_permission_mode(PermissionMode::Auto).is_err());
+        core.try_set_permission_mode(PermissionMode::Default)
+            .expect("default mode");
+        assert_eq!(core.permission_mode(), PermissionMode::Default);
+    }
+
+    #[test]
+    fn settings_view_omits_locked_modes() {
+        let core = CoreHandle::mock().expect("core");
+        *core
+            .managed_modes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = aox_config::ManagedModes {
+            allow_bypass: false,
+            allow_auto: false,
+        };
+        let view = core.settings_view();
+        let mode = view
+            .settings
+            .iter()
+            .find(|setting| setting.key == "permissions.mode")
+            .expect("permission setting");
+        assert!(!mode
+            .choices
+            .iter()
+            .any(|choice| choice == "bypass_permissions"));
+        assert!(!mode.choices.iter().any(|choice| choice == "auto"));
+        assert!(mode.choices.iter().any(|choice| choice == "default"));
     }
 
     #[test]
@@ -8321,10 +9265,7 @@ Remember the note.
             ..CoreSettings::default()
         };
         let agent = local_agent(
-            Arc::new(MockAdapter::new(vec![
-                aox_llm::MockResponse::text("<summary>condensed</summary>"),
-                aox_llm::MockResponse::text("done"),
-            ])),
+            Arc::new(MockAdapter::new(vec![aox_llm::MockResponse::text("done")])),
             &settings,
         )
         .unwrap();

@@ -128,6 +128,7 @@ codes report a missing, non-directory, untrusted, or busy root.
 | `INVALID_BASE_URL` | `error-invalid-base-url` | The model provider base URL is invalid. |
 | `INVALID_REQUEST` | `error-invalid-request` | The model provider rejected the request. |
 | `MALFORMED_RESPONSE` | `error-malformed-response` | The model provider returned a malformed response. |
+| `MEDIA_TOO_LARGE` | `error-media-too-large` | The request media is too large for the provider. |
 | `MODEL_NOT_FOUND` | `error-model-not-found` | The model was not found. |
 | `OVERLOADED` | `error-overloaded` | The model provider is overloaded. |
 | `QUOTA_EXHAUSTED` | `error-quota-exhausted` | The model provider quota is exhausted. |

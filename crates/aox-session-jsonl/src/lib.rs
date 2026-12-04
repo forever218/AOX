@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aox_session::{
-    try_derive_surface, Access, SessionEventData, SessionHandle, SessionHeader, SessionStore,
-    SessionSummary, TurnEndReason, CURRENT_FORMAT_VERSION,
+    try_derive_messages, try_derive_surface, Access, SessionEventData, SessionHandle,
+    SessionHeader, SessionStore, SessionSummary, TurnEndReason, CURRENT_FORMAT_VERSION,
 };
 use aox_types::{ErrorCode, EventSeq, SessionId};
 
@@ -582,6 +582,120 @@ fn compute_summary(dir: &Path, header: &SessionHeader) -> SessionSummary {
     }
 }
 
+/// A cross-session filter. Empty fields match everything.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionQuery {
+    pub text: Option<String>,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    /// Maximum hits; zero uses the default of 20.
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionQueryHit {
+    pub summary: SessionSummary,
+    pub snippet: Option<String>,
+}
+
+impl JsonlSessionStore {
+    /// Filters durable session summaries and, when `text` is set, searches
+    /// derived message text. Reads use the same log parser as resume.
+    pub fn query(&self, query: &SessionQuery) -> Result<Vec<SessionQueryHit>, StoreError> {
+        let limit = query.limit.clamp(1, 200);
+        let text = query
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_ascii_lowercase);
+        let cwd = query.cwd.as_deref().map(normalize_path_filter);
+        let model = query.model.as_deref().map(str::to_ascii_lowercase);
+        let mut hits = Vec::new();
+        for summary in self.list()? {
+            if !summary.interpretable {
+                continue;
+            }
+            if let Some(cwd) = &cwd {
+                if !normalize_path_filter(&summary.cwd).starts_with(cwd.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(model) = &model {
+                let Some(selected) = &summary.model else {
+                    continue;
+                };
+                if !selected
+                    .model_key
+                    .to_ascii_lowercase()
+                    .contains(model.as_str())
+                {
+                    continue;
+                }
+            }
+            if let Some(text) = &text {
+                let snippet = self
+                    .open_session(summary.id, Access::Read)
+                    .and_then(|mut handle| handle.read_outcome())
+                    .ok()
+                    .and_then(|outcome| try_derive_messages(&outcome.events).ok())
+                    .and_then(|messages| {
+                        messages.iter().find_map(|message| {
+                            let body = message.text();
+                            let lower = body.to_ascii_lowercase();
+                            lower.find(text.as_str()).map(|index| {
+                                let start = floor_char_boundary(&body, index.saturating_sub(60));
+                                let end = ceil_char_boundary(&body, index + text.len() + 140);
+                                body[start..end].trim().to_string()
+                            })
+                        })
+                    });
+                let title_match = summary
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| title.to_ascii_lowercase().contains(text.as_str()));
+                if snippet.is_none() && !title_match {
+                    continue;
+                }
+                hits.push(SessionQueryHit { summary, snippet });
+            } else {
+                hits.push(SessionQueryHit {
+                    summary,
+                    snippet: None,
+                });
+            }
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        Ok(hits)
+    }
+}
+
+fn normalize_path_filter(path: &str) -> String {
+    let mut normalized = path.replace('\\', "/").to_ascii_lowercase();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
 impl SessionStore for JsonlSessionStore {
     type Handle = JsonlSessionHandle;
 
@@ -974,5 +1088,46 @@ mod tests {
         assert_eq!(handle.next_seq(), EventSeq::new(7));
         handle.close().expect("close still succeeds");
         assert!(matches!(handle.read_all(), Err(StoreError::Closed)));
+    }
+
+    #[test]
+    fn query_filters_metadata_and_searches_message_text() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(temp.path());
+        let mut handle = store.create_session(SessionHeader::new("E:/work")).unwrap();
+        handle
+            .append(&[NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: aox_types::Message::user("the migration plan is ready"),
+            })])
+            .unwrap();
+        handle.flush().unwrap();
+        handle.close().unwrap();
+
+        assert_eq!(store.query(&SessionQuery::default()).unwrap().len(), 1);
+        let hits = store
+            .query(&SessionQuery {
+                text: Some("MIGRATION".to_string()),
+                ..SessionQuery::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0]
+            .snippet
+            .as_deref()
+            .is_some_and(|snippet| snippet.contains("migration")));
+        assert!(store
+            .query(&SessionQuery {
+                text: Some("absent".to_string()),
+                ..SessionQuery::default()
+            })
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .query(&SessionQuery {
+                cwd: Some("E:/other".to_string()),
+                ..SessionQuery::default()
+            })
+            .unwrap()
+            .is_empty());
     }
 }

@@ -372,6 +372,31 @@ fn a_corrupt_store_fails_closed_and_preserves_the_file() {
 }
 
 #[test]
+fn a_second_owner_cannot_open_the_schedule_store() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("schedules.json");
+    let delivery = Arc::new(Recorder::default());
+    let clock = Arc::new(ManualClock::new(NOW));
+    let first = ScheduleService::open(
+        Some(path.clone()),
+        delivery.clone(),
+        clock.clone(),
+        config(),
+    )
+    .unwrap();
+    let error = ScheduleService::open(Some(path.clone()), delivery, clock, config()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ScheduleStore);
+    drop(first);
+    ScheduleService::open(
+        Some(path),
+        Arc::new(Recorder::default()),
+        Arc::new(ManualClock::new(NOW)),
+        config(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn delete_removes_a_task_and_unknown_ids_report_not_found() {
     let delivery = Arc::new(Recorder::default());
     let clock = Arc::new(ManualClock::new(NOW));
@@ -388,5 +413,41 @@ fn delete_removes_a_task_and_unknown_ids_report_not_found() {
         service.delete(unknown, None).unwrap_err().code,
         ErrorCode::ScheduleNotFound
     );
+    service.shutdown();
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    events: Mutex<Vec<(String, ScheduleId)>>,
+}
+
+impl aox_schedule::ScheduleObserver for Lifecycle {
+    fn event(&self, action: &str, view: &aox_types::ScheduleView) {
+        self.events
+            .lock()
+            .unwrap()
+            .push((action.to_string(), view.id));
+    }
+}
+
+#[test]
+fn lifecycle_observer_sees_create_and_delivery() {
+    let delivery = Arc::new(Recorder::default());
+    let clock = Arc::new(ManualClock::new(NOW));
+    let service = service(delivery, clock.clone());
+    let lifecycle = Arc::new(Lifecycle::default());
+    service.set_observer(lifecycle.clone());
+    let view = create_after(&service, 60);
+    assert_eq!(
+        lifecycle.events.lock().unwrap().as_slice(),
+        &[("created".to_string(), view.id)]
+    );
+    clock.advance(MINUTE + 1);
+    service.tick();
+    let events = lifecycle.events.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|(action, id)| action == "delivered" && *id == view.id));
+    drop(events);
     service.shutdown();
 }

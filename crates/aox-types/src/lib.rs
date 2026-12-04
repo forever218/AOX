@@ -13,6 +13,7 @@ mod job;
 mod media;
 mod message;
 mod model;
+mod net;
 mod path;
 mod redact;
 mod schedule;
@@ -21,8 +22,9 @@ mod tool;
 mod usage;
 
 pub use attachment::{
-    AttachmentError, AttachmentId, FileAttachmentRef, ImageAttachmentRef, OriginalDimensions,
-    MAX_ATTACHMENT_FILE_BYTES,
+    render_context_attachments, AttachmentError, AttachmentId, AttachmentSource, ContextAttachment,
+    FileAttachmentRef, ImageAttachmentRef, OriginalDimensions, MAX_ATTACHMENT_FILE_BYTES,
+    MAX_CONTEXT_ATTACHMENTS, MAX_CONTEXT_ATTACHMENT_BYTES,
 };
 pub use browser::BrowserPreset;
 pub use content::{ContentBlock, ToolErrorInfo, ToolResult};
@@ -61,6 +63,7 @@ pub use model::{
     model_context_window, model_info, model_max_output_tokens, model_price, ModelInfo, ModelPrice,
     ModelSelection, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, MODEL_CATALOG,
 };
+pub use net::{is_private_address, normalized_host};
 pub use path::display_path;
 pub use redact::{redact_secrets, redact_value};
 pub use schedule::{

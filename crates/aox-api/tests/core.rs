@@ -3802,6 +3802,7 @@ fn profile_settings(active: &str, patches: Vec<&str>) -> aox_config::ProfilesSet
             active.to_string(),
             aox_config::ProfileDefinition {
                 patches: patches.into_iter().map(str::to_string).collect(),
+                ..Default::default()
             },
         )]),
     }
@@ -3836,6 +3837,7 @@ fn a_profile_selection_is_durable_in_the_session_header() {
         "auto".to_string(),
         aox_config::ProfileDefinition {
             patches: vec!["policy.auto".to_string()],
+            ..Default::default()
         },
     );
     reopened.profile = Some("auto".to_string());

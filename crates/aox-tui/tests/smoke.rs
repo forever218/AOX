@@ -1457,6 +1457,9 @@ fn tasks_panel_renders_the_registry() {
         usage: TokenUsage::default(),
         tool_uses: 2,
         duration_ms: 120,
+        last_activity: Some("tool grep".to_string()),
+        recent_tools: vec!["grep".to_string()],
+        interrupted: false,
     }];
     let backend = TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).unwrap();

@@ -7,6 +7,7 @@ use std::time::Duration;
 use aox_sandbox::{default_provider, SandboxMode, SandboxProvider};
 use aox_tools::Tool;
 use aox_types::SessionId;
+use serde_json::json;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc as async_mpsc;
 use tokio::task::JoinSet;
@@ -66,6 +67,8 @@ struct ManagerInner {
     snapshot: Arc<RwLock<ToolSnapshot>>,
     errors: Arc<Mutex<Vec<String>>>,
     instructions: Arc<RwLock<BTreeMap<String, String>>>,
+    prompts: Arc<RwLock<Vec<crate::client::PromptInfo>>>,
+    sampling: crate::client::SamplingSlot,
     commands: async_mpsc::UnboundedSender<ManagerCommand>,
     oauth: Arc<Mutex<BTreeMap<String, crate::oauth::OAuthFlow>>>,
     shutdown: CancellationToken,
@@ -91,6 +94,10 @@ enum ManagerCommand {
     },
     Edit {
         config: Box<ServerConfig>,
+        reply: Reply<()>,
+    },
+    Remove {
+        server: String,
         reply: Reply<()>,
     },
     Probe {
@@ -127,6 +134,9 @@ struct ManagerShared {
     snapshot: Arc<RwLock<ToolSnapshot>>,
     errors: Arc<Mutex<Vec<String>>>,
     instructions: Arc<RwLock<BTreeMap<String, String>>>,
+    prompts: Arc<RwLock<Vec<crate::client::PromptInfo>>>,
+    sampling: crate::client::SamplingSlot,
+    roots: crate::client::RootsSlot,
     auth_scopes: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
 }
 
@@ -142,6 +152,7 @@ struct Ready {
     tools: Vec<Arc<dyn Tool>>,
     errors: Vec<String>,
     instructions: BTreeMap<String, String>,
+    prompts: Vec<crate::client::PromptInfo>,
     statuses: Vec<McpServerStatus>,
 }
 
@@ -188,6 +199,8 @@ impl McpManager {
                     snapshot: Arc::new(RwLock::new(ToolSnapshot::default())),
                     errors: Arc::new(Mutex::new(Vec::new())),
                     instructions: Arc::new(RwLock::new(BTreeMap::new())),
+                    prompts: Arc::new(RwLock::new(Vec::new())),
+                    sampling: Arc::new(RwLock::new(None)),
                     commands,
                     oauth: Arc::new(Mutex::new(BTreeMap::new())),
                     shutdown: CancellationToken::new(),
@@ -224,6 +237,9 @@ impl McpManager {
             snapshot: Arc::new(RwLock::new(ToolSnapshot::default())),
             errors: Arc::new(Mutex::new(Vec::new())),
             instructions: Arc::new(RwLock::new(BTreeMap::new())),
+            prompts: Arc::new(RwLock::new(Vec::new())),
+            sampling: Arc::new(RwLock::new(None)),
+            roots: Arc::new(RwLock::new(workspace_roots(&workspace))),
             auth_scopes: Arc::new(Mutex::new(BTreeMap::new())),
         };
         let thread_shared = shared.clone();
@@ -254,6 +270,8 @@ impl McpManager {
                         thread_shutdown.clone(),
                         thread_sandbox.clone(),
                         thread_shared.elicitation.clone(),
+                        thread_shared.sampling.clone(),
+                        thread_shared.roots.clone(),
                     )
                     .await;
                     let ready = match ready {
@@ -275,6 +293,10 @@ impl McpManager {
                         .errors
                         .lock()
                         .unwrap_or_else(|p| p.into_inner()) = ready.errors.clone();
+                    *thread_shared
+                        .prompts
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner()) = ready.prompts.clone();
                     {
                         let mut slot = thread_shared
                             .snapshot
@@ -327,6 +349,8 @@ impl McpManager {
                 snapshot: shared.snapshot,
                 errors: shared.errors,
                 instructions: shared.instructions,
+                prompts: shared.prompts,
+                sampling: shared.sampling.clone(),
                 commands,
                 oauth,
                 shutdown,
@@ -400,6 +424,14 @@ impl McpManager {
         })
     }
 
+    /// Removes one server configuration and closes its connection.
+    pub fn remove_server(&self, server: &str) -> Result<(), String> {
+        self.call(|reply| ManagerCommand::Remove {
+            server: server.to_string(),
+            reply,
+        })
+    }
+
     pub fn probe(&self, server: &str) -> Result<McpProbeView, String> {
         self.call(|reply| ManagerCommand::Probe {
             server: server.to_string(),
@@ -434,6 +466,15 @@ impl McpManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler;
     }
 
+    /// Installs the host sampling handler for `sampling/createMessage`.
+    pub fn set_sampling_handler(&self, handler: Option<Arc<dyn crate::client::SamplingHandler>>) {
+        *self
+            .inner
+            .sampling
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler;
+    }
+
     #[must_use]
     pub fn oauth_status(&self, server: &str) -> Option<OAuthAttemptView> {
         self.inner
@@ -463,6 +504,40 @@ impl McpManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .statuses
             .clone()
+    }
+
+    /// Prompt metadata discovered at connect time. It is refreshed on
+    /// reconnect; a prompt change that does not reconnect is picked up by the
+    /// `mcp` tool's list action.
+    #[must_use]
+    pub fn prompts(&self) -> Vec<crate::client::PromptInfo> {
+        self.inner
+            .prompts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub async fn prompt(
+        &self,
+        server: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::client::McpError> {
+        let client = self
+            .client(server)
+            .ok_or_else(|| crate::client::McpError::Closed {
+                server: server.to_string(),
+                message: "server is not connected".to_string(),
+            })?;
+        client
+            .get_prompt(
+                name,
+                arguments,
+                Duration::from_secs(30),
+                CancellationToken::new(),
+            )
+            .await
     }
 
     #[must_use]
@@ -523,12 +598,22 @@ fn auth_source(
     Ok(Some(Arc::new(provider)))
 }
 
+fn workspace_roots(workspace: &Path) -> Vec<serde_json::Value> {
+    reqwest::Url::from_file_path(workspace)
+        .ok()
+        .map(|url| vec![json!({"uri": url.as_str(), "name": "workspace"})])
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn connect_server(
     config: &ServerConfig,
     workspace: &Path,
     shutdown: CancellationToken,
     sandbox: &Arc<dyn SandboxProvider>,
     elicitation: &crate::client::ElicitationSlot,
+    sampling: &crate::client::SamplingSlot,
+    roots: &crate::client::RootsSlot,
 ) -> Result<(McpClient, InitializeResult, Vec<crate::protocol::ToolDef>), McpError> {
     match auth_source(config) {
         Ok(Some(auth)) if !auth.has_grant() => Err(McpError::Auth {
@@ -545,6 +630,8 @@ async fn connect_server(
                 sandbox,
                 auth,
                 elicitation.clone(),
+                sampling.clone(),
+                roots.clone(),
             )
             .await
         }
@@ -586,6 +673,8 @@ async fn start_servers(
     shutdown: CancellationToken,
     sandbox: Arc<dyn SandboxProvider>,
     elicitation: crate::client::ElicitationSlot,
+    sampling: crate::client::SamplingSlot,
+    roots: crate::client::RootsSlot,
 ) -> Result<Ready, McpError> {
     let mut set = JoinSet::new();
     let mut disabled = Vec::new();
@@ -598,10 +687,20 @@ async fn start_servers(
         let shutdown = shutdown.clone();
         let sandbox = sandbox.clone();
         let elicitation = elicitation.clone();
+        let sampling = sampling.clone();
+        let roots = roots.clone();
         set.spawn(async move {
             let name = config.name.clone();
-            let result =
-                connect_server(&config, &workspace, shutdown, &sandbox, &elicitation).await;
+            let result = connect_server(
+                &config,
+                &workspace,
+                shutdown,
+                &sandbox,
+                &elicitation,
+                &sampling,
+                &roots,
+            )
+            .await;
             (config, name, result)
         });
     }
@@ -663,6 +762,23 @@ async fn start_servers(
         }
     }
 
+    let prompt_targets = connected
+        .iter()
+        .filter(|(config, _, init, _)| config.enable_prompts && supports_prompts(init))
+        .map(|(config, client, init, _)| (config.clone(), client.clone(), init.clone()))
+        .collect::<Vec<_>>();
+    let mut prompts = Vec::new();
+    for (config, client, init) in prompt_targets {
+        if config.enable_prompts && supports_prompts(&init) {
+            match client
+                .list_prompts(config.tool_timeout, shutdown.clone())
+                .await
+            {
+                Ok(mut listed) => prompts.append(&mut listed),
+                Err(error) => errors.push(format!("{}: prompts: {error}", config.name)),
+            }
+        }
+    }
     let mut used = BTreeSet::new();
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     let mut instructions = BTreeMap::new();
@@ -758,6 +874,7 @@ async fn start_servers(
         tools,
         errors,
         instructions,
+        prompts,
         statuses,
     })
 }
@@ -880,6 +997,28 @@ async fn supervise(
                 };
                 let _ = reply.send(result);
             }
+            ManagerCommand::Remove { server, reply } => {
+                let result =
+                    if let Some(index) = configs.iter().position(|config| config.name == server) {
+                        configs.remove(index);
+                        unwatch(&mut watchers, &server);
+                        if let Some(client) = clients.remove(&server) {
+                            client.close().await;
+                        }
+                        inits.remove(&server);
+                        unavailable.remove(&server);
+                        shared
+                            .prompts
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .retain(|prompt| prompt.server != server);
+                        publish(&configs, &clients, &inits, &shared, &unavailable).await;
+                        Ok(())
+                    } else {
+                        Err(format!("MCP server {server} does not exist"))
+                    };
+                let _ = reply.send(result);
+            }
             ManagerCommand::Probe { server, reply } => {
                 let result = match configs.iter().find(|config| config.name == server) {
                     Some(config) => Ok(probe_server(
@@ -888,6 +1027,8 @@ async fn supervise(
                         &sandbox,
                         &shutdown,
                         &shared.elicitation,
+                        &shared.sampling,
+                        &shared.roots,
                     )
                     .await),
                     None => Err(format!("MCP server {server} does not exist")),
@@ -1018,10 +1159,38 @@ async fn reconnect(
             shutdown.clone(),
             sandbox,
             &shared.elicitation,
+            &shared.sampling,
+            &shared.roots,
         )
         .await
         {
             Ok((client, init, _tools)) => {
+                let listed = if config.enable_prompts && supports_prompts(&init) {
+                    match client
+                        .list_prompts(config.tool_timeout, shutdown.clone())
+                        .await
+                    {
+                        Ok(listed) => Some(listed),
+                        Err(error) => {
+                            shared
+                                .errors
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .push(format!("{server}: prompts: {error}"));
+                            None
+                        }
+                    }
+                } else {
+                    Some(Vec::new())
+                };
+                if let Some(listed) = listed {
+                    let mut prompts = shared
+                        .prompts
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    prompts.retain(|prompt| prompt.server != server);
+                    prompts.extend(listed);
+                }
                 clients.insert(server.to_string(), client);
                 inits.insert(server.to_string(), init);
             }
@@ -1164,9 +1333,21 @@ async fn probe_server(
     sandbox: &Arc<dyn SandboxProvider>,
     shutdown: &CancellationToken,
     elicitation: &crate::client::ElicitationSlot,
+    sampling: &crate::client::SamplingSlot,
+    roots: &crate::client::RootsSlot,
 ) -> McpProbeView {
     let started = std::time::Instant::now();
-    match connect_server(config, workspace, shutdown.clone(), sandbox, elicitation).await {
+    match connect_server(
+        config,
+        workspace,
+        shutdown.clone(),
+        sandbox,
+        elicitation,
+        sampling,
+        roots,
+    )
+    .await
+    {
         Ok((client, _init, tools)) => {
             let count = tools.len();
             let names = tools.into_iter().map(|tool| tool.name).take(100).collect();

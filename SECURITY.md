@@ -16,9 +16,14 @@ include live API keys or private session logs in the report.
   flag, and environment configuration only.
 - Project configuration can add deny rules and steer non-capability settings,
   but cannot add allow rules, relax the permission mode (Auto, accept-edits, or
-  bypass), define or enable MCP servers, install or grant plugins, or
-  interpolate arbitrary parent environment variables. Deny lists are unioned
-  across user, project, and flag sources.
+  bypass), define or enable MCP servers, define hooks, LSP servers, ACP subagent
+  commands, or a plugin market, install or grant plugins, or interpolate
+  arbitrary parent environment variables. Deny lists are unioned across user,
+  project, and flag sources. Hook-rewritten tool input is re-evaluated by the
+  policy engine before the call can run. A managed policy can lock Auto or
+  Bypass (`[modes] allow_auto = false` or `allow_bypass = false`); configuration,
+  resume, reload, settings, SDK, and ACP cannot enter a locked mode, and
+  managed ask rules still apply in bypass.
 - Persisted `AllowedAlways` rules are replayed only for a trusted workspace;
   rules from a workspace-local log opened from an untrusted launch directory
   are not installed.
@@ -33,9 +38,10 @@ include live API keys or private session logs in the report.
   relaxations, and `dont_ask` converts asks to denials. `AllowedOnce` is the
   only approving outcome; every approval and every gray-zone decision
   writes audit events. Git commands require approval.
-- The approval modal accepts single-keystroke decisions and intentionally omits
-  the reference typing-idle gate (D-14); a keystroke already in flight can
-  approve an action.
+- Approving keys are ignored for a configurable arming window
+  (`ui.approval_arming_ms`, default 750 ms); deny keys and cancellation are
+  immediate, and repeated key events never approve. Selecting bypass
+  permissions requires a second confirmation.
 - `header.cwd` is the immutable project origin for trust, project rules,
   project instructions, session storage, MCP approval history, LSP startup,
   skills, and memory. The live working directory is a durable session value
@@ -132,7 +138,14 @@ include live API keys or private session logs in the report.
   inherited environment), the git-status prompt probe, MCP HTTP/WebSocket
   transports, the OAuth loopback callback and any user-opened authorization
   page, and tool bodies executed inside an MCP server. They are outside the sandbox seam and must not be
-  described as write-confined.
+  described as write-confined. HTTP hooks are additionally restricted to
+  http(s) and refuse loopback, private, link-local, unspecified, and multicast
+  targets unless the hook sets `allow_private`; redirects are not followed.
+- `[web]` is opt-in. `web_fetch` and `web_search` reject non-http(s) and
+  private/link-local URLs, revalidate redirects, cap response bodies, and use
+  only the configured search endpoint and environment-named key. A DNS name
+  that resolves to a private address is not detected before the connection,
+  so the tools remain open-world and require approval under the policy engine.
 - Plugins are user-level, data-only manifests backed by an MCP process. The
   registry is strict and fail-closed; a newly installed plugin stays disabled,
   enablement requires a grant no broader than the manifest, and every load

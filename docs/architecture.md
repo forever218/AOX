@@ -188,7 +188,9 @@ host `ContextSource`; conditional rules remain path-scoped messages. Tool names,
 skills, and MCP instructions are no longer in the stable system prompt, so
 announcements cannot change the cached prefix; the environment tail stays after
 the cache boundary (D-82). Read-only sessions cannot persist a snapshot and stay
-without project context.
+without project context. The snapshot also carries the latest plan submitted
+through `exit_plan_mode` and a bounded list of background jobs, so a
+post-compaction rebuild re-announces both without a second store.
 
 ### Tool-set changes
 
@@ -331,7 +333,10 @@ UTF-8 byte offsets and a model cursor: live retention is 256 KiB, settlement
 keeps 16 KiB plus the bytes the model has not consumed, and the complete stdout
 and stderr streams spill to files under the session's `jobs` directory. Reads
 through `job_output` consume the cursor; `job_list` and status projections do
-not.
+not. A foreground shell also runs through the registry; when it is still
+running at the tool timeout, the call returns a successful "still running as
+job <id>" result and the job continues instead of being killed. `wait_agent`
+detaches the same way, leaving the child running until its settlement notice.
 
 A command's exit code is reported as completed, not failed; killed and failed
 are terminal outcomes of their own. A settlement releases waiters first; only a
@@ -399,6 +404,16 @@ and deleted lines, and binary/oversized markers for up to 500 files, with the
 complete count and totals. Neither event enters the model surface. The TUI
 renders the latest delivery and changed-file cards after the turn ends (D-92).
 
+`write_file` and `edit_file` also report prior bytes to an optional
+`FileHistorySink` after policy and approval. The core installs a
+`SessionFileHistory` at `<session>.file-history/`: `history.jsonl` records the
+session turn, path, and a content-addressed blob digest, while `blobs/` holds
+one copy per distinct prior content. `/rewind` restores the contiguous records
+of the latest turn newest-first, recreating prior contents and deleting files
+that did not exist. Snapshots are a sidecar, not a message store; paths outside
+the session workspace are refused, and rewind is unavailable while a turn is
+running or in a read-only session. Shell mutations are not snapshotted (D-109).
+
 ## Agent loop
 
 Before each turn the agent builds a sectioned system prompt: identity,
@@ -408,7 +423,9 @@ embedded-agent constraints, and the workspace/platform/shell/model environment.
 remain messages. The environment section is dynamic, so the preceding sections
 form a byte-stable prefix that the Anthropic adapter sends with `cache_control`;
 OpenAI-compatible providers cache automatically and their cached-token usage is
-parsed. A `ContextRegistry` refreshes date, working directory, model, git
+parsed. `[cache]` sets whether caching is enabled, the TTL (`5m` or `1h`) and
+the message breakpoint; a request with no cache boundary still marks the whole
+system block, and a disabled policy emits no breakpoint. A `ContextRegistry` refreshes date, working directory, model, git
 status, and carried todos with per-provider timeouts and fail-open notes. One
 meta user message (`aox.context.snapshot`) carries those facts, project
 instructions through a host `ContextSource`, the admitted tool names, a bounded
@@ -420,8 +437,12 @@ tool and skill changes never alter the cached system prefix (D-82). `SKILL.md`
 frontmatter adds `paths` (gitignore patterns that gate activation until a
 read/write/edit touches a match), `allowed-tools` (session allow rules applied
 only after the skill call passed policy, with deny rules still winning),
-`disable-model-invocation`/`user-invocable`, and `context: fork`/`agent` (the
-body runs through the subagent provider with the named preset). Skill directory
+`disable-model-invocation`/`user-invocable`, `model`/`effort`, and
+`context: fork`/`agent` (the
+body runs through the subagent provider with the named preset). A slash
+invocation applies the declared model/effort; `context: fork` runs the skill in
+a child session and delivers its report as an `aox.skill` notice instead of
+inlining the body. Skill directory
 mtime stamps are checked before each snapshot, so edits and new skills are
 picked up without a restart. Inline invocations are recorded and their bounded
 bodies are re-stated after compaction in an `aox.context.skills` message. A
@@ -472,7 +493,10 @@ A hook may return `additionalContext`, a bounded `updatedInput` for PreToolUse
 (re-validated before dispatch), or `watchPaths`; a command hook may answer
 `{"async":true}` early and deliver bounded context later through a queued
 injection. Deny precedes ask and ask precedes allow; a hook allow never
-overrides a policy deny or ask.
+overrides a policy deny or ask. Tool failures additionally fire
+`PostToolUseFailure`. HTTP hook URLs must be http(s), and loopback, private,
+link-local, and unspecified targets are refused unless the hook sets
+`allow_private`; redirects are not followed.
 
 Tools may call `ToolContext::report_progress`; the agent forwards each update to
 the host as an ephemeral `StreamDelta::ToolProgress` keyed by call id, redacted
@@ -486,7 +510,9 @@ whitespace-only user/assistant messages are removed. The repair is request-only
 and never rewrites the durable log.
 
 A closed `RecoveryAction` state machine drives recovery. A prompt overflow
-compacts reactively before the error can surface; a length finish at the
+first snips every pruneable tool result on the surface (no model call) and
+retries; a second overflow compacts reactively before the error can surface. A
+media error strips image blocks once and retries. A length finish at the
 implicit output budget retries the same request at 64k, and further length
 finishes add up to three meta user "resume mid-thought" messages before the
 turn ends with `MaxTokens`; a pending steer takes precedence over automatic
@@ -501,7 +527,11 @@ estimates, and step recovery scans only the current step. `max_turns` caps how m
 queued next-turn inputs one activity may run; 0 is unlimited. When the cap is
 reached the core does not claim another turn, retains the queue, reports a
 `TURN_LIMIT` notice, and a new submit starts a fresh budget. `max_steps` bounds
-model requests within one turn; hitting it ends the turn with `MaxSteps`.
+model requests within one turn; hitting it ends the turn with `MaxSteps`. When
+`[agent] token_budget` is set, a finished no-tool-call response below 90% of
+the budget appends a `aox.budget` user nudge and continues, stopping after ten
+continuations or when the last two continuations added fewer than 500 tokens
+each; the decision and usage are recorded as an ignorable `aox.budget` event.
 `cancel(reason, keep_inbox)` durably cancels queued next-turn and next-step
 input unless kept, then aborts the active turn; the first cancel cause wins.
 Session-memory writes run under `Maintenance`. Shutdown, a core panic, or a
@@ -533,10 +563,12 @@ tool-paired tail. An explicit `CoreHandle::compact()` runs the same maintenance
 at idle, so a blocked session recovers without losing queued input. Three
 consecutive failures disable automatic compaction for the session. A
 successful compaction also rebuilds the context it shadowed: the agent refreshes
-its runtime snapshot, then restores project instructions, the memory index,
-conditional rules for touched paths, and the current contents of recently read
-files through `PostCompactContext`; messages already on the surface are not
-duplicated.
+its runtime snapshot, re-announces the latest plan and background jobs, then
+restores project instructions, the memory index, conditional rules for touched
+paths, and the current contents of recently read files through
+`PostCompactContext`; messages already on the surface are not duplicated. It
+also fires `SessionStart` with `source: compact` after `PostCompact`; the
+once-per-session startup marker is unchanged.
 
 Model budgets come from `aox_types::MODEL_CATALOG` unless the config sets an
 explicit context window or output budget; the active model's limits are
@@ -588,7 +620,13 @@ replacement, so a crash-lost replacement is recreated before the next dispatch. 
 marked deferred, or an MCP catalog
 over 20 tools, stays out of the request schema until `tool_search` matches it
 and admits it for later steps; the admitted set is rebuilt per step and checked
-again at dispatch.
+again at dispatch. Tool admission carries a generation counter, so a
+mid-turn search refreshes the schema set and produces a `ToolsChanged` header
+on the next step instead of waiting for the next turn. When `[web]` is enabled,
+`web_fetch` and (with a search endpoint) `web_search` join the registry as
+open-world tools. They reject non-http(s), private/link-local URLs, validate
+every redirect, cap the body, and return bounded text; the search provider key
+comes from the configured environment variable.
 
 Policy is deny-first: tool deny, tool ask, policy self-check, tool deny,
 interaction requirement, content ask, safety check, bypass, tool allow, then
@@ -597,7 +635,9 @@ calls, asks for open-world or unknown destructive tools, and runs the
 deterministic risk classifier over the remaining gray zone. The classifier's
 baseline signals (`tool.process`, `tool.workspace_mutation`,
 `path.in_workspace`) do not force a prompt; path/shell escalations, unknown
-tools, and critical scores do, and a critical score denies. Every gray-zone
+tools, and critical scores do, and a critical score denies. Every evaluation,
+in every mode, appends a `PolicyDecided` ledger event with the mode, matched
+rule or reason, and signals. Every gray-zone
 allow and deny appends `PolicyDecided` with its signals; three consecutive or
 twenty total auto denials make Auto ask for the rest of the session. `default`
 is the explicit manual mode and asks for unlisted tools; `[permissions.auto]
@@ -669,11 +709,17 @@ Workspace trust is explicit and persisted in `~/.config/aox/trust.json`;
 project configuration cannot grant it. Untrusted runs ignore project
 `.aox/config.toml`. A trusted project config can steer non-capability settings
 and add deny rules, but cannot add allow rules, enable bypass/accept-edits
-mode, define MCP servers, or interpolate arbitrary parent secrets. It loads
+mode, define MCP servers, hooks, LSP servers, ACP subagent commands, or a
+plugin market, or interpolate arbitrary parent secrets. It loads
 together with the `.git`-bounded
 `AGENTS.md` chain, `.aox/rules` (including lazy `paths:` rules), and the
-`.aox/memory` index. Includes are depth-limited, cycle-checked, and contained to
-the instruction root. Project memory recall is deterministic and lexical;
+`.aox/memory` index. Memory has three levels: managed
+(`%PROGRAMDATA%/AOX/memory`), user (`~/.config/aox/memory`), and project
+(`<workspace>/.aox/memory`, trusted only). Each level's index and recalls merge
+with managed > user > project precedence; merged indexes carry an age, and
+recall adds a level bonus. Only the project level is written by `memory_write`.
+Includes are depth-limited, cycle-checked, and contained to
+the instruction root. Memory recall is deterministic and lexical;
 session memory is a sectioned digest derived from the log, written atomically
 with coverage and digest markers and with empty or duplicate content omitted.
 A digest matching its marker can serve as a manual compaction checkpoint
@@ -687,7 +733,13 @@ the session workspace and launch context are trusted.
 ## Subagents
 
 `aox-subagent` runs in-process one-shot children with their own JSONL session,
-cancellation token, and dedicated Tokio runtime. Children may use `read_file`,
+cancellation token, and dedicated Tokio runtime. A child at a depth below
+`[subagent] max-depth` also receives `task`, `list_agents`, `wait_agent`,
+`interrupt_agent`, and `send_message`, so delegation can nest; the task allow
+rule is scoped to that child policy, and a child at the depth limit is told it
+cannot delegate further. Children with the skill or MCP providers also receive
+the `skill` tool and the parent's MCP tools, filtered by the preset like every
+other tool. Children may otherwise use `read_file`,
 `list_dir`, `glob`, `grep`, and `todo_write` only. An `AgentCatalog` of built-in
 (`explore`, `review`, `plan`), user, and trusted project presets can be selected
 with `task.agent`; a preset may narrow the read-only tool set, choose a model,
@@ -787,7 +839,10 @@ counters, automatic decision counts, runtime metrics, and observed provider
 health; `x` exports a redacted report, and `AOX_DIAGNOSTICS_FILE` enables the
 JSONL trace. The palette is generated
 from the typed slash-command registry: prompt, local, and panel commands, plus
-user prompt files and, when the workspace is trusted, project prompt files.
+user prompt files, when the workspace is trusted, project prompt files,
+user-invocable skills, plugin commands, and MCP prompts named
+`server:prompt`. An MCP prompt invocation fetches the prompt off-thread and
+submits its rendered text as a notice message.
 Aliases resolve at parse time; hidden and idle-only commands stay out of the
 palette while a turn runs; the selected entry shows its description and
 argument hint. Panel commands execute immediately even during a turn. Prompt
@@ -927,8 +982,10 @@ and authorization metadata discovery, dynamic client registration, PKCE S256
 with a loopback callback, refresh, and `insufficient_scope` step-up. Grants are
 stored beside the approval store and a server without a usable grant reports
 `needs-auth`; the `/mcp` panel starts authorization and shows the URL. The
-manager also adds, edits, enables, disables, restarts, and probes servers, and
-reports connected, needs-auth, failed, and disabled states. `elicitation/create`
+manager also adds, edits, removes, enables, disables, restarts, and probes
+servers, and reports connected, needs-auth, failed, and disabled states.
+`sampling/createMessage` is advertised and routed to the active LLM adapter;
+`roots/list` returns the workspace file root. `elicitation/create`
 is advertised and answered through the host question gate, with form fields
 mapped to questions and URL mode asking before an external page; an
 `elicitation` hook may deny or supply a programmatic response first. A live
@@ -972,21 +1029,23 @@ A plugin is installed by reference, disabled by default, and enabled only with a
 grant no broader than its manifest. The registry is strict and fail-closed;
 every load re-hashes the canonical manifest, entrypoint, and a bounded tree.
 `PluginHost` exposes granted tools/resources/instructions; `aox-api` appends
-enabled records to ordinary MCP settings when core settings are assembled, so
-TUI, ACP, and SDK share one path and plugin tools use the same policy and
-approval pipeline. Manifest v2 adds `api_version` negotiation and relative
-contributions for commands, skills, agents, hooks, LSP, and prompt sections;
-each surface needs its capability and grant, and contribution-only plugins need
-no executable. The `/plugin` panel lists installed plugins with digest status,
+enabled records to ordinary MCP settings and loads their granted command,
+skill, agent, hook, LSP, and prompt-section contributions when core settings
+are assembled, so TUI, ACP, and SDK share one path and plugin tools use the same
+policy and approval pipeline. Plugin commands, skills, and agents sit below
+user/project content; prompt sections become framed untrusted instruction
+context; hooks and LSP servers execute at user trust, and plugin LSP env values
+cannot reference credentials. Each surface needs its capability and grant, and
+contribution-only plugins need no executable. The `/plugin` panel lists installed plugins with digest status,
 declared and granted surfaces, contribution counts, and MCP server status;
 install, enable, disable, uninstall, and refresh call the same registry, and an
 installed plugin stays disabled until enabled. `[plugins]` selects a local
 market index and strict mode; the `/discover` panel searches that index,
 installs or rolls back exact versions, and collects orphans. There is no CLI
 subcommand, remote registry protocol, or in-process loader.
-See [p8-plugin-host.md](p8-plugin-host.md). The offline P8-06 classifier
-evaluation is in [p8-classifier.md](p8-classifier.md); it is not connected to
-the policy engine.
+See [p8-plugin-host.md](p8-plugin-host.md). The P8-06 deterministic classifier
+is wired into the Auto gray zone after every deny-first check; its evaluation is
+in [p8-classifier.md](p8-classifier.md).
 
 ## ACP automation adapter
 
@@ -1079,14 +1138,42 @@ ids are plain Rust values registered by the runtime (`provider.anthropic`,
 and deny rules, and permission mode without executing configuration code.
 Unknown profile names, empty or duplicate patch lists, and unknown patch ids
 fail closed before the session is created. Applying a profile returns an
-`AppliedProfile` that records each patch's prior settings; reverting restores
-entries newest-first, so each layer's lifetime is reversible independently.
+`AppliedProfile` that snapshots the pre-profile settings; reverting restores
+the exact baseline, including capability-derived fields.
 
-The selected profile is applied before adapter resolution and runtime assembly.
-A new session writes the selection into its header; reopening uses the header
-profile even when the current configuration selects another one. A missing
-profile definition still fails the open, so a selection is replayable only when
-its definition exists. There is no Cordis or in-process plugin runtime.
+A definition may also carry five optional ordered capability lists:
+`plugins`, `mcp_servers`, `hooks`, `skills`, and `agents`. An absent list
+leaves that kind exactly as assembled; a present list, including `[]`, is an
+exact allowlist in listed order. The lists only select from what the config,
+user/project roots, and enabled plugins already supplied: they cannot enable a
+disabled plugin, install a market item, approve an MCP digest, define a hook or
+skill, or widen a plugin grant. `plugins` gates every plugin-derived kind
+first; per-kind lists then filter and order the gated set. Config items are
+never removed by plugin selection.
+
+Reference identities are stable: plugin manifest ids, MCP server names, skill
+`SKILL.md` names, agent preset names, config hook ids, and host-assigned plugin
+hook ids (`plugin:<plugin-id>/<relative-path>#<index>`). Config hooks without
+an explicit `id` are not individually addressable; they survive when the
+`hooks` list is absent and are dropped when it is present. `plugin:` ids are
+reserved for plugin contributions and cannot be authored in config.
+
+Plugin contributions are attributed once when settings are loaded. A profile
+rebuilds plugin-derived hooks, LSP servers, MCP servers, skill roots, agent
+files, command files, and prompt sections from that attribution rather than
+re-reading the registry, so reapplication cannot duplicate items and selection
+cannot widen a grant. Unknown, duplicate, disabled-plugin, unselected-plugin,
+and over-cap references fail closed before the session directory is created.
+Reopening a session whose header names a profile whose referenced item has
+disappeared also fails closed; there is no silent fallback to the active
+profile. The TUI and SDK read `CoreHandle::assembly()` for their command
+palettes and plugin reloads instead of the global plugin registry.
+
+The selected profile is applied before adapter resolution and runtime assembly,
+after the effective workspace and trust decision are known. A new session
+writes the selection into its header; reopening uses the header profile even
+when the current configuration selects another one. There is no Cordis or
+in-process plugin runtime.
 
 ## Configuration, performance, and quality
 

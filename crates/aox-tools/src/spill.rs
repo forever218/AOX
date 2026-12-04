@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -131,6 +131,18 @@ impl ToolResultSpiller {
     /// that index, so the agent can record a durable replacement event.
     #[must_use]
     pub fn plan_batch(&self, results: &[ToolResult]) -> Vec<(usize, ToolResult)> {
+        self.plan_batch_with_state(results, &ContentReplacementState::default())
+    }
+
+    /// Plans aggregate-budget replacements, leaving results frozen by an
+    /// earlier request untouched. This keeps a replacement decision stable
+    /// once its text has been sent to the provider.
+    #[must_use]
+    pub fn plan_batch_with_state(
+        &self,
+        results: &[ToolResult],
+        state: &ContentReplacementState,
+    ) -> Vec<(usize, ToolResult)> {
         let total: usize = results.iter().map(result_text_chars).sum();
         if total <= self.policy.aggregate_chars {
             return Vec::new();
@@ -146,7 +158,10 @@ impl ToolResultSpiller {
         rungs.dedup();
         let mut candidates = Vec::new();
         for (index, result) in results.iter().enumerate() {
-            if is_spilled(result) || is_aggregate_replacement(result) {
+            if state.is_frozen(&result.call_id)
+                || is_spilled(result)
+                || is_aggregate_replacement(result)
+            {
                 continue;
             }
             let before = result_text_chars(result);
@@ -268,11 +283,29 @@ impl ToolResultSpiller {
 #[derive(Clone, Debug, Default)]
 pub struct ContentReplacementState {
     replacements: BTreeMap<ToolCallId, ToolResult>,
+    frozen: BTreeSet<ToolCallId>,
+    initialized: bool,
 }
 
 impl ContentReplacementState {
     pub fn record(&mut self, result: ToolResult) {
         self.replacements.insert(result.call_id.clone(), result);
+    }
+
+    /// Whether a resumed or fresh conversation has seeded its frozen set.
+    #[must_use]
+    pub fn initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Seeds the frozen set once, from the results already dispatched.
+    pub fn mark_initialized(&mut self) {
+        self.initialized = true;
+    }
+
+    /// Marks a result as already visible to a dispatched request.
+    pub fn freeze(&mut self, call_id: ToolCallId) {
+        self.frozen.insert(call_id);
     }
 
     #[must_use]
@@ -282,7 +315,7 @@ impl ContentReplacementState {
 
     #[must_use]
     pub fn is_frozen(&self, call_id: &ToolCallId) -> bool {
-        self.replacements.contains_key(call_id)
+        self.frozen.contains(call_id) || self.replacements.contains_key(call_id)
     }
 
     #[must_use]

@@ -1,14 +1,25 @@
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use aox_types::{
-    ErrorCode, ScheduleDeliveryReceipt, ScheduleDeliveryRecord, ScheduleError, ScheduleStatus,
-    ScheduleTarget, ScheduleTiming, ScheduleView, SCHEDULE_HISTORY_DAYS, SCHEDULE_HISTORY_RECORDS,
+    ErrorCode, MessageId, ScheduleDeliveryReceipt, ScheduleDeliveryRecord, ScheduleError,
+    ScheduleStatus, ScheduleTarget, ScheduleTiming, ScheduleView, SCHEDULE_HISTORY_DAYS,
+    SCHEDULE_HISTORY_RECORDS,
 };
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::timing::format_instant;
 
 const STORE_VERSION: u32 = 1;
+
+/// A delivery reserved before it is attempted, so a retry reuses the same
+/// message identity and the target inbox can deduplicate it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PendingDelivery {
+    pub occurrence_at_ms: i64,
+    pub message_id: MessageId,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct StoredTask {
@@ -31,8 +42,16 @@ pub(crate) struct StoredTask {
     pub earlier_records_pruned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// The next time the delivery floor permits a retry of the same
+    /// occurrence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at_ms: Option<i64>,
+    /// An occurrence whose delivery failed. Automatic ticks never retry it;
+    /// only `run_now` or the next natural occurrence does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_occurrence_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_delivery: Option<PendingDelivery>,
 }
 
 impl StoredTask {
@@ -86,6 +105,42 @@ impl StoredTask {
 struct StoreFile {
     version: u32,
     tasks: Vec<StoredTask>,
+}
+
+/// Takes the store's lifetime owner lock. A second process fails closed
+/// instead of loading and firing the same durable tasks twice.
+pub(crate) fn acquire_lock(path: &Path) -> Result<std::fs::File, ScheduleError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            ScheduleError::new(
+                ErrorCode::ScheduleStore,
+                format!("cannot create {}: {error}", parent.display()),
+            )
+        })?;
+    }
+    let lock_path = path.with_extension("lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| {
+            ScheduleError::new(
+                ErrorCode::ScheduleStore,
+                format!("cannot open {}: {error}", lock_path.display()),
+            )
+        })?;
+    file.try_lock_exclusive().map_err(|error| {
+        ScheduleError::new(
+            ErrorCode::ScheduleStore,
+            format!(
+                "another process owns the schedule store {}: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(file)
 }
 
 pub(crate) fn load(path: &Path) -> Result<Vec<StoredTask>, ScheduleError> {

@@ -2275,6 +2275,17 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                     Style::default().fg(token::MUTED),
                 ),
             ]));
+            if let Some(activity) = &task.last_activity {
+                let label = if task.interrupted {
+                    format!("    {} · interrupted", activity)
+                } else {
+                    format!("    {activity}")
+                };
+                lines.push(Line::from(Span::styled(
+                    label,
+                    Style::default().fg(token::SUBTLE),
+                )));
+            }
         }
         if let Some(task) = app.tasks.get(app.task_selected) {
             lines.push(Line::from(""));
@@ -2790,6 +2801,51 @@ fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                     &surface_summary(grant),
                 ));
             }
+            if let Some(edit) = &app.plugin_grant_edit {
+                let surfaces = [
+                    ("plugin-surface-tools", edit.tools),
+                    ("plugin-surface-resources", edit.resources),
+                    ("plugin-surface-instructions", edit.instructions),
+                    ("plugin-surface-commands", edit.commands),
+                    ("plugin-surface-skills", edit.skills),
+                    ("plugin-surface-agents", edit.agents),
+                    ("plugin-surface-hooks", edit.hooks),
+                    ("plugin-surface-lsp", edit.lsp),
+                    ("plugin-surface-prompts", edit.prompt_sections),
+                ];
+                for (chunk_index, chunk) in surfaces.chunks(5).enumerate() {
+                    let mut spans = Vec::new();
+                    for (index, (key, enabled)) in chunk.iter().enumerate() {
+                        let focus = app.plugin_grant_focus == chunk_index * 5 + index;
+                        let marker = if focus { ">" } else { " " };
+                        let state = if *enabled { "x" } else { " " };
+                        spans.push(Span::styled(
+                            format!("{marker}[{state}]{} ", app.i18n.text(key)),
+                            Style::default().fg(if focus { token::ACCENT } else { token::SUBTLE }),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                let sandbox_focus = app.plugin_grant_focus == 9;
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{}[{}]{}: {}",
+                        if sandbox_focus { ">" } else { " " },
+                        if edit.sandbox == "off" { "x" } else { " " },
+                        app.i18n.text("plugin-surface-sandbox"),
+                        edit.sandbox
+                    ),
+                    Style::default().fg(if sandbox_focus {
+                        token::ACCENT
+                    } else {
+                        token::SUBTLE
+                    }),
+                )));
+                lines.push(Line::from(Span::styled(
+                    app.i18n.text("plugins-grant-hint"),
+                    Style::default().fg(token::MUTED),
+                )));
+            }
             lines.push(setting_line(
                 app.i18n.text("plugins-contributions"),
                 &contribution_summary(plugin),
@@ -3012,6 +3068,9 @@ fn render_diagnostics(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     ("tools", &app.metrics.tool_calls.to_string()),
                     ("failed", &app.metrics.tool_failures.to_string()),
                     ("errors", &app.metrics.errors.to_string()),
+                    ("llm", &app.metrics.llm_ms.to_string()),
+                    ("tool", &app.metrics.tool_ms.to_string()),
+                    ("turn", &app.metrics.turn_ms.to_string()),
                 ],
             ),
         ),
@@ -3051,6 +3110,14 @@ fn render_diagnostics(frame: &mut Frame<'_>, area: Rect, app: &App) {
                             + app.usage.cache_creation_input_tokens)
                             .to_string(),
                     ),
+                    ("used", &app.metrics.context_tokens.to_string()),
+                    (
+                        "window",
+                        &app.metrics
+                            .context_window
+                            .map_or_else(|| "—".to_string(), |window| window.to_string()),
+                    ),
+                    ("percent", &format!("{:.1}", app.metrics.context_percent)),
                 ],
             ),
         ),
@@ -3126,6 +3193,25 @@ fn render_diagnostics(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 &[
                     ("source", &app.diagnostics.policy_source),
                     ("rules", &policy_rules),
+                ],
+            ),
+        ));
+    }
+    if app.diagnostics.policy_bypass_locked || app.diagnostics.policy_auto_locked {
+        let mut locks = Vec::new();
+        if app.diagnostics.policy_bypass_locked {
+            locks.push(app.i18n.text("diagnostics-policy-bypass-locked"));
+        }
+        if app.diagnostics.policy_auto_locked {
+            locks.push(app.i18n.text("diagnostics-policy-auto-locked"));
+        }
+        lines.push(setting_line(
+            app.i18n.text("diagnostics-policy-locks"),
+            &app.i18n.text_args(
+                "diagnostics-policy-lock-value",
+                &[
+                    ("locks", &locks.join(" · ")),
+                    ("source", &app.diagnostics.policy_source),
                 ],
             ),
         ));

@@ -77,6 +77,14 @@ Schema version 2 adds `api_version` and contribution references:
   bounded to 8 KiB each and 32 KiB total.
 - Every reference kind requires its capability and vice versa. Grants mirror
   the six surfaces, default off, and cannot exceed the manifest.
+- Consumers are wired at runtime assembly. Command files become prompt
+  commands; skill directories join the catalog below user/project roots; agent
+  files join the preset catalog; prompt sections become bounded, framed
+  instruction context items; hook files are one `HookConfig` object or an array;
+  LSP files are one `LspServerSettings` object named by the file stem. Plugin
+  hooks and LSP servers execute at user trust, like user-config hooks and LSP
+  servers, and should be granted only to trusted plugins. Plugin LSP `env`
+  values are literal and may not contain `${credential:...}` references.
 
 The manifest is hashed in canonical JSON form. New v2 fields are omitted from
 the serialization when absent, so unchanged v1 manifest digests are stable.
@@ -116,13 +124,19 @@ are redacted and bounded.
 
 The TUI `/plugin` panel lists plugins and MCP servers. Keys: Up/Down select,
 `e` enable, `d` disable, `u` uninstall, `i` type a manifest path to install,
-`r` refresh, Esc close. Enabling grants every declared surface; an unsandboxed
-plugin still needs an explicit grant through `enable_plugin_with_grant`. An
-installed plugin stays disabled. The API also offers default-registry helpers
-for the product binary and `_in` variants for tests and embedders.
+`r` refresh, Esc close. The grant editor uses `[`/`]` to move between tools,
+resources, instructions, commands, skills, agents, hooks, LSP, prompt sections,
+and the sandbox; Space toggles the focused surface (the sandbox cycles
+read-only → workspace-write → off), and `g` applies the grant through
+`enable_plugin_with_surfaces`, which still requires a subset of the manifest.
+`e` grants every declared surface; an unsandboxed plugin needs the explicit
+editor grant. An installed plugin stays disabled. The API also offers
+default-registry helpers for the product binary and `_in` variants for tests
+and embedders.
 
 The TUI, ACP, and SDK startup path reads only enabled records and appends their
-validated MCP configs to the core settings. A registry or digest failure is logged and the
+validated MCP configs plus granted commands/skills/agents/hooks/LSP/prompt
+sections to the core settings. A registry or digest failure is logged and the
 TUI starts without plugin configs; a plugin whose process starts but fails its
 handshake is listed in the MCP diagnostics line. The `PluginHost` API remains
 fail-closed and refuses to start if any requested plugin fails. Installation
@@ -146,25 +160,30 @@ the grant, and uses the same sandbox helper and no-fallback rules as MCP.
   `off` requires `allow_unsandboxed`.
 - Sandboxed plugins must be absolute native `.exe` files; batch launchers,
   missing helpers, and cwd escapes fail closed with no unsandboxed fallback.
-- Instructions are exposed only when both the manifest and grant declare
-  `instructions`; they are bounded, escaped, and framed as untrusted Plugin
+- Instructions and prompt sections are exposed only when the manifest and grant
+  declare them; they are bounded, escaped, and framed as untrusted Plugin
   context, never a system prompt.
+- Plugin-contributed hooks and LSP servers are code execution at user trust.
+  They run unsandboxed like user-config hooks/LSP servers, so the grant is a
+  capability decision. Plugin LSP env values are literal and cannot resolve
+  credential references.
 - Registry parsing is strict and fail-closed; duplicate or unknown fields are
   rejected by the manifest and grant deserializers.
 
 ## Divergences from the references
 
 Claude Code plugins contribute commands, skills, agents, hooks, MCP servers, and
-LSP; AOX exposes MCP tools/resources/instructions plus validated data references
-for the other surfaces, with consumer wiring deferred. Claude Code has project/local scopes and managed policy; AOX is
-user-level only. DSH plugins run in-process under Cordis and can carry build
+LSP; AOX consumes the same six data surfaces plus MCP tools/resources/
+instructions, with plugin content below user/project precedence. Claude Code has
+project/local scopes and managed policy; AOX is user-level only. DSH plugins run in-process under Cordis and can carry build
 scripts; AOX rejects in-process execution and uses out-of-process JSON-RPC.
 
-Marketplaces, signatures, publisher trust, automatic updates, rollback, and
-version ranges are deferred in AOX (DEFER-03). They are not absent from the
-references: Claude Code ships plugin marketplaces with an update flow, and
-DeepSeek Harness has `plugin-market` and `plugin-manager` packages with
-install/update operations.
+A local market index with exact-version install, rollback, and orphan
+collection is implemented. Signatures, publisher trust, remote registries,
+automatic updates, and version ranges remain deferred (DEFER-03). They are not
+absent from the references: Claude Code ships plugin marketplaces with an update
+flow, and DeepSeek Harness has `plugin-market` and `plugin-manager` packages
+with install/update operations.
 
 ## Tests
 
