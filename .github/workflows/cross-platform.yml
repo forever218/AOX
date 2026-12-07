@@ -50,7 +50,7 @@ jobs:
           else
             shasum -a 256 -c ./*.tar.gz.sha256
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aox-unix-package-${{ matrix.os }}
           path: |

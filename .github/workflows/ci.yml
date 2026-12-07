@@ -67,7 +67,7 @@ jobs:
           cargo llvm-cov report --lcov --output-path lcov.info
       - name: Per-crate coverage policy
         run: bash scripts/check-coverage.sh target/coverage.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage-report
           path: |
@@ -102,7 +102,7 @@ jobs:
             exit $status
           fi
           bash scripts/check-coverage.sh target/coverage-branch.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage-branch-report
           path: target/coverage-branch.json
@@ -224,7 +224,7 @@ jobs:
             exit $status
           fi
           bash scripts/check-coverage.sh target/coverage-windows.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage-windows-report
           path: target/coverage-windows.json
@@ -256,7 +256,7 @@ jobs:
           ./scripts/perf-report.ps1 -SkipBuild -Tolerance 1.25 -TrustWorkspace `
             -OutputPath target/perf-report.json `
             -MarkdownPath target/perf-report.md
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-quality-artifacts
           path: |
@@ -337,7 +337,7 @@ jobs:
             Write-Output "::error::$tail"
             exit 1
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: soak-headless
@@ -367,7 +367,7 @@ jobs:
             Write-Output "::error::$tail"
             exit 1
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: soak-tui
