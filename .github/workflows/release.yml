@@ -262,7 +262,7 @@ jobs:
           }
           Write-Host "Release metadata written for $name"
       - name: Attest release provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/*.zip
       - name: Publish release
