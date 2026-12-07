@@ -10,8 +10,8 @@ mod tool;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use aox_types::ErrorCode;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ pub const MAX_LSP_RESULTS: usize = 100;
 pub const MAX_HOVER_CHARS: usize = 8_000;
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_LSP_TIMEOUT_MS: u64 = 120_000;
+pub const DEFAULT_FAILURE_COOLDOWN_MS: u64 = 5_000;
+pub const MAX_OPEN_DOCUMENTS: usize = 128;
+pub const MAX_STDERR_BYTES: usize = 16 * 1024;
 
 fn default_timeout_ms() -> u64 {
     DEFAULT_REQUEST_TIMEOUT_MS
@@ -139,8 +142,13 @@ impl LspServerConfig {
 pub enum LspOperation {
     GoToDefinition,
     FindReferences,
-    GoToImplementation,
     Hover,
+    DocumentSymbol,
+    WorkspaceSymbol,
+    GoToImplementation,
+    PrepareCallHierarchy,
+    IncomingCalls,
+    OutgoingCalls,
 }
 
 impl LspOperation {
@@ -149,10 +157,15 @@ impl LspOperation {
         match value.trim() {
             "goToDefinition" | "go_to_definition" | "definition" => Some(Self::GoToDefinition),
             "findReferences" | "find_references" | "references" => Some(Self::FindReferences),
+            "hover" => Some(Self::Hover),
+            "documentSymbol" | "document_symbol" => Some(Self::DocumentSymbol),
+            "workspaceSymbol" | "workspace_symbol" => Some(Self::WorkspaceSymbol),
             "goToImplementation" | "go_to_implementation" | "implementation" => {
                 Some(Self::GoToImplementation)
             }
-            "hover" => Some(Self::Hover),
+            "prepareCallHierarchy" | "prepare_call_hierarchy" => Some(Self::PrepareCallHierarchy),
+            "incomingCalls" | "incoming_calls" => Some(Self::IncomingCalls),
+            "outgoingCalls" | "outgoing_calls" => Some(Self::OutgoingCalls),
             _ => None,
         }
     }
@@ -162,17 +175,32 @@ impl LspOperation {
         match self {
             Self::GoToDefinition => "goToDefinition",
             Self::FindReferences => "findReferences",
-            Self::GoToImplementation => "goToImplementation",
             Self::Hover => "hover",
+            Self::DocumentSymbol => "documentSymbol",
+            Self::WorkspaceSymbol => "workspaceSymbol",
+            Self::GoToImplementation => "goToImplementation",
+            Self::PrepareCallHierarchy => "prepareCallHierarchy",
+            Self::IncomingCalls => "incomingCalls",
+            Self::OutgoingCalls => "outgoingCalls",
         }
+    }
+
+    #[must_use]
+    pub fn requires_position(self) -> bool {
+        !matches!(self, Self::DocumentSymbol | Self::WorkspaceSymbol)
     }
 
     fn method(self) -> &'static str {
         match self {
             Self::GoToDefinition => "textDocument/definition",
             Self::FindReferences => "textDocument/references",
-            Self::GoToImplementation => "textDocument/implementation",
             Self::Hover => "textDocument/hover",
+            Self::DocumentSymbol => "textDocument/documentSymbol",
+            Self::WorkspaceSymbol => "workspace/symbol",
+            Self::GoToImplementation => "textDocument/implementation",
+            Self::PrepareCallHierarchy | Self::IncomingCalls | Self::OutgoingCalls => {
+                "textDocument/prepareCallHierarchy"
+            }
         }
     }
 }
@@ -246,10 +274,25 @@ impl LspError {
     }
 }
 
-enum Slot {
+enum SlotState {
     Stopped,
-    Running(Box<stdio::StdioServer>),
-    Failed(String),
+    Starting,
+    Running(Arc<stdio::StdioServer>),
+    Failed { message: String, failed_at: Instant },
+}
+
+struct Slot {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState::Stopped),
+            ready: Condvar::new(),
+        }
+    }
 }
 
 /// Routes a file to the first configured server for its extension and keeps
@@ -258,7 +301,8 @@ pub struct LspManager {
     workspace: PathBuf,
     configs: Vec<LspServerConfig>,
     routes: BTreeMap<String, usize>,
-    slots: Vec<Mutex<Slot>>,
+    slots: Vec<Slot>,
+    cooldown: Duration,
 }
 
 impl LspManager {
@@ -273,15 +317,20 @@ impl LspManager {
                     .or_insert(index);
             }
         }
-        let slots = (0..configs.len())
-            .map(|_| Mutex::new(Slot::Stopped))
-            .collect();
+        let slots = (0..configs.len()).map(|_| Slot::new()).collect();
         Ok(Self {
             workspace,
             configs,
             routes,
             slots,
+            cooldown: Duration::from_millis(DEFAULT_FAILURE_COOLDOWN_MS),
         })
+    }
+
+    #[must_use]
+    pub fn with_cooldown(mut self, cooldown: Duration) -> Self {
+        self.cooldown = cooldown;
+        self
     }
 
     #[must_use]
@@ -290,6 +339,19 @@ impl LspManager {
             .iter()
             .map(|config| config.name.clone())
             .collect()
+    }
+
+    #[must_use]
+    pub fn stderr_tail(&self, server_name: &str) -> Option<String> {
+        let index = self
+            .configs
+            .iter()
+            .position(|config| config.name == server_name)?;
+        let slot = self.slots[index].state.lock().ok()?;
+        match &*slot {
+            SlotState::Running(server) => Some(server.stderr_tail()),
+            _ => None,
+        }
     }
 
     fn server_for(&self, file: &std::path::Path) -> Result<usize, LspError> {
@@ -305,6 +367,76 @@ impl LspManager {
             })
         })
     }
+
+    fn acquire_server(&self, index: usize) -> Result<Arc<stdio::StdioServer>, LspError> {
+        let slot = &self.slots[index];
+        loop {
+            let mut state = slot
+                .state
+                .lock()
+                .map_err(|_| LspError::Server("LSP manager lock poisoned".to_string()))?;
+            match &*state {
+                SlotState::Running(server) => {
+                    if server.failure().is_none() {
+                        return Ok(server.clone());
+                    }
+                    let message = server
+                        .failure()
+                        .unwrap_or_else(|| "language server failed".to_string());
+                    *state = SlotState::Failed {
+                        message,
+                        failed_at: Instant::now(),
+                    };
+                }
+                SlotState::Starting => {
+                    state = slot
+                        .ready
+                        .wait(state)
+                        .map_err(|_| LspError::Server("LSP manager lock poisoned".to_string()))?;
+                    drop(state);
+                    continue;
+                }
+                SlotState::Failed { message, failed_at } => {
+                    if failed_at.elapsed() < self.cooldown {
+                        return Err(LspError::Server(message.clone()));
+                    }
+                    *state = SlotState::Starting;
+                    drop(state);
+                    return self.start_slot(index);
+                }
+                SlotState::Stopped => {
+                    *state = SlotState::Starting;
+                    drop(state);
+                    return self.start_slot(index);
+                }
+            }
+        }
+    }
+
+    fn start_slot(&self, index: usize) -> Result<Arc<stdio::StdioServer>, LspError> {
+        let started =
+            stdio::StdioServer::start(&self.configs[index], &self.workspace).map(Arc::new);
+        let slot = &self.slots[index];
+        let mut state = slot
+            .state
+            .lock()
+            .map_err(|_| LspError::Server("LSP manager lock poisoned".to_string()))?;
+        match started {
+            Ok(server) => {
+                *state = SlotState::Running(server.clone());
+                slot.ready.notify_all();
+                Ok(server)
+            }
+            Err(error) => {
+                *state = SlotState::Failed {
+                    message: error.to_string(),
+                    failed_at: Instant::now(),
+                };
+                slot.ready.notify_all();
+                Err(error)
+            }
+        }
+    }
 }
 
 impl LspProvider for LspManager {
@@ -316,27 +448,17 @@ impl LspProvider for LspManager {
         let index = self.server_for(&query.file)?;
         let mut query = query;
         query.file = query.file.canonicalize().unwrap_or(query.file);
-        let mut slot = self.slots[index]
-            .lock()
-            .map_err(|_| LspError::Server("LSP manager lock poisoned".to_string()))?;
-        if matches!(&*slot, Slot::Stopped) {
-            match stdio::StdioServer::start(&self.configs[index], &self.workspace) {
-                Ok(server) => *slot = Slot::Running(Box::new(server)),
-                Err(error) => {
-                    *slot = Slot::Failed(error.to_string());
-                    return Err(error);
-                }
-            }
-        }
-        let Slot::Running(server) = &mut *slot else {
-            let Slot::Failed(message) = &*slot else {
-                unreachable!("a stopped slot was started above");
-            };
-            return Err(LspError::Server(message.clone()));
-        };
+        let server = self.acquire_server(index)?;
         let result = server.query(&query, &self.workspace);
         if let Some(reason) = server.failure() {
-            *slot = Slot::Failed(reason);
+            if let Ok(mut state) = self.slots[index].state.lock() {
+                if matches!(&*state, SlotState::Running(current) if Arc::ptr_eq(current, &server)) {
+                    *state = SlotState::Failed {
+                        message: reason,
+                        failed_at: Instant::now(),
+                    };
+                }
+            }
         }
         result
     }

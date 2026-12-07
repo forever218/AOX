@@ -20,6 +20,7 @@ pub fn pty_open(
     project: String,
     cols: u16,
     rows: u16,
+    shell: Option<String>,
 ) -> Result<u64, String> {
     let project = std::fs::canonicalize(&project)
         .map_err(|error| format!("invalid project folder: {error}"))?;
@@ -35,7 +36,10 @@ pub fn pty_open(
         })
         .map_err(|error| error.to_string())?;
 
-    let mut command = shell();
+    let mut command = match shell {
+        Some(program) => CommandBuilder::new(program),
+        None => shell_command(),
+    };
     command.cwd(&cwd);
     command.env("TERM", "xterm-256color");
     let child = pair
@@ -139,12 +143,13 @@ pub fn pty_close(state: State<'_, Arc<AppState>>, id: u64) -> Result<(), String>
         .remove(&id);
     if let Some(mut handle) = handle {
         let _ = handle.child.kill();
-        state.sink.emit(GuiEvent::PtyExit { id, code: Some(0) });
+        // The reader thread reports the real EOF; do not invent a success code.
+        state.sink.emit(GuiEvent::PtyExit { id, code: None });
     }
     Ok(())
 }
 
-fn shell() -> CommandBuilder {
+fn shell_command() -> CommandBuilder {
     #[cfg(windows)]
     {
         CommandBuilder::new("powershell.exe")

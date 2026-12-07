@@ -31,9 +31,9 @@ pub use content::{ContentBlock, ToolErrorInfo, ToolResult};
 pub use decision::{
     parse_plan_argument, parse_user_questions, plan_review_question, AbortReason, ApiErrorClass,
     ApprovalOutcome, ApprovalRequest, PermissionBehavior, PermissionDecision, PermissionMode,
-    QuestionIntent, QuestionOutcome, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption,
-    UserQuestionRequest, EXIT_PLAN_MODE_TOOL, PLAN_APPROVE_LABEL, PLAN_KEEP_PLANNING_LABEL,
-    PLAN_REVIEW_QUESTION_ID,
+    QuestionIntent, QuestionOutcome, SandboxMode, UserAnswer, UserAnswerBatch, UserQuestion,
+    UserQuestionOption, UserQuestionRequest, EXIT_PLAN_MODE_TOOL, PLAN_APPROVE_LABEL,
+    PLAN_KEEP_PLANNING_LABEL, PLAN_REVIEW_QUESTION_ID,
 };
 pub use deliverable::{
     DeliverableView, PresentedFile, WorkspaceChangedFile, WorkspaceChangesSummary,
@@ -60,11 +60,12 @@ pub use job::{
 pub use media::{supported_image_mime, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQUEST};
 pub use message::{Message, MessageRole, MessageSource};
 pub use model::{
-    model_context_window, model_info, model_max_output_tokens, model_price, ModelInfo, ModelPrice,
-    ModelSelection, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, MODEL_CATALOG,
+    model_context_window, model_info, model_max_output_tokens, model_price, resolve_model_alias,
+    ModelInfo, ModelPrice, ModelSelection, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS,
+    MODEL_CATALOG,
 };
 pub use net::{is_private_address, normalized_host};
-pub use path::display_path;
+pub use path::{display_path, plain_path};
 pub use redact::{redact_secrets, redact_value};
 pub use schedule::{
     schedule_reminder_text, ScheduleCreateRequest, ScheduleDeliveryReceipt, ScheduleDeliveryRecord,

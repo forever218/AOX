@@ -12,6 +12,7 @@ pub enum PermissionRuleSource {
     Local,
     Policy,
     Session,
+    SkillTurn,
     Launch,
 }
 
@@ -22,7 +23,7 @@ impl PermissionRuleSource {
             Self::Default => 0,
             Self::User => 1,
             Self::Project => 2,
-            Self::Session => 3,
+            Self::Session | Self::SkillTurn => 3,
             Self::Local => 4,
             Self::Launch => 5,
             Self::Policy => 6,
@@ -97,7 +98,7 @@ impl PermissionRule {
 
 /// Matches exact tool names, trailing `*` patterns, and the MCP
 /// `mcp__<server>` server scope (which never matches a longer server prefix).
-fn tool_matches(pattern: &str, tool: &str) -> bool {
+pub(crate) fn tool_matches(pattern: &str, tool: &str) -> bool {
     if pattern == tool {
         return true;
     }
@@ -126,6 +127,12 @@ impl RuleSet {
         self.rules.push(rule);
     }
 
+    /// Removes rules selected by the predicate. Session rules are mutable;
+    /// config/policy rules stay governed by their source.
+    pub fn retain(&mut self, keep: impl FnMut(&PermissionRule) -> bool) {
+        self.rules.retain(keep);
+    }
+
     pub fn replace_source(&mut self, source: PermissionRuleSource, rules: Vec<PermissionRule>) {
         self.rules.retain(|rule| rule.source != source);
         self.rules.extend(rules);
@@ -135,11 +142,14 @@ impl RuleSet {
         self.rules.retain(|rule| {
             !(rule.behavior == PermissionBehavior::Ask
                 && rule.source.priority() <= priority
-                && tool_matches(&rule.tool, tool)
+                && tool_matches(tool, &rule.tool)
                 && match (rule.content.as_deref(), content) {
-                    (None, _) => true,
+                    (None, None) => true,
+                    (None, Some(_)) => false,
                     (Some(_), None) => true,
-                    (Some(pattern), Some(value)) => content_matches(pattern, value),
+                    (Some(ask_pattern), Some(allow_pattern)) => {
+                        content_matches(allow_pattern, ask_pattern)
+                    }
                 })
         });
     }
@@ -253,7 +263,7 @@ pub fn content_matches(pattern: &str, value: &str) -> bool {
 }
 
 pub(crate) fn contains_compound_separator(value: &str) -> bool {
-    ["&&", "||", ";", "|", "&", "\n", ">", "<", "`", "$("]
+    ["&&", "||", ";", "|", "&", "\n", "\r", ">", "<", "`", "$("]
         .iter()
         .any(|marker| value.contains(marker))
 }

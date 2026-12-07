@@ -25,7 +25,11 @@ pub enum UiIntent {
         call: ToolCallId,
         outcome: QuestionOutcome,
     },
-    SetPermissionMode(PermissionMode),
+    SetPermissionMode {
+        mode: PermissionMode,
+        /// A user-initiated change; bypass requires this to be true.
+        acknowledged: bool,
+    },
     SelectModel {
         selection: ModelSelection,
         scope: SelectionScope,

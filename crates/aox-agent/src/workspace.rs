@@ -33,8 +33,8 @@ struct State {
     captures: BTreeMap<PathBuf, Side>,
 }
 
-/// Captures file-tool targets for the open turn. Only top-level sessions open
-/// turns here; a child session's edits are not summarized as the parent's.
+/// Captures file-tool targets for the open turn when workspace change
+/// recording is enabled for the session.
 #[derive(Default)]
 pub(crate) struct WorkspaceRecorder {
     state: Mutex<State>,

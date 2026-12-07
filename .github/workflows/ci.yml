@@ -23,6 +23,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      - name: Fault-injection and bounded soak smoke
+        env:
+          AOX_SOAK_LONG: "1"
+          AOX_SOAK_HEADLESS_SECS: "5"
+          AOX_SOAK_TUI_SECS: "5"
+          AOX_SOAK_SAMPLE_SECS: "1"
+        run: |
+          cargo test --locked -p aox-session-jsonl --test faults
+          cargo test --locked -p aox-api --test fault_matrix
+          cargo test --locked -p aox-tui --test soak -- --ignored
       - name: Docs
         env:
           RUSTDOCFLAGS: -D warnings
@@ -181,6 +191,9 @@ jobs:
         run: cargo doc --workspace --no-deps
       - name: Soak render loop
         run: cargo test -p aox-tui --test soak render_soak_keeps_drawing_without_panicking -- --ignored
+      - name: Fault-injection and bounded soak smoke
+        shell: pwsh
+        run: ./scripts/soak.ps1 -Mode short
 
   windows-coverage:
     runs-on: windows-latest

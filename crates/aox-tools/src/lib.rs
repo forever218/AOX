@@ -28,6 +28,7 @@ pub use tokio_util::sync::CancellationToken;
 
 pub use file_state::{
     digest_bytes, digest_file, FileReadRecord, FileState, FileStateError, SharedFileState,
+    MAX_FILE_STATE_ENTRIES,
 };
 pub use pipeline::{
     PostToolDecision, PreToolDecision, ToolCallView, ToolGuard, ToolPipeline, ToolPostHook,
@@ -204,6 +205,8 @@ pub struct ToolContext {
     pub file_history: Option<Arc<dyn FileHistorySink>>,
     /// Authority observed in the open turn for goal mutations.
     pub goal_authority: GoalAuthority,
+    /// Optional durable persistence hook for goal mutations.
+    pub goal_change_sink: Option<Arc<dyn GoalChangeSink>>,
     progress: ProgressSink,
 }
 
@@ -233,6 +236,7 @@ impl ToolContext {
             attachment_sink: None,
             file_history: None,
             goal_authority: GoalAuthority::None,
+            goal_change_sink: None,
             progress: ProgressSink::default(),
         }
     }
@@ -364,6 +368,12 @@ impl ToolContext {
         self.goal_authority = authority;
         self
     }
+
+    #[must_use]
+    pub fn with_goal_change_sink(mut self, sink: Arc<dyn GoalChangeSink>) -> Self {
+        self.goal_change_sink = Some(sink);
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -378,6 +388,8 @@ pub struct ToolScopeContext {
     pub jobs_available: bool,
     /// Whether the owning agent has a durable-schedule service attached.
     pub schedules_available: bool,
+    /// Whether the owning agent has an interactive question gate attached.
+    pub question_available: bool,
 }
 
 impl ToolScopeContext {
@@ -392,6 +404,7 @@ impl ToolScopeContext {
             goal_available: false,
             jobs_available: false,
             schedules_available: false,
+            question_available: true,
         }
     }
 
@@ -424,6 +437,12 @@ impl ToolScopeContext {
         self.goal_available = available;
         self
     }
+
+    #[must_use]
+    pub fn with_question_available(mut self, available: bool) -> Self {
+        self.question_available = available;
+        self
+    }
 }
 
 /// Host goal service behind the model-facing goal tools. A tool receives the
@@ -445,6 +464,11 @@ pub struct JobRequest {
 /// the `job_output`, `job_list`, and `job_kill` tools.
 pub trait JobControl: Send + Sync + std::fmt::Debug {
     fn start(&self, request: JobRequest) -> Result<JobView, JobError>;
+    /// Starts a command whose caller is already waiting for settlement, so
+    /// fast completions must not emit background notices or consume the cursor.
+    fn start_foreground(&self, request: JobRequest) -> Result<JobView, JobError> {
+        self.start(request)
+    }
     fn get(&self, id: JobId) -> Result<JobView, JobError>;
     fn list(&self) -> Vec<JobView>;
     /// Consumes the output appended since the previous read.
@@ -527,6 +551,11 @@ pub trait ScheduleControl: Send + Sync + std::fmt::Debug {
         expected_updated_at_ms: Option<i64>,
     ) -> Result<ScheduleView, ScheduleError>;
     fn run_now(&self, id: ScheduleId) -> Result<ScheduleView, ScheduleError>;
+}
+
+pub trait GoalChangeSink: Send + Sync + std::fmt::Debug {
+    fn persist(&self, change: &aox_types::GoalChange) -> Result<(), GoalError>;
+    fn rollback(&self);
 }
 
 pub trait GoalControl: Send + Sync + std::fmt::Debug {

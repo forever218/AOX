@@ -155,7 +155,7 @@ fn job_object_kills_grandchildren() {
 }
 
 #[test]
-fn workspace_write_creates_and_protects_aox_and_a_git_file() {
+fn workspace_write_does_not_create_aox_when_absent_and_protects_a_git_file() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
@@ -175,7 +175,6 @@ fn workspace_write_creates_and_protects_aox_and_a_git_file() {
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     for (path, expected) in [
         (workspace.join("inside.txt"), true),
-        (workspace.join(".aox").join("agent.txt"), false),
         (workspace.join(".git"), false),
     ] {
         writeln!(stdin, "write {} text", path.display()).unwrap();
@@ -186,7 +185,7 @@ fn workspace_write_creates_and_protects_aox_and_a_git_file() {
     }
     drop(stdin);
     assert!(child.wait().unwrap().success());
-    assert!(workspace.join(".aox").is_dir());
+    assert!(!workspace.join(".aox").exists());
 }
 
 #[test]

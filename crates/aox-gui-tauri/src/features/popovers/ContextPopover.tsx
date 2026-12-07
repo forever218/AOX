@@ -10,7 +10,7 @@ import {
   modelOf,
   selectionOf,
 } from '../../lib/catalog'
-import { t } from '../../i18n/en'
+import { t, tr } from '../../i18n'
 import { usePrefsStore } from '../../stores/prefsStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useUiStore } from '../../stores/uiStore'
@@ -74,15 +74,18 @@ export function ContextPopover({
   open,
   onOpenChange,
   project,
+  workspace,
   snapshot,
 }: {
   trigger: React.ReactNode
   open: boolean
   onOpenChange: (open: boolean) => void
   project: string
+  workspace?: string
   snapshot: GuiSnapshot | undefined
 }) {
   const [git, setGit] = useState<GitSummary | null>(null)
+  const gitRoot = workspace || project
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen)
   const setSettingsSection = usePrefsStore((state) => state.setSettingsSection)
   const openPane = useDockStore((state) => state.open)
@@ -91,25 +94,45 @@ export function ContextPopover({
     if (!open) return
     let cancelled = false
     backend
-      .gitSummary(project)
+      .gitSummary(gitRoot)
       .then((summary) => !cancelled && setGit(summary))
       .catch(() => !cancelled && setGit(null))
     return () => {
       cancelled = true
     }
-  }, [open, project])
+  }, [open, gitRoot])
 
   const selection = selectionOf(snapshot?.selection, useSessionStore.getState().defaultModel)
   const model = modelOf(snapshot?.catalog, selection)
-  const window = contextWindowOf(snapshot?.catalog, selection)
+  const metrics = snapshot?.metrics
   const usage = snapshot?.conversation.usage
-  const used = usage
+  const window = metrics?.context_window ?? contextWindowOf(snapshot?.catalog, selection)
+  const used = metrics
+    ? metrics.context_tokens
+    : usage
+      ? usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens
+      : 0
+  const percent = metrics
+    ? Math.min(100, Math.max(0, metrics.context_percent))
+    : window
+      ? Math.min(100, (used / window) * 100)
+      : 0
+  const breakdown = metrics?.context_breakdown ?? {}
+  const breakdownTotal =
+    (breakdown.input ?? 0) + (breakdown.cache_read ?? 0) + (breakdown.cache_creation ?? 0)
+  const estimatedGrowth = Math.max(0, used - breakdownTotal)
+  const latestOutput = breakdown.output ?? 0
+  const sessionTotal = usage
     ? usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens
     : 0
-  const percent = window ? Math.min(100, (used / window) * 100) : 0
-  const mcpCount = snapshot?.diagnostics.mcp_servers.length ?? 0
+  const mcpServers = snapshot?.diagnostics.mcp_servers ?? []
+  const mcpCount = mcpServers.filter((server) => server.connected).length
   const changes = git?.files.length ?? 0
-  const projectName = project.split(/[\\/]/).filter(Boolean).pop() ?? project
+  const projectNames = usePrefsStore((state) => state.projectNames)
+  const projectName =
+    projectNames[project]?.trim() ||
+    project.split(/[\\/]/).filter(Boolean).pop() ||
+    project
 
   return (
     <Popover
@@ -126,7 +149,7 @@ export function ContextPopover({
         <Row
           icon={<Folder size={15} />}
           label={projectName}
-          sub={project}
+          sub={gitRoot}
         />
         {git ? (
           <Row
@@ -158,10 +181,30 @@ export function ContextPopover({
             <div className="mt-[var(--gap-2)] flex flex-col">
               <LegendRow
                 color="var(--ctx-messages)"
-                label="Context used"
-                tokens={used}
-                percent={percent}
+                label={tr("Input (latest request)")}
+                tokens={breakdown.input ?? 0}
+                percent={null}
               />
+              <LegendRow
+                color="var(--ctx-neutral)"
+                label={tr("Cache read")}
+                tokens={breakdown.cache_read ?? 0}
+                percent={null}
+              />
+              <LegendRow
+                color="var(--ctx-neutral)"
+                label={tr("Cache write")}
+                tokens={breakdown.cache_creation ?? 0}
+                percent={null}
+              />
+              {estimatedGrowth > 0 ? (
+                <LegendRow
+                  color="var(--accent-focus)"
+                  label={tr("New since last sample")}
+                  tokens={estimatedGrowth}
+                  percent={null}
+                />
+              ) : null}
               <LegendRow
                 color="var(--ctx-free)"
                 label={t.freeSpace}
@@ -170,30 +213,51 @@ export function ContextPopover({
               />
               <LegendRow
                 color="var(--ctx-neutral)"
-                label="Output"
-                tokens={usage?.output_tokens ?? 0}
+                label={tr("Output (latest request)")}
+                tokens={latestOutput}
                 percent={null}
               />
             </div>
             {model ? (
               <div className="mt-[var(--gap-1)] text-xs-ui text-tertiary">
-                {model.display_name} · {formatTokens(model.context_window)} window
+                {tr("{model} · {window} window", {
+                  model: model.display_name,
+                  window: formatTokens(model.context_window),
+                })}
               </div>
             ) : null}
-            <div className="mt-[var(--gap-2)] text-xs-ui leading-[1.45] text-tertiary">
-              Measured input tokens for the latest request. Per-category usage is not exposed by
-              this build.
+            <div className="mt-[var(--gap-2)] space-y-[calc(var(--space)*0.5)] text-xs-ui leading-[1.45] text-tertiary">
+              <div>
+                {tr(
+                  'Current context is measured from the latest model request. Cached tokens are reused prompt text, not new work.',
+                )}
+              </div>
+              <div>
+                {tr('Estimated cost:')}{' '}
+                {metrics?.cost_known
+                  ? `$${metrics.cost_usd.toFixed(4)}`
+                  : tr('unavailable')}
+                {metrics
+                  ? tr(' · {count} compaction(s)', { count: metrics.compactions })
+                  : ''}
+              </div>
+              <div>
+                {tr('Session totals: {prompt} prompt / {completion} completion', {
+                  prompt: formatTokens(sessionTotal),
+                  completion: formatTokens(usage?.output_tokens ?? 0),
+                })}
+              </div>
             </div>
           </>
         ) : (
-          <div className="text-sm-ui text-tertiary">No session yet.</div>
+          <div className="text-sm-ui text-tertiary">{tr("No session yet.")}</div>
         )}
 
         <Divider />
         <Row
           icon={<Plug size={15} />}
           label={t.connectors}
-          right={`${mcpCount} ${t.connected}`}
+          right={tr("{count} connected", { count: mcpCount })}
           onClick={() => {
             onOpenChange(false)
             setSettingsSection('connectors')
@@ -203,7 +267,7 @@ export function ContextPopover({
         <Row
           icon={<GitCompare size={15} />}
           label={t.changes}
-          right={changes > 0 ? t.fileCount(changes) : t.noChanges}
+          right={git ? (changes > 0 ? t.fileCount(changes) : t.noChanges) : tr("Git unavailable")}
           onClick={() => {
             onOpenChange(false)
             openPane('diff')

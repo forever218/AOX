@@ -128,12 +128,28 @@ export interface QuestionView {
 }
 
 export interface GoalView {
-  [key: string]: unknown
+  id: string
+  revision: number
+  objective: string
+  phase: string
+  blocked_reason?: unknown
+  max_goal_rounds: number
+  rounds_started: number
+  created_at: number
+  updated_at: number
+  activation: unknown
 }
 
-export interface TurnEndReason {
-  [key: string]: unknown
-}
+export type TurnEndReason =
+  | { kind: 'completed' }
+  | { kind: 'interrupted' }
+  | { kind: 'aborted'; reason: string }
+  | { kind: 'blocked'; reason: string }
+  | { kind: 'error'; code: string; message: string }
+  | { kind: 'max_tokens' }
+  | { kind: 'max_steps' }
+  | { kind: 'max_turns' }
+  | { kind: 'forked' }
 
 export interface ConversationView {
   session_id: SessionId
@@ -219,6 +235,7 @@ export interface ProviderView {
   id: string
   display_name: string
   kind: string
+  base_url?: string
   auth: 'credential' | 'none'
   status: ProviderStatus
   credential: CredentialInfo
@@ -235,6 +252,87 @@ export interface ProviderCatalogView {
   fallback?: ModelSelection
   providers: ProviderView[]
   failures: CatalogFailure[]
+}
+
+export interface ProviderTestView {
+  provider: string
+  reachable: boolean
+  message: string
+}
+
+export interface PendingMcpView {
+  name: string
+  digest: string
+  reason: string
+}
+
+export interface PermissionRuleView {
+  source: string
+  behavior: 'allow' | 'ask' | 'deny'
+  tool: string
+  content?: string | null
+  text: string
+  removable: boolean
+}
+
+export interface McpOAuthView {
+  id: string
+  phase: string
+  authorization_url?: string | null
+  last_error?: string | null
+}
+
+export interface ScannedModelView {
+  id: string
+  display_name?: string
+  context_window?: number
+  max_output_tokens?: number
+  image_input?: boolean
+  reasoning_efforts?: string[]
+}
+
+export interface ProviderModelInput {
+  key?: string
+  model: string
+  displayName?: string
+  contextWindow?: number
+  maxOutputTokens?: number
+  imageInput?: boolean
+  reasoningEfforts?: string[]
+  defaultReasoning?: string
+}
+
+export interface ProviderSaveInput {
+  id?: string
+  protocol: 'anthropic' | 'openai'
+  displayName?: string
+  baseUrl?: string
+  apiKey?: string
+  models: ProviderModelInput[]
+  makeDefault: boolean
+}
+
+export interface ModelUpdateInput {
+  provider: string
+  key: string
+  model: string
+  displayName?: string
+  contextWindow?: number
+  maxOutputTokens?: number
+  imageInput?: boolean
+  reasoningEfforts?: string[]
+  defaultReasoning?: string | null
+}
+
+export interface ProviderAddInput {
+  id: string
+  kind: string
+  displayName?: string
+  baseUrl?: string
+  credential?: string
+  modelKey: string
+  model: string
+  makeDefault: boolean
 }
 
 export interface McpServerView {
@@ -278,16 +376,89 @@ export interface DiagnosticsView {
   trace_path?: string
 }
 
+export interface ToolMetric {
+  calls: number
+  failures: number
+  total_ms: number
+}
+
+/** Mirrors aox_api::MetricsView. Context fields describe the latest model
+ * request; the token counters are session totals. */
+export interface MetricsView {
+  turns_started: number
+  turns_completed: number
+  turns_failed: number
+  turns_aborted: number
+  steps: number
+  tool_calls: number
+  tool_failures: number
+  approvals_asked: number
+  approvals_allowed: number
+  approvals_denied: number
+  input_tokens: number
+  output_tokens: number
+  cache_tokens: number
+  cache_creation_tokens: number
+  cache_read_tokens: number
+  cost_usd: number
+  cost_known: boolean
+  cache_breaks: number
+  cache_break_reasons: Record<string, number>
+  last_cache_break?: string | null
+  auto_decisions: number
+  auto_allowed: number
+  auto_asked: number
+  auto_denied: number
+  token_histogram: Record<string, number>
+  compactions: number
+  errors: number
+  last_error_code?: string | null
+  provider_reachable?: boolean | null
+  llm_ms: number
+  tool_ms: number
+  turn_ms: number
+  turns_timed: number
+  context_tokens: number
+  context_window?: number | null
+  context_percent: number
+  context_breakdown: Record<string, number>
+  ttft_ms: number
+  ttft_samples: number
+  last_ttft_ms?: number | null
+  decode_ms: number
+  last_decode_ms?: number | null
+  tool_metrics: Record<string, ToolMetric>
+}
+
+export interface SubagentView {
+  id: string
+  name: string
+  prompt: string
+  status: string
+  output: string
+  tool_uses: number
+  duration_ms: number
+  tokens: number
+  last_activity?: string | null
+  recent_tools: string[]
+  interrupted: boolean
+}
+
 export interface GuiSnapshot {
   session_id: SessionId
   as_of_seq: number
   status: AgentStatus
   conversation: ConversationView
   diagnostics: DiagnosticsView
+  metrics: MetricsView
+  working_directory: string
+  additional_directories: string[]
+  resume_state: 'balanced' | 'interrupted_turn'
   queue: QueueView
   selection: SelectionView
   catalog?: ProviderCatalogView
   notices: AoxError[]
+  subagents?: SubagentView[]
 }
 
 export type SessionOrigin = 'user' | 'fork' | 'subagent'
@@ -306,6 +477,18 @@ export interface SessionSummary {
   delegation_depth: number
   interpretable: boolean
   model?: ModelSelectionRecord
+  archived?: boolean
+  pinned?: boolean
+}
+
+export interface PrunePreview {
+  sessions: SessionSummary[]
+  total_bytes: number
+}
+
+export interface SessionSearchHit {
+  summary: SessionSummary
+  snippet?: string | null
 }
 
 export type SettingValue =
@@ -347,6 +530,8 @@ export interface Bootstrap {
   version: string
   session_root: string
   default_model?: ModelSelection
+  default_mode?: PermissionMode
+  catalog?: ProviderCatalogView
 }
 
 export interface ProjectInfo {
@@ -400,6 +585,220 @@ export interface GitSummary {
   files: GitFileChange[]
 }
 
+export interface GitFileDiff {
+  text: string
+  truncated: boolean
+}
+
+export interface UpdateInfoView {
+  current_version: string
+  version: string
+  body?: string | null
+  date?: string | null
+  download_url: string
+}
+
+export interface SkillView {
+  name: string
+  description: string
+  path: string
+  model_invocable: boolean
+  user_invocable: boolean
+  allowed_tools: string[]
+  model?: string | null
+  effort?: string | null
+}
+
+export interface CommandView {
+  name: string
+  description: string
+  aliases: string[]
+  hint?: string | null
+  kind: 'builtin' | 'prompt' | 'panel' | 'skill' | 'mcp'
+}
+
+export interface AgentDefaultsView {
+  max_steps: number
+  max_retries: number
+  idle_timeout_ms: number
+  system_prompt?: string | null
+  compaction_enabled: boolean
+  compaction_trigger_tokens?: number | null
+  compaction_retain_percent: number
+  compaction_max_summary_tokens: number
+}
+
+export type AgentDefaultsInput = AgentDefaultsView
+
+export interface McpConfigView {
+  name: string
+  enabled: boolean
+  command: string
+  url?: string | null
+  args: string[]
+  env: Record<string, string>
+}
+
+export interface DevServerView {
+  port: number
+  url: string
+  label: string
+}
+
+export interface FontFamilyView {
+  family: string
+  display: string
+  monospaced: boolean
+}
+
+export interface WorktreeView {
+  path: string
+  branch: string
+  base: string
+  dirty: boolean
+  main: boolean
+}
+
+export type TeamTaskStatus = 'pending' | 'in_progress' | 'completed'
+
+export interface TeamTask {
+  id: string
+  subject: string
+  description: string
+  status: TeamTaskStatus
+  owner?: string | null
+  dependencies: string[]
+  write_scopes: string[]
+  version: number
+}
+
+export type TeamMessageKind = 'message' | 'permission_request' | 'permission_decision'
+
+export interface TeamMessage {
+  id: number
+  from: string
+  to: string
+  body: string
+  read: boolean
+  kind: TeamMessageKind
+  in_reply_to?: number | null
+}
+
+export interface TeamBoardView {
+  version: number
+  tasks: TeamTask[]
+  messages: TeamMessage[]
+  unread: Record<string, number>
+  write_scope_warnings: Record<string, string[]>
+  store_error?: string | null
+}
+
+export type JobStatus = 'running' | 'stopping' | 'completed' | 'killed' | 'failed'
+
+export interface JobOutputInfo {
+  total: number
+  earliest: number
+  spill_paths?: string[]
+}
+
+export interface JobView {
+  id: string
+  kind: string
+  label: string
+  status: JobStatus
+  progress?: string | null
+  detail?: string | null
+  exit_code?: number | null
+  started_at: number
+  finished_at?: number | null
+  output: JobOutputInfo
+}
+
+export type ScheduleStatus = 'active' | 'paused' | 'ended'
+
+export type ScheduleTiming =
+  | { kind: 'after'; after_seconds: number }
+  | { kind: 'at'; at: string }
+  | { kind: 'every'; every_seconds: number }
+  | { kind: 'daily'; time: string; time_zone: string }
+  | { kind: 'weekly'; time: string; time_zone: string; weekdays: number[] }
+  | { kind: 'cron'; expression: string; time_zone: string }
+  | { kind: 'rrule'; rrule: string }
+
+export type ScheduleTarget =
+  | { kind: 'session'; session_id: string }
+  | { kind: 'new_once'; session_id: string; cwd?: string | null }
+  | { kind: 'new'; cwd?: string | null }
+
+export interface PluginSurfaceView {
+  tools: boolean
+  resources: boolean
+  instructions: boolean
+  commands: boolean
+  skills: boolean
+  agents: boolean
+  hooks: boolean
+  lsp: boolean
+  prompt_sections: boolean
+  sandbox: string
+}
+
+export interface PluginContributionView {
+  commands: number
+  skills: number
+  agents: number
+  hooks: number
+  lsp: number
+  prompt_sections: number
+}
+
+export interface PluginUserConfigView {
+  name: string
+  description?: string
+  secret: boolean
+  required: boolean
+  configured: boolean
+}
+
+export interface MarketPluginView {
+  id: string
+  name: string
+  description?: string | null
+  versions: string[]
+  installed_version?: string | null
+  can_rollback: boolean
+}
+
+export interface PluginView {
+  id: string
+  name: string
+  version: string
+  enabled: boolean
+  digest_ok: boolean
+  executable: boolean
+  error?: string | null
+  declared: PluginSurfaceView
+  grant?: PluginSurfaceView | null
+  contributions: PluginContributionView
+  user_config?: PluginUserConfigView[]
+}
+
+export interface ScheduleView {
+  id: string
+  title: string
+  prompt: string
+  timing: ScheduleTiming
+  target: ScheduleTarget
+  status: ScheduleStatus
+  scheduled_at_ms: number
+  scheduled_at: string
+  created_at_ms: number
+  updated_at_ms: number
+  last_delivery?: Record<string, unknown> | null
+  delivery_count: number
+  last_error?: string | null
+}
+
 export type GuiEvent =
   | { type: 'snapshot'; session_id: SessionId; snapshot: GuiSnapshot }
   | {
@@ -416,9 +815,41 @@ export type GuiEvent =
 export interface AgentBackend {
   bootstrap(knownProjects?: string[]): Promise<Bootstrap>
   listProjectSessions(project: string): Promise<SessionSummary[]>
-  openSession(project: string, sessionId: string | null): Promise<OpenSessionResult>
+  openSession(
+    project: string,
+    sessionId: string | null,
+    readOnly?: boolean,
+  ): Promise<OpenSessionResult>
   closeSession(sessionId: string): Promise<void>
+  deleteSession(project: string, sessionId: string): Promise<SessionSummary[]>
+  renameSession(
+    project: string,
+    sessionId: string,
+    title: string | null,
+  ): Promise<SessionSummary[]>
+  archiveSession(
+    project: string,
+    sessionId: string,
+    archived: boolean,
+  ): Promise<SessionSummary[]>
+  pinSession(project: string, sessionId: string, pinned: boolean): Promise<SessionSummary[]>
+  pruneSessions(
+    project: string,
+    keep: string | null,
+    retentionDays: number,
+    dryRun: boolean,
+  ): Promise<PrunePreview>
+  searchSessions(
+    project: string,
+    query: string,
+    limit?: number,
+  ): Promise<SessionSearchHit[]>
   forkSession(project: string, sessionId: string): Promise<SessionSummary>
+  forkSessionAt(
+    project: string,
+    sessionId: string,
+    messageId: string,
+  ): Promise<SessionSummary>
   send(
     sessionId: string,
     text: string,
@@ -436,18 +867,209 @@ export interface AgentBackend {
     callId: string,
     answers: UserAnswer[] | null,
   ): Promise<void>
-  selectModel(sessionId: string, selection: ModelSelection): Promise<void>
-  setPermissionMode(sessionId: string, mode: PermissionMode): Promise<void>
+  selectModel(
+    sessionId: string,
+    selection: ModelSelection,
+    scope?: 'session' | 'default',
+  ): Promise<void>
+  rewindLastTurn(sessionId: string): Promise<number>
+  compactSession(sessionId: string): Promise<void>
+  editQueued(sessionId: string, messageId: string, text: string): Promise<void>
+  removeQueued(sessionId: string, messageId: string): Promise<void>
+  stopTask(sessionId: string, taskId: string): Promise<boolean>
+  setWorkingDirectory(sessionId: string, path: string): Promise<string>
+  continueInterrupted(sessionId: string): Promise<string | null>
+  exportDiagnostics(sessionId: string): Promise<string>
+  setAdditionalDirectories(sessionId: string, roots: string[]): Promise<string[]>
+  setProviderCredential(
+    sessionId: string,
+    provider: string,
+    secret: string,
+  ): Promise<void>
+  clearProviderCredential(sessionId: string, provider: string): Promise<void>
+  testProvider(sessionId: string, provider: string): Promise<ProviderTestView>
+  reloadCatalog(sessionId: string): Promise<ProviderCatalogView | null>
+  addProvider(sessionId: string, input: ProviderAddInput): Promise<void>
+  removeProvider(sessionId: string, provider: string): Promise<void>
+  updateModel(sessionId: string, input: ModelUpdateInput): Promise<void>
+  leavePlanMode(sessionId: string): Promise<PermissionMode>
+  setPermissionMode(
+    sessionId: string,
+    mode: PermissionMode,
+    acknowledged?: boolean,
+  ): Promise<SettingsView>
+  permissionRules(sessionId: string): Promise<PermissionRuleView[]>
+  addPermissionRule(
+    sessionId: string,
+    behavior: 'allow' | 'ask' | 'deny',
+    text: string,
+  ): Promise<void>
+  removePermissionRule(sessionId: string, text: string): Promise<boolean>
   getSnapshot(sessionId: string): Promise<GuiSnapshot>
   getSettings(sessionId: string): Promise<SettingsView>
   updateSetting(sessionId: string, key: string, value: SettingValue): Promise<SettingsView>
+  saveAgentDefaults(sessionId: string): Promise<void>
+  setUiLocale(locale: string): Promise<void>
   subscribe(handler: (event: GuiEvent) => void): Promise<() => void>
   listDir(project: string, path: string): Promise<FsEntry[]>
   searchFiles(project: string, query: string): Promise<FsEntry[]>
   readFile(project: string, path: string): Promise<FilePreview>
   gitSummary(project: string): Promise<GitSummary>
-  gitFileDiff(project: string, path: string): Promise<string>
-  ptyOpen(project: string, cols: number, rows: number): Promise<number>
+  gitFileDiff(project: string, path: string): Promise<GitFileDiff>
+  listWorktrees(project: string): Promise<WorktreeView[]>
+  createWorktree(
+    project: string,
+    name: string,
+    base: string | null,
+  ): Promise<WorktreeView>
+  removeWorktree(project: string, path: string, force: boolean): Promise<void>
+  detectDevServers(): Promise<DevServerView[]>
+  listSystemFonts(refresh?: boolean): Promise<FontFamilyView[]>
+  checkUpdate(endpoint: string, pubkey: string): Promise<UpdateInfoView | null>
+  installUpdate(endpoint: string, pubkey: string): Promise<void>
+  skillsList(project: string, trusted: boolean): Promise<SkillView[]>
+  commandsList(project: string, trusted: boolean): Promise<CommandView[]>
+  globalProviders(): Promise<ProviderCatalogView>
+  globalProviderScanModels(input: {
+    protocol: 'anthropic' | 'openai'
+    baseUrl?: string
+    apiKey?: string
+    providerId?: string
+  }): Promise<ScannedModelView[]>
+  globalProviderSave(input: ProviderSaveInput): Promise<ProviderCatalogView>
+  globalProviderAdd(input: ProviderAddInput): Promise<ProviderCatalogView>
+  globalProviderRemove(provider: string): Promise<ProviderCatalogView>
+  globalUpdateModel(input: ModelUpdateInput): Promise<ProviderCatalogView>
+  globalRemoveModel(provider: string, key: string): Promise<ProviderCatalogView>
+  globalSetProviderCredential(provider: string, secret: string): Promise<ProviderCatalogView>
+  globalClearProviderCredential(provider: string): Promise<ProviderCatalogView>
+  globalSetDefaultModel(
+    provider: string,
+    model: string,
+    reasoningEffort: string | null,
+  ): Promise<void>
+  globalSetPermissionMode(mode: PermissionMode): Promise<void>
+  globalAgentDefaults(): Promise<AgentDefaultsView>
+  globalSaveAgentDefaults(patch: AgentDefaultsInput): Promise<AgentDefaultsView>
+  globalMcpServers(): Promise<McpConfigView[]>
+  globalMcpUpsert(
+    name: string,
+    enabled: boolean,
+    command: string,
+    url: string | null,
+    args: string[],
+  ): Promise<McpConfigView[]>
+  globalMcpSetEnabled(name: string, enabled: boolean): Promise<McpConfigView[]>
+  globalMcpRemove(name: string): Promise<McpConfigView[]>
+  openExternal(url: string): Promise<void>
+  teamBoard(project: string, sessionId: string): Promise<TeamBoardView>
+  teamTaskAdd(
+    project: string,
+    sessionId: string,
+    id: string,
+    subject: string,
+    description: string,
+    dependencies: string[],
+    writeScopes: string[],
+  ): Promise<TeamBoardView>
+  teamTaskClaim(
+    project: string,
+    sessionId: string,
+    id: string,
+    owner: string,
+    expectedVersion: number,
+  ): Promise<TeamBoardView>
+  teamTaskComplete(
+    project: string,
+    sessionId: string,
+    id: string,
+    expectedVersion: number,
+  ): Promise<TeamBoardView>
+  teamTaskReopen(
+    project: string,
+    sessionId: string,
+    id: string,
+    expectedVersion: number,
+  ): Promise<TeamBoardView>
+  teamTaskReassign(
+    project: string,
+    sessionId: string,
+    id: string,
+    owner: string | null,
+    expectedVersion: number,
+  ): Promise<TeamBoardView>
+  teamTaskEdit(
+    project: string,
+    sessionId: string,
+    id: string,
+    subject: string | null,
+    description: string | null,
+    writeScopes: string[] | null,
+    expectedVersion: number,
+  ): Promise<TeamBoardView>
+  teamSend(
+    project: string,
+    sessionId: string,
+    from: string,
+    to: string,
+    body: string,
+  ): Promise<TeamBoardView>
+  teamMarkRead(
+    project: string,
+    sessionId: string,
+    owner: string,
+    messageId: number,
+  ): Promise<TeamBoardView>
+  jobsList(sessionId: string): Promise<JobView[]>
+  jobKill(sessionId: string, jobId: string): Promise<void>
+  schedulesList(sessionId: string): Promise<ScheduleView[]>
+  scheduleSetActive(
+    sessionId: string,
+    scheduleId: string,
+    active: boolean,
+  ): Promise<ScheduleView>
+  scheduleRunNow(sessionId: string, scheduleId: string): Promise<ScheduleView>
+  scheduleDelete(sessionId: string, scheduleId: string): Promise<void>
+  scheduleCreate(
+    sessionId: string,
+    title: string,
+    prompt: string,
+    afterSeconds: number | null,
+    everySeconds: number | null,
+  ): Promise<ScheduleView>
+  mcpList(sessionId: string): Promise<McpServerView[]>
+  mcpSetEnabled(sessionId: string, name: string, enabled: boolean): Promise<void>
+  mcpRestart(sessionId: string, name: string): Promise<void>
+  mcpBeginOAuth(sessionId: string, name: string): Promise<McpOAuthView>
+  mcpCancelOAuth(sessionId: string, name: string): Promise<void>
+  mcpApprove(project: string, pending: PendingMcpView): Promise<void>
+  mcpRevoke(project: string, name: string): Promise<void>
+  trustProject(project: string, trusted: boolean): Promise<void>
+  pluginsList(): Promise<PluginView[]>
+  pluginEnable(id: string): Promise<PluginView[]>
+  pluginDisable(id: string): Promise<PluginView[]>
+  pluginUninstall(id: string): Promise<PluginView[]>
+  pluginInstall(manifest: string): Promise<PluginView[]>
+  pluginConfigure(
+    sessionId: string,
+    id: string,
+    values: Record<string, string>,
+  ): Promise<void>
+  pluginMarketSearch(sessionId: string, query: string): Promise<MarketPluginView[]>
+  pluginMarketInstall(
+    sessionId: string,
+    id: string,
+    version: string,
+  ): Promise<PluginView[]>
+  pluginMarketRollback(sessionId: string, id: string): Promise<PluginView>
+  goalCommand(
+    sessionId: string,
+    action: 'show' | 'create' | 'edit' | 'pause' | 'resume' | 'clear',
+    objective?: string | null,
+    maxGoalRounds?: number | null,
+  ): Promise<GoalView | null>
+  setGoalRoundDriver(sessionId: string, enabled: boolean): Promise<void>
+  ptyOpen(project: string, cols: number, rows: number, shell?: string): Promise<number>
   ptyWrite(id: number, data: string): Promise<void>
   ptyResize(id: number, cols: number, rows: number): Promise<void>
   ptyClose(id: number): Promise<void>

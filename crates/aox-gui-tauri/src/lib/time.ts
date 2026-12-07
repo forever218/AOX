@@ -1,15 +1,15 @@
-import { t } from '../i18n/en'
+import { t, tr } from '../i18n'
 
 export function relativeTime(ms: number, now = Date.now()): string {
   const delta = Math.max(0, now - ms)
   const minute = 60_000
   const hour = 60 * minute
   const day = 24 * hour
-  if (delta < minute) return 'just now'
-  if (delta < hour) return `${Math.floor(delta / minute)}m ago`
-  if (delta < day) return `${Math.floor(delta / hour)}h ago`
+  if (delta < minute) return tr('just now')
+  if (delta < hour) return tr('{n}m ago', { n: Math.floor(delta / minute) })
+  if (delta < day) return tr('{n}h ago', { n: Math.floor(delta / hour) })
   if (delta < 2 * day) return t.yesterday
-  if (delta < 7 * day) return `${Math.floor(delta / day)}d ago`
+  if (delta < 7 * day) return tr('{n}d ago', { n: Math.floor(delta / day) })
   return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 }
 

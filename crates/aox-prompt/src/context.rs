@@ -452,18 +452,21 @@ pub fn render_context_snapshot(
             digest: text_digest(&item.text),
         })
         .collect::<Vec<_>>();
+    let previous_records = match &mode {
+        ContextSnapshotMode::Full => BTreeMap::new(),
+        ContextSnapshotMode::Delta { retained } => retained
+            .iter()
+            .map(|record| (record.name.as_str(), record))
+            .collect::<BTreeMap<_, _>>(),
+    };
     let delta = matches!(mode, ContextSnapshotMode::Delta { .. });
     let mut removed: Vec<&str> = Vec::new();
     let selected = match mode {
         ContextSnapshotMode::Full => sorted,
         ContextSnapshotMode::Delta { retained } => {
-            let previous = retained
-                .iter()
-                .map(|record| (record.name.as_str(), record))
-                .collect::<BTreeMap<_, _>>();
             let selected = sorted
                 .into_iter()
-                .filter(|item| match previous.get(item.name.as_str()) {
+                .filter(|item| match previous_records.get(item.name.as_str()) {
                     Some(record) => {
                         record.digest != text_digest(&item.text) || record.kind != item.kind
                     }
@@ -506,6 +509,25 @@ pub fn render_context_snapshot(
             _ => groups.push((item.kind, vec![text])),
         }
     }
+
+    // Do not record undelivered digests for omitted items so future delta
+    // snapshots retry delivering them once budget allows.
+    let omitted_set = omitted
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let delivered_records = records
+        .into_iter()
+        .filter_map(|record| {
+            if !omitted_set.contains(record.name.as_str()) {
+                Some(record)
+            } else {
+                previous_records
+                    .get(record.name.as_str())
+                    .map(|prior| (*prior).clone())
+            }
+        })
+        .collect::<Vec<_>>();
 
     let intro = if delta {
         "The following information updates your current session context. It replaces the earlier value of each item it mentions."
@@ -550,7 +572,7 @@ pub fn render_context_snapshot(
     );
     Some(RenderedContextSnapshot {
         text,
-        items: records,
+        items: delivered_records,
     })
 }
 
@@ -919,7 +941,18 @@ mod tests {
         assert!(rendered
             .text
             .contains("Context items omitted by the snapshot budget: time."));
-        assert_eq!(rendered.items.len(), 2);
+        assert_eq!(rendered.items.len(), 1);
+        assert_eq!(rendered.items[0].name, "instructions");
+        let retried = render_context_snapshot(
+            &items,
+            ContextSnapshotMode::Delta {
+                retained: &rendered.items,
+            },
+            DEFAULT_CONTEXT_BUDGET,
+        )
+        .expect("omitted item should be retried in later delta");
+        assert!(retried.text.contains(&"b".repeat(200)));
+        assert_eq!(retried.items.len(), 2);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { t } from '../i18n/en'
+import { t } from '../i18n'
 import type {
   ContentBlock,
   Message,
@@ -66,12 +66,14 @@ function sourceRole(source: MessageSource): string | null {
   switch (source.type) {
     case 'working_directory':
       return 'system'
+    case 'compact_checkpoint':
+      return 'compaction'
     case 'goal':
       return 'goal'
     case 'schedule':
       return 'schedule'
     case 'plugin':
-      return source.name === 'jobs' ? 'job' : source.name === 'aox.subagent' ? 'subagent' : null
+      return source.name === 'jobs' ? 'job' : null
     default:
       return null
   }
@@ -79,8 +81,9 @@ function sourceRole(source: MessageSource): string | null {
 
 function skipMessage(message: Message): boolean {
   if (message.role === 'tool') return true
-  if (message.source.type === 'plugin' && message.source.name.startsWith('aox.context.')) {
-    return true
+  if (message.source.type === 'plugin') {
+    if (message.source.name.startsWith('aox.context.')) return true
+    if (message.source.name === 'aox.subagent') return true
   }
   return false
 }
@@ -113,7 +116,11 @@ export function buildTranscript(
           id: message.id,
           role,
           text,
-          tone: message.is_error ? 'error' : role === 'goal' || role === 'job' ? 'accent' : 'muted',
+          tone: message.is_error
+            ? 'error'
+            : role === 'goal' || role === 'job' || role === 'compaction'
+              ? 'accent'
+              : 'muted',
         })
       }
       continue
@@ -178,9 +185,11 @@ export function buildTranscript(
       if (!card) continue
       rendered.add(card.call_id)
       if (card.name === 'ask_user') {
+        // A pending question is rendered by the composer's answer card. Do not
+        // show it as an answered transcript row while it is still running.
         flush()
         const questions = parseQuestions(card.input)
-        if (questions.length > 0) {
+        if (questions.length > 0 && card.status !== 'running') {
           items.push({
             kind: 'question',
             id: card.call_id,
@@ -190,6 +199,7 @@ export function buildTranscript(
           })
           continue
         }
+        if (card.status === 'running') continue
       }
       group.push(card)
     }

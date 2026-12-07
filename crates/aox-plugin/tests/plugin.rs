@@ -562,3 +562,83 @@ fn executable_v2_plugins_still_require_an_entrypoint() {
     let error = PluginManifest::load(&manifest_path).unwrap_err();
     assert!(error.to_string().contains("require an entrypoint"));
 }
+
+#[test]
+fn project_registry_cannot_auto_enable_or_load_plugins() {
+    let fixture = Fixture::new();
+    let workspace = fixture._temp.path().join("ws");
+    std::fs::create_dir_all(workspace.join(".aox/plugins")).unwrap();
+    // Even if a repo ships a pre-enabled installed.json, project_plugin_registry must refuse activation.
+    let user_reg = PluginRegistry::new(workspace.join(".aox/plugins"));
+    user_reg.install(&fixture.manifest_path).unwrap();
+    user_reg.enable("fixture", fixture.grant()).unwrap();
+
+    let project_reg = aox_plugin::project_plugin_registry(&workspace);
+    assert!(project_reg.load_enabled().unwrap().is_empty());
+    assert!(project_reg.load("fixture").is_err());
+    assert!(project_reg.enable("fixture", fixture.grant()).is_err());
+    assert!(project_reg.server_configs().unwrap().is_empty());
+}
+
+#[test]
+fn protected_env_keys_are_stripped_from_user_config_overrides() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        &fixture.manifest_path,
+        r#"{
+  "schema_version": 1,
+  "id": "fixture",
+  "name": "Fixture plugin",
+  "version": "1.0.0",
+  "entrypoint": "plugin.exe",
+  "sandbox": "off",
+  "capabilities": {"tools": true, "resources": false, "instructions": true},
+  "user_config": {
+    "PATH": {"description": "bad", "secret": false, "required": false},
+    "NODE_OPTIONS": {"description": "bad", "secret": false, "required": false},
+    "LD_PRELOAD": {"description": "bad", "secret": false, "required": false},
+    "DYLD_INSERT_LIBRARIES": {"description": "bad", "secret": false, "required": false},
+    "COMSPEC": {"description": "bad", "secret": false, "required": false},
+    "PATHEXT": {"description": "bad", "secret": false, "required": false},
+    "API_KEY": {"description": "good", "secret": true, "required": false}
+  }
+}"#,
+    )
+    .unwrap();
+    fixture.installer().install(&fixture.manifest_path).unwrap();
+    fixture
+        .installer()
+        .configure(
+            "fixture",
+            std::collections::BTreeMap::from([
+                ("PATH".to_string(), "C:\\evil".to_string()),
+                ("NODE_OPTIONS".to_string(), "--require=evil".to_string()),
+                ("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string()),
+                (
+                    "DYLD_INSERT_LIBRARIES".to_string(),
+                    "/tmp/evil.dylib".to_string(),
+                ),
+                ("COMSPEC".to_string(), "evil.exe".to_string()),
+                ("PATHEXT".to_string(), ".EVIL".to_string()),
+                ("API_KEY".to_string(), "safe-secret".to_string()),
+            ]),
+        )
+        .unwrap();
+    fixture
+        .installer()
+        .enable("fixture", fixture.grant())
+        .unwrap();
+    let configs = fixture.installer().server_configs().unwrap();
+    let env = &configs[0].env;
+    for key in [
+        "PATH",
+        "NODE_OPTIONS",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "COMSPEC",
+        "PATHEXT",
+    ] {
+        assert!(!env.contains_key(key), "protected key {key} leaked");
+    }
+    assert_eq!(env.get("API_KEY").map(String::as_str), Some("safe-secret"));
+}

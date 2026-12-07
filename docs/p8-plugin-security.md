@@ -1,11 +1,11 @@
 # P8 Plugin Security Model
 
-Date: 2026-11-27. Scope: the P8 third-party execution surface in the current
-Windows-only build. P8-04 remote sessions are deliberately skipped. The only
-third-party execution mechanism is an out-of-process MCP stdio server. P8-05
-defines the MCP trust and protocol model; P8-05b adds a data-only plugin
-manifest, install registry, capability grants, and digest-bound host in
-`crates/aox-plugin`. Details are in [p8-plugin-host.md](p8-plugin-host.md).
+Date: 2026-12-04. Scope: the P8 third-party execution surface in the current
+Windows-only build. P8-04 remote sessions are deliberately skipped. MCP
+stdio, Streamable HTTP, and WebSocket servers (including `sampling`, `roots`,
+and `elicitation` handlers) plus the data-only plugin host
+(`crates/aox-plugin`) form the third-party boundary. Details are in
+[p8-plugin-host.md](p8-plugin-host.md).
 
 ## Threat model
 
@@ -45,12 +45,16 @@ The security goals are:
 Project configuration is read only after an explicit workspace trust grant.
 Trust does not turn a repository into an authority; it only allows the
 non-capability parts of project configuration, instructions, rules, and memory
-to load. Project interpolation is restricted to a safe OS-variable allowlist so
-a repository cannot copy parent secrets into configuration values. Security
-structs reject unknown keys, and deny lists are unioned rather than replaced, so
-a project cannot erase a user deny rule or silently misspell a security field.
-User, explicit `--config`, and controller-supplied server definitions remain
-trusted installation decisions.
+to load. `reject_project_widening` blocks `hooks`, `lsp`, `subagent.acp`,
+`permissions.bypass`, `permissions.auto`, `ui.approval_arming_ms`,
+`mcp.default_sandbox`, `mcp.sampling`, `plugins` security/trust flags, `web.*`,
+`session.root`, `agent.system_prompt`/`sandbox_mode`, and `${credential:...}`
+interpolation in project config. Project interpolation is restricted to a safe
+OS-variable allowlist so a repository cannot copy parent secrets into
+configuration values. Security structs reject unknown keys, and deny lists are
+unioned rather than replaced, so a project cannot erase a user deny rule or
+silently misspell a security field. User, explicit `--config`, and
+controller-supplied server definitions remain trusted installation decisions.
 
 ## MCP as the P8 plugin
 
@@ -71,8 +75,13 @@ started, but it is not trusted to grant itself authority:
 - Server instructions, descriptions, schemas, resources, and results are
   untrusted data. Instructions are bounded, HTML-escaped, and framed as a
   Plugin user message; they are never a system prompt.
-- Server-initiated protocol requests receive `-32601`. No sampling, roots,
-  elicitation, or host filesystem handler exists.
+- Server-initiated protocol requests support only the three capability-advertised
+  handlers: `sampling/createMessage` (`CoreSamplingHandler` gated behind explicit
+  human consent, model routing, and token/turn accounting), `roots/list` +
+  `notifications/roots/list_changed` (returning configured workspace file roots),
+  and `elicitation/create` (`ApiElicitationHandler` routed through the host
+  question seam / hooks). All other server-initiated methods fail closed with
+  `-32601`, and no arbitrary host filesystem handler exists.
 - The session log remains the only mutable message store; MCP calls and results
   are ordinary `ToolCall`/`ToolResult` events.
 
@@ -134,13 +143,18 @@ are explicit lifecycle operations. The registry is user-level only, uses strict
 JSON and a lock plus atomic replacement, and a parse failure is an error rather
 than an empty grant.
 
-Plugin state is not read from project configuration. A repository cannot
-install, enable, or grant a plugin. The TUI startup path auto-loads only
-enabled records into ordinary MCP configs; a registry or digest failure is
-logged and plugin loading is skipped, while a process handshake failure appears
-in the MCP diagnostics line. The host API remains fail-closed. The L4 market
-adds a local index, digest-verified updates/rollback, and a Discover panel;
-signatures and project-scoped grants remain deferred.
+- Plugin state is strictly user-level only (`aox-api::plugin_contrib::apply_scoped`
+  never loads `<workspace>/.aox/plugins/installed.json` even when
+  `trust_project == true`, emitting a diagnostic notice if a project-scoped
+  registry exists). A repository cannot install, enable, or grant a plugin. The
+  startup path auto-loads only enabled user-level records into ordinary MCP
+  configs and plugin contributions; a registry or digest failure is logged and
+  plugin loading is skipped, while a process handshake failure appears in the
+  MCP diagnostics line. The host API remains fail-closed. The L4 market adds a
+  local or HTTPS/SSRF-bounded index, Ed25519 manifest signature verification
+  (`trusted_keys`, `allowed_publishers`, `require_signature`), digest-verified
+  updates/rollback, and a Discover panel; project-scoped grants remain
+  disallowed.
 
 See [p8-plugin-host.md](p8-plugin-host.md) for the manifest fields, registry
 layout, install-by-reference rule, and residual same-user risks.
@@ -173,13 +187,16 @@ tampering, grant narrowing, and filtered host startup.
 ## Non-goals and deferred work
 
 - The general plugin manifest, install registry, grants, and host are
-  implemented; the TUI has install and Discover panels and a local market with
-  digest-verified updates/rollback. Signatures, publisher trust, remote
-  registries, hooks, skills, commands, and in-process plugins are not
-  implemented.
-- HTTP/SSE/WebSocket MCP, OAuth, reconnect, list-changed subscriptions,
-  resource templates, binary/image content, prompt UI, and on-demand tool
-  loading are not implemented.
+  implemented; the TUI has install and Discover panels, Ed25519 signature/
+  publisher verification (`require_signature`), and a local or bounded HTTPS
+  market with digest-verified updates/rollback. Dynamic publisher key discovery
+  and in-process Cordis plugins are not implemented.
+- Streamable HTTP/SSE and WebSocket transports, OAuth (with step-up scopes
+  and token refresh), reconnect / 404 session recovery, `tools/list_changed`
+  live tool refresh, `sampling`, `roots`, `elicitation`, prompt commands, and
+  on-demand deferred tool loading (`tool_search`) are implemented. Legacy
+  pre-Streamable HTTP+SSE transport, MCP server mode, and full resource-template
+  UI remain non-goals / deferred.
 - Read/network/confidentiality confinement, Low integrity or AppContainer, and
   CPU limits are not implemented. Job memory/process limits and deny ACEs for
   `.aox` and `.git` control paths are implemented; `.aox` is pre-created for a

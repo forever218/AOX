@@ -1,9 +1,10 @@
-import { FolderTree, GitCompare, Globe, TerminalSquare } from 'lucide-react'
+import { Bot, FolderTree, GitCompare, Globe, TerminalSquare } from 'lucide-react'
 import { registry } from '../core/modules'
-import { t } from '../i18n/en'
+import { t } from '../i18n'
 import { BrowserPane } from '../features/workspace/BrowserPane'
 import { DiffPane } from '../features/workspace/DiffPane'
 import { FilesPane } from '../features/workspace/FilesPane'
+import { SubagentsPane } from '../features/subagents/SubagentsPane'
 import { TerminalPane } from '../features/workspace/TerminalPane'
 
 export function registerWorkspaceModule() {
@@ -38,6 +39,13 @@ export function registerWorkspaceModule() {
         icon: FolderTree,
         defaultSlot: 'bottom-right',
         Component: FilesPane,
+      },
+      {
+        id: 'subagents',
+        title: t.subagents,
+        icon: Bot,
+        defaultSlot: 'top-right',
+        Component: SubagentsPane,
       },
     ],
   })

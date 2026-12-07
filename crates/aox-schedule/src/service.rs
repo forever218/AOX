@@ -14,7 +14,7 @@ use aox_types::{
     MIN_SCHEDULE_INTERVAL_SECONDS,
 };
 
-use crate::store::{self, StoredTask};
+use crate::store::{self, ScheduleOpenMode, ScheduleOwner, StoredTask};
 use crate::timing;
 
 /// Wall clock seam so tests drive occurrences explicitly.
@@ -83,6 +83,17 @@ pub trait ScheduleDelivery: Send + Sync {
         target: &ScheduleTarget,
         message: Message,
     ) -> Result<DeliveryAck, ScheduleError>;
+
+    /// Delivers `message`, optionally using a pre-allocated target session
+    /// identity reserved in `pending_delivery` for crash-safe retries.
+    fn deliver_with_pending(
+        &self,
+        target: &ScheduleTarget,
+        message: Message,
+        _pending_session_id: Option<SessionId>,
+    ) -> Result<DeliveryAck, ScheduleError> {
+        self.deliver(target, message)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +131,7 @@ struct Inner {
     tasks: Vec<StoredTask>,
     firing: HashSet<ScheduleId>,
     closed: bool,
+    read_only: bool,
     store_error: Option<String>,
     last_error: Option<String>,
 }
@@ -154,14 +166,47 @@ impl ScheduleService {
         clock: Arc<dyn Clock>,
         config: ScheduleConfig,
     ) -> Result<Self, ScheduleError> {
-        let lock = match &store_path {
-            Some(path) => Some(store::acquire_lock(path)?),
-            None => None,
+        Self::open_with_mode(
+            store_path,
+            delivery,
+            clock,
+            config,
+            ScheduleOpenMode::Exclusive,
+        )
+    }
+
+    /// Opens the schedule store in read-only passive mode without acquiring an
+    /// exclusive owner lock or starting dispatch timers.
+    pub fn open_read_only(store_path: Option<PathBuf>) -> Result<Self, ScheduleError> {
+        Self::open_with_mode(
+            store_path,
+            Arc::new(NoDelivery),
+            Arc::new(SystemClock),
+            ScheduleConfig::default(),
+            ScheduleOpenMode::ReadOnly,
+        )
+    }
+
+    /// Loads the store under the requested ownership mode.
+    pub fn open_with_mode(
+        store_path: Option<PathBuf>,
+        delivery: Arc<dyn ScheduleDelivery>,
+        clock: Arc<dyn Clock>,
+        config: ScheduleConfig,
+        mode: ScheduleOpenMode,
+    ) -> Result<Self, ScheduleError> {
+        let now = clock.now_ms();
+        let lock = match (&store_path, mode) {
+            (Some(path), ScheduleOpenMode::Exclusive | ScheduleOpenMode::TakeoverIfStale) => {
+                Some(store::acquire_lock(path, mode, now)?)
+            }
+            _ => None,
         };
         let tasks = match &store_path {
             Some(path) => store::load(path)?,
             None => Vec::new(),
         };
+        let read_only = mode == ScheduleOpenMode::ReadOnly;
         let service = Self {
             store_lock: Mutex::new(lock),
             shared: Arc::new(Shared {
@@ -169,6 +214,7 @@ impl ScheduleService {
                     tasks,
                     firing: HashSet::new(),
                     closed: false,
+                    read_only,
                     store_error: None,
                     last_error: None,
                 }),
@@ -181,8 +227,22 @@ impl ScheduleService {
             }),
             timer: Mutex::new(None),
         };
-        service.tick();
+        if !read_only {
+            service.tick();
+        }
         Ok(service)
+    }
+
+    /// Returns metadata for the current exclusive owner marker on `path`, if any.
+    #[must_use]
+    pub fn owner_info(path: &std::path::Path) -> Option<ScheduleOwner> {
+        store::read_owner(path)
+    }
+
+    /// Stops timer dispatch and releases any held store lock so another handle
+    /// can take ownership without dropping every `Arc` reference first.
+    pub fn release_ownership(&self) {
+        self.shutdown();
     }
 
     /// A service that refuses mutation because its store could not be loaded.
@@ -195,6 +255,7 @@ impl ScheduleService {
                     tasks: Vec::new(),
                     firing: HashSet::new(),
                     closed: false,
+                    read_only: false,
                     store_error: Some(error.message.clone()),
                     last_error: Some(error.message),
                 }),
@@ -224,7 +285,7 @@ impl ScheduleService {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         {
             let inner = self.lock();
-            if slot.is_some() || inner.closed || inner.store_error.is_some() {
+            if slot.is_some() || inner.closed || inner.read_only || inner.store_error.is_some() {
                 return;
             }
         }
@@ -277,11 +338,17 @@ impl ScheduleService {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
-        let _ = self
+        if let Some(lock_file) = self
             .store_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+            .take()
+        {
+            drop(lock_file);
+            if let Some(path) = &self.shared.store_path {
+                store::remove_owner(path);
+            }
+        }
     }
 
     pub fn create(
@@ -434,6 +501,12 @@ impl ScheduleService {
         }
         if let Some(target) = patch.target.clone() {
             task.target = resolve_target(Some(target), None)?;
+            task.pending_delivery = None;
+            task.failed_occurrence_at_ms = None;
+        }
+        if timing_changed {
+            task.pending_delivery = None;
+            task.failed_occurrence_at_ms = None;
         }
         match patch.active {
             Some(false) => {
@@ -525,35 +598,7 @@ impl ScheduleService {
     /// Delivers one manual occurrence without moving the committed next time.
     pub fn run_now(&self, id: ScheduleId) -> Result<ScheduleView, ScheduleError> {
         let now = self.shared.clock.now_ms();
-        {
-            let mut inner = self.lock();
-            refuse_write(&inner)?;
-            let task = inner
-                .tasks
-                .iter()
-                .find(|task| task.id == id)
-                .ok_or_else(|| not_found(id))?;
-            if task.status == ScheduleStatus::Ended {
-                return Err(ScheduleError::new(
-                    ErrorCode::ScheduleInvalid,
-                    "an ended task cannot run",
-                ));
-            }
-            if let Some(receipt) = &task.last_delivery {
-                if receipt.delivered_at_ms + MIN_SCHEDULE_INTERVAL_SECONDS as i64 * 1000 > now {
-                    return Err(ScheduleError::new(
-                        ErrorCode::ScheduleTooFrequent,
-                        format!(
-                            "schedule {id} delivered within the last {MIN_SCHEDULE_INTERVAL_SECONDS} seconds"
-                        ),
-                    ));
-                }
-            }
-            if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) {
-                task.failed_occurrence_at_ms = None;
-            }
-        }
-        fire(&self.shared, id, Some(now), false)
+        fire_internal(&self.shared, id, Some(now), false, true)
     }
 
     #[must_use]
@@ -634,48 +679,84 @@ fn tick(shared: &Shared) {
             return;
         };
         tried.insert(id);
-        let _ = fire(shared, id, None, true);
+        let _ = fire_internal(shared, id, None, true, false);
     }
 }
 
 /// Delivers one occurrence. Timed fires advance the rule; manual runs do not.
-fn fire(
+fn fire_internal(
     shared: &Shared,
     id: ScheduleId,
     occurrence_override: Option<i64>,
     advance: bool,
+    is_run_now: bool,
 ) -> Result<ScheduleView, ScheduleError> {
     let now = shared.clock.now_ms();
-    let (occurrence, target, prompt, message_id) = {
+    let (
+        occurrence,
+        target,
+        prompt,
+        message_id,
+        pending_session_id,
+        locked_updated_at,
+        locked_target,
+    ) = {
         let mut inner = shared
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if inner.closed {
+        if is_run_now {
+            refuse_write(&inner)?;
+        } else if inner.closed {
             return Err(ScheduleError::new(
                 ErrorCode::ScheduleInvalid,
                 "the schedule service is shutting down",
             ));
         }
-        if !inner.tasks.iter().any(|task| task.id == id) {
-            return Err(not_found(id));
-        }
         if inner.firing.contains(&id) {
             return Err(ScheduleError::new(
-                ErrorCode::ScheduleInvalid,
+                ErrorCode::ScheduleConflict,
                 "the schedule is already being delivered",
             ));
         }
-        if occurrence_override.is_none() {
-            let floor = inner
-                .tasks
-                .iter()
-                .find(|task| task.id == id)
-                .and_then(|task| task.last_delivery.as_ref())
-                .map(|receipt| {
-                    receipt.delivered_at_ms + MIN_SCHEDULE_INTERVAL_SECONDS as i64 * 1000
-                });
-            if let Some(floor) = floor {
+        let task = inner
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .ok_or_else(|| not_found(id))?;
+        if is_run_now {
+            if task.status == ScheduleStatus::Ended {
+                return Err(ScheduleError::new(
+                    ErrorCode::ScheduleInvalid,
+                    "an ended task cannot run",
+                ));
+            }
+            if task.pending_delivery.is_some() {
+                return Err(ScheduleError::new(
+                    ErrorCode::ScheduleConflict,
+                    "the schedule has a pending delivery awaiting recovery",
+                ));
+            }
+            if let Some(receipt) = &task.last_delivery {
+                if receipt.delivered_at_ms + MIN_SCHEDULE_INTERVAL_SECONDS as i64 * 1000 > now {
+                    return Err(ScheduleError::new(
+                        ErrorCode::ScheduleTooFrequent,
+                        format!(
+                            "schedule {id} delivered within the last {MIN_SCHEDULE_INTERVAL_SECONDS} seconds"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            if task.status != ScheduleStatus::Active {
+                return Err(ScheduleError::new(
+                    ErrorCode::ScheduleInvalid,
+                    "the schedule is not active",
+                ));
+            }
+            if let Some(floor) = task.last_delivery.as_ref().map(|receipt| {
+                receipt.delivered_at_ms + MIN_SCHEDULE_INTERVAL_SECONDS as i64 * 1000
+            }) {
                 if floor > now {
                     if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) {
                         task.retry_at_ms = Some(floor);
@@ -687,6 +768,11 @@ fn fire(
                 }
             }
         }
+        if is_run_now {
+            if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) {
+                task.failed_occurrence_at_ms = None;
+            }
+        }
         let task = inner
             .tasks
             .iter()
@@ -695,19 +781,30 @@ fn fire(
         let occurrence = occurrence_override.unwrap_or(task.scheduled_at_ms);
         let target = task.target.clone();
         let prompt = task.prompt.clone();
-        let message_id = task
+        let locked_updated_at = task.updated_at_ms;
+        let pending_existing = task
             .pending_delivery
             .as_ref()
-            .filter(|pending| pending.occurrence_at_ms == occurrence)
-            .map_or_else(MessageId::new, |pending| pending.message_id);
+            .filter(|pending| pending.occurrence_at_ms == occurrence);
+        let message_id = pending_existing.map_or_else(MessageId::new, |pending| pending.message_id);
+        let pending_session_id = pending_existing
+            .and_then(|pending| pending.target_session_id)
+            .or_else(|| match &task.target {
+                ScheduleTarget::Session { session_id }
+                | ScheduleTarget::NewOnce { session_id, .. } => Some(*session_id),
+                ScheduleTarget::New { .. } => Some(SessionId::new()),
+            });
         inner.firing.insert(id);
         if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) {
             if task.pending_delivery.as_ref().is_none_or(|pending| {
-                pending.occurrence_at_ms != occurrence || pending.message_id != message_id
+                pending.occurrence_at_ms != occurrence
+                    || pending.message_id != message_id
+                    || pending.target_session_id != pending_session_id
             }) {
                 task.pending_delivery = Some(store::PendingDelivery {
                     occurrence_at_ms: occurrence,
                     message_id,
+                    target_session_id: pending_session_id,
                 });
                 if let Err(error) = save(shared, &mut inner) {
                     inner.firing.remove(&id);
@@ -715,7 +812,15 @@ fn fire(
                 }
             }
         }
-        (occurrence, target, prompt, message_id)
+        (
+            occurrence,
+            target.clone(),
+            prompt,
+            message_id,
+            pending_session_id,
+            locked_updated_at,
+            target,
+        )
     };
     let mut message = Message::new(
         MessageRole::User,
@@ -726,7 +831,9 @@ fn fire(
         vec![ContentBlock::text(schedule_reminder_text(&prompt))],
     );
     message.id = message_id;
-    let delivered = shared.delivery.deliver(&target, message);
+    let delivered = shared
+        .delivery
+        .deliver_with_pending(&target, message, pending_session_id);
     let mut inner = shared
         .inner
         .lock()
@@ -734,37 +841,48 @@ fn fire(
     inner.firing.remove(&id);
     match delivered {
         Err(error) => {
-            if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) {
-                task.last_error = Some(error.message.clone());
-                task.retry_at_ms = None;
-                task.failed_occurrence_at_ms = Some(occurrence);
-                if advance {
-                    let advance_at = occurrence.max(now);
-                    if task.timing.is_recurring() {
-                        match advance_occurrence(task, advance_at, now) {
-                            Ok(Some(next)) => task.scheduled_at_ms = next,
-                            Ok(None) => task.status = ScheduleStatus::Ended,
-                            Err(advance_error) => {
-                                task.last_error = Some(advance_error.message);
-                                task.status = ScheduleStatus::Ended;
+            let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) else {
+                return Err(not_found(id));
+            };
+            let concurrently_edited = task.updated_at_ms != locked_updated_at;
+            if !concurrently_edited {
+                if shared.config.retry_ms > 0 && advance && task.retry_at_ms.is_none() {
+                    task.last_error = Some(error.message.clone());
+                    task.retry_at_ms = Some(now.saturating_add(shared.config.retry_ms));
+                    task.updated_at_ms = now.max(task.updated_at_ms.saturating_add(1));
+                    let view = task.view();
+                    inner.last_error =
+                        Some(format!("schedule {id} delivery failed; retrying: {error}"));
+                    let _ = save(shared, &mut inner);
+                    drop(inner);
+                    notify_shared(shared, "retry_scheduled", &view);
+                } else {
+                    task.pending_delivery = None;
+                    task.last_error = Some(error.message.clone());
+                    task.retry_at_ms = None;
+                    task.failed_occurrence_at_ms = Some(occurrence);
+                    if advance {
+                        let advance_at = occurrence.max(now);
+                        if task.timing.is_recurring() {
+                            match advance_occurrence(task, advance_at, now) {
+                                Ok(Some(next)) => task.scheduled_at_ms = next,
+                                Ok(None) => task.status = ScheduleStatus::Ended,
+                                Err(advance_error) => {
+                                    task.last_error = Some(advance_error.message);
+                                    task.status = ScheduleStatus::Ended;
+                                }
                             }
+                        } else {
+                            task.status = ScheduleStatus::Ended;
                         }
-                    } else {
-                        task.status = ScheduleStatus::Ended;
                     }
+                    task.updated_at_ms = now.max(task.updated_at_ms.saturating_add(1));
+                    let view = task.view();
+                    inner.last_error = Some(format!("schedule {id} was not delivered: {error}"));
+                    let _ = save(shared, &mut inner);
+                    drop(inner);
+                    notify_shared(shared, "failed", &view);
                 }
-                task.updated_at_ms = now.max(task.updated_at_ms.saturating_add(1));
-            }
-            inner.last_error = Some(format!("schedule {id} was not delivered: {error}"));
-            let _ = save(shared, &mut inner);
-            let view = inner
-                .tasks
-                .iter()
-                .find(|task| task.id == id)
-                .map(StoredTask::view);
-            drop(inner);
-            if let Some(view) = view {
-                notify_shared(shared, "failed", &view);
             }
             Err(error)
         }
@@ -772,6 +890,7 @@ fn fire(
             let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) else {
                 return Err(not_found(id));
             };
+            let concurrently_edited = task.updated_at_ms != locked_updated_at;
             let receipt = ScheduleDeliveryReceipt {
                 scheduled_at_ms: occurrence,
                 delivered_at_ms: shared.clock.now_ms(),
@@ -783,36 +902,39 @@ fn fire(
                 shared.config.history_days,
                 shared.config.history_records,
             );
-            if task
-                .target
-                .session_id()
-                .is_some_and(|session| session == ack.target_session_id)
+            if (!concurrently_edited || task.target == locked_target)
+                && task
+                    .target
+                    .session_id()
+                    .is_some_and(|session| session == ack.target_session_id)
                 && matches!(&task.target, ScheduleTarget::NewOnce { .. })
             {
                 task.target = ScheduleTarget::Session {
                     session_id: ack.target_session_id,
                 };
             }
-            task.retry_at_ms = None;
-            task.failed_occurrence_at_ms = None;
-            task.pending_delivery = None;
-            task.last_error = None;
-            if advance {
-                let advance_at = occurrence.max(now);
-                if task.timing.is_recurring() {
-                    match advance_occurrence(task, advance_at, now) {
-                        Ok(Some(next)) => task.scheduled_at_ms = next,
-                        Ok(None) => task.status = ScheduleStatus::Ended,
-                        Err(error) => {
-                            task.last_error = Some(error.message.clone());
-                            task.status = ScheduleStatus::Ended;
+            if !concurrently_edited {
+                task.retry_at_ms = None;
+                task.failed_occurrence_at_ms = None;
+                task.pending_delivery = None;
+                task.last_error = None;
+                if advance {
+                    let advance_at = occurrence.max(now);
+                    if task.timing.is_recurring() {
+                        match advance_occurrence(task, advance_at, now) {
+                            Ok(Some(next)) => task.scheduled_at_ms = next,
+                            Ok(None) => task.status = ScheduleStatus::Ended,
+                            Err(error) => {
+                                task.last_error = Some(error.message.clone());
+                                task.status = ScheduleStatus::Ended;
+                            }
                         }
+                    } else {
+                        task.status = ScheduleStatus::Ended;
                     }
-                } else {
-                    task.status = ScheduleStatus::Ended;
                 }
+                task.updated_at_ms = now.max(task.updated_at_ms.saturating_add(1));
             }
-            task.updated_at_ms = now.max(task.updated_at_ms.saturating_add(1));
             let view = task.view();
             if let Err(error) = save(shared, &mut inner) {
                 inner.last_error = Some(error.message.clone());
@@ -833,17 +955,35 @@ fn advance_occurrence(
     now: i64,
 ) -> Result<Option<i64>, ScheduleError> {
     let floor = after_ms + MIN_SCHEDULE_INTERVAL_SECONDS as i64 * 1000;
-    let mut cursor = after_ms;
-    for _ in 0..10_000 {
-        let Some(next) = timing::next_occurrence(&task.timing, cursor)? else {
+    let min_next = floor.max(now.saturating_add(1));
+    if let aox_types::ScheduleTiming::Every { every_seconds } = &task.timing {
+        let step_ms = i64::try_from(*every_seconds)
+            .ok()
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .ok_or_else(|| {
+                ScheduleError::new(ErrorCode::ScheduleInvalid, "the delay is too large")
+            })?;
+        if step_ms <= 0 {
             return Ok(None);
-        };
-        if next >= floor && next > now {
-            return Ok(Some(next));
         }
-        cursor = next;
+        let delta = min_next.saturating_sub(after_ms);
+        let k = if delta <= 0 {
+            1
+        } else {
+            ((delta - 1) / step_ms).saturating_add(1)
+        };
+        let next = k
+            .checked_mul(step_ms)
+            .and_then(|offset| after_ms.checked_add(offset))
+            .ok_or_else(|| {
+                ScheduleError::new(
+                    ErrorCode::ScheduleInvalid,
+                    "the resulting instant is out of range",
+                )
+            })?;
+        return Ok(Some(next));
     }
-    Ok(None)
+    timing::next_occurrence(&task.timing, min_next.saturating_sub(1))
 }
 
 fn next_wait_ms(inner: &Inner, now: i64, tick_ms: u64) -> u64 {
@@ -873,6 +1013,12 @@ fn refuse_write(inner: &Inner) -> Result<(), ScheduleError> {
     if let Some(error) = &inner.store_error {
         return Err(ScheduleError::new(ErrorCode::ScheduleStore, error.clone()));
     }
+    if inner.read_only {
+        return Err(ScheduleError::new(
+            ErrorCode::ScheduleUnavailable,
+            "the schedule store is read-only",
+        ));
+    }
     if inner.closed {
         return Err(ScheduleError::new(
             ErrorCode::ScheduleInvalid,
@@ -890,11 +1036,17 @@ fn resolve_target(
         Some(ScheduleTargetRequest::Session { session_id }) => {
             Ok(ScheduleTarget::Session { session_id })
         }
-        Some(ScheduleTargetRequest::NewOnce { cwd }) => Ok(ScheduleTarget::NewOnce {
-            session_id: SessionId::new(),
-            cwd,
-        }),
-        Some(ScheduleTargetRequest::New { cwd }) => Ok(ScheduleTarget::New { cwd }),
+        Some(ScheduleTargetRequest::NewOnce { cwd }) => {
+            validate_target_cwd(cwd.as_deref())?;
+            Ok(ScheduleTarget::NewOnce {
+                session_id: SessionId::new(),
+                cwd,
+            })
+        }
+        Some(ScheduleTargetRequest::New { cwd }) => {
+            validate_target_cwd(cwd.as_deref())?;
+            Ok(ScheduleTarget::New { cwd })
+        }
         None => actor
             .map(|session_id| ScheduleTarget::Session { session_id })
             .ok_or_else(|| {
@@ -904,6 +1056,19 @@ fn resolve_target(
                 )
             }),
     }
+}
+
+fn validate_target_cwd(cwd: Option<&str>) -> Result<(), ScheduleError> {
+    let Some(cwd) = cwd else {
+        return Ok(());
+    };
+    if cwd.trim().is_empty() || cwd.contains('\0') {
+        return Err(ScheduleError::new(
+            ErrorCode::ScheduleInvalid,
+            "target working directory must be non-empty and valid",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_title(title: &str) -> Result<String, ScheduleError> {
@@ -939,6 +1104,12 @@ fn not_found(id: ScheduleId) -> ScheduleError {
         ErrorCode::ScheduleNotFound,
         format!("unknown schedule {id}"),
     )
+}
+
+impl Drop for ScheduleService {
+    fn drop(&mut self) {
+        self.release_ownership();
+    }
 }
 
 struct NoDelivery;

@@ -17,7 +17,7 @@ use aox_session::{
     try_derive_messages, try_derive_surface, Access, SessionEventData, SessionHandle,
     SessionHeader, SessionStore, SessionSummary, TurnEndReason, CURRENT_FORMAT_VERSION,
 };
-use aox_types::{ErrorCode, EventSeq, SessionId};
+use aox_types::{ErrorCode, EventSeq, MessageId, SessionId};
 
 pub use aox_session::{NewSessionEvent, SessionEvent, StoreError};
 
@@ -186,7 +186,7 @@ impl JsonlSessionStore {
             let Ok(id) = name.parse::<SessionId>() else {
                 continue;
             };
-            if !dir.join("header.json").exists() {
+            if !dir.join("header.json").exists() || dir.join("deleting").exists() {
                 continue;
             }
             let header = match index.header(&dir, id) {
@@ -205,11 +205,22 @@ impl JsonlSessionStore {
     }
 
     pub fn check_session(&self, id: SessionId) -> Result<(), StoreError> {
+        self.check_session_with_access(id, Access::Write)
+    }
+
+    pub fn check_session_read_only(&self, id: SessionId) -> Result<(), StoreError> {
+        self.check_session_with_access(id, Access::Read)
+    }
+
+    fn check_session_with_access(&self, id: SessionId, access: Access) -> Result<(), StoreError> {
         let dir = self.session_dir(id);
         if !dir.exists() {
             return Err(StoreError::NotFound(id));
         }
-        let lock = LockGuard::acquire(&dir)?;
+        let lock = match access {
+            Access::Read => None,
+            Access::Write => Some(LockGuard::acquire(&dir)?),
+        };
         let header = read_header(&dir, id)?;
         self.migrations.ensure_supported(header.version, &dir)?;
         let events_path = events_path(&dir, header.version);
@@ -238,12 +249,31 @@ impl JsonlSessionStore {
     /// sequence numbers are preserved; a seed marks the inherited cut and
     /// closers resolve an open tail with fork-specific wording.
     pub fn fork(&self, id: SessionId) -> Result<JsonlSessionHandle, StoreError> {
+        self.fork_cut(id, None)
+    }
+
+    /// Forks the source prefix ending at the supplied surface message. The
+    /// message must be visible on the derived surface; an open tail is closed
+    /// with the same fork-specific recovery wording as [`Self::fork`].
+    pub fn fork_at(
+        &self,
+        id: SessionId,
+        message_id: MessageId,
+    ) -> Result<JsonlSessionHandle, StoreError> {
+        self.fork_cut(id, Some(message_id))
+    }
+
+    fn fork_cut(
+        &self,
+        id: SessionId,
+        message_id: Option<MessageId>,
+    ) -> Result<JsonlSessionHandle, StoreError> {
         let dir = self.session_dir(id);
         if !dir.exists() {
             return Err(StoreError::NotFound(id));
         }
         let lock = LockGuard::acquire(&dir)?;
-        let mut header = self.header(id)?;
+        let mut header = read_header(&dir, id)?;
         self.migrations.ensure_supported(header.version, &dir)?;
         if header.version < CURRENT_FORMAT_VERSION {
             header = self.migrate_generation(&dir, header)?;
@@ -267,25 +297,60 @@ impl JsonlSessionStore {
             ));
         }
         let bytes = fs::read(&events_path).unwrap_or_default();
-        let prefix_len = usize::try_from(outcome.valid_bytes)
-            .unwrap_or(bytes.len())
-            .min(bytes.len());
+        let (prefix_len, next_seq, copied_count) = if let Some(message_id) = message_id {
+            let rows = try_derive_surface(&outcome.events)
+                .map_err(|error| StoreError::Format(error.to_string()))?;
+            let row = rows
+                .iter()
+                .rev()
+                .find(|row| row.message.id == message_id)
+                .ok_or_else(|| {
+                    StoreError::Format(format!(
+                        "message {message_id} is not visible in session {id}"
+                    ))
+                })?;
+            let index = outcome
+                .events
+                .iter()
+                .position(|event| event.seq == row.seq)
+                .ok_or_else(|| {
+                    StoreError::Format("the fork point event is missing from the log".to_string())
+                })?;
+            let offset = *outcome.event_offsets.get(index).ok_or_else(|| {
+                StoreError::Format("the fork point has no byte offset".to_string())
+            })?;
+            (
+                usize::try_from(offset)
+                    .unwrap_or(bytes.len())
+                    .min(bytes.len()),
+                row.seq.next(),
+                index + 1,
+            )
+        } else {
+            (
+                usize::try_from(outcome.valid_bytes)
+                    .unwrap_or(bytes.len())
+                    .min(bytes.len()),
+                outcome
+                    .last_seq
+                    .map_or_else(|| EventSeq::new(0), |seq| seq.next()),
+                outcome.events.len(),
+            )
+        };
         let prefix = &bytes[..prefix_len];
-        let next_seq = outcome
-            .last_seq
-            .map_or_else(|| EventSeq::new(0), |seq| seq.next());
         drop(lock);
 
         let mut new_header = SessionHeader::new(header.cwd.clone());
         new_header.parent = Some(id);
         new_header.seeded = true;
         new_header.origin = aox_session::SessionOrigin::Fork;
+        new_header.delegation_depth = header.delegation_depth;
         let mut handle = self.create_session(new_header)?;
         handle.write_prefix(prefix, next_seq)?;
         handle.append(&[NewSessionEvent::new(SessionEventData::SessionEndSeed {
             inherited: true,
         })])?;
-        let closers = recovery::fork_closers(&outcome.events);
+        let closers = recovery::fork_closers(&outcome.events[..copied_count]);
         if !closers.is_empty() {
             handle.append(&closers)?;
         }
@@ -342,7 +407,7 @@ impl JsonlSessionStore {
             Access::Read => None,
             Access::Write => Some(LockGuard::acquire(&dir)?),
         };
-        let mut header = self.header(id)?;
+        let mut header = read_header(&dir, id)?;
         self.migrations.ensure_supported(header.version, &dir)?;
         if header.version < CURRENT_FORMAT_VERSION {
             if access == Access::Read {
@@ -514,7 +579,7 @@ impl JsonlSessionStore {
     }
 }
 
-fn compute_summary(dir: &Path, header: &SessionHeader) -> SessionSummary {
+fn compute_summary(dir: &Path, header: &SessionHeader) -> (SessionSummary, bool, Vec<String>) {
     let events_path = events_path(dir, header.version);
     // Activity time comes from the durable events, not a mutable file
     // mtime; a future format is read only for its envelope time. An
@@ -565,7 +630,9 @@ fn compute_summary(dir: &Path, header: &SessionHeader) -> SessionSummary {
     let updated_at = last_time
         .unwrap_or(header.created_at)
         .max(header.created_at);
-    SessionSummary {
+    let has_error = session_has_error(&events);
+    let tools = session_tool_names(&events);
+    let summary = SessionSummary {
         id: header.id,
         created_at: header.created_at,
         updated_at,
@@ -579,7 +646,10 @@ fn compute_summary(dir: &Path, header: &SessionHeader) -> SessionSummary {
         delegation_depth: header.delegation_depth,
         interpretable,
         model: aox_session::session_model_selection(&events),
-    }
+        archived: false,
+        pinned: false,
+    };
+    (summary, has_error, tools)
 }
 
 /// A cross-session filter. Empty fields match everything.
@@ -588,6 +658,13 @@ pub struct SessionQuery {
     pub text: Option<String>,
     pub cwd: Option<String>,
     pub model: Option<String>,
+    pub provider: Option<String>,
+    pub title: Option<String>,
+    pub tool: Option<String>,
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub errors_only: bool,
+    pub origin: Option<aox_session::SessionOrigin>,
     /// Maximum hits; zero uses the default of 20.
     pub limit: usize,
 }
@@ -599,25 +676,79 @@ pub struct SessionQueryHit {
 }
 
 impl JsonlSessionStore {
-    /// Filters durable session summaries and, when `text` is set, searches
-    /// derived message text. Reads use the same log parser as resume.
+    fn list_indexed(&self) -> Result<(Vec<SessionSummary>, index::SessionIndex), StoreError> {
+        let mut index = index::SessionIndex::load(&self.root);
+        let headers = self.list_headers(&mut index)?;
+        let mut sessions = Vec::with_capacity(headers.len());
+        let mut seen = Vec::with_capacity(headers.len());
+        for header in headers {
+            seen.push(header.id);
+            let dir = self.session_dir(header.id);
+            let summary = match index.summary(&dir, &header) {
+                Some(summary) => summary,
+                None => {
+                    let (summary, has_error, tools) = compute_summary(&dir, &header);
+                    index.record(&dir, &header, &summary, has_error, tools);
+                    summary
+                }
+            };
+            sessions.push(summary);
+        }
+        index.retain(&seen);
+        index.save();
+        sessions.sort_by_key(|session| session.updated_at);
+        sessions.reverse();
+        Ok((sessions, index))
+    }
+
+    /// Filters durable session summaries and, when `text`, `tool`, or
+    /// `errors_only` is set, inspects derived session events and messages.
+    /// Uses the session index to pre-filter `errors_only` and `tool` queries
+    /// before reading full event logs.
     pub fn query(&self, query: &SessionQuery) -> Result<Vec<SessionQueryHit>, StoreError> {
-        let limit = query.limit.clamp(1, 200);
-        let text = query
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_ascii_lowercase);
+        let limit = if query.limit == 0 {
+            20
+        } else {
+            query.limit.min(200)
+        };
+        let text = non_empty_lower(query.text.as_deref());
         let cwd = query.cwd.as_deref().map(normalize_path_filter);
-        let model = query.model.as_deref().map(str::to_ascii_lowercase);
+        let model = non_empty_lower(query.model.as_deref());
+        let provider = non_empty_lower(query.provider.as_deref());
+        let title = non_empty_lower(query.title.as_deref());
+        let tool = non_empty_lower(query.tool.as_deref());
+        let needs_events = text.is_some() || tool.is_some() || query.errors_only;
+        let (summaries, index) = self.list_indexed()?;
         let mut hits = Vec::new();
-        for summary in self.list()? {
+        for summary in summaries {
             if !summary.interpretable {
                 continue;
             }
+            if let Some(origin) = query.origin {
+                if summary.origin != origin {
+                    continue;
+                }
+            }
+            if let Some(since_ms) = query.since_ms {
+                if summary.updated_at < since_ms {
+                    continue;
+                }
+            }
+            if let Some(until_ms) = query.until_ms {
+                if summary.updated_at > until_ms {
+                    continue;
+                }
+            }
             if let Some(cwd) = &cwd {
                 if !normalize_path_filter(&summary.cwd).starts_with(cwd.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(title_filter) = &title {
+                let matched = summary.title.as_deref().is_some_and(|value| {
+                    value.to_ascii_lowercase().contains(title_filter.as_str())
+                });
+                if !matched {
                     continue;
                 }
             }
@@ -629,27 +760,105 @@ impl JsonlSessionStore {
                     .model_key
                     .to_ascii_lowercase()
                     .contains(model.as_str())
+                    && !selected
+                        .upstream_model
+                        .to_ascii_lowercase()
+                        .contains(model.as_str())
                 {
                     continue;
                 }
             }
-            if let Some(text) = &text {
-                let snippet = self
-                    .open_session(summary.id, Access::Read)
-                    .and_then(|mut handle| handle.read_outcome())
-                    .ok()
-                    .and_then(|outcome| try_derive_messages(&outcome.events).ok())
-                    .and_then(|messages| {
-                        messages.iter().find_map(|message| {
-                            let body = message.text();
-                            let lower = body.to_ascii_lowercase();
-                            lower.find(text.as_str()).map(|index| {
-                                let start = floor_char_boundary(&body, index.saturating_sub(60));
-                                let end = ceil_char_boundary(&body, index + text.len() + 140);
-                                body[start..end].trim().to_string()
-                            })
-                        })
+            if let Some(provider) = &provider {
+                let Some(selected) = &summary.model else {
+                    continue;
+                };
+                if !selected
+                    .provider_id
+                    .to_ascii_lowercase()
+                    .contains(provider.as_str())
+                    && !selected
+                        .provider_kind
+                        .to_ascii_lowercase()
+                        .contains(provider.as_str())
+                {
+                    continue;
+                }
+            }
+            if !needs_events {
+                hits.push(SessionQueryHit {
+                    summary,
+                    snippet: None,
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+                continue;
+            }
+            let mut need_error_check = query.errors_only;
+            let mut need_tool_check = tool.is_some();
+            if let Some((indexed_error, indexed_tools)) =
+                index.query_hints(&self.session_dir(summary.id), &summary)
+            {
+                if query.errors_only {
+                    match indexed_error {
+                        Some(false) => continue,
+                        Some(true) => need_error_check = false,
+                        None => {}
+                    }
+                }
+                if let (Some(tool_filter), Some(tools)) = (&tool, indexed_tools) {
+                    if !tools.iter().any(|name| name.contains(tool_filter.as_str())) {
+                        continue;
+                    }
+                    need_tool_check = false;
+                }
+            }
+            if !need_error_check && !need_tool_check && text.is_none() {
+                hits.push(SessionQueryHit {
+                    summary,
+                    snippet: None,
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+                continue;
+            }
+            let Ok(events) = self
+                .open_session(summary.id, Access::Read)
+                .and_then(|mut handle| handle.read_outcome())
+                .map(|outcome| outcome.events)
+            else {
+                continue;
+            };
+            if need_error_check && !session_has_error(&events) {
+                continue;
+            }
+            if need_tool_check {
+                if let Some(tool_filter) = &tool {
+                    let matched_tool = events.iter().any(|event| {
+                        matches!(
+                            &event.data,
+                            aox_session::SessionEventData::ToolCall { name, .. }
+                                if name.to_ascii_lowercase().contains(tool_filter.as_str())
+                        )
                     });
+                    if !matched_tool {
+                        continue;
+                    }
+                }
+            }
+            let snippet = if let Some(text) = &text {
+                let snippet = try_derive_messages(&events).ok().and_then(|messages| {
+                    messages.iter().find_map(|message| {
+                        let body = message.text();
+                        let lower = body.to_ascii_lowercase();
+                        lower.find(text.as_str()).map(|index| {
+                            let start = floor_char_boundary(&body, index.saturating_sub(60));
+                            let end = ceil_char_boundary(&body, index + text.len() + 140);
+                            body[start..end].trim().to_string()
+                        })
+                    })
+                });
                 let title_match = summary
                     .title
                     .as_deref()
@@ -657,19 +866,45 @@ impl JsonlSessionStore {
                 if snippet.is_none() && !title_match {
                     continue;
                 }
-                hits.push(SessionQueryHit { summary, snippet });
+                snippet
             } else {
-                hits.push(SessionQueryHit {
-                    summary,
-                    snippet: None,
-                });
-            }
+                None
+            };
+            hits.push(SessionQueryHit { summary, snippet });
             if hits.len() >= limit {
                 break;
             }
         }
         Ok(hits)
     }
+}
+
+fn non_empty_lower(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn session_tool_names(events: &[SessionEvent]) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for event in events {
+        if let aox_session::SessionEventData::ToolCall { name, .. } = &event.data {
+            names.insert(name.to_ascii_lowercase());
+        }
+    }
+    names.into_iter().collect()
+}
+
+fn session_has_error(events: &[SessionEvent]) -> bool {
+    events.iter().any(|event| match &event.data {
+        aox_session::SessionEventData::TurnEnd { reason, .. } => matches!(
+            reason,
+            aox_session::TurnEndReason::Error { .. } | aox_session::TurnEndReason::Blocked { .. }
+        ),
+        aox_session::SessionEventData::ToolResult { result, .. } => result.is_error,
+        aox_session::SessionEventData::CompactionEnd { error, .. } => error.is_some(),
+        _ => false,
+    })
 }
 
 fn normalize_path_filter(path: &str) -> String {
@@ -708,28 +943,7 @@ impl SessionStore for JsonlSessionStore {
     }
 
     fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
-        let mut index = index::SessionIndex::load(&self.root);
-        let headers = self.list_headers(&mut index)?;
-        let mut sessions = Vec::with_capacity(headers.len());
-        let mut seen = Vec::with_capacity(headers.len());
-        for header in headers {
-            seen.push(header.id);
-            let dir = self.session_dir(header.id);
-            let summary = match index.summary(&dir, &header) {
-                Some(summary) => summary,
-                None => {
-                    let summary = compute_summary(&dir, &header);
-                    index.record(&dir, &header, &summary);
-                    summary
-                }
-            };
-            sessions.push(summary);
-        }
-        index.retain(&seen);
-        index.save();
-        sessions.sort_by_key(|session| session.updated_at);
-        sessions.reverse();
-        Ok(sessions)
+        self.list_indexed().map(|(sessions, _)| sessions)
     }
 
     fn delete(&self, id: SessionId) -> Result<(), StoreError> {
@@ -1129,5 +1343,87 @@ mod tests {
             })
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn d4_query_filters_by_time_provider_title_tool_origin_and_errors() {
+        use aox_session::SelectionReason;
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = JsonlSessionStore::new(temp.path());
+
+        let mut ok_header = SessionHeader::new("E:/work/one");
+        ok_header.origin = aox_session::SessionOrigin::Fork;
+        let mut h1 = store.create_session(ok_header).unwrap();
+        h1.append(&[
+            NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: aox_types::Message::user("Refactor auth"),
+            }),
+            NewSessionEvent::new(SessionEventData::ModelSelectionChanged {
+                from: None,
+                to: aox_session::ModelSelectionRecord {
+                    provider_id: "anthropic-work".to_string(),
+                    provider_kind: "anthropic".to_string(),
+                    model_key: "claude-sonnet-5-5".to_string(),
+                    upstream_model: "claude-sonnet-5-5".to_string(),
+                    reasoning_effort: None,
+                },
+                reason: SelectionReason::User,
+                source: aox_session::SelectionSource::Tui,
+            }),
+            NewSessionEvent::new(SessionEventData::ToolCall {
+                turn: aox_types::TurnId::new(1),
+                step: aox_types::StepId::new(1),
+                call_id: aox_types::ToolCallId::new("c1").unwrap(),
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            }),
+        ])
+        .unwrap();
+        h1.flush().unwrap();
+        let id1 = h1.header().id;
+        h1.close().unwrap();
+
+        let mut err_header = SessionHeader::new("E:/work/two");
+        err_header.origin = aox_session::SessionOrigin::User;
+        let mut h2 = store.create_session(err_header).unwrap();
+        h2.append(&[
+            NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: aox_types::Message::user("Debug build"),
+            }),
+            NewSessionEvent::new(SessionEventData::TurnEnd {
+                turn: aox_types::TurnId::new(1),
+                reason: aox_session::TurnEndReason::Error {
+                    code: "io_error".to_string(),
+                    message: "disk full".to_string(),
+                },
+            }),
+        ])
+        .unwrap();
+        h2.flush().unwrap();
+        let id2 = h2.header().id;
+        h2.close().unwrap();
+
+        let by_provider = store
+            .query(&SessionQuery {
+                provider: Some("ANTHROPIC".to_string()),
+                title: Some("auth".to_string()),
+                tool: Some("read_file".to_string()),
+                origin: Some(aox_session::SessionOrigin::Fork),
+                ..SessionQuery::default()
+            })
+            .unwrap();
+        assert_eq!(by_provider.len(), 1);
+        assert_eq!(by_provider[0].summary.id, id1);
+
+        let by_err = store
+            .query(&SessionQuery {
+                errors_only: true,
+                since_ms: Some(0),
+                until_ms: Some(i64::MAX),
+                ..SessionQuery::default()
+            })
+            .unwrap();
+        assert_eq!(by_err.len(), 1);
+        assert_eq!(by_err[0].summary.id, id2);
     }
 }

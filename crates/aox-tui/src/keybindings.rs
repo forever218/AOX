@@ -255,6 +255,7 @@ pub fn action_from_name(name: &str) -> Option<Action> {
         "jobs" => Action::JobsOpen,
         "schedules" => Action::ScheduleOpen,
         "queue" => Action::QueueOpen,
+        "timeline" => Action::TimelineOpen,
         "tab_next" => Action::TabNext,
         "tab_prev" => Action::TabPrev,
         "notifications" => Action::OpenNotifications,

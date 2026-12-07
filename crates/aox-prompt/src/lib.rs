@@ -225,7 +225,7 @@ fn plan_section(review_available: bool) -> PromptSection {
         "plan",
         ORDER_PLAN,
         format!(
-            "You are in plan mode. Investigate the code and design the implementation, but do not change the workspace: read_file, list_dir, glob, and grep are available; write_file, edit_file, memory_write, and shell are denied by policy. Do not try to work around a denial. {ending}"
+            "You are in plan mode. Investigate the code and design the implementation, but do not change the workspace: read_file, list_dir, glob, and grep are available; write_file, edit_file, delete_file, memory_write, and shell are denied by policy. Do not try to work around a denial. {ending}"
         ),
     )
 }
@@ -301,7 +301,7 @@ pub fn system_prompt(facts: &PromptFacts<'_>) -> Prompt {
             "memory",
             ORDER_MEMORY,
             format!(
-                "Durable project memory is stored under {memory_dir}. When the user asks you to remember something or a lasting preference, decision, or project fact emerges, call memory_write with a short name, a one-line description, one of the types user, feedback, project, or reference, and the fact itself. Check the injected memory index first and reuse an existing file name instead of creating a duplicate. Never store credentials or secrets; memory_write rejects them. Do not save transient task state or facts the repository already records."
+                "Durable project memory is stored under {memory_dir}. When the user asks you to remember something or a lasting preference, decision, or project fact emerges, call memory_write with a short name, a one-line description, one of the types user, feedback, project, or reference, and the fact itself. Check the injected memory index first and reuse an existing file name instead of creating a duplicate. Call memory_delete to remove obsolete or temporary project memories. Never store credentials or secrets; memory_write rejects them. Do not save transient task state or facts the repository already records."
             ),
         ));
     }

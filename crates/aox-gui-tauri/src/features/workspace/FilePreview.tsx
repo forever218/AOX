@@ -3,25 +3,37 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Eye,
+  FileCode2,
   FileText,
   Image as ImageIcon,
+  ListTree,
   Loader2,
   Music,
   RefreshCw,
   Video,
+  WrapText,
 } from 'lucide-react'
 import type { FilePreview } from '../../backend/types'
 import { Button, IconButton } from '../../components/ui/Button'
+import { Menu, MenuItem, MenuLabel } from '../../components/ui/Overlay'
 import { usePrefsStore } from '../../stores/prefsStore'
 import { resolvedMode, useThemeStore } from '../../core/theme'
+import { cn } from '../../lib/cn'
+import { EMPTY_OUTLINE, parseMarkdownOutline } from '../../lib/markdownOutline'
 import { CODE_THEMES, highlighter, languageForFile } from '../../lib/shiki'
 import { formatBytes } from '../../lib/text'
 import { useCopy } from '../../lib/useCopy'
-import { t } from '../../i18n/en'
+import { Markdown } from '../transcript/Markdown'
+import { t, tr } from '../../i18n'
 
 const SHIKI_LIMIT = 50_000
 const PLAIN_LINE_LIMIT = 4_000
 const MAX_LINE_LENGTH = 4_000
+
+function isMarkdownName(name: string): boolean {
+  return /\.(md|markdown)$/i.test(name)
+}
 
 function useMediaSource(preview: FilePreview | null): {
   source: string
@@ -58,7 +70,7 @@ function PlainCode({ text }: { text: string }) {
   const shown = lines.slice(0, PLAIN_LINE_LIMIT)
   return (
     <div className="code-preview file-code file-plain-code" data-ui="file-preview-code">
-      <pre className="text-code m-0 whitespace-pre p-0 text-primary">
+      <pre className="text-code m-0 p-0 text-primary">
         {shown.map((line, index) => (
           <span key={index} className="line">
             {line || ' '}
@@ -120,6 +132,10 @@ export function FilePreviewPanel({
   const theme = usePrefsStore((state) =>
     mode === 'dark' ? state.codeThemeDark : state.codeThemeLight,
   )
+  const previewWrap = usePrefsStore((state) => state.previewWrap)
+  const setPreviewWrap = usePrefsStore((state) => state.setPreviewWrap)
+  const markdownRenderedPref = usePrefsStore((state) => state.previewMarkdownRendered)
+  const setMarkdownRendered = usePrefsStore((state) => state.setPreviewMarkdownRendered)
   const [html, setHtml] = useState<string | null>(null)
   const [highlightError, setHighlightError] = useState(false)
   const [mediaError, setMediaError] = useState(false)
@@ -129,17 +145,25 @@ export function FilePreviewPanel({
   const selectedName =
     preview?.name ?? selectedPath?.split(/[\\/]/).filter(Boolean).pop() ?? ''
   const language = preview?.kind === 'text' ? languageForFile(preview.name) : ''
+  const text = useMemo(() => preview?.text?.replace(/\r\n?/g, '\n') ?? null, [preview?.text])
   const textStats = useMemo(() => {
-    const text = preview?.text
     if (text == null) return { lines: 0, longest: 0 }
     const lines = text.split('\n')
     let longest = 0
     for (const line of lines) longest = Math.max(longest, line.length)
     return { lines: lines.length, longest }
-  }, [preview?.text])
+  }, [text])
   const lineCount = textStats.lines
+  const isMarkdown = preview?.kind === 'text' && isMarkdownName(preview.name)
+  const markdownRenderable =
+    isMarkdown && text != null && text.length <= SHIKI_LIMIT && lineCount <= PLAIN_LINE_LIMIT
+  const rendered = markdownRenderable && markdownRenderedPref
+  const outline = useMemo(
+    () => (isMarkdown && text != null ? parseMarkdownOutline(text) : EMPTY_OUTLINE),
+    [isMarkdown, text],
+  )
   const tooLargeForShiki =
-    (preview?.text?.length ?? 0) > SHIKI_LIMIT ||
+    (text?.length ?? 0) > SHIKI_LIMIT ||
     textStats.lines > PLAIN_LINE_LIMIT ||
     textStats.longest > MAX_LINE_LENGTH
 
@@ -148,12 +172,7 @@ export function FilePreviewPanel({
   }, [preview])
 
   useEffect(() => {
-    if (
-      !preview ||
-      preview.kind !== 'text' ||
-      preview.text == null ||
-      preview.text.length > SHIKI_LIMIT
-    ) {
+    if (text == null || rendered || text.length > SHIKI_LIMIT) {
       setHtml(null)
       setHighlightError(false)
       return
@@ -164,7 +183,7 @@ export function FilePreviewPanel({
     const selected = CODE_THEMES.includes(theme) ? theme : 'github-dark'
     highlighter()
       .then((instance) =>
-        instance.codeToHtml(preview.text ?? '', {
+        instance.codeToHtml(text, {
           lang: language || 'text',
           theme: selected,
         }),
@@ -174,10 +193,14 @@ export function FilePreviewPanel({
     return () => {
       cancelled = true
     }
-  }, [preview, theme, language])
+  }, [text, theme, language, rendered])
 
   return (
-    <div className="file-preview flex h-full min-h-0 flex-col bg-pane" data-ui="file-preview">
+    <div
+      className="file-preview flex h-full min-h-0 flex-col bg-pane"
+      data-ui="file-preview"
+      data-wrap={previewWrap ? 'true' : 'false'}
+    >
       {selectedPath ? (
         <div className="flex h-[var(--toolbar-h)] shrink-0 items-center gap-[var(--gap-1)] border-b border-subtle px-[var(--gap-2)]">
           <span className="shrink-0 text-tertiary">
@@ -204,11 +227,95 @@ export function FilePreviewPanel({
               {formatBytes(preview.size)}
             </span>
           ) : null}
-          {preview?.kind === 'text' && preview.text ? (
+          {isMarkdown ? (
+            <span
+              role="group"
+              aria-label={t.previewMarkdownView}
+              className="preview-markdown-view flex shrink-0 items-center gap-[calc(var(--space)*0.5)] rounded-[var(--r-sm)] bg-selected p-[calc(var(--space)*0.5)]"
+            >
+              <button
+                type="button"
+                aria-label={t.previewRaw}
+                aria-pressed={!rendered}
+                title={markdownRenderable ? t.previewRaw : t.previewMarkdownTooLarge}
+                disabled={!markdownRenderable}
+                onClick={() => setMarkdownRendered(false)}
+                className={cn(
+                  'grid h-[calc(var(--icon-btn)-6px)] w-[calc(var(--icon-btn)-6px)] place-items-center rounded-[var(--r-xs)] disabled:pointer-events-none disabled:opacity-40',
+                  !rendered ? 'bg-raised text-primary' : 'text-tertiary hover:text-primary',
+                )}
+              >
+                <FileCode2 size={13} />
+              </button>
+              <button
+                type="button"
+                aria-label={t.previewRendered}
+                aria-pressed={rendered}
+                title={markdownRenderable ? t.previewRendered : t.previewMarkdownTooLarge}
+                disabled={!markdownRenderable}
+                onClick={() => setMarkdownRendered(true)}
+                className={cn(
+                  'grid h-[calc(var(--icon-btn)-6px)] w-[calc(var(--icon-btn)-6px)] place-items-center rounded-[var(--r-xs)] disabled:pointer-events-none disabled:opacity-40',
+                  rendered ? 'bg-raised text-primary' : 'text-tertiary hover:text-primary',
+                )}
+              >
+                <Eye size={13} />
+              </button>
+            </span>
+          ) : null}
+          {preview?.kind === 'text' && !rendered ? (
+            <IconButton
+              label={t.previewWrap}
+              tooltip={t.previewWrap}
+              active={previewWrap}
+              onClick={() => setPreviewWrap(!previewWrap)}
+              className="preview-wrap"
+            >
+              <WrapText size={14} />
+            </IconButton>
+          ) : null}
+          {rendered ? (
+            <Menu
+              align="end"
+              disabled={outline.headings.length === 0}
+              trigger={
+                <IconButton
+                  label={t.previewOutline}
+                  tooltip={
+                    outline.headings.length === 0 ? t.previewNoHeadings : t.previewOutline
+                  }
+                  disabled={outline.headings.length === 0}
+                  className="preview-outline"
+                >
+                  <ListTree size={14} />
+                </IconButton>
+              }
+              className="max-h-[min(60vh,420px)] w-[calc(var(--space)*74)] overflow-y-auto"
+            >
+              <MenuLabel>{t.previewOutline}</MenuLabel>
+              {outline.headings.map((heading) => (
+                <MenuItem
+                  key={`${heading.line}-${heading.id}`}
+                  title={heading.text}
+                  onSelect={() =>
+                    document.getElementById(heading.id)?.scrollIntoView({ block: 'start' })
+                  }
+                >
+                  <span
+                    className="block truncate"
+                    style={{ paddingLeft: `${(heading.level - 1) * 10}px` }}
+                  >
+                    {heading.text}
+                  </span>
+                </MenuItem>
+              ))}
+            </Menu>
+          ) : null}
+          {preview?.kind === 'text' && text ? (
             <IconButton
               label={t.copy}
               tooltip={copied ? t.copied : t.copy}
-              onClick={() => void copy(preview.text ?? '')}
+              onClick={() => void copy(text)}
               className="preview-copy"
             >
               {copied ? <Check size={14} /> : <Copy size={14} />}
@@ -245,6 +352,23 @@ export function FilePreviewPanel({
           <EmptyState title={t.filePreviewEmpty} hint={t.filePreviewHint} />
         ) : !preview ? (
           <EmptyState title={t.previewUnavailable} hint={t.filePreviewHint} />
+        ) : preview.kind === 'text' && rendered ? (
+          <div
+            key={`${preview.path}-rendered`}
+            className="scrollbar-visible min-h-0 flex-1 overflow-auto"
+          >
+            <div
+              className="markdown-preview selectable px-[var(--gap-4)] py-[var(--gap-3)]"
+              data-ui="file-preview-markdown"
+            >
+              <Markdown text={text ?? ''} headingIds={outline.idsByLine} />
+            </div>
+            {preview.truncated ? (
+              <div className="sticky bottom-0 border-t border-subtle bg-[var(--bg-popover)] px-[var(--gap-3)] py-[var(--gap-1)] text-xs-ui text-tertiary">
+                {t.previewTruncated}
+              </div>
+            ) : null}
+          </div>
         ) : preview.kind === 'text' ? (
           <div key={preview.path} className="scrollbar-visible relative min-h-0 flex-1 overflow-auto">
             {html && !tooLargeForShiki ? (
@@ -254,7 +378,7 @@ export function FilePreviewPanel({
                 dangerouslySetInnerHTML={{ __html: html }}
               />
             ) : (
-              <PlainCode text={preview.text ?? ''} />
+              <PlainCode text={text ?? ''} />
             )}
             {tooLargeForShiki ? (
               <div className="px-[var(--gap-3)] py-[var(--gap-1)] text-xs-ui text-tertiary">
@@ -263,7 +387,7 @@ export function FilePreviewPanel({
             ) : null}
             {highlightError ? (
               <div className="px-[var(--gap-3)] py-[var(--gap-1)] text-xs-ui text-tertiary">
-                Syntax highlighting is unavailable; showing plain text.
+                {tr("Syntax highlighting is unavailable; showing plain text.")}
               </div>
             ) : null}
             {preview.truncated ? (

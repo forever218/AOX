@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
+import { createElement, useEffect, useState, type ComponentProps } from 'react'
+import ReactMarkdown, { type ExtraProps } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Check, Copy } from 'lucide-react'
 import { cn } from '../../lib/cn'
@@ -7,6 +7,7 @@ import { useCopy } from '../../lib/useCopy'
 import { usePrefsStore } from '../../stores/prefsStore'
 import { resolvedMode, useThemeStore } from '../../core/theme'
 import { CODE_LANGS, CODE_THEMES, LANG_ALIASES, highlighter } from '../../lib/shiki'
+import { tr } from '../../i18n'
 
 export function CodeBlock({ code, lang }: { code: string; lang: string }) {
   const normalized = LANG_ALIASES[lang] ?? lang
@@ -42,7 +43,7 @@ export function CodeBlock({ code, lang }: { code: string; lang: string }) {
           className="flex h-[calc(var(--icon-btn)-6px)] items-center gap-[var(--gap-1)] rounded-[var(--r-sm)] px-[var(--gap-1)] text-xs-ui text-secondary hover:bg-hover hover:text-primary"
         >
           {copied ? <Check size={13} /> : <Copy size={13} />}
-          {copied ? 'Copied' : 'Copy'}
+          {copied ? tr("Copied") : tr("Copy")}
         </button>
       </div>
       {html ? (
@@ -56,20 +57,40 @@ export function CodeBlock({ code, lang }: { code: string; lang: string }) {
   )
 }
 
+function headingWithIds(level: 1 | 2 | 3 | 4 | 5 | 6, ids: Record<number, string>) {
+  return function Heading({ node, children, ...rest }: ComponentProps<'h1'> & ExtraProps) {
+    const start = node?.position?.start
+    const id = start ? ids[start.line] : undefined
+    return createElement(`h${level}`, { ...rest, id }, children)
+  }
+}
+
 export function Markdown({
   text,
   className,
   streaming,
+  headingIds,
 }: {
   text: string
   className?: string
   streaming?: boolean
+  headingIds?: Record<number, string>
 }) {
   return (
     <div className={cn('prose-aox selectable', className)}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          ...(headingIds
+            ? {
+                h1: headingWithIds(1, headingIds),
+                h2: headingWithIds(2, headingIds),
+                h3: headingWithIds(3, headingIds),
+                h4: headingWithIds(4, headingIds),
+                h5: headingWithIds(5, headingIds),
+                h6: headingWithIds(6, headingIds),
+              }
+            : {}),
           pre: ({ children }) => <>{children}</>,
           code: ({ className: codeClass, children }) => {
             const match = /language-([\w-]+)/.exec(codeClass ?? '')

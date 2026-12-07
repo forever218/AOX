@@ -86,6 +86,12 @@ pub struct SessionSummary {
     /// The durable route, or the latest request route for older logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelectionRecord>,
+    /// Hidden from the default conversation list; still openable.
+    #[serde(default)]
+    pub archived: bool,
+    /// Pinned in the conversation list.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl SessionSummary {

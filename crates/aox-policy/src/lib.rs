@@ -15,11 +15,14 @@ pub use classifier::{
     RiskAction, RiskAssessment, RiskCategory, RiskClassifier, RiskLevel, RiskRequest, RiskSignal,
     ASK_THRESHOLD, DENY_THRESHOLD, RISK_CONTRACT_VERSION,
 };
-pub use engine::{PolicyEngine, AUTO_MAX_CONSECUTIVE_DENIALS, AUTO_MAX_TOTAL_DENIALS};
+pub use engine::{
+    PolicyEngine, AUTO_FALLBACK_RECOVERY_WINDOW, AUTO_MAX_CONSECUTIVE_DENIALS,
+    AUTO_MAX_TOTAL_DENIALS,
+};
 pub use path::{PathAccess, PathPolicy};
 pub use rules::{content_matches, PermissionRule, PermissionRuleSource, RuleParseError, RuleSet};
 pub use shell::ShellPolicy;
-pub use suggest::{session_rule, suggest_rule};
+pub use suggest::{session_rule, suggest_rule, turn_rule};
 
 use aox_types::{PermissionDecision, PermissionMode};
 use serde_json::Value;
@@ -32,9 +35,12 @@ pub enum SafetyVerdict {
     Deny(String),
 }
 
-/// A decision made by the Auto gray-zone classifier. `signals` are stable
-/// `code:weight` strings; `fallback` marks a prompt caused by repeated
-/// classifier denials rather than this request's own signals.
+/// A decision made by the permission engine or Auto classifier. `signals` are
+/// stable `code:weight` or mode/rule tags; `source` identifies the deciding
+/// mechanism (`rule:*`, `plan`, `self_check`, `interaction`, `safety`,
+/// `auto_classifier`, `auto_fallback`, `mode:*`), and `fallback` marks a
+/// prompt caused by repeated classifier denials rather than this request's
+/// own signals.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AutoAudit {
     pub behavior: PermissionBehavior,
@@ -42,6 +48,8 @@ pub struct AutoAudit {
     pub fallback: bool,
     /// The matched rule or decision reason, when one exists.
     pub rule: Option<String>,
+    /// The policy source (`rule:<layer>`, `plan`, `self_check`, `auto_classifier`, ...).
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,6 +140,12 @@ pub trait Policy: Send + Sync {
     }
 
     fn add_rule(&self, _rule: PermissionRule) {}
+
+    fn shared_rules(&self) -> Option<std::sync::Arc<std::sync::RwLock<RuleSet>>> {
+        None
+    }
+
+    fn clear_turn_rules(&self) {}
 
     fn replace_policy_rules(&self, _rules: Vec<PermissionRule>) {}
 

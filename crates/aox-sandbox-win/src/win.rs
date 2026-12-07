@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WIN32_ERROR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, WIN32_ERROR};
 use windows::Win32::Security::PSID;
 
 pub struct Handle(HANDLE);
@@ -28,6 +28,27 @@ impl Drop for Handle {
     }
 }
 
+pub struct OwnedSid(PSID);
+
+impl OwnedSid {
+    pub fn from_raw(sid: PSID) -> Result<Self> {
+        if sid.0.is_null() {
+            return Err(anyhow!("Win32 returned a null SID"));
+        }
+        Ok(Self(sid))
+    }
+
+    pub fn as_psid(&self) -> PSID {
+        self.0
+    }
+}
+
+impl Drop for OwnedSid {
+    fn drop(&mut self) {
+        free_sid(self.0);
+    }
+}
+
 pub fn win32(api: &str, code: WIN32_ERROR) -> anyhow::Error {
     let text = std::io::Error::from_raw_os_error(code.0 as i32);
     anyhow!("{api} failed: code {}: {text}", code.0)
@@ -35,11 +56,9 @@ pub fn win32(api: &str, code: WIN32_ERROR) -> anyhow::Error {
 
 pub fn free_sid(sid: PSID) {
     if !sid.0.is_null() {
-        // SAFETY: ConvertStringSidToSidW/CopySid allocations are LocalAlloc.
+        // SAFETY: ConvertStringSidToSidW/LocalAlloc allocations are freed with LocalFree.
         unsafe {
-            let _ = windows::Win32::Foundation::LocalFree(Some(
-                windows::Win32::Foundation::HLOCAL(sid.0),
-            ));
+            let _ = LocalFree(Some(HLOCAL(sid.0)));
         }
     }
 }

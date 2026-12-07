@@ -296,3 +296,56 @@ fn resync_keeps_activation_only_for_an_active_goal() {
     assert_eq!(service.view().unwrap().phase, GoalPhase::Paused);
     assert_eq!(service.view().unwrap().activation, GoalActivation::Disarmed);
 }
+
+#[test]
+fn fold_rejects_malformed_blocked_reason_codes() {
+    let service = GoalService::empty();
+    let created = service.create("ship", None).unwrap();
+    let view = created.view.unwrap();
+    for bad_code in ["", "1bad", "bad-", "-bad", "bad--code", "Bad"] {
+        let broken = GoalChange::Snapshot {
+            operation: GoalOperation::Block,
+            goal: aox_types::GoalSnapshot {
+                id: view.id,
+                revision: 2,
+                objective: view.objective.clone(),
+                phase: GoalPhase::Blocked,
+                blocked_reason: Some(GoalBlockReason {
+                    code: bad_code.to_string(),
+                    message: "blocked".to_string(),
+                }),
+                max_goal_rounds: view.max_goal_rounds,
+            },
+            rounds_started: 0,
+            created_at: view.created_at,
+            updated_at: view.updated_at,
+        };
+        let state =
+            GoalState::from_events(&[change_event(0, &created.change), change_event(1, &broken)]);
+        assert!(
+            state.failure().is_some(),
+            "expected fold failure for bad code {bad_code:?}"
+        );
+    }
+
+    let valid = GoalChange::Snapshot {
+        operation: GoalOperation::Block,
+        goal: aox_types::GoalSnapshot {
+            id: view.id,
+            revision: 2,
+            objective: view.objective,
+            phase: GoalPhase::Blocked,
+            blocked_reason: Some(GoalBlockReason {
+                code: "step-2".to_string(),
+                message: "blocked".to_string(),
+            }),
+            max_goal_rounds: view.max_goal_rounds,
+        },
+        rounds_started: 0,
+        created_at: view.created_at,
+        updated_at: view.updated_at,
+    };
+    let state =
+        GoalState::from_events(&[change_event(0, &created.change), change_event(1, &valid)]);
+    assert_eq!(state.failure(), None);
+}

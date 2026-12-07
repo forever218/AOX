@@ -9,10 +9,14 @@ pub enum PermissionMode {
     /// Auto-approves ordinary, workspace-bounded calls. This is the V2 default.
     Auto,
     /// Manual mode: unlisted tools ask. Kept as an explicit opt-in.
+    #[serde(alias = "manual", alias = "ask")]
     Default,
+    #[serde(alias = "acceptEdits", alias = "accept-edits")]
     AcceptEdits,
     Plan,
+    #[serde(alias = "bypassPermissions", alias = "bypass-permissions")]
     BypassPermissions,
+    #[serde(alias = "dontAsk", alias = "dont-ask")]
     DontAsk,
 }
 
@@ -55,6 +59,40 @@ impl PermissionMode {
             Self::Default => 4,
             Self::DontAsk => 5,
             Self::Plan => 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    #[serde(alias = "read-only", alias = "readOnly")]
+    ReadOnly,
+    #[default]
+    #[serde(alias = "workspace-write", alias = "workspaceWrite")]
+    WorkspaceWrite,
+    #[serde(alias = "danger-full-access", alias = "dangerFullAccess")]
+    DangerFullAccess,
+}
+
+impl SandboxMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::DangerFullAccess => "danger_full_access",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "read_only" | "readonly" => Some(Self::ReadOnly),
+            "workspace_write" | "workspacewrite" => Some(Self::WorkspaceWrite),
+            "danger_full_access" | "dangerfullaccess" => Some(Self::DangerFullAccess),
+            _ => None,
         }
     }
 }

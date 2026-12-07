@@ -43,26 +43,31 @@ async fn run(
 }
 
 #[cfg(windows)]
-fn require_helper() -> bool {
-    if discover_helper().is_none() {
-        eprintln!("aox-sandbox-win helper is not built; skipping sandbox test");
-        return false;
+fn require_helper() -> std::path::PathBuf {
+    if let Some(path) = discover_helper().filter(|path| path.is_file()) {
+        return path;
     }
-    true
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(3) {
+            let candidate = ancestor.join("aox-sandbox-win.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    panic!("aox-sandbox-win.exe not found; run cargo build -p aox-sandbox-win first");
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn sandboxed_manager_roundtrip_and_workspace_write() {
-    if !require_helper() {
-        return;
-    }
+    let helper = require_helper();
     let workspace = TempDir::new().unwrap();
     let config = fixture().with_sandbox(SandboxMode::WorkspaceWrite);
     let manager = McpManager::start_with_sandbox(
         &[config],
         workspace.path(),
-        Arc::new(WindowsSandbox::discover()),
+        Arc::new(WindowsSandbox::new(helper)),
     )
     .unwrap();
     assert_eq!(
@@ -105,15 +110,13 @@ async fn sandboxed_manager_roundtrip_and_workspace_write() {
 #[cfg(windows)]
 #[tokio::test]
 async fn sandboxed_read_only_denies_workspace_writes_but_allows_temp() {
-    if !require_helper() {
-        return;
-    }
+    let helper = require_helper();
     let workspace = TempDir::new().unwrap();
     let config = fixture().with_sandbox(SandboxMode::ReadOnly);
     let manager = McpManager::start_with_sandbox(
         &[config],
         workspace.path(),
-        Arc::new(WindowsSandbox::discover()),
+        Arc::new(WindowsSandbox::new(helper)),
     )
     .unwrap();
     let inside = workspace.path().join("denied.txt");
@@ -172,9 +175,7 @@ async fn unavailable_sandbox_never_falls_back() {
 #[cfg(windows)]
 #[tokio::test]
 async fn batch_launchers_cannot_be_sandboxed() {
-    if !require_helper() {
-        return;
-    }
+    let helper = require_helper();
     let workspace = TempDir::new().unwrap();
     let launcher = workspace.path().join("launch.cmd");
     std::fs::write(&launcher, "@echo off\r\n").unwrap();
@@ -183,7 +184,7 @@ async fn batch_launchers_cannot_be_sandboxed() {
     let manager = McpManager::start_with_sandbox(
         &[config],
         workspace.path(),
-        Arc::new(WindowsSandbox::discover()),
+        Arc::new(WindowsSandbox::new(helper)),
     )
     .unwrap();
     assert!(manager.tools().is_empty());

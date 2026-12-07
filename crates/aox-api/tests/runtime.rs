@@ -378,3 +378,273 @@ async fn a_large_skill_catalog_is_bounded_and_unchanged_catalogs_are_not_resent(
     assert!(text.contains("[skill catalog truncated]"));
     assert!(text.contains("- skill-0:"));
 }
+
+#[derive(Default)]
+struct RecordingPolicy {
+    checks: AtomicUsize,
+}
+
+impl aox_policy::Policy for RecordingPolicy {
+    fn check(&self, request: &aox_policy::PolicyRequest) -> aox_types::PermissionDecision {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        if request.tool_name == "custom_echo" {
+            aox_types::PermissionDecision::Ask {
+                reason: "embedder policy requires approval".to_string(),
+            }
+        } else {
+            aox_types::PermissionDecision::Allow {
+                updated_input: None,
+            }
+        }
+    }
+}
+
+struct CustomEchoTool;
+
+impl aox_tools::Tool for CustomEchoTool {
+    fn spec(&self) -> aox_tools::ToolSpec {
+        aox_tools::ToolSpec::new(
+            aox_types::ToolSchema::new(
+                "custom_echo",
+                "custom embedder tool",
+                serde_json::json!({"type": "object"}),
+            ),
+            false,
+        )
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: serde_json::Value,
+        context: aox_tools::ToolContext,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<aox_types::ToolResult, aox_tools::ToolError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(aox_types::ToolResult::text(
+                context.call_id,
+                "custom-tool-ok",
+                false,
+            ))
+        })
+    }
+}
+
+struct CustomToolContributor;
+
+impl aox_api::ToolContributor for CustomToolContributor {
+    fn contribute(&self, registry: &mut aox_tools::ToolRegistry) {
+        registry.register(Arc::new(CustomEchoTool));
+    }
+}
+
+#[derive(Default)]
+struct RecordingApproval {
+    calls: AtomicUsize,
+}
+
+impl aox_agent::ApprovalGate for RecordingApproval {
+    fn request<'a>(
+        &'a self,
+        _request: &'a aox_types::ApprovalRequest,
+        _cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> aox_agent::ApprovalFuture<'a> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { aox_types::ApprovalOutcome::AllowedOnce })
+    }
+}
+
+struct InMemorySessionProvider {
+    calls: AtomicUsize,
+    last_events: Arc<std::sync::Mutex<Vec<SessionEvent>>>,
+}
+
+struct SharedMemorySession {
+    inner: aox_agent::MemorySession,
+    snapshot_sink: Arc<std::sync::Mutex<Vec<SessionEvent>>>,
+}
+
+impl aox_agent::AgentSession for SharedMemorySession {
+    fn header(&self) -> &aox_session::SessionHeader {
+        self.inner.header()
+    }
+
+    fn events(&mut self) -> Result<Vec<SessionEvent>, aox_agent::AgentError> {
+        self.inner.events()
+    }
+
+    fn append(
+        &mut self,
+        events: &[aox_session::NewSessionEvent],
+    ) -> Result<Vec<SessionEvent>, aox_agent::AgentError> {
+        let out = self.inner.append(events)?;
+        *self.snapshot_sink.lock().unwrap() = self.inner.events_snapshot().to_vec();
+        Ok(out)
+    }
+
+    fn flush(&mut self) -> Result<(), aox_agent::AgentError> {
+        self.inner.flush()
+    }
+}
+
+impl aox_api::SessionProvider for InMemorySessionProvider {
+    fn open(
+        &self,
+        _session_root: &Path,
+        target: &aox_api::SessionOpenTarget,
+        cwd: &str,
+        profile: Option<&str>,
+        _read_only: bool,
+    ) -> Result<aox_api::OpenedSession, aox_api::CoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut header = aox_session::SessionHeader::new(cwd);
+        if let aox_api::SessionOpenTarget::Create(id) | aox_api::SessionOpenTarget::Open(id) =
+            target
+        {
+            header.id = *id;
+        }
+        header.profile = profile.map(ToOwned::to_owned);
+        Ok(aox_api::OpenedSession {
+            session: Box::new(SharedMemorySession {
+                inner: aox_agent::MemorySession::from_events(header, Vec::new()),
+                snapshot_sink: self.last_events.clone(),
+            }),
+            recovery: Default::default(),
+            file_history_path: None,
+            team_path: None,
+        })
+    }
+}
+
+#[derive(Default)]
+struct CustomSubagent {
+    starts: AtomicUsize,
+}
+
+impl aox_subagent::SubagentProvider for CustomSubagent {
+    fn start<'a>(
+        &'a self,
+        request: aox_subagent::SubagentStartRequest,
+    ) -> aox_subagent::SubagentFuture<'a> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let child_id = aox_types::SessionId::new();
+            let child_name = request
+                .name
+                .clone()
+                .unwrap_or_else(|| "custom-child".to_string());
+            let _ = tx.send(aox_subagent::SubagentResult {
+                child_id,
+                name: child_name.clone(),
+                output: "custom-subagent-done".to_string(),
+                structured: None,
+                usage: Default::default(),
+                tool_uses: 0,
+                stop_reason: aox_subagent::SubagentStopReason::Completed,
+                duration: std::time::Duration::from_millis(1),
+                run_seq: 1,
+            });
+            Ok(aox_subagent::SubagentRun {
+                child_id,
+                name: child_name,
+                cancel: tokio_util::sync::CancellationToken::new(),
+                result: rx,
+            })
+        })
+    }
+}
+
+#[derive(Default)]
+struct RecordingPresenter {
+    core_events: AtomicUsize,
+    session_events: AtomicUsize,
+}
+
+impl aox_api::PresenterSink for RecordingPresenter {
+    fn on_core_event(&self, _event: &aox_api::CoreEvent) {
+        self.core_events.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_session_event(&self, _event: &SessionEvent) {
+        self.session_events.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn g1_embedder_can_replace_policy_tools_approval_session_subagent_and_presenter() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let policy = Arc::new(RecordingPolicy::default());
+    let tools = Arc::new(CustomToolContributor);
+    let approval = Arc::new(RecordingApproval::default());
+    let recorded_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = Arc::new(InMemorySessionProvider {
+        calls: AtomicUsize::new(0),
+        last_events: recorded_events.clone(),
+    });
+    let subagent = Arc::new(CustomSubagent::default());
+    let presenter = Arc::new(RecordingPresenter::default());
+
+    let adapter = Arc::new(MockAdapter::new(vec![
+        MockResponse::tool_call(ToolCallId::new("call-custom").unwrap(), "custom_echo", "{}"),
+        MockResponse::tool_call(
+            ToolCallId::new("call-subagent").unwrap(),
+            "task",
+            r#"{"prompt":"run custom child"}"#,
+        ),
+        MockResponse::text("all custom slots succeeded"),
+    ]));
+    let builder = RuntimeBuilder::new()
+        .with_adapter(adapter.clone())
+        .with_policy(policy.clone())
+        .with_tools(tools)
+        .with_approval(approval.clone())
+        .with_session_store(session.clone())
+        .with_subagent(subagent.clone())
+        .with_presenter(presenter.clone());
+
+    let settings = CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: workspace.clone(),
+        trust_project: true,
+        subagent_enabled: true,
+        ..CoreSettings::default()
+    };
+    let core = CoreHandle::open_local_with_builder(
+        temp.path().join("unused-session-root"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+        builder,
+    )
+    .unwrap();
+    core.submit("exercise all embedder slots").unwrap();
+    core.when_idle().await.unwrap();
+    core.shutdown().unwrap();
+
+    assert!(policy.checks.load(Ordering::SeqCst) >= 1);
+    assert_eq!(approval.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(session.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(subagent.starts.load(Ordering::SeqCst), 1);
+    assert!(presenter.core_events.load(Ordering::SeqCst) >= 1);
+    assert!(presenter.session_events.load(Ordering::SeqCst) >= 1);
+
+    let events = recorded_events.lock().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::ToolResult { result, .. }
+            if !result.is_error && result.text_content() == "custom-tool-ok"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::ToolResult { result, .. }
+            if !result.is_error && result.text_content().contains("custom-subagent-done")
+    )));
+}

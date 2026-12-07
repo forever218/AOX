@@ -764,3 +764,79 @@ fn a_tool_result_replacement_replays_byte_identically() {
     assert_eq!(replayed, events);
     assert_eq!(try_derive_messages(&replayed).unwrap(), first);
 }
+
+#[test]
+fn duplicate_step_start_entries_are_tolerated_by_surface_and_projections() {
+    use aox_session::{RequestAssembler, SurfaceCache, TurnProjection, UsageProjection};
+    use aox_types::TokenUsage;
+
+    let turn = TurnId::new(1);
+    let step = StepId::new(1);
+    let usage = |input: u64, output: u64| TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        ..TokenUsage::default()
+    };
+    let events = vec![
+        event(0, SessionEventData::TurnStart { turn }, None),
+        event(
+            1,
+            SessionEventData::UserMessage {
+                message: Message::user("go"),
+            },
+            Some(SurfaceIntent::append()),
+        ),
+        event(2, SessionEventData::StepStart { turn, step }, None),
+        event(
+            3,
+            SessionEventData::AssistantMessage {
+                turn,
+                step,
+                message: Message::assistant("part 1", "mock", "mock-1"),
+                usage: Some(usage(10, 5)),
+                interrupted: false,
+            },
+            Some(SurfaceIntent::append()),
+        ),
+        // Legacy Length recovery could emit a second StepStart for the same (turn, step).
+        event(4, SessionEventData::StepStart { turn, step }, None),
+        event(
+            5,
+            SessionEventData::AssistantMessage {
+                turn,
+                step,
+                message: Message::assistant("part 2", "mock", "mock-1"),
+                usage: Some(usage(15, 7)),
+                interrupted: false,
+            },
+            Some(SurfaceIntent::append()),
+        ),
+        event(6, SessionEventData::StepEnd { turn, step }, None),
+        event(
+            7,
+            SessionEventData::TurnEnd {
+                turn,
+                reason: TurnEndReason::Completed,
+            },
+            None,
+        ),
+    ];
+
+    let surface = SurfaceCache::from_events(&events).unwrap();
+    let mut assembler = RequestAssembler::new();
+    assembler.sync(&surface);
+    let messages = assembler.messages();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[1].text(), "part 1");
+    assert_eq!(messages[2].text(), "part 2");
+
+    let mut registry = ProjectionRegistry::new();
+    registry.register(Box::new(UsageProjection::default()));
+    registry.register(Box::new(TurnProjection::default()));
+    registry.replay(&events);
+    let usage_proj = registry.projection::<UsageProjection>("usage").unwrap();
+    assert_eq!(usage_proj.total().input_tokens, 25);
+    assert_eq!(usage_proj.total().output_tokens, 12);
+    let turn_proj = registry.projection::<TurnProjection>("turn").unwrap();
+    assert_eq!(turn_proj.last_end(), Some(&TurnEndReason::Completed));
+}

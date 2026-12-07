@@ -1,18 +1,25 @@
-//! Anthropic Messages streaming adapter.
+//! Anthropic Messages streaming adapter, with OAuth bearer, AWS Bedrock,
+//! and Google Vertex AI transport support.
 #![forbid(unsafe_code)]
 
+pub mod cloud;
+pub mod oauth;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, SystemTime};
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use aox_llm::{
-    excess_media, BlockType, FinishReason, LlmAdapter, LlmError, ModelRequest, StreamChunk,
+    excess_media, AdapterTelemetryEvent, BlockType, FinishReason, LlmAdapter, LlmError,
+    LlmTelemetryObserver, ModelRequest, SseDecoder, SseFrame, StreamChunk,
 };
 use aox_types::{
     ApiErrorClass, ContentBlock, ErrorCode, Message, MessageRole, MessageSource, TokenUsage,
     ToolCallId,
 };
 use async_stream::try_stream;
-use eventsource_stream::Eventsource;
+use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -20,10 +27,29 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+pub use cloud::{BedrockConfig, VertexConfig, BEDROCK_ANTHROPIC_VERSION, VERTEX_ANTHROPIC_VERSION};
+pub use oauth::{
+    BearerTokenSource, OAuthTokenManager, StaticBearerTokenSource, DEFAULT_OAUTH_TOKEN_URL,
+    OAUTH_BETA_HEADER,
+};
+
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_VERSION: &str = "2023-06-01";
+const CACHE_TTL_1H_BETA_HEADER: &str = "extended-cache-ttl-2025-04-11";
+const CACHE_SCOPE_BETA_HEADER: &str = "prompt-caching-scope-2026-01-05";
 
 #[derive(Clone, Debug)]
+pub enum AnthropicAuth {
+    ApiKey(String),
+    Bearer {
+        source: Arc<dyn BearerTokenSource>,
+        oauth_beta: bool,
+    },
+    Bedrock(BedrockConfig),
+    Vertex(VertexConfig),
+}
+
+#[derive(Clone)]
 pub struct AnthropicConfig {
     pub base_url: String,
     pub api_key: String,
@@ -32,6 +58,25 @@ pub struct AnthropicConfig {
     pub headers: BTreeMap<String, String>,
     pub request_timeout: Option<Duration>,
     pub cache: CachePolicy,
+    pub auth: Option<AnthropicAuth>,
+    pub telemetry: Option<Arc<dyn LlmTelemetryObserver>>,
+}
+
+impl fmt::Debug for AnthropicConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("version", &self.version)
+            .field("beta", &self.beta)
+            .field("headers", &self.headers)
+            .field("request_timeout", &self.request_timeout)
+            .field("cache", &self.cache)
+            .field("auth", &self.auth)
+            .field("telemetry", &self.telemetry.is_some())
+            .finish()
+    }
 }
 
 /// Provider-side prompt-cache behavior. `ttl_1h` requests Anthropic's extended
@@ -68,7 +113,43 @@ impl AnthropicConfig {
             headers: BTreeMap::new(),
             request_timeout: None,
             cache: CachePolicy::default(),
+            auth: None,
+            telemetry: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_bearer(source: Arc<dyn BearerTokenSource>, oauth_beta: bool) -> Self {
+        let mut config = Self::new("");
+        config.auth = Some(AnthropicAuth::Bearer { source, oauth_beta });
+        config
+    }
+
+    #[must_use]
+    pub fn with_oauth(oauth: OAuthTokenManager) -> Self {
+        Self::with_bearer(Arc::new(oauth), true)
+    }
+
+    #[must_use]
+    pub fn with_bedrock(bedrock: BedrockConfig) -> Self {
+        let mut config = Self::new("");
+        config.base_url = cloud::bedrock_base_url("", &bedrock.region);
+        config.auth = Some(AnthropicAuth::Bedrock(bedrock));
+        config
+    }
+
+    #[must_use]
+    pub fn with_vertex(vertex: VertexConfig) -> Self {
+        let mut config = Self::new("");
+        config.base_url = cloud::vertex_base_url("", &vertex.region);
+        config.auth = Some(AnthropicAuth::Vertex(vertex));
+        config
+    }
+
+    #[must_use]
+    pub fn with_auth(mut self, auth: AnthropicAuth) -> Self {
+        self.auth = Some(auth);
+        self
     }
 
     #[must_use]
@@ -106,6 +187,12 @@ impl AnthropicConfig {
         self.beta = Some(beta.into());
         self
     }
+
+    #[must_use]
+    pub fn with_telemetry_observer(mut self, observer: Arc<dyn LlmTelemetryObserver>) -> Self {
+        self.telemetry = Some(observer);
+        self
+    }
 }
 
 pub struct AnthropicAdapter {
@@ -116,40 +203,606 @@ pub struct AnthropicAdapter {
 }
 
 impl AnthropicAdapter {
-    pub fn new(config: AnthropicConfig) -> Result<Self, LlmError> {
-        let base = config.base_url.trim_end_matches('/');
-        let endpoint = if base.ends_with("/v1") {
-            format!("{base}/messages")
-        } else {
-            format!("{base}/v1/messages")
+    pub fn new(mut config: AnthropicConfig) -> Result<Self, LlmError> {
+        let endpoint = match &config.auth {
+            Some(AnthropicAuth::Bedrock(bedrock)) => {
+                config.base_url = cloud::bedrock_base_url(&config.base_url, &bedrock.region);
+                reqwest::Url::parse(&config.base_url).map_err(|error| {
+                    LlmError::fatal(format!("invalid Bedrock base URL: {error}"))
+                        .with_code(ErrorCode::InvalidBaseUrl)
+                })?
+            }
+            Some(AnthropicAuth::Vertex(vertex)) => {
+                config.base_url = cloud::vertex_base_url(&config.base_url, &vertex.region);
+                reqwest::Url::parse(&config.base_url).map_err(|error| {
+                    LlmError::fatal(format!("invalid Vertex base URL: {error}"))
+                        .with_code(ErrorCode::InvalidBaseUrl)
+                })?
+            }
+            Some(AnthropicAuth::ApiKey(_) | AnthropicAuth::Bearer { .. }) | None => {
+                let base = config.base_url.trim_end_matches('/');
+                let endpoint = if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                };
+                reqwest::Url::parse(&endpoint).map_err(|error| {
+                    LlmError::fatal(format!("invalid Anthropic base URL: {error}"))
+                        .with_code(ErrorCode::InvalidBaseUrl)
+                })?
+            }
         };
-        let endpoint = reqwest::Url::parse(&endpoint).map_err(|error| {
-            LlmError::fatal(format!("invalid Anthropic base URL: {error}"))
-                .with_code(ErrorCode::InvalidBaseUrl)
-        })?;
         let headers = extra_headers(&config.headers)?;
-        let mut builder = reqwest::Client::builder()
+        let connect_timeout = config
+            .request_timeout
+            .filter(|timeout| !timeout.is_zero())
+            .map_or(Duration::from_secs(15), |timeout| {
+                timeout.min(Duration::from_secs(15))
+            });
+        let client = reqwest::Client::builder()
             .user_agent(format!("aox/{}", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(15));
-        if let Some(timeout) = config.request_timeout {
-            builder = builder.timeout(timeout);
-        }
-        let client = builder.build().map_err(|error| {
-            LlmError::fatal(format!("failed to build HTTP client: {error}"))
-                .with_code(ErrorCode::HttpClient)
-        })?;
-        Ok(Self {
+            .connect_timeout(connect_timeout)
+            .build()
+            .map_err(|error| {
+                LlmError::fatal(format!("failed to build HTTP client: {error}"))
+                    .with_code(ErrorCode::HttpClient)
+            })?;
+        let adapter = Self {
             client,
             config,
             endpoint,
             headers,
-        })
+        };
+        adapter.attach_auth_observer();
+        Ok(adapter)
+    }
+
+    #[must_use]
+    pub fn with_telemetry_observer(mut self, observer: Arc<dyn LlmTelemetryObserver>) -> Self {
+        self.config.telemetry = Some(observer);
+        self.attach_auth_observer();
+        self
+    }
+
+    fn attach_auth_observer(&self) {
+        let Some(observer) = &self.config.telemetry else {
+            return;
+        };
+        match &self.config.auth {
+            Some(AnthropicAuth::Bearer { source, .. }) => {
+                source.set_telemetry_observer(observer.clone());
+            }
+            Some(AnthropicAuth::Bedrock(bedrock)) => {
+                if let Some(source) = &bedrock.bearer_token {
+                    source.set_telemetry_observer(observer.clone());
+                }
+            }
+            Some(AnthropicAuth::Vertex(vertex)) => {
+                if let Some(source) = &vertex.bearer_token {
+                    source.set_telemetry_observer(observer.clone());
+                }
+            }
+            Some(AnthropicAuth::ApiKey(_)) | None => {}
+        }
+    }
+
+    fn emit_telemetry(&self, event: AdapterTelemetryEvent) {
+        if let Some(observer) = &self.config.telemetry {
+            observer.on_event(event);
+        }
+    }
+
+    fn emit_recovery(&self, model: &str, error: &LlmError) {
+        if error.class == ApiErrorClass::Retryable {
+            self.emit_telemetry(AdapterTelemetryEvent::StreamRecovery {
+                provider: self.name().to_string(),
+                model: model.to_string(),
+                code: error.code,
+                detail: error.message.clone(),
+            });
+        }
+    }
+
+    fn effective_auth(&self) -> AnthropicAuth {
+        self.config
+            .auth
+            .clone()
+            .unwrap_or_else(|| AnthropicAuth::ApiKey(self.config.api_key.clone()))
+    }
+
+    async fn send_request(
+        &self,
+        request: &ModelRequest,
+        force_refresh: bool,
+    ) -> Result<(reqwest::Response, bool), LlmError> {
+        let auth = self.effective_auth();
+        let mut cache = self.config.cache;
+        if matches!(auth, AnthropicAuth::Bedrock(_) | AnthropicAuth::Vertex(_)) {
+            // Only direct 1P Anthropic API accepts global cache scope.
+            cache.global_scope = false;
+        }
+        let base_body = request_body(request, &cache);
+        let read_timeout = self
+            .config
+            .request_timeout
+            .filter(|timeout| !timeout.is_zero());
+
+        let (url, body_value, beta_header, auth_header, sigv4_headers, can_retry_401) = match auth {
+            AnthropicAuth::ApiKey(key) => (
+                self.endpoint.clone(),
+                base_body,
+                effective_beta_header(self.config.beta.as_deref(), &cache, false),
+                Some(("x-api-key", key)),
+                BTreeMap::<&'static str, String>::new(),
+                false,
+            ),
+            AnthropicAuth::Bearer { source, oauth_beta } => {
+                let token = source.current_token(force_refresh).await?;
+                let beta = effective_beta_header(self.config.beta.as_deref(), &cache, oauth_beta);
+                (
+                    self.endpoint.clone(),
+                    base_body,
+                    beta,
+                    Some(("authorization", format!("Bearer {token}"))),
+                    BTreeMap::new(),
+                    !force_refresh,
+                )
+            }
+            AnthropicAuth::Bedrock(bedrock) => {
+                let url = cloud::bedrock_endpoint(&self.config.base_url, &request.model)?;
+                let beta = effective_beta_header(self.config.beta.as_deref(), &cache, false);
+                let body =
+                    cloud::bedrock_body(base_body, &bedrock.anthropic_version, beta.as_deref());
+                let body_bytes = serde_json::to_vec(&body).map_err(|error| {
+                    LlmError::fatal(format!("failed to encode Bedrock request JSON: {error}"))
+                        .with_code(ErrorCode::InvalidRequest)
+                })?;
+                let (bearer, sigv4, can_retry) = if let Some(source) = &bedrock.bearer_token {
+                    let token = source.current_token(force_refresh).await?;
+                    (
+                        Some(("authorization", format!("Bearer {token}"))),
+                        BTreeMap::new(),
+                        !force_refresh,
+                    )
+                } else if bedrock.skip_auth {
+                    (None, BTreeMap::new(), false)
+                } else {
+                    let sigv4 = cloud::sign_bedrock_request(
+                        &url,
+                        &body_bytes,
+                        &bedrock,
+                        SystemTime::now(),
+                    )?;
+                    (None, sigv4, false)
+                };
+                let mut builder = self
+                    .client
+                    .post(url)
+                    .header("content-type", "application/json")
+                    .headers(self.headers.clone());
+                if let Some((name, value)) = bearer {
+                    builder = builder.header(name, value);
+                }
+                for (name, value) in sigv4 {
+                    builder = builder.header(name, value);
+                }
+                let response = timed(read_timeout, builder.body(body_bytes).send())
+                    .await
+                    .map_err(|()| {
+                        LlmError::retryable("Anthropic Bedrock request timed out")
+                            .with_code(ErrorCode::Timeout)
+                    })?
+                    .map_err(transport_error)?;
+                return Ok((response, can_retry));
+            }
+            AnthropicAuth::Vertex(vertex) => {
+                let url = cloud::vertex_endpoint(
+                    &self.config.base_url,
+                    &vertex.project_id,
+                    &vertex.region,
+                    &request.model,
+                )?;
+                let body = cloud::vertex_body(base_body, &vertex.anthropic_version);
+                let (bearer, can_retry) = if let Some(source) = &vertex.bearer_token {
+                    let token = source.current_token(force_refresh).await?;
+                    (
+                        Some(("authorization", format!("Bearer {token}"))),
+                        !force_refresh,
+                    )
+                } else if vertex.skip_auth {
+                    (None, false)
+                } else {
+                    return Err(LlmError::fatal("Vertex AI bearer token is not configured")
+                        .with_code(ErrorCode::Auth));
+                };
+                (
+                    url,
+                    body,
+                    effective_beta_header(self.config.beta.as_deref(), &cache, false),
+                    bearer,
+                    BTreeMap::new(),
+                    can_retry,
+                )
+            }
+        };
+
+        let mut builder = self
+            .client
+            .post(url)
+            .headers(self.headers.clone())
+            .json(&body_value);
+        if !matches!(
+            self.effective_auth(),
+            AnthropicAuth::Bedrock(_) | AnthropicAuth::Vertex(_)
+        ) {
+            builder = builder.header("anthropic-version", &self.config.version);
+        }
+        if let Some((name, value)) = auth_header {
+            builder = builder.header(name, value);
+        }
+        if let Some(beta) = &beta_header {
+            builder = builder.header("anthropic-beta", beta);
+        }
+        for (name, value) in sigv4_headers {
+            builder = builder.header(name, value);
+        }
+        let response = timed(read_timeout, builder.send())
+            .await
+            .map_err(|()| {
+                LlmError::retryable("Anthropic request timed out").with_code(ErrorCode::Timeout)
+            })?
+            .map_err(transport_error)?;
+        Ok((response, can_retry_401))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AnthropicBlockKind {
+    Text,
+    Reasoning,
+    RedactedThinking,
+    ToolCall,
+    ServerTool,
+}
+
+#[derive(Default)]
+struct AnthropicStreamState {
+    blocks: BTreeMap<u32, AnthropicBlockKind>,
+    tool_inputs: BTreeMap<u32, String>,
+    tool_arguments: BTreeMap<u32, String>,
+    tool_meta: BTreeMap<u32, (ToolCallId, String)>,
+    tool_args_seen: BTreeSet<u32>,
+    reasoning_texts: BTreeMap<u32, String>,
+    reasoning_signatures: BTreeMap<u32, String>,
+    usage: TokenUsage,
+    started: bool,
+    pending_finish: Option<FinishReason>,
+    stopped: bool,
+}
+
+impl AnthropicStreamState {
+    fn apply_event(
+        &mut self,
+        value: &Value,
+        fallback_event: &str,
+        chunks: &mut Vec<StreamChunk>,
+    ) -> Result<(), LlmError> {
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_event);
+        match kind {
+            "message_start" => {
+                if self.started {
+                    return Err(malformed("duplicate message_start"));
+                }
+                self.started = true;
+                if let Some(incoming) = value.pointer("/message/usage") {
+                    merge_usage(&mut self.usage, incoming);
+                }
+            }
+            "content_block_start" => {
+                if !self.started {
+                    return Err(malformed("content block before message_start"));
+                }
+                let index = block_index(value)?;
+                if self.blocks.contains_key(&index) {
+                    return Err(malformed("duplicate content block index"));
+                }
+                let block = value
+                    .get("content_block")
+                    .ok_or_else(|| malformed("missing content_block"))?;
+                let block_type = block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match block_type {
+                    "text" => {
+                        self.blocks.insert(index, AnthropicBlockKind::Text);
+                        chunks.push(StreamChunk::BlockStart {
+                            index,
+                            block_type: BlockType::Text,
+                        });
+                    }
+                    "thinking" => {
+                        self.blocks.insert(index, AnthropicBlockKind::Reasoning);
+                        chunks.push(StreamChunk::BlockStart {
+                            index,
+                            block_type: BlockType::Reasoning,
+                        });
+                    }
+                    "redacted_thinking" => {
+                        self.blocks
+                            .insert(index, AnthropicBlockKind::RedactedThinking);
+                        chunks.push(StreamChunk::BlockStart {
+                            index,
+                            block_type: BlockType::Reasoning,
+                        });
+                        if let Some(data) = block
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .filter(|data| !data.is_empty())
+                        {
+                            let signature = format!("redacted:{data}");
+                            self.reasoning_signatures.insert(index, signature.clone());
+                            chunks.push(StreamChunk::ReasoningSignatureDelta { index, signature });
+                        }
+                    }
+                    "tool_use" => {
+                        self.blocks.insert(index, AnthropicBlockKind::ToolCall);
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .and_then(|id| ToolCallId::new(id).ok())
+                            .ok_or_else(|| malformed("tool_use is missing an id"))?;
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty())
+                            .ok_or_else(|| malformed("tool_use is missing a name"))?;
+                        let initial = block
+                            .get("input")
+                            .filter(|input| input.is_object())
+                            .map_or_else(String::new, Value::to_string);
+                        let initial = if initial.is_empty() || initial == "{}" {
+                            "{}".to_string()
+                        } else {
+                            initial
+                        };
+                        self.tool_inputs.insert(index, initial.clone());
+                        self.tool_arguments.insert(index, initial);
+                        self.tool_meta.insert(index, (id.clone(), name.to_string()));
+                        chunks.push(StreamChunk::BlockStart {
+                            index,
+                            block_type: BlockType::ToolCall,
+                        });
+                        chunks.push(StreamChunk::ToolCallDelta {
+                            index,
+                            id: Some(id),
+                            name: Some(name.to_string()),
+                            arguments_delta: String::new(),
+                        });
+                    }
+                    "server_tool_use"
+                    | "web_search_tool_result"
+                    | "web_fetch_tool_result"
+                    | "code_execution_tool_result"
+                    | "bash_code_execution_tool_result"
+                    | "text_editor_code_execution_tool_result"
+                    | "tool_search_tool_result"
+                    | "mcp_tool_use"
+                    | "mcp_tool_result"
+                    | "container_upload"
+                    | "compaction" => {
+                        self.blocks.insert(index, AnthropicBlockKind::ServerTool);
+                        chunks.push(StreamChunk::Heartbeat);
+                    }
+                    other => {
+                        return Err(LlmError::new(
+                            ApiErrorClass::Fatal,
+                            format!("unsupported Anthropic content block: {other}"),
+                        )
+                        .with_code(ErrorCode::UnsupportedContent));
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let index = block_index(value)?;
+                let block_kind = *self
+                    .blocks
+                    .get(&index)
+                    .ok_or_else(|| malformed("delta for an unknown content block"))?;
+                if matches!(
+                    block_kind,
+                    AnthropicBlockKind::ServerTool | AnthropicBlockKind::RedactedThinking
+                ) {
+                    chunks.push(StreamChunk::Heartbeat);
+                    return Ok(());
+                }
+                let delta = value
+                    .get("delta")
+                    .ok_or_else(|| malformed("missing content block delta"))?;
+                match delta
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                {
+                    "text_delta" if block_kind == AnthropicBlockKind::Text => {
+                        let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
+                        chunks.push(StreamChunk::TextDelta {
+                            index,
+                            text: text.to_string(),
+                        });
+                    }
+                    "thinking_delta" if block_kind == AnthropicBlockKind::Reasoning => {
+                        let text = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
+                        self.reasoning_texts
+                            .entry(index)
+                            .or_default()
+                            .push_str(text);
+                        chunks.push(StreamChunk::ReasoningDelta {
+                            index,
+                            text: text.to_string(),
+                        });
+                    }
+                    "signature_delta" if block_kind == AnthropicBlockKind::Reasoning => {
+                        let signature =
+                            delta.get("signature").and_then(Value::as_str).unwrap_or("");
+                        self.reasoning_signatures
+                            .entry(index)
+                            .or_default()
+                            .push_str(signature);
+                        chunks.push(StreamChunk::ReasoningSignatureDelta {
+                            index,
+                            signature: signature.to_string(),
+                        });
+                    }
+                    "input_json_delta" if block_kind == AnthropicBlockKind::ToolCall => {
+                        let partial = delta
+                            .get("partial_json")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if partial.is_empty() {
+                            chunks.push(StreamChunk::Heartbeat);
+                        } else {
+                            if self.tool_args_seen.insert(index) {
+                                self.tool_arguments.insert(index, String::new());
+                            }
+                            self.tool_arguments
+                                .entry(index)
+                                .or_default()
+                                .push_str(partial);
+                            chunks.push(StreamChunk::ToolCallDelta {
+                                index,
+                                id: None,
+                                name: None,
+                                arguments_delta: partial.to_string(),
+                            });
+                        }
+                    }
+                    "citations_delta" => {}
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let index = block_index(value)?;
+                let block_kind = *self
+                    .blocks
+                    .get(&index)
+                    .ok_or_else(|| malformed("stop for an unknown content block"))?;
+                if block_kind == AnthropicBlockKind::ToolCall {
+                    let seen = self.tool_args_seen.contains(&index);
+                    let arguments = if seen {
+                        self.tool_arguments.get(&index).cloned().unwrap_or_default()
+                    } else {
+                        self.tool_inputs.get(&index).cloned().unwrap_or_default()
+                    };
+                    let arguments = if arguments.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        arguments
+                    };
+                    if !seen {
+                        chunks.push(StreamChunk::ToolCallDelta {
+                            index,
+                            id: None,
+                            name: None,
+                            arguments_delta: arguments.clone(),
+                        });
+                    }
+                    if let Some((id, name)) = self.tool_meta.get(&index) {
+                        chunks.push(StreamChunk::BlockEnd {
+                            index,
+                            block: ContentBlock::ToolCall {
+                                id: id.clone(),
+                                name: name.clone(),
+                                arguments,
+                            },
+                        });
+                    }
+                }
+            }
+            "message_delta" => {
+                if !self.started {
+                    return Err(malformed("message_delta before message_start"));
+                }
+                if let Some(incoming) = value.get("usage") {
+                    merge_usage(&mut self.usage, incoming);
+                }
+                chunks.push(StreamChunk::Usage(self.usage));
+                let stop_reason = value.pointer("/delta/stop_reason").and_then(Value::as_str);
+                if let Some(stop_reason) = stop_reason {
+                    match stop_reason {
+                        "end_turn" | "stop_sequence" => {
+                            self.pending_finish = Some(FinishReason::Stop);
+                        }
+                        "pause_turn" => {
+                            self.pending_finish = Some(FinishReason::PauseTurn);
+                        }
+                        "max_tokens" => self.pending_finish = Some(FinishReason::Length),
+                        "tool_use" => self.pending_finish = Some(FinishReason::ToolCalls),
+                        "refusal" => {
+                            return Err(LlmError::new(
+                                ApiErrorClass::Fatal,
+                                "Anthropic refused the request",
+                            )
+                            .with_code(ErrorCode::ContentRefused));
+                        }
+                        "model_context_window_exceeded" => {
+                            return Err(LlmError::new(
+                                ApiErrorClass::Fallback,
+                                "Anthropic context window was exceeded",
+                            )
+                            .with_code(ErrorCode::ContextWindowExceeded));
+                        }
+                        "" => {
+                            return Err(LlmError::retryable(
+                                "empty Anthropic stop reason in message_delta",
+                            )
+                            .with_code(ErrorCode::MalformedResponse));
+                        }
+                        other => {
+                            return Err(LlmError::new(
+                                ApiErrorClass::Fatal,
+                                format!("unknown Anthropic stop reason: {other}"),
+                            )
+                            .with_code(ErrorCode::MalformedResponse));
+                        }
+                    }
+                }
+            }
+            "message_stop" => {
+                if !self.started {
+                    return Err(malformed("message_stop before message_start"));
+                }
+                self.stopped = true;
+                let replay_state =
+                    thinking_digest(&self.reasoning_texts, &self.reasoning_signatures)
+                        .map(|digest| json!({"thinking_digest": digest}));
+                chunks.push(StreamChunk::Finish {
+                    reason: self.pending_finish.unwrap_or(FinishReason::Stop),
+                    replay_state,
+                });
+            }
+            "ping" => chunks.push(StreamChunk::Heartbeat),
+            "error" => {
+                let error = value.get("error").unwrap_or(value);
+                return Err(api_error(error));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
 impl LlmAdapter for AnthropicAdapter {
     fn name(&self) -> &str {
-        "anthropic"
+        match &self.config.auth {
+            Some(AnthropicAuth::Bedrock(_)) => "bedrock",
+            Some(AnthropicAuth::Vertex(_)) => "vertex",
+            Some(AnthropicAuth::Bearer { .. } | AnthropicAuth::ApiKey(_)) | None => "anthropic",
+        }
     }
 
     fn stream<'a>(
@@ -158,324 +811,256 @@ impl LlmAdapter for AnthropicAdapter {
         cancel: CancellationToken,
     ) -> BoxStream<'a, Result<StreamChunk, LlmError>> {
         Box::pin(try_stream! {
-            let body = request_body(request, &self.config.cache);
-            let mut builder = self
-                .client
-                .post(self.endpoint.clone())
-                .header("x-api-key", &self.config.api_key)
-                .header("anthropic-version", &self.config.version)
-                .headers(self.headers.clone())
-                .json(&body);
-            if let Some(beta) = &self.config.beta {
-                builder = builder.header("anthropic-beta", beta);
-            }
-            let response = tokio::select! {
+            let read_timeout = self
+                .config
+                .request_timeout
+                .filter(|timeout| !timeout.is_zero());
+            let mut started_at = Instant::now();
+            let (mut response, can_retry_401) = tokio::select! {
                 _ = cancel.cancelled() => return,
-                response = builder.send() => response,
-            };
-            let response = response.map_err(transport_error)?;
+                result = self.send_request(request, false) => result,
+            }.map_err(|error| {
+                self.emit_recovery(&request.model, &error);
+                error
+            })?;
+            if response.status() == StatusCode::UNAUTHORIZED && can_retry_401 {
+                let first_elapsed = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let first_headers = response.headers().clone();
+                self.emit_telemetry(AdapterTelemetryEvent::HttpResponse {
+                    provider: self.name().to_string(),
+                    model: request.model.clone(),
+                    status: StatusCode::UNAUTHORIZED.as_u16(),
+                    request_id: request_id(&first_headers),
+                    retry_after_ms: retry_after(&first_headers),
+                    elapsed_ms: first_elapsed,
+                });
+                started_at = Instant::now();
+                let (retried, _) = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    result = self.send_request(request, true) => result,
+                }.map_err(|error| {
+                    self.emit_recovery(&request.model, &error);
+                    error
+                })?;
+                response = retried;
+            }
+            let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             let status = response.status();
             let headers = response.headers().clone();
+            self.emit_telemetry(AdapterTelemetryEvent::HttpResponse {
+                provider: self.name().to_string(),
+                model: request.model.clone(),
+                status: status.as_u16(),
+                request_id: request_id(&headers),
+                retry_after_ms: retry_after(&headers),
+                elapsed_ms,
+            });
             if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                Err(http_error(status, &headers, &body))?;
+                let body = match timed(read_timeout, response.text()).await {
+                    Ok(result) => result.unwrap_or_default(),
+                    Err(()) => String::new(),
+                };
+                let error = http_error(status, &headers, &body);
+                self.emit_recovery(&request.model, &error);
+                Err(error)?;
                 return;
             }
 
-            let mut events = response.bytes_stream().eventsource();
-            let mut blocks: BTreeMap<u32, BlockType> = BTreeMap::new();
-            let mut tool_inputs: BTreeMap<u32, String> = BTreeMap::new();
-            let mut tool_arguments: BTreeMap<u32, String> = BTreeMap::new();
-            let mut tool_meta: BTreeMap<u32, (ToolCallId, String)> = BTreeMap::new();
-            let mut tool_args_seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-            let mut usage = TokenUsage::default();
-            let mut started = false;
-            let mut pending_finish = None;
-            let mut stopped = false;
+            let content_type = headers
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let use_eventstream = matches!(self.effective_auth(), AnthropicAuth::Bedrock(_))
+                && !content_type.contains("text/event-stream");
+            let mut state = AnthropicStreamState::default();
 
-            loop {
-                let event = tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    event = events.next() => event,
-                };
-                let Some(event) = event else {
-                    break;
-                };
-                let event = event.map_err(|error| {
-                    LlmError::retryable(format!("Anthropic stream error: {error}"))
-                        .with_code(ErrorCode::SseError)
-                })?;
-                let value: Value = serde_json::from_str(&event.data).map_err(|error| {
-                    LlmError::new(
-                        ApiErrorClass::Fatal,
-                        format!("invalid Anthropic stream JSON: {error}"),
-                    )
-                    .with_code(ErrorCode::MalformedResponse)
-                })?;
-                let kind = value
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or(event.event.as_str());
-                match kind {
-                    "message_start" => {
-                        if started {
-                            Err(malformed("duplicate message_start"))?;
+            if use_eventstream {
+                let mut decoder = cloud::BedrockEventStreamDecoder::default();
+                let mut bytes_stream = response.bytes_stream();
+                while !state.stopped {
+                    let next = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        chunk = timed(read_timeout, bytes_stream.next()) => chunk,
+                    };
+                    let raw = match next {
+                        Err(()) => {
+                            let error = LlmError::retryable("Bedrock stream read timed out")
+                                .with_code(ErrorCode::Timeout);
+                            self.emit_recovery(&request.model, &error);
+                            Err(error)?;
+                            return;
                         }
-                        started = true;
-                        if let Some(incoming) = value.pointer("/message/usage") {
-                            merge_usage(&mut usage, incoming);
+                        Ok(None) => break,
+                        Ok(Some(result)) => result.map_err(|error| {
+                            let err = LlmError::retryable(format!("Bedrock stream error: {error}"))
+                                .with_code(ErrorCode::SseError);
+                            self.emit_recovery(&request.model, &err);
+                            err
+                        })?,
+                    };
+                    for value in decoder.push(&raw).inspect_err(|error| {
+                        self.emit_recovery(&request.model, error);
+                    })? {
+                        let mut emitted = Vec::new();
+                        let outcome = state.apply_event(&value, "", &mut emitted);
+                        for out in emitted {
+                            yield out;
                         }
-                    }
-                    "content_block_start" => {
-                        if !started {
-                            Err(malformed("content block before message_start"))?;
+                        if let Err(error) = outcome {
+                            self.emit_recovery(&request.model, &error);
+                            Err(error)?;
                         }
-                        let index = block_index(&value)?;
-                        if blocks.contains_key(&index) {
-                            Err(malformed("duplicate content block index"))?;
-                        }
-                        let block = value
-                            .get("content_block")
-                            .ok_or_else(|| malformed("missing content_block"))?;
-                        let block_type = block
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        match block_type {
-                            "text" => {
-                                blocks.insert(index, BlockType::Text);
-                                yield StreamChunk::BlockStart {
-                                    index,
-                                    block_type: BlockType::Text,
-                                };
-                            }
-                            "thinking" => {
-                                blocks.insert(index, BlockType::Reasoning);
-                                yield StreamChunk::BlockStart {
-                                    index,
-                                    block_type: BlockType::Reasoning,
-                                };
-                            }
-                            "tool_use" => {
-                                blocks.insert(index, BlockType::ToolCall);
-                                let id = block
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .filter(|id| !id.is_empty())
-                                    .and_then(|id| ToolCallId::new(id).ok())
-                                    .ok_or_else(|| malformed("tool_use is missing an id"))?;
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .filter(|name| !name.is_empty())
-                                    .ok_or_else(|| malformed("tool_use is missing a name"))?;
-                                let initial = block
-                                    .get("input")
-                                    .filter(|input| input.is_object())
-                                    .map_or_else(String::new, Value::to_string);
-                                let initial = if initial.is_empty() || initial == "{}" {
-                                    "{}".to_string()
-                                } else {
-                                    initial
-                                };
-                                tool_inputs.insert(index, initial.clone());
-                                tool_arguments.insert(index, initial);
-                                tool_meta.insert(index, (id.clone(), name.to_string()));
-                                yield StreamChunk::BlockStart {
-                                    index,
-                                    block_type: BlockType::ToolCall,
-                                };
-                                yield StreamChunk::ToolCallDelta {
-                                    index,
-                                    id: Some(id),
-                                    name: Some(name.to_string()),
-                                    arguments_delta: String::new(),
-                                };
-                            }
-                            other => {
-                                Err(LlmError::new(
-                                    ApiErrorClass::Fatal,
-                                    format!("unsupported Anthropic content block: {other}"),
-                                )
-                                .with_code(ErrorCode::UnsupportedContent))?;
-                            }
+                        if state.stopped {
+                            break;
                         }
                     }
-                    "content_block_delta" => {
-                        let index = block_index(&value)?;
-                        let block_type = *blocks
-                            .get(&index)
-                            .ok_or_else(|| malformed("delta for an unknown content block"))?;
-                        let delta = value
-                            .get("delta")
-                            .ok_or_else(|| malformed("missing content block delta"))?;
-                        match delta
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                        {
-                            "text_delta" if block_type == BlockType::Text => {
-                                let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
-                                yield StreamChunk::TextDelta {
-                                    index,
-                                    text: text.to_string(),
-                                };
-                            }
-                            "thinking_delta" if block_type == BlockType::Reasoning => {
-                                let text = delta
-                                    .get("thinking")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                yield StreamChunk::ReasoningDelta {
-                                    index,
-                                    text: text.to_string(),
-                                };
-                            }
-                            "signature_delta" if block_type == BlockType::Reasoning => {
-                                let signature = delta
-                                    .get("signature")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                yield StreamChunk::ReasoningSignatureDelta {
-                                    index,
-                                    signature: signature.to_string(),
-                                };
-                            }
-                            "input_json_delta" if block_type == BlockType::ToolCall => {
-                                let partial = delta
-                                    .get("partial_json")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                if partial.is_empty() {
-                                    yield StreamChunk::Heartbeat;
-                                } else {
-                                    if tool_args_seen.insert(index) {
-                                        tool_arguments.insert(index, String::new());
-                                    }
-                                    tool_arguments
-                                        .entry(index)
-                                        .or_default()
-                                        .push_str(partial);
-                                    yield StreamChunk::ToolCallDelta {
-                                        index,
-                                        id: None,
-                                        name: None,
-                                        arguments_delta: partial.to_string(),
-                                    };
-                                }
-                            }
-                            "citations_delta" => {}
-                            _ => {}
+                }
+                if !decoder.is_empty() && !cancel.is_cancelled() {
+                    let error = LlmError::retryable("truncated AWS EventStream frame")
+                        .with_code(ErrorCode::StreamClosed);
+                    self.emit_recovery(&request.model, &error);
+                    Err(error)?;
+                }
+            } else {
+                let mut bytes_stream = response.bytes_stream();
+                let mut decoder = SseDecoder::new();
+                'sse: while !state.stopped {
+                    let next_chunk = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        chunk = timed(read_timeout, bytes_stream.next()) => chunk,
+                    };
+                    let frames = match next_chunk {
+                        Err(()) => {
+                            let error = LlmError::retryable("Anthropic stream read timed out")
+                                .with_code(ErrorCode::Timeout);
+                            self.emit_recovery(&request.model, &error);
+                            Err(error)?;
+                            return;
                         }
-                    }
-                    "content_block_stop" => {
-                        let index = block_index(&value)?;
-                        let block_type = *blocks
-                            .get(&index)
-                            .ok_or_else(|| malformed("stop for an unknown content block"))?;
-                        if block_type == BlockType::ToolCall {
-                            let seen = tool_args_seen.contains(&index);
-                            let arguments = if seen {
-                                tool_arguments.get(&index).cloned().unwrap_or_default()
-                            } else {
-                                tool_inputs.get(&index).cloned().unwrap_or_default()
-                            };
-                            let arguments = if arguments.is_empty() {
-                                "{}".to_string()
-                            } else {
-                                arguments
-                            };
-                            if !seen {
-                                yield StreamChunk::ToolCallDelta {
-                                    index,
-                                    id: None,
-                                    name: None,
-                                    arguments_delta: arguments.clone(),
-                                };
+                        Ok(None) => decoder.finish().map_err(|detail| {
+                            let err = LlmError::retryable(detail).with_code(ErrorCode::SseError);
+                            self.emit_recovery(&request.model, &err);
+                            err
+                        })?,
+                        Ok(Some(Err(error))) => {
+                            let err = LlmError::retryable(format!(
+                                "Anthropic stream error: {error}"
+                            ))
+                            .with_code(ErrorCode::SseError);
+                            self.emit_recovery(&request.model, &err);
+                            Err(err)?;
+                            return;
+                        }
+                        Ok(Some(Ok(ref bytes))) => decoder.push(bytes).map_err(|detail| {
+                            let err = LlmError::retryable(detail).with_code(ErrorCode::SseError);
+                            self.emit_recovery(&request.model, &err);
+                            err
+                        })?,
+                    };
+                    let eof = matches!(next_chunk, Ok(None));
+                    for frame in frames {
+                        let (event_name, event_data) = match frame {
+                            SseFrame::Comment(_) => {
+                                yield StreamChunk::Heartbeat;
+                                continue;
                             }
-                            if let Some((id, name)) = tool_meta.get(&index) {
-                                yield StreamChunk::BlockEnd {
-                                    index,
-                                    block: ContentBlock::ToolCall {
-                                        id: id.clone(),
-                                        name: name.clone(),
-                                        arguments,
-                                    },
-                                };
-                            }
-                        }
-                    }
-                    "message_delta" => {
-                        if !started {
-                            Err(malformed("message_delta before message_start"))?;
-                        }
-                        if let Some(incoming) = value.get("usage") {
-                            merge_usage(&mut usage, incoming);
-                        }
-                        yield StreamChunk::Usage(usage);
-                        let stop_reason = value.pointer("/delta/stop_reason").and_then(Value::as_str);
-                        if let Some(stop_reason) = stop_reason {
-                            match stop_reason {
-                                "end_turn" | "stop_sequence" | "pause_turn" => {
-                                    pending_finish = Some(FinishReason::Stop);
-                                }
-                                "max_tokens" => pending_finish = Some(FinishReason::Length),
-                                "tool_use" => pending_finish = Some(FinishReason::ToolCalls),
-                                "refusal" => {
-                                    Err(LlmError::new(
-                                        ApiErrorClass::Fatal,
-                                        "Anthropic refused the request",
-                                    )
-                                    .with_code(ErrorCode::ContentRefused))?;
-                                }
-                                "model_context_window_exceeded" => {
-                                    Err(LlmError::new(
-                                        ApiErrorClass::Fallback,
-                                        "Anthropic context window was exceeded",
-                                    )
-                                    .with_code(ErrorCode::ContextWindowExceeded))?;
-                                }
-                                other => {
-                                    Err(LlmError::new(
-                                        ApiErrorClass::Fatal,
-                                        format!("unknown Anthropic stop reason: {other}"),
-                                    )
-                                    .with_code(ErrorCode::MalformedResponse))?;
-                                }
-                            }
-                        }
-                    }
-                    "message_stop" => {
-                        if !started {
-                            Err(malformed("message_stop before message_start"))?;
-                        }
-                        stopped = true;
-                        yield StreamChunk::Finish {
-                            reason: pending_finish.unwrap_or(FinishReason::Stop),
-                            replay_state: None,
+                            SseFrame::Event { event, data } => (event, data),
                         };
+                        let value: Value = match serde_json::from_str(&event_data) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                let err = LlmError::retryable(format!(
+                                    "invalid Anthropic stream JSON: {error}"
+                                ))
+                                .with_code(ErrorCode::MalformedResponse);
+                                self.emit_recovery(&request.model, &err);
+                                Err(err)?;
+                                return;
+                            }
+                        };
+                        let mut emitted = Vec::new();
+                        let outcome = state.apply_event(&value, event_name.as_str(), &mut emitted);
+                        for out in emitted {
+                            yield out;
+                        }
+                        if let Err(error) = outcome {
+                            self.emit_recovery(&request.model, &error);
+                            Err(error)?;
+                        }
+                        if state.stopped {
+                            break 'sse;
+                        }
+                    }
+                    if eof {
                         break;
                     }
-                    "ping" => {
-                        yield StreamChunk::Heartbeat;
-                    }
-                    "error" => {
-                        let error = value.get("error").unwrap_or(&value);
-                        Err(api_error(error))?;
-                    }
-                    _ => {}
                 }
             }
 
-            if !stopped && !cancel.is_cancelled() {
-                Err(LlmError::new(
-                    ApiErrorClass::Fatal,
-                    "Anthropic stream ended before message_stop",
-                )
-                .with_code(ErrorCode::StreamClosed))?;
+            if !state.stopped && !cancel.is_cancelled() {
+                let error = LlmError::retryable("Anthropic stream ended before message_stop")
+                    .with_code(ErrorCode::StreamClosed);
+                self.emit_recovery(&request.model, &error);
+                Err(error)?;
             }
         })
     }
+}
+
+async fn timed<F: std::future::Future>(
+    limit: Option<Duration>,
+    future: F,
+) -> Result<F::Output, ()> {
+    match limit {
+        Some(duration) => tokio::time::timeout(duration, future).await.map_err(|_| ()),
+        None => Ok(future.await),
+    }
+}
+
+fn effective_beta_header(
+    base: Option<&str>,
+    cache: &CachePolicy,
+    oauth_beta: bool,
+) -> Option<String> {
+    let mut merged = base.unwrap_or_default().to_string();
+    if cache.enabled && cache.ttl_1h {
+        merged = oauth::merge_beta_header(Some(&merged), CACHE_TTL_1H_BETA_HEADER);
+    }
+    if cache.enabled && cache.global_scope {
+        merged = oauth::merge_beta_header(Some(&merged), CACHE_SCOPE_BETA_HEADER);
+    }
+    if oauth_beta {
+        merged = oauth::merge_beta_header(Some(&merged), OAUTH_BETA_HEADER);
+    }
+    (!merged.is_empty()).then_some(merged)
+}
+
+fn trailing_tool_turn_lacks_thinking(messages: &[Message]) -> bool {
+    for message in messages.iter().rev() {
+        if message.role == MessageRole::User {
+            break;
+        }
+        if message.role == MessageRole::Assistant {
+            let has_tool_call = message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
+            let has_signed_thinking = message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Reasoning {
+                        signature: Some(sig),
+                        ..
+                    } if !sig.is_empty()
+                )
+            });
+            if has_tool_call && !has_signed_thinking {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn request_body(request: &ModelRequest, cache: &CachePolicy) -> Value {
@@ -541,23 +1126,92 @@ fn request_body(request: &ModelRequest, cache: &CachePolicy) -> Value {
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
-    if let Some(budget) = thinking_budget(request) {
-        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+    if !trailing_tool_turn_lacks_thinking(&request.messages) {
+        if let Some(thinking) = thinking_value(request) {
+            let is_adaptive = thinking.get("type").and_then(Value::as_str) == Some("adaptive");
+            body["thinking"] = thinking;
+            if is_adaptive {
+                if let Some(effort) = request.reasoning_effort.as_deref().and_then(|effort| {
+                    let normalized = effort.trim().to_ascii_lowercase();
+                    let normalized = if normalized == "extra" {
+                        "xhigh".to_string()
+                    } else {
+                        normalized
+                    };
+                    matches!(
+                        normalized.as_str(),
+                        "low" | "medium" | "high" | "xhigh" | "max"
+                    )
+                    .then_some(normalized)
+                }) {
+                    body["output_config"] = json!({"effort": effort});
+                }
+            }
+        }
     }
     body
 }
 
-fn thinking_budget(request: &ModelRequest) -> Option<u32> {
+fn thinking_digest(
+    texts: &BTreeMap<u32, String>,
+    signatures: &BTreeMap<u32, String>,
+) -> Option<String> {
+    if signatures.values().all(String::is_empty) {
+        return None;
+    }
+    let mut ctx = DigestContext::new(&SHA256);
+    for (index, signature) in signatures {
+        if signature.is_empty() {
+            continue;
+        }
+        ctx.update(&index.to_le_bytes());
+        if let Some(text) = texts.get(index) {
+            ctx.update(text.as_bytes());
+        }
+        ctx.update(&[0]);
+        ctx.update(signature.as_bytes());
+        ctx.update(&[0xff]);
+    }
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Current Claude models use adaptive thinking; the legacy `enabled` shape
+/// with `budget_tokens` is rejected by 5.x models. Non-Claude routes reached
+/// through an Anthropic-compatible gateway get no thinking block at all.
+fn thinking_value(request: &ModelRequest) -> Option<Value> {
     let effort = request.reasoning_effort.as_deref()?;
+    let model = request.model.to_ascii_lowercase();
+    if !model.contains("claude") {
+        return None;
+    }
+    if model.contains("-3-") || model.contains("claude-2") || model.contains("claude-instant") {
+        return None;
+    }
+    let adaptive = model.contains("-4-6")
+        || model.contains("-5-")
+        || model.contains("-5.")
+        || model.contains("fable-5")
+        || !(model.contains("-3-") || model.contains("-4-"));
+    if adaptive {
+        return Some(json!({"type": "adaptive"}));
+    }
     let budget = match effort {
         "low" => 2_048,
         "medium" => 4_096,
         "high" => 8_192,
+        "xhigh" | "extra" => 12_288,
         "max" => 16_384,
         _ => return None,
     };
     let budget = budget.min(request.max_output_tokens.saturating_sub(1_024));
-    (budget >= 1_024 && budget < request.max_output_tokens).then_some(budget)
+    (budget >= 1_024 && budget < request.max_output_tokens)
+        .then(|| json!({"type": "enabled", "budget_tokens": budget}))
 }
 
 fn extra_headers(
@@ -674,7 +1328,9 @@ fn user_blocks(content: &[ContentBlock], skipped: Option<&BTreeSet<usize>>) -> V
         .iter()
         .enumerate()
         .filter_map(|(index, block)| match block {
-            ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
+            ContentBlock::Text { text } => {
+                (!text.trim().is_empty()).then(|| json!({"type": "text", "text": text}))
+            }
             ContentBlock::Image { source, media_type } => {
                 if skipped.is_some_and(|skipped| skipped.contains(&index)) {
                     Some(media_limit_block())
@@ -693,6 +1349,15 @@ fn user_blocks(content: &[ContentBlock], skipped: Option<&BTreeSet<usize>>) -> V
                 "type": "text",
                 "text": format!("[file: {}]", attachment.name),
             })),
+            ContentBlock::Document {
+                data, media_type, ..
+            } => {
+                if skipped.is_some_and(|skipped| skipped.contains(&index)) {
+                    Some(media_limit_block())
+                } else {
+                    Some(document_block(data, media_type))
+                }
+            }
             ContentBlock::Reasoning { text, .. } => Some(json!({"type": "text", "text": text})),
             ContentBlock::ToolCall { .. } => None,
         })
@@ -703,16 +1368,30 @@ fn assistant_blocks(content: &[ContentBlock], _skipped: Option<&BTreeSet<usize>>
     content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
+            ContentBlock::Text { text } => {
+                (!text.trim().is_empty()).then(|| json!({"type": "text", "text": text}))
+            }
             ContentBlock::Reasoning {
                 text,
                 signature: Some(signature),
-            } => Some(json!({
-                "type": "thinking",
-                "thinking": text,
-                "signature": signature,
-            })),
-            ContentBlock::Reasoning { .. } => None,
+            } if !signature.is_empty() => {
+                if text.is_empty() {
+                    if let Some(data) = signature.strip_prefix("redacted:") {
+                        return Some(json!({
+                            "type": "redacted_thinking",
+                            "data": data,
+                        }));
+                    }
+                }
+                Some(json!({
+                    "type": "thinking",
+                    "thinking": text,
+                    "signature": signature,
+                }))
+            }
+            ContentBlock::Reasoning { text, .. } => {
+                (!text.trim().is_empty()).then(|| json!({"type": "text", "text": text}))
+            }
             ContentBlock::ToolCall {
                 id,
                 name,
@@ -743,6 +1422,10 @@ fn assistant_blocks(content: &[ContentBlock], _skipped: Option<&BTreeSet<usize>>
                 "type": "text",
                 "text": format!("[file: {}]", attachment.name),
             })),
+            ContentBlock::Document { name, .. } => Some(json!({
+                "type": "text",
+                "text": format!("[document: {}]", name.as_deref().unwrap_or("document")),
+            })),
         })
         .collect()
 }
@@ -755,11 +1438,21 @@ fn tool_result_block(message: &Message, skipped: Option<&BTreeSet<usize>>) -> Va
     let has_media = message
         .content
         .iter()
-        .any(|block| block.is_image() || block.is_file());
+        .any(|block| block.is_image() || block.is_file() || block.is_document());
     let content = if has_media {
-        Value::Array(tool_result_content(&message.content, skipped))
+        let blocks = tool_result_content(&message.content, skipped);
+        if blocks.is_empty() {
+            Value::String("(no output)".to_string())
+        } else {
+            Value::Array(blocks)
+        }
     } else {
-        Value::String(text_content(&message.content))
+        let text = text_content(&message.content);
+        if text.trim().is_empty() {
+            Value::String("(no output)".to_string())
+        } else {
+            Value::String(text)
+        }
     };
     let mut block = json!({
         "type": "tool_result",
@@ -777,7 +1470,9 @@ fn tool_result_content(content: &[ContentBlock], skipped: Option<&BTreeSet<usize
         .iter()
         .enumerate()
         .filter_map(|(index, block)| match block {
-            ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
+            ContentBlock::Text { text } => {
+                (!text.trim().is_empty()).then(|| json!({"type": "text", "text": text}))
+            }
             ContentBlock::Image { source, media_type } => {
                 if skipped.is_some_and(|skipped| skipped.contains(&index)) {
                     Some(media_limit_block())
@@ -796,6 +1491,15 @@ fn tool_result_content(content: &[ContentBlock], skipped: Option<&BTreeSet<usize
                 "type": "text",
                 "text": format!("[file: {}]", attachment.name),
             })),
+            ContentBlock::Document {
+                data, media_type, ..
+            } => {
+                if skipped.is_some_and(|skipped| skipped.contains(&index)) {
+                    Some(media_limit_block())
+                } else {
+                    Some(document_block(data, media_type))
+                }
+            }
             _ => None,
         })
         .collect()
@@ -818,6 +1522,21 @@ fn image_block(source: &str, media_type: &str) -> Value {
         .map_or(source, |(_, data)| data);
     json!({
         "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": media_type,
+            "data": data,
+        },
+    })
+}
+
+fn document_block(data: &str, media_type: &str) -> Value {
+    let data = data
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .map_or(data, |(_, data)| data);
+    json!({
+        "type": "document",
         "source": {
             "type": "base64",
             "media_type": media_type,
@@ -903,11 +1622,15 @@ fn api_error(error: &Value) -> LlmError {
 
 fn is_media_too_large(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
-    (message.contains("image") || message.contains("media"))
+    (message.contains("image")
+        || message.contains("media")
+        || message.contains("pdf")
+        || message.contains("document"))
         && (message.contains("too large")
             || message.contains("exceeds")
             || message.contains("maximum")
-            || message.contains("invalid_image"))
+            || message.contains("invalid_image")
+            || message.contains("not valid"))
 }
 
 fn http_error(status: StatusCode, headers: &HeaderMap, body: &str) -> LlmError {
@@ -936,6 +1659,7 @@ fn http_error(status: StatusCode, headers: &HeaderMap, body: &str) -> LlmError {
         500..=599 => (ApiErrorClass::Retryable, ErrorCode::Server),
         401 | 403 => (ApiErrorClass::Fatal, ErrorCode::Auth),
         404 => (ApiErrorClass::Fallback, ErrorCode::ModelNotFound),
+        413 if is_media_too_large(&message) => (ApiErrorClass::Fallback, ErrorCode::MediaTooLarge),
         413 => (ApiErrorClass::Fallback, ErrorCode::ContextWindowExceeded),
         400 if is_context_overflow(&message) => {
             (ApiErrorClass::Fallback, ErrorCode::ContextWindowExceeded)
@@ -1130,5 +1854,121 @@ mod tests {
             .err()
             .expect("host must be rejected");
         assert!(error.message.contains("not allowed"), "{}", error.message);
+    }
+
+    #[test]
+    fn current_claude_models_use_adaptive_thinking() {
+        let request = ModelRequest {
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            system: None,
+            cache_boundary: None,
+            messages: std::sync::Arc::new(Vec::new()),
+            tools: Vec::new(),
+            max_output_tokens: 8192,
+            reasoning_effort: Some("medium".to_string()),
+        };
+        let body = request_body(&request, &CachePolicy::default());
+        assert_eq!(body["thinking"]["type"].as_str(), Some("adaptive"));
+        assert!(body["thinking"].get("budget_tokens").is_none());
+    }
+
+    #[test]
+    fn legacy_claude_models_keep_the_budget_shape() {
+        let request = ModelRequest {
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-4-20250514".to_string(),
+            system: None,
+            cache_boundary: None,
+            messages: std::sync::Arc::new(Vec::new()),
+            tools: Vec::new(),
+            max_output_tokens: 8192,
+            reasoning_effort: Some("medium".to_string()),
+        };
+        let body = request_body(&request, &CachePolicy::default());
+        assert_eq!(body["thinking"]["type"].as_str(), Some("enabled"));
+        assert_eq!(body["thinking"]["budget_tokens"].as_u64(), Some(4096));
+    }
+
+    #[test]
+    fn non_claude_gateway_routes_do_not_send_thinking() {
+        let request = ModelRequest {
+            provider: "legacy-anthropic".to_string(),
+            model: "mistral/deepseek-v4-1-flash-1017".to_string(),
+            system: None,
+            cache_boundary: None,
+            messages: std::sync::Arc::new(Vec::new()),
+            tools: Vec::new(),
+            max_output_tokens: 8192,
+            reasoning_effort: Some("medium".to_string()),
+        };
+        let body = request_body(&request, &CachePolicy::default());
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn empty_text_blocks_and_empty_tool_results_are_not_sent() {
+        let call_id = ToolCallId::new("call-empty").unwrap();
+        let mut assistant = Message::assistant("", "anthropic", "claude-sonnet-5-5");
+        assistant.content = vec![
+            ContentBlock::text(""),
+            ContentBlock::ToolCall {
+                id: call_id.clone(),
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        ];
+        let tool = Message::new(
+            MessageRole::Tool,
+            MessageSource::Tool { call_id },
+            vec![ContentBlock::text("   ")],
+        );
+        let policy = CachePolicy {
+            enabled: false,
+            ..CachePolicy::default()
+        };
+        let api = api_messages(
+            &[assistant, tool],
+            &std::collections::BTreeMap::new(),
+            &policy,
+        );
+        let assistant_blocks = api[0]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks.len(), 1);
+        assert_eq!(assistant_blocks[0]["type"].as_str(), Some("tool_use"));
+        assert_eq!(
+            api[1]["content"][0]["content"].as_str(),
+            Some("(no output)")
+        );
+    }
+
+    #[test]
+    fn a_document_block_in_tool_result_serializes_as_anthropic_document() {
+        let call_id = ToolCallId::new("call-pdf").unwrap();
+        let message = Message::new(
+            MessageRole::Tool,
+            MessageSource::Tool { call_id },
+            vec![
+                ContentBlock::text("PDF summary"),
+                ContentBlock::Document {
+                    data: "JVBERi0xLjQK".to_string(),
+                    media_type: "application/pdf".to_string(),
+                    name: Some("doc.pdf".to_string()),
+                },
+            ],
+        );
+        let api = api_messages(
+            &[message],
+            &std::collections::BTreeMap::new(),
+            &CachePolicy::default(),
+        );
+        let content = api[0]["content"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"].as_str(), Some("text"));
+        assert_eq!(content[1]["type"].as_str(), Some("document"));
+        assert_eq!(content[1]["source"]["type"].as_str(), Some("base64"));
+        assert_eq!(
+            content[1]["source"]["media_type"].as_str(),
+            Some("application/pdf")
+        );
+        assert_eq!(content[1]["source"]["data"].as_str(), Some("JVBERi0xLjQK"));
     }
 }

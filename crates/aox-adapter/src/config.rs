@@ -20,16 +20,20 @@ impl Loader {
             || (self.trust_project && aox_api::trust::same_workspace(cwd, &self.process_cwd))
     }
 
-    pub fn load(&self, cwd: &Path) -> Result<(AoxConfig, bool), String> {
-        let trusted = self.trusted(cwd);
+    pub fn config_sources(&self, cwd: &Path, trusted: bool) -> ConfigSources {
         let project = cwd.join(".aox/config.toml");
-        let sources = ConfigSources {
+        ConfigSources {
             user: user_config(),
             project: (trusted && project.exists()).then_some(project),
             flag: self.config_path.clone(),
             environment: std::env::vars().collect(),
             ..ConfigSources::default()
-        };
+        }
+    }
+
+    pub fn load(&self, cwd: &Path) -> Result<(AoxConfig, bool), String> {
+        let trusted = self.trusted(cwd);
+        let sources = self.config_sources(cwd, trusted);
         let (config, _) =
             AoxConfig::load(&sources).map_err(|error| format!("config error: {error}"))?;
         Ok((config, trusted))
@@ -40,6 +44,7 @@ impl Loader {
         settings.trust_project = trusted;
         settings.launch_cwd = Some(cwd.to_path_buf());
         settings.trust_store = self.trust_store.clone();
+        settings.config_sources = Some(self.config_sources(cwd, trusted));
         settings.user_config_path = self
             .config_path
             .clone()

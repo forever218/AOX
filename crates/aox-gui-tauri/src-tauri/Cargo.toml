@@ -24,13 +24,23 @@ tauri-build = { version = "2", features = [] }
 aox-api = { path = "../../aox-api" }
 base64 = "0.22"
 aox-config = { path = "../../aox-config" }
+aox-credentials = { path = "../../aox-credentials" }
 aox-session = { path = "../../aox-session" }
+aox-team = { path = "../../aox-team" }
 aox-types = { path = "../../aox-types" }
 aox-ui = { path = "../../aox-ui" }
+font-kit = "0.14"
 portable-pty = "0.8"
 serde = { version = "1", features = ["derive"] }
-tauri = { version = "2", features = [] }
+serde_json = "1"
+toml = "0.8"
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+aox-commands = { path = "../../aox-commands" }
+aox-skills = { path = "../../aox-skills" }
 
 [profile.dev]
 debug = "line-tables-only"

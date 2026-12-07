@@ -235,3 +235,72 @@ fn disk_full_and_fsync_failure_poison_the_handle() {
         Err(StoreError::Broken(_))
     ));
 }
+
+#[test]
+fn a_crash_mid_compaction_cleans_up_on_reopen() {
+    let (_temp, store) = setup();
+    let mut handle = store
+        .create(SessionHeader::new("E:/compact-crash"))
+        .unwrap();
+    let id = handle.header().id;
+    let path = handle.path().to_path_buf();
+    handle
+        .append(&[
+            NewSessionEvent::new(SessionEventData::TurnStart {
+                turn: TurnId::new(1),
+            }),
+            NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: Message::user("before crash"),
+            }),
+            NewSessionEvent::new(SessionEventData::CompactionStart {
+                turn: TurnId::new(1),
+            }),
+        ])
+        .unwrap();
+    handle.flush().unwrap();
+    handle.close().unwrap();
+
+    // Inject truncated JSON tail left by crash right before writing CompactionSummary.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"{\"seq\":4,\"time\":0,\"data\":{\"CompactionSummary\":")
+        .unwrap();
+
+    let mut reopened = store.open(id, Access::Write).unwrap();
+    let report = reopened.recovery().clone();
+    assert!(report.closed_compaction);
+    assert!(report.interrupted_turn);
+    assert!(report.truncated_tail_bytes > 0);
+    let events = reopened.read_all().unwrap();
+    assert!(!events.is_empty());
+    reopened.close().unwrap();
+}
+
+#[test]
+fn a_corrupt_mid_log_record_fails_closed_preserving_bytes() {
+    let (_temp, store) = setup();
+    let mut handle = store.create(SessionHeader::new("E:/corrupt")).unwrap();
+    let id = handle.header().id;
+    let path = handle.path().to_path_buf();
+    handle
+        .append(&[NewSessionEvent::visible(SessionEventData::UserMessage {
+            message: Message::user("ok line"),
+        })])
+        .unwrap();
+    handle.flush().unwrap();
+    handle.close().unwrap();
+
+    // Corrupt a middle line followed by another valid newline so it cannot be treated as a truncated crash tail.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"{corrupt json line}\n{\"seq\":9,\"time\":0,\"data\":{}}\n")
+        .unwrap();
+
+    let before = std::fs::read(&path).unwrap();
+    assert!(store.open(id, Access::Read).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}

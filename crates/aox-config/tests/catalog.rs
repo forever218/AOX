@@ -108,7 +108,7 @@ context_window = 200000
 }
 
 #[test]
-fn custom_models_require_an_explicit_context_window() {
+fn custom_models_may_omit_context_window_and_reject_zero() {
     let (config, _temp) = load(
         r#"
 [provider.default]
@@ -123,8 +123,158 @@ auth = "none"
 model = "not-in-the-catalog"
 "#,
     );
-    let error = resolve_catalog(&config).unwrap_err();
-    assert!(error.message.contains("context_window"), "{error}");
+    let plan = resolve_catalog(&config).unwrap();
+    assert!(plan.providers["local"].models["unknown"]
+        .context_window
+        .is_none());
+
+    let (bad_config, _temp2) = load(
+        r#"
+[provider.default]
+provider = "local"
+model = "unknown"
+
+[providers.local]
+kind = "openai-compatible"
+auth = "none"
+
+[providers.local.models.unknown]
+model = "not-in-the-catalog"
+context_window = 0
+"#,
+    );
+    let error = resolve_catalog(&bad_config).unwrap_err();
+    assert!(
+        error.message.contains("context window must be positive"),
+        "{error}"
+    );
+}
+
+#[test]
+fn reasoning_effort_supports_xhigh_and_extra_alias_and_model_batch_patches() {
+    let (config, temp) = load(
+        r#"
+[provider.default]
+provider = "local"
+model = "m1"
+reasoning_effort = "extra"
+
+[providers.local]
+kind = "openai-compatible"
+auth = "none"
+
+[providers.local.models.m1]
+model = "m1"
+reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
+default_reasoning = "xhigh"
+"#,
+    );
+    let plan = resolve_catalog(&config).unwrap();
+    assert_eq!(plan.default.reasoning_effort.as_deref(), Some("xhigh"));
+
+    let path = temp.path().join("user.toml");
+    aox_config::update_user_config(
+        &path,
+        &aox_config::UserSettingsPatch {
+            provider_upsert: Some(aox_config::ProviderConfigPatch {
+                id: "local".to_string(),
+                kind: "anthropic".to_string(),
+                display_name: Some("Local".to_string()),
+                auth: aox_config::ProviderAuth::None,
+                credential: None,
+                base_url: Some("http://127.0.0.1:3425".to_string()),
+            }),
+            models_upsert: vec![
+                aox_config::ModelConfigPatch {
+                    provider: "local".to_string(),
+                    key: "m1".to_string(),
+                    model: "m1".to_string(),
+                    image_input: Some(false),
+                    reasoning_efforts: Some(vec![
+                        "low".to_string(),
+                        "medium".to_string(),
+                        "high".to_string(),
+                        "xhigh".to_string(),
+                        "max".to_string(),
+                    ]),
+                    default_reasoning: Some(Some("xhigh".to_string())),
+                    ..Default::default()
+                },
+                aox_config::ModelConfigPatch {
+                    provider: "local".to_string(),
+                    key: "m2".to_string(),
+                    model: "m2".to_string(),
+                    ..Default::default()
+                },
+            ],
+            default_route: Some(Some(aox_config::RouteSelectionConfig {
+                provider: "local".to_string(),
+                model: "m1".to_string(),
+                reasoning_effort: Some("xhigh".to_string()),
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (reloaded, _) = aox_config::AoxConfig::load(&aox_config::ConfigSources {
+        user: Some(path.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(reloaded.providers["local"].models.len(), 2);
+    assert_eq!(
+        reloaded.providers["local"].models["m1"]
+            .default_reasoning
+            .as_deref(),
+        Some("xhigh")
+    );
+
+    aox_config::update_user_config(
+        &path,
+        &aox_config::UserSettingsPatch {
+            model_remove: Some(("local".to_string(), "m1".to_string())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (after_remove, _) = aox_config::AoxConfig::load(&aox_config::ConfigSources {
+        user: Some(path),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!after_remove.providers["local"].models.contains_key("m1"));
+    assert!(after_remove.provider.default.is_none());
+}
+
+#[test]
+fn legacy_default_route_remains_resolvable_alongside_named_providers() {
+    let (config, _temp) = load(
+        r#"
+[provider]
+name = "anthropic"
+model = "mistral/deepseek-v4-1-flash-1017"
+base_url = "http://127.0.0.1:3425"
+api_key_env = "ANTHROPIC_API_KEY"
+context_window = 1000000
+
+[provider.default]
+provider = "legacy-anthropic"
+model = "mistral/deepseek-v4-1-flash-1017"
+
+[providers.DS]
+kind = "anthropic"
+display_name = "DS"
+auth = "none"
+base_url = "http://127.0.0.1:3425"
+
+[providers.DS.models."auto/deepseek-v4.1-flash-1017"]
+model = "auto/deepseek-v4.1-flash-1017"
+"#,
+    );
+    let plan = resolve_catalog(&config).unwrap();
+    assert_eq!(plan.default.provider, "legacy-anthropic");
+    assert!(plan.providers.contains_key("legacy-anthropic"));
+    assert!(plan.providers.contains_key("DS"));
 }
 
 #[test]

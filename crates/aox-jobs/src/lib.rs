@@ -8,10 +8,14 @@ mod service;
 
 use aox_types::JobView;
 
-pub use service::{JobNotifier, JobService};
+pub use service::{
+    JobEvent, JobEventKind, JobEventListener, JobExecution, JobNotifier, JobOutcome, JobProducer,
+    JobService, JobSink, MAX_SPILL_BYTES,
+};
 
-/// The model-visible completion notice. `inline` is the consuming read taken
-/// at settlement when the whole stream fit the inline budget.
+/// The model-visible completion notice. `inline` is a non-consuming snapshot
+/// taken at settlement when the whole stream fits the inline budget so
+/// `job_output` can still read the full output in the same turn.
 #[must_use]
 pub fn job_completion_notice(view: &JobView, inline: Option<&str>) -> String {
     let head = format!(

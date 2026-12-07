@@ -4,6 +4,7 @@
 //! redirects are reported back to the model instead of being followed.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aox_tools::{Tool, ToolCapabilities, ToolContext, ToolError, ToolSpec};
@@ -29,6 +30,22 @@ pub struct WebConfig {
     pub search_endpoint: Option<String>,
     pub search_api_key_env: Option<String>,
     pub request_timeout_ms: u64,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            allowed_hosts: Vec::new(),
+            max_bytes: 512 * 1024,
+            search_endpoint: None,
+            search_api_key_env: None,
+            request_timeout_ms: 15_000,
+        }
+    }
+}
+
+pub trait WebCredentialProvider: Send + Sync + std::fmt::Debug {
+    fn resolve(&self, name: &str) -> Option<String>;
 }
 
 impl WebConfig {
@@ -194,16 +211,30 @@ impl Tool for WebFetchTool {
 
 pub struct WebSearchTool {
     config: WebConfig,
+    credentials: Option<Arc<dyn WebCredentialProvider>>,
 }
 
 impl WebSearchTool {
     #[must_use]
     pub fn new(config: WebConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            credentials: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_credential_provider(mut self, provider: Arc<dyn WebCredentialProvider>) -> Self {
+        self.credentials = Some(provider);
+        self
     }
 }
 
 impl Tool for WebSearchTool {
+    fn is_active(&self, _context: &aox_tools::ToolScopeContext) -> bool {
+        self.config.search_endpoint.is_some()
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             ToolSchema::new(
@@ -259,7 +290,12 @@ impl Tool for WebSearchTool {
                         self.config.request_timeout_ms.clamp(1_000, 60_000),
                     ));
             if let Some(name) = &self.config.search_api_key_env {
-                if let Ok(key) = std::env::var(name) {
+                let resolved = self
+                    .credentials
+                    .as_deref()
+                    .and_then(|provider| provider.resolve(name))
+                    .or_else(|| std::env::var(name).ok());
+                if let Some(key) = resolved {
                     request = request.header("X-Subscription-Token", key);
                 }
             }
@@ -273,7 +309,20 @@ impl Tool for WebSearchTool {
                     response.status()
                 )));
             }
-            let value: Value = response.json().await.map_err(|error| {
+            let mut body = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk
+                    .map_err(|error| ToolError::new(format!("web search read failed: {error}")))?;
+                if body.len() + chunk.len() > self.config.max_bytes {
+                    return Err(ToolError::new(format!(
+                        "web search response exceeds {} byte limit",
+                        self.config.max_bytes
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let value: Value = serde_json::from_slice(&body).map_err(|error| {
                 ToolError::new(format!("web search response is not JSON: {error}"))
             })?;
             let results = value
@@ -857,5 +906,37 @@ mod tests {
         let (text, _) =
             html_to_text("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>");
         assert_eq!(text, "a b\nc");
+    }
+
+    #[derive(Debug)]
+    struct FixedCreds;
+
+    impl WebCredentialProvider for FixedCreds {
+        fn resolve(&self, name: &str) -> Option<String> {
+            (name == "SEARCH_KEY").then(|| "secret-key".to_string())
+        }
+    }
+
+    #[test]
+    fn web_search_tool_wires_credential_provider_and_is_active_when_configured() {
+        let inactive = WebSearchTool::new(WebConfig::default());
+        assert!(!inactive.is_active(&aox_tools::ToolScopeContext::new(".")));
+
+        let active = WebSearchTool::new(WebConfig {
+            search_endpoint: Some("https://api.example.com/search".to_string()),
+            search_api_key_env: Some("SEARCH_KEY".to_string()),
+            ..WebConfig::default()
+        })
+        .with_credential_provider(Arc::new(FixedCreds));
+        assert!(active.is_active(&aox_tools::ToolScopeContext::new(".")));
+        assert_eq!(
+            active
+                .credentials
+                .as_ref()
+                .unwrap()
+                .resolve("SEARCH_KEY")
+                .as_deref(),
+            Some("secret-key")
+        );
     }
 }

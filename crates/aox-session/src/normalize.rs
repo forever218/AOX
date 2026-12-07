@@ -129,15 +129,18 @@ fn repair_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
 
     fn flush(out: &mut Vec<Message>, pending: &mut Vec<ToolCallId>) {
         for id in pending.drain(..) {
-            out.push(Message::new(
-                MessageRole::Tool,
-                MessageSource::Tool {
-                    call_id: id.clone(),
-                },
-                vec![ContentBlock::text(
-                    UNKNOWN_OUTCOME.replace("{id}", &id.to_string()),
-                )],
-            ));
+            out.push(
+                Message::new(
+                    MessageRole::Tool,
+                    MessageSource::Tool {
+                        call_id: id.clone(),
+                    },
+                    vec![ContentBlock::text(
+                        UNKNOWN_OUTCOME.replace("{id}", &id.to_string()),
+                    )],
+                )
+                .with_error(true),
+            );
         }
     }
 
@@ -305,6 +308,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(ids, ["call-b", "call-a"]);
+        assert!(repaired[1].is_error);
+        assert!(repaired[2].is_error);
     }
 
     #[test]

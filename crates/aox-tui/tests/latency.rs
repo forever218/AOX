@@ -120,6 +120,7 @@ fn latency_budgets_hold_for_a_large_catalog_picker() {
                 id: format!("provider-{provider}"),
                 display_name: format!("Provider {provider}"),
                 kind: "anthropic".to_string(),
+                base_url: None,
                 auth: ProviderAuth::Credential,
                 status: ProviderStatus::Ready,
                 credential: CredentialInfo {

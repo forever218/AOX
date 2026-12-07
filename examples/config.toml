@@ -12,9 +12,13 @@ context_window = 200000
 [agent]
 # Turns one submitted activity may run; 0 is unlimited.
 max_turns = 0
-max_steps = 16
-max_retries = 2
-max_output_tokens = 4096
+# Steps per turn. Coding turns regularly need 30-80 tool calls; a low cap
+# stops the model mid-task with a MaxSteps turn end.
+max_steps = 100
+max_retries = 4
+# Per-response output budget. Very small values truncate edits and force
+# repeated resume steps; 32k is safe for current coding models.
+max_output_tokens = 32768
 idle_timeout_ms = 90000
 # Complete replacement for the default sectioned system prompt.
 # system_prompt = "You are a deployment assistant."

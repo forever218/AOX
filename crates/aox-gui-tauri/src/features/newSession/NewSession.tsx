@@ -1,8 +1,10 @@
-import { ChevronDown, Check, Folder, Monitor, Plus, TerminalSquare } from 'lucide-react'
-import { BrandMark } from '../../components/ui/BrandMark'
+import { useState } from 'react'
+import { ChevronDown, Check, Folder, Plus, TerminalSquare, X } from 'lucide-react'
 import { Menu, MenuItem, MenuLabel, MenuSeparator } from '../../components/ui/Overlay'
-import { t } from '../../i18n/en'
+import { t, tr } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
+import { usePrefsStore } from '../../stores/prefsStore'
+import { activeProjects, projectLabel } from '../../lib/project'
 
 export function NewSession() {
   const projects = useSessionStore((state) => state.projects)
@@ -10,15 +12,23 @@ export function NewSession() {
   const selectProject = useSessionStore((state) => state.selectProject)
   const addProject = useSessionStore((state) => state.addProject)
   const openSession = useSessionStore((state) => state.openSession)
+  const projectNames = usePrefsStore((state) => state.projectNames)
+  const archivedProjects = usePrefsStore((state) => state.archivedProjects)
+  const [dismissedImport, setDismissedImport] = useState<string | null>(null)
 
-  const selected = projects.find((project) => project.path === activeProject)
-  const recent = [...projects]
+  const available = activeProjects(projects, archivedProjects)
+  const selected = available.find((project) => project.path === activeProject)
+  const recent = [...available]
     .sort((a, b) => {
       const aTime = a.sessions[0]?.updated_at ?? 0
       const bTime = b.sessions[0]?.updated_at ?? 0
       return bTime - aTime
     })
     .slice(0, 4)
+  const importable =
+    selected && selected.sessions.length > 0 && dismissedImport !== selected.path
+      ? selected
+      : null
 
   const chooseFolder = async () => {
     try {
@@ -31,17 +41,9 @@ export function NewSession() {
   }
 
   return (
-    <div className="flex min-h-0 flex-1 items-start justify-center overflow-y-auto px-[var(--gap-block)] pt-[12vh]">
-      <div className="flex w-full max-w-[calc(var(--space)*105)] flex-col items-center">
-        <BrandMark size={48} />
-        <h1 className="mt-[var(--gap-4)] text-xl-ui font-semibold text-primary">
-          {t.newSession}
-        </h1>
-        <p className="mt-[var(--gap-2)] text-sm-ui text-secondary">
-          Choose a project, then describe the task.
-        </p>
-
-        <div className="mt-[var(--gap-4)] w-full overflow-hidden rounded-[var(--r-xl)] border border-subtle bg-popover shadow-popover">
+    <div className="flex min-h-0 flex-1 overflow-y-auto px-[var(--gap-block)]">
+      <div className="m-auto flex w-full max-w-[calc(var(--space)*105)] flex-col">
+        <div className="w-full overflow-hidden rounded-[var(--r-xl)] border border-subtle bg-popover shadow-popover">
           {recent.map((project) => {
             const active = project.path === activeProject
             return (
@@ -49,17 +51,13 @@ export function NewSession() {
                 key={project.path}
                 type="button"
                 onClick={() => selectProject(project.path)}
-                className="flex min-h-[var(--toolbar-h)] w-full items-center gap-[var(--gap-2)] px-[var(--pad-panel)] text-left hover:bg-hover"
+                className="flex h-[var(--toolbar-h)] w-full items-center gap-[var(--gap-2)] px-[var(--pad-panel)] text-left hover:bg-hover"
               >
-                <Folder size={16} className="shrink-0 text-tertiary" />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm-ui text-primary">{project.name}</span>
-                  <span className="block truncate text-xs-ui text-tertiary">{project.path}</span>
+                <Folder size={16} className="shrink-0 text-secondary" />
+                <span className="min-w-0 flex-1 truncate text-sm-ui text-primary">
+                  {projectLabel(project, projectNames)}
                 </span>
-                <span className="shrink-0 text-xs-ui text-tertiary">
-                  {project.sessions.length}
-                </span>
-                {active ? <Check size={15} className="shrink-0 text-accent" /> : null}
+                {active ? <Check size={15} className="shrink-0 text-primary" /> : null}
               </button>
             )
           })}
@@ -73,9 +71,8 @@ export function NewSession() {
             trigger={
               <button
                 type="button"
-                className="flex min-h-[var(--toolbar-h)] w-full items-center gap-[var(--gap-2)] px-[var(--pad-panel)] text-left text-sm-ui text-secondary hover:bg-hover hover:text-primary"
+                className="flex h-[var(--toolbar-h)] w-full items-center gap-[var(--gap-2)] px-[var(--pad-panel)] text-left text-sm-ui text-secondary hover:bg-hover hover:text-primary"
               >
-                <Monitor size={16} className="text-tertiary" />
                 <span className="flex-1">{t.chooseEnvironment}</span>
                 <ChevronDown size={14} className="text-tertiary" />
               </button>
@@ -83,8 +80,8 @@ export function NewSession() {
             align="start"
           >
             <MenuLabel>{t.environment}</MenuLabel>
-            <MenuItem icon={<Monitor size={14} />} disabled>
-              {t.thisComputer} (current)
+            <MenuItem disabled>
+              {t.thisComputer} {tr("(current)")}
             </MenuItem>
             <MenuSeparator />
             <MenuItem icon={<Plus size={14} />} onSelect={() => void chooseFolder()}>
@@ -93,17 +90,26 @@ export function NewSession() {
           </Menu>
         </div>
 
-        {selected && selected.sessions.length > 0 ? (
-          <button
-            type="button"
-            onClick={() => void openSession(selected.path, selected.sessions[0].id)}
-            className="mt-[var(--gap-4)] flex min-h-[var(--toolbar-h)] w-full items-center gap-[var(--gap-2)] rounded-[var(--r-xl)] border border-subtle bg-popover px-[var(--pad-panel)] text-left text-sm-ui text-secondary hover:bg-hover hover:text-primary"
-          >
-            <TerminalSquare size={16} className="text-tertiary" />
-            <span className="flex-1">
-              {t.importCount(selected.sessions.length)} · {t.importHint}
-            </span>
-          </button>
+        {importable ? (
+          <div className="mt-[var(--gap-5)] flex h-[var(--toolbar-h)] w-full items-center gap-[var(--gap-2)] rounded-[var(--r-xl)] border border-subtle bg-popover px-[var(--pad-panel)]">
+            <TerminalSquare size={16} className="shrink-0 text-tertiary" />
+            <button
+              type="button"
+              onClick={() => void openSession(importable.path, importable.sessions[0].id)}
+              className="min-w-0 flex-1 truncate text-left text-sm-ui text-secondary hover:text-primary"
+            >
+              {t.importSessions(importable.sessions.length)}
+            </button>
+            <button
+              type="button"
+              aria-label={t.close}
+              title={t.close}
+              onClick={() => setDismissedImport(importable.path)}
+              className="grid h-[calc(var(--icon-btn)-4px)] w-[calc(var(--icon-btn)-4px)] shrink-0 place-items-center rounded-[var(--r-sm)] text-tertiary hover:bg-hover hover:text-primary"
+            >
+              <X size={14} />
+            </button>
+          </div>
         ) : null}
       </div>
     </div>

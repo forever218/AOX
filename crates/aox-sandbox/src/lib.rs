@@ -2,18 +2,18 @@
 #![forbid(unsafe_code)]
 
 #[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(windows)]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use aox_types::SandboxMode;
 use aox_types::SessionId;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SandboxMode {
-    ReadOnly,
-    WorkspaceWrite,
-    DangerFullAccess,
-}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum NetworkPolicy {
@@ -221,6 +221,26 @@ impl ConfinedArgv {
         }
         SandboxOutcome::Unknown
     }
+
+    #[must_use]
+    pub fn classify_output(
+        &self,
+        exit_code: Option<i32>,
+        stdout: &str,
+        stderr: &str,
+    ) -> SandboxOutcome {
+        let outcome = self.classify(exit_code, stderr);
+        if outcome != SandboxOutcome::Unknown || exit_code == Some(0) {
+            return outcome;
+        }
+        let lower_stdout = stdout.to_ascii_lowercase();
+        if self.denial_signatures.iter().any(|signature| {
+            !signature.is_empty() && lower_stdout.contains(&signature.to_ascii_lowercase())
+        }) {
+            return SandboxOutcome::Denied;
+        }
+        SandboxOutcome::Unknown
+    }
 }
 
 pub trait SandboxProvider: Send + Sync {
@@ -404,9 +424,6 @@ impl SandboxProvider for WindowsSandbox {
             .workspace
             .canonicalize()
             .map_err(|_| SandboxError::Unavailable)?;
-        if policy.mode == SandboxMode::WorkspaceWrite {
-            ensure_install_outside_workspace(&workspace, self.helper.as_deref())?;
-        }
         let mode = match policy.mode {
             SandboxMode::ReadOnly => "read-only",
             SandboxMode::WorkspaceWrite => "workspace-write",
@@ -417,12 +434,23 @@ impl SandboxProvider for WindowsSandbox {
             "--workspace".to_string(),
             workspace.to_string_lossy().to_string(),
         ];
+        let mut canonical_roots = Vec::with_capacity(policy.additional_roots.len());
         for root in &policy.additional_roots {
             let root = root.canonicalize().map_err(|_| SandboxError::Unavailable)?;
             wrapped.push("--root".to_string());
             wrapped.push(root.to_string_lossy().to_string());
+            canonical_roots.push(root);
+        }
+        if policy.mode == SandboxMode::WorkspaceWrite {
+            ensure_install_outside_roots(&workspace, &canonical_roots, self.helper.as_deref())?;
         }
         push_policy_flags(&mut wrapped, policy);
+        if let Some(temp_dir) =
+            resolve_sandbox_temp_dir(&workspace, &canonical_roots, policy.session)
+        {
+            wrapped.push("--temp".to_string());
+            wrapped.push(temp_dir.to_string_lossy().to_string());
+        }
         wrapped.push("--mode".to_string());
         wrapped.push(mode.to_string());
         wrapped.push("--".to_string());
@@ -460,9 +488,6 @@ impl SandboxProvider for WindowsSandbox {
             .workspace
             .canonicalize()
             .map_err(|_| SandboxError::Unavailable)?;
-        if policy.mode == SandboxMode::WorkspaceWrite {
-            ensure_install_outside_workspace(&workspace, self.helper.as_deref())?;
-        }
         let program = std::path::Path::new(&argv[0]);
         let absolute = program.is_absolute()
             && program.is_file()
@@ -486,12 +511,23 @@ impl SandboxProvider for WindowsSandbox {
             "--workspace".to_string(),
             workspace.to_string_lossy().to_string(),
         ];
+        let mut canonical_roots = Vec::with_capacity(policy.additional_roots.len());
         for root in &policy.additional_roots {
             let root = root.canonicalize().map_err(|_| SandboxError::Unavailable)?;
             wrapped.push("--root".to_string());
             wrapped.push(root.to_string_lossy().to_string());
+            canonical_roots.push(root);
+        }
+        if policy.mode == SandboxMode::WorkspaceWrite {
+            ensure_install_outside_roots(&workspace, &canonical_roots, self.helper.as_deref())?;
         }
         push_policy_flags(&mut wrapped, policy);
+        if let Some(temp_dir) =
+            resolve_sandbox_temp_dir(&workspace, &canonical_roots, policy.session)
+        {
+            wrapped.push("--temp".to_string());
+            wrapped.push(temp_dir.to_string_lossy().to_string());
+        }
         wrapped.push("--mode".to_string());
         wrapped.push(mode.to_string());
         wrapped.push("--".to_string());
@@ -538,9 +574,19 @@ fn push_policy_flags(wrapped: &mut Vec<String>, policy: &SandboxExecutionPolicy)
 fn denial_signatures() -> Vec<String> {
     vec![
         "access is denied".to_string(),
+        "access to the path".to_string(),
         "unauthorizedaccessexception".to_string(),
         "permissiondenied".to_string(),
+        "permission denied".to_string(),
+        "operation not permitted".to_string(),
+        "accessdenied".to_string(),
+        "eperm".to_string(),
         "0x80070005".to_string(),
+        "0x80041003".to_string(),
+        "wbem_e_access_denied".to_string(),
+        "拒绝访问".to_string(),
+        "访问被拒绝".to_string(),
+        "没有权限".to_string(),
     ]
 }
 
@@ -554,40 +600,151 @@ fn runner_failure_rules() -> Vec<RunnerFailureRule> {
 }
 
 #[cfg(windows)]
-fn ensure_install_outside_workspace(
+fn resolve_sandbox_temp_dir(
     workspace: &Path,
+    roots: &[PathBuf],
+    session: Option<SessionId>,
+) -> Option<PathBuf> {
+    let mut candidates = vec![std::env::temp_dir()];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Temp"));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        candidates.push(
+            PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("Temp"),
+        );
+    }
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        candidates.push(PathBuf::from(root).join("Temp"));
+    }
+    candidates.push(PathBuf::from(r"C:\Windows\Temp"));
+    resolve_sandbox_temp_dir_from(workspace, roots, session, &candidates)
+}
+
+#[cfg(windows)]
+fn resolve_sandbox_temp_dir_from(
+    workspace: &Path,
+    roots: &[PathBuf],
+    session: Option<SessionId>,
+    candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let base = candidates.iter().find_map(|candidate| {
+        if !candidate.is_dir() {
+            return None;
+        }
+        let canonical = candidate.canonicalize().ok()?;
+        if canonical.starts_with(workspace) || roots.iter().any(|root| canonical.starts_with(root))
+        {
+            return None;
+        }
+        Some(plain_path(&canonical))
+    })?;
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let session_part = session.map(|id| format!("-{id}")).unwrap_or_default();
+    Some(base.join(format!(
+        "aox-sandbox{session_part}-{}-{seq}-{nanos:x}",
+        std::process::id()
+    )))
+}
+
+#[cfg(windows)]
+fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn ensure_install_outside_roots(
+    workspace: &Path,
+    roots: &[PathBuf],
     helper: Option<&Path>,
 ) -> Result<(), SandboxError> {
-    let mut installs = Vec::new();
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(parent) = current.parent() {
-            installs.push(parent.to_path_buf());
-        }
-    }
-    if let Some(helper) = helper.and_then(|path| path.parent()) {
-        installs.push(helper.to_path_buf());
-    }
-    for install in installs {
-        if let Ok(install) = install.canonicalize() {
-            if install.starts_with(workspace) {
-                return Err(SandboxError::InstallInsideWorkspace);
-            }
-        }
+    // The helper is spawned with the parent's unrestricted token, so a helper
+    // inside any root the sandboxed model can write would let the model
+    // replace it and escape on the next call. Canonicalize the executable
+    // itself so symlinks/junctions pointing inside a writable root cannot bypass.
+    let Some(helper_path) = helper else {
+        return Ok(());
+    };
+    let Ok(canonical_helper) = helper_path.canonicalize() else {
+        return Err(SandboxError::Unavailable);
+    };
+    let Some(install) = canonical_helper.parent() else {
+        return Err(SandboxError::Unavailable);
+    };
+    if path_within(install, workspace) || roots.iter().any(|root| path_within(install, root)) {
+        return Err(SandboxError::InstallInsideWorkspace);
     }
     Ok(())
 }
 
 #[cfg(windows)]
+fn path_within(path: &Path, root: &Path) -> bool {
+    let path = path.to_string_lossy().to_ascii_lowercase();
+    let root = root.to_string_lossy().to_ascii_lowercase();
+    let root = root.trim_end_matches(['\\', '/']);
+    path == root || path.starts_with(&format!("{root}\\")) || path.starts_with(&format!("{root}/"))
+}
+
+#[cfg(windows)]
 pub fn discover_helper() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("AOX_SANDBOX_WIN") {
-        return Some(PathBuf::from(path));
+    let current = std::env::current_exe().ok();
+    discover_helper_with(
+        std::env::var_os("AOX_SANDBOX_WIN").as_deref(),
+        current.as_deref(),
+    )
+}
+
+#[cfg(windows)]
+fn discover_helper_with(
+    env_override: Option<&OsStr>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = env_override {
+        if !path.is_empty() && !path.to_string_lossy().trim().is_empty() {
+            return Some(PathBuf::from(path));
+        }
     }
-    let current = std::env::current_exe().ok()?;
+    let current = current_exe?;
     let mut candidates = Vec::new();
     if let Some(parent) = current.parent() {
         candidates.push(parent.join("aox-sandbox-win.exe"));
         if let Some(grandparent) = parent.parent() {
             candidates.push(grandparent.join("aox-sandbox-win.exe"));
+        }
+        let profiles = if cfg!(debug_assertions) {
+            ["debug", "release"]
+        } else {
+            ["release", "debug"]
+        };
+        let mut ancestor = Some(parent);
+        for _ in 0..6 {
+            let Some(directory) = ancestor else {
+                break;
+            };
+            for profile in profiles {
+                candidates.push(directory.join(profile).join("aox-sandbox-win.exe"));
+                candidates.push(
+                    directory
+                        .join("target")
+                        .join(profile)
+                        .join("aox-sandbox-win.exe"),
+                );
+            }
+            ancestor = directory.parent();
         }
     }
     candidates.into_iter().find(|path| path.is_file())
@@ -612,6 +769,33 @@ pub fn default_provider() -> Arc<dyn SandboxProvider> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_is_found_in_a_sibling_target_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let helper = target.join("debug").join("aox-sandbox-win.exe");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, b"stub").unwrap();
+        let exe = target
+            .join("aox-gui-tauri")
+            .join("release")
+            .join("aox-gui-tauri.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert_eq!(super::discover_helper_with(None, Some(&exe)), Some(helper));
+    }
+
+    #[test]
+    fn a_blank_override_falls_through_to_a_sibling_helper() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("aox-sandbox-win.exe");
+        std::fs::write(&helper, b"stub").unwrap();
+        let exe = temp.path().join("aox.exe");
+        assert_eq!(
+            super::discover_helper_with(Some(OsStr::new("  ")), Some(&exe)),
+            Some(helper)
+        );
+    }
 
     #[test]
     fn windows_provider_wraps_workspace_and_mode() {
@@ -843,6 +1027,34 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_denial_signatures_detect_localized_and_cim_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("aox-sandbox-win.exe");
+        std::fs::write(&helper, b"stub").unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let sandbox = WindowsSandbox::new(&helper);
+        let confined = sandbox
+            .confine(
+                &["powershell.exe".to_string()],
+                &SandboxPolicy::new(SandboxMode::WorkspaceWrite, &workspace),
+            )
+            .unwrap();
+        for sample in [
+            "New-Item : 对路径“E:\\work\\.aox\\x”的访问被拒绝。",
+            "Remove-Item : 拒绝访问。",
+            "Get-CimInstance : 拒绝访问 (HRESULT 0x80041003)",
+        ] {
+            assert_eq!(
+                confined.classify(Some(1), sample),
+                SandboxOutcome::Denied,
+                "{sample}"
+            );
+        }
+    }
+
     #[test]
     fn danger_full_access_never_calls_the_helper() {
         let sandbox = WindowsSandbox::new("Z:/missing/aox-sandbox-win.exe");
@@ -854,6 +1066,133 @@ mod tests {
             .unwrap();
         assert_eq!(wrapped.argv, ["powershell.exe"]);
         assert_eq!(wrapped.enforcement, Enforcement::Full);
+    }
+
+    #[test]
+    fn discover_helper_ignores_empty_env_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().join("aox.exe");
+        let sibling = temp.path().join("aox-sandbox-win.exe");
+        std::fs::write(&current, b"stub").unwrap();
+        std::fs::write(&sibling, b"stub").unwrap();
+
+        assert_eq!(
+            discover_helper_with(Some(OsStr::new("")), Some(&current)),
+            Some(sibling.clone())
+        );
+        assert_eq!(
+            discover_helper_with(Some(OsStr::new("   ")), Some(&current)),
+            Some(sibling)
+        );
+        assert_eq!(
+            discover_helper_with(Some(OsStr::new("C:/custom/helper.exe")), Some(&current)),
+            Some(PathBuf::from("C:/custom/helper.exe"))
+        );
+    }
+
+    #[test]
+    fn dev_target_build_directories_are_rejected_inside_the_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("repo");
+        let debug_dir = workspace.join("target").join("debug");
+        let release_dir = workspace.join("target").join("release");
+        let target_triple_dir = workspace
+            .join("target")
+            .join("x86_64-pc-windows-msvc")
+            .join("debug");
+        std::fs::create_dir_all(&debug_dir).unwrap();
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::create_dir_all(&target_triple_dir).unwrap();
+
+        let canonical_ws = workspace.canonicalize().unwrap();
+        for dir in [&debug_dir, &release_dir, &target_triple_dir] {
+            let helper = dir.join("aox-sandbox-win.exe");
+            std::fs::write(&helper, b"stub").unwrap();
+            assert_eq!(
+                ensure_install_outside_roots(&canonical_ws, &[], Some(&helper)),
+                Err(SandboxError::InstallInsideWorkspace),
+                "{}",
+                helper.display()
+            );
+        }
+
+        let outside = temp.path().join("install");
+        std::fs::create_dir_all(&outside).unwrap();
+        let good_helper = outside.join("aox-sandbox-win.exe");
+        std::fs::write(&good_helper, b"stub").unwrap();
+        assert!(ensure_install_outside_roots(&canonical_ws, &[], Some(&good_helper)).is_ok());
+
+        let extra_root = temp.path().join("extra");
+        std::fs::create_dir_all(&extra_root).unwrap();
+        let canonical_extra = extra_root.canonicalize().unwrap();
+        let extra_helper = extra_root.join("aox-sandbox-win.exe");
+        std::fs::write(&extra_helper, b"stub").unwrap();
+        assert_eq!(
+            ensure_install_outside_roots(&canonical_ws, &[canonical_extra], Some(&extra_helper)),
+            Err(SandboxError::InstallInsideWorkspace)
+        );
+    }
+
+    #[test]
+    fn confine_passes_non_workspace_temp_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("aox-sandbox-win.exe");
+        std::fs::write(&helper, b"stub").unwrap();
+        let workspace = temp.path().join("workspace");
+        let in_ws_temp = workspace.join("target").join("tmp");
+        let external_temp = temp.path().join("external-temp");
+        std::fs::create_dir_all(&in_ws_temp).unwrap();
+        std::fs::create_dir_all(&external_temp).unwrap();
+
+        let canonical_ws = workspace.canonicalize().unwrap();
+        let chosen = resolve_sandbox_temp_dir_from(
+            &canonical_ws,
+            &[],
+            None,
+            &[in_ws_temp, external_temp.clone()],
+        )
+        .unwrap();
+        assert!(chosen.starts_with(plain_path(&external_temp.canonicalize().unwrap())));
+
+        let sandbox = WindowsSandbox::new(&helper);
+        let wrapped = sandbox
+            .confine(
+                &["pwsh.exe".to_string()],
+                &SandboxPolicy::new(SandboxMode::WorkspaceWrite, &workspace),
+            )
+            .unwrap();
+        let temp_index = wrapped
+            .argv
+            .iter()
+            .position(|arg| arg == "--temp")
+            .expect("--temp flag");
+        let passed = PathBuf::from(&wrapped.argv[temp_index + 1]);
+        assert!(!passed.starts_with(&workspace));
+    }
+
+    #[test]
+    fn classify_output_detects_denial_signatures_in_stdout() {
+        let confined = ConfinedArgv {
+            argv: vec!["node".to_string()],
+            enforcement: Enforcement::Partial,
+            unenforced: vec![SandboxDimension::Read],
+            denial_signatures: denial_signatures(),
+            runner_failure_rules: runner_failure_rules(),
+        };
+        let vite_stdout =
+            "failed to load config from E:\\AICD\\v1\\docs\\.vitepress\\config.mts\nError: EPERM: operation not permitted, open 'E:\\AICD\\v1\\docs\\.vitepress\\config.mts.timestamp-1.mjs'\n";
+        assert_eq!(
+            confined.classify_output(Some(1), vite_stdout, ""),
+            SandboxOutcome::Denied
+        );
+        assert_eq!(
+            confined.classify_output(Some(0), vite_stdout, ""),
+            SandboxOutcome::Allowed
+        );
+        assert_eq!(
+            confined.classify_output(Some(1), "normal compiler warning", ""),
+            SandboxOutcome::Unknown
+        );
     }
 }
 

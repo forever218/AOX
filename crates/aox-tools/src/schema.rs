@@ -67,34 +67,45 @@ fn validate_at(schema: &Value, value: &Value, path: &str) -> Result<(), String> 
         }
     }
 
-    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
-        if let Some(record) = value.as_object() {
+    if let Some(record) = value.as_object() {
+        let properties = object.get("properties").and_then(Value::as_object);
+        if let Some(properties) = properties {
             for (name, property_schema) in properties {
                 if let Some(property_value) = record.get(name) {
                     validate_at(property_schema, property_value, &format!("{path}.{name}"))?;
                 }
             }
-            if let Some(additional) = object.get("additionalProperties") {
-                for (name, property_value) in record {
-                    if properties.contains_key(name) {
-                        continue;
+        }
+        if let Some(additional) = object.get("additionalProperties") {
+            for (name, property_value) in record {
+                if properties.is_some_and(|props| props.contains_key(name)) {
+                    continue;
+                }
+                match additional {
+                    Value::Bool(false) => {
+                        return Err(format!("{path}: unknown field '{name}'"));
                     }
-                    match additional {
-                        Value::Bool(false) => {
-                            return Err(format!("{path}: unknown field '{name}'"));
-                        }
-                        Value::Object(_) => {
-                            validate_at(additional, property_value, &format!("{path}.{name}"))?;
-                        }
-                        _ => {}
+                    Value::Object(_) => {
+                        validate_at(additional, property_value, &format!("{path}.{name}"))?;
                     }
+                    _ => {}
                 }
             }
         }
     }
 
-    if let Some(items) = object.get("items") {
-        if let Some(array) = value.as_array() {
+    if let Some(array) = value.as_array() {
+        if let Some(min_items) = object.get("minItems").and_then(Value::as_u64) {
+            if (array.len() as u64) < min_items {
+                return Err(format!("{path}: array has fewer than {min_items} items"));
+            }
+        }
+        if let Some(max_items) = object.get("maxItems").and_then(Value::as_u64) {
+            if (array.len() as u64) > max_items {
+                return Err(format!("{path}: array has more than {max_items} items"));
+            }
+        }
+        if let Some(items) = object.get("items") {
             for (index, item) in array.iter().enumerate() {
                 validate_at(items, item, &format!("{path}[{index}]"))?;
             }

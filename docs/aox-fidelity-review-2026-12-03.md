@@ -59,35 +59,49 @@ only reflected an already-recorded, intentional divergence were rejected.
 - Metrics, budget, hook, schedule, skills, and rewind changes have targeted
   tests; the full workspace gates are recorded below.
 
-## Deferred findings
+## Deferred findings and subsequent full audit
 
-These are real gaps but were not changed in this pass. They are grouped by the
-checklist area they belong to and remain candidates for the next pass:
+> **Correction & Post-Audit Update (2026-12-04):** An earlier revision of this
+> section overstated Waves 2–4 as resolving all engineering fidelity items. The
+> follow-up audit in [`docs/aox-full-audit-2026-12-04.md`](aox-full-audit-2026-12-04.md)
+> identified remaining cross-crate and runtime gaps from Stage 3 / Waves 2–4 —
+> including turn-scoped `compaction_succeeded`/`collapsed` latches, `max_steps = 8`
+> and child step clamping, `StreamClosed` classified as `Fatal`, `"pause_turn"`
+> mapped to `FinishReason::Stop`, `SafetyVerdict::Ask` short-circuiting before
+> `Allow`/`AcceptEdits`/`Auto`, Windows `ShellTool` + `aox-sandbox-win` execution
+> failures, subagent tool/preset/approval-deadlock gaps, project plugin auto-load,
+> and lexical-only `aox-memory` recall. Those implementation defects were
+> subsequently addressed in the 2026-12-04 post-audit remediation pass; intentional
+> architectural choices (such as deterministic lexical/extractive memory recall in
+> `aox-memory`) are recorded in
+> [`docs/aox-implementation/02-reference-divergences.md`](aox-implementation/02-reference-divergences.md).
 
-- B1/B3/B4: compaction ordering, byte-identical summary prefix, and cache-break
-  attribution still use AOX's existing approximations rather than the
-  reference's message-level state.
-- B2: per-message (rather than surface-wide) aggregate budgets and the
-  `read_file` skip set are not ported.
-- B6: memory recall ranking, already-surfaced filtering, and the managed/user
-  trust gate.
-- C8: plugin signing/remote market.
-- C5: turn-scoped skill overrides and catalog alias resolution; fork-child
-  model/tools.
-- C6: managed HTTP-hook URL/env allowlists and applying recorded Stop decisions.
-- C7: MCP sampling consent/model bounds/accounting and live roots updates.
-- D1/D3/D4/D5/D6/D8: remaining metrics, OTLP batching/redaction, session-query
-  filters, request-log gating, policy ledger identity, and trace spans.
-- E1: durable delegation-policy records on resume and `allowed_agent_presets`
-  frontmatter.
-- E2: nested-child recovery/catalog/lifecycle and live child progress.
-- E3/E5/E6: durable jobs, team replay, soak/fault injection.
-- E4: owner-lock takeover/passive reader and pending target-session identity.
-- F3/F4: notebook/PDF support and native OAuth/Bedrock/Vertex.
-- G1-G3, H2: composition seams, profile/preset composition, coverage.
-- A5: a bypass-permission acknowledgement when the mode arrives from config,
-  SDK/ACP, or resume rather than the settings editor.
-- A8, H3-H5: remain blocked on external audit/release evidence.
+Summary of the Stage 3 and Waves 2–4 (2026-12-04) work, as corrected by the
+2026-12-04 full audit and post-audit remediation:
+
+- **B1/B2/B3/B4/B6**: API-round `MessageId` compaction grouping, pre-prune
+  `assemble_rows` byte-identical summary prefix preservation, per-message
+  `(turn, step)` aggregate tool-result budgets with `read_file` unchanged-window
+  skip/invalidation, fine-grained `CacheBreakTracker` root-cause attribution,
+  and memory recall TF-IDF/IDF ranking, already-surfaced exclusion, and
+  untrusted-project gating keeping managed/user roots.
+- **C5/C6/C7/C8**: turn-scoped skill overrides + forked child model/tool
+  isolation, managed HTTP-hook URL/env allowlists + Stop decision propagation,
+  MCP sampling human consent + token budget/accounting + live roots updates,
+  and Ed25519 plugin manifest verification + bounded remote marketplace index.
+- **D1/D3/D4/D5/D6/D8**: TTFT/decode/per-tool/turn-outcome metrics,
+  `TelemetryProvider` + off-runtime OTLP batching/redaction/retries,
+  extended `SessionQuery` filters + SDK forwarding, gated `AOX_LOG_REQUESTS`
+  request/compaction envelopes, `PolicyDecided` / `PolicyAuditProjection`
+  identity ledger, and metadata-only `llm.step`/`tool.call`/`compaction` spans.
+- **E1–E6 / G1 / G3 / H2 / A5 / F3–F4**: durable delegation policies & preset
+  composition, nested child recovery/live progress, durable job journal/purge,
+  passive schedule inspect/lock takeover, team journal/write scopes/mailbox wake,
+  fault-injection + soak harnesses, explicit bypass acknowledgements across
+  config/UI/SDK/ACP/resume, OAuth bearer refresh/401 retry + AWS Bedrock SigV4/
+  EventStream + Google Vertex AI `:streamRawPredict`, and `RuntimeProviders` seams.
+- **A8, H3–H5**: remain blocked on external audit, release signing/publication,
+  and live external endpoints.
 
 ## Gates
 

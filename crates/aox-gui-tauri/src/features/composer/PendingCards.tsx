@@ -1,7 +1,7 @@
 import { ShieldAlert } from 'lucide-react'
 import type { ApprovalView, QuestionView } from '../../backend/types'
 import { Button } from '../../components/ui/Button'
-import { t } from '../../i18n/en'
+import { t } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
 import { QuestionCard } from '../transcript/QuestionCard'
 
@@ -58,9 +58,14 @@ function QuestionPending({ question }: { question: QuestionView }) {
       <QuestionCard
         questions={question.questions}
         detail={question.detail}
+        intent={question.intent}
         pending
         onSubmit={(answers) => void answer(answers)}
-        onSkip={() => void answer(null)}
+        onSkip={() =>
+          void answer(
+            question.questions.map((entry) => ({ id: entry.id, selected: [] })),
+          )
+        }
       />
     </div>
   )

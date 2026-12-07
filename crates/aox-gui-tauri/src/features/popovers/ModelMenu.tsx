@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react'
-import { Check, Search, ShieldAlert } from 'lucide-react'
-import type { ModelSelection, ModelView, ProviderCatalogView, SelectionView } from '../../backend/types'
+import { Check, ShieldAlert } from 'lucide-react'
+import type { ModelSelection, ModelView, ProviderCatalogView } from '../../backend/types'
 import { Popover } from '../../components/ui/Overlay'
 import { Input } from '../../components/ui/Controls'
 import { cn } from '../../lib/cn'
-import { effortLabel, modelMeta, selectionOf } from '../../lib/catalog'
-import { t } from '../../i18n/en'
+import { effortLabel, modelMeta } from '../../lib/catalog'
+import { t, tr } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
 
 function matches(model: ModelView, provider: string, query: string): boolean {
@@ -26,14 +26,15 @@ export function ModelMenu({
 }: {
   trigger: React.ReactNode
   catalog: ProviderCatalogView | undefined
-  selection: SelectionView | undefined
+  selection: ModelSelection | null
   disabled?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const selectModel = useSessionStore((state) => state.selectModel)
-  const activeSessionId = useSessionStore((state) => state.activeSessionId)
-  const current = selectionOf(selection)
+  const setDefaultModel = useSessionStore((state) => state.setDefaultModel)
+  const defaultModel = useSessionStore((state) => state.defaultModel)
+  const current = selection
 
   const providers = useMemo(() => {
     if (!catalog) return []
@@ -46,7 +47,6 @@ export function ModelMenu({
   }, [catalog, query])
 
   const choose = async (providerId: string, model: ModelView) => {
-    if (!activeSessionId) return
     const effort =
       current?.provider === providerId && current.model === model.key
         ? current.reasoning_effort
@@ -60,13 +60,13 @@ export function ModelMenu({
   }
 
   return (
-    <span
-      className="inline-flex min-w-0"
-      title={disabled ? 'Open or create a session to choose a model' : undefined}
-    >
+    <span className="inline-flex min-w-0" title={disabled ? 'Available when the turn ends' : undefined}>
       <Popover
         open={open}
-        onOpenChange={setOpen}
+        onOpenChange={(next) => {
+          setOpen(next)
+          if (!next) setQuery('')
+        }}
         trigger={
           <button
             type="button"
@@ -113,7 +113,7 @@ export function ModelMenu({
                   <button
                     key={model.key}
                     type="button"
-                    disabled={unavailable || !activeSessionId}
+                    disabled={unavailable}
                     onClick={() => void choose(provider.id, model)}
                     className={cn(
                       'flex min-h-[var(--toolbar-h)] w-full items-center gap-[var(--gap-2)] rounded-[var(--r-sm)] px-[var(--gap-2)] py-[var(--gap-1)] text-left hover:bg-hover disabled:opacity-50',
@@ -146,11 +146,27 @@ export function ModelMenu({
           ))
         )}
       </div>
-        {!activeSessionId ? (
-          <div className="border-t border-subtle px-[var(--pad-panel)] py-[var(--gap-2)] text-xs-ui text-tertiary">
-            {t.selectModelFirst}
-          </div>
-        ) : null}
+      <div className="flex items-center justify-between gap-[var(--gap-2)] border-t border-subtle px-[var(--pad-panel)] py-[var(--gap-2)]">
+        <span className="min-w-0 truncate text-xs-ui text-tertiary">
+          {defaultModel
+            ? tr("Default: {model}", {
+                model: `${defaultModel.provider} / ${defaultModel.model}`,
+              })
+            : tr("No saved default")}
+        </span>
+        <button
+          type="button"
+          disabled={!selection}
+          onClick={() => {
+            if (!selection) return
+            void setDefaultModel(selection)
+            setOpen(false)
+          }}
+          className="shrink-0 rounded-[var(--r-sm)] px-[var(--gap-1)] py-[calc(var(--space)*0.5)] text-xs-ui text-secondary hover:bg-hover hover:text-primary disabled:opacity-40"
+        >
+          {tr("Set as default")}
+        </button>
+      </div>
       </Popover>
     </span>
   )

@@ -472,3 +472,73 @@ fn tui_soak_stays_within_budget() {
     );
     assert!(app.messages.len() >= 120);
 }
+
+#[test]
+fn short_endurance_soak_exercises_session_turns_and_tui_frames_within_budget() {
+    let temp = TempDir::new().unwrap();
+    let store = JsonlSessionStore::new(temp.path().join("sessions"));
+    let backend = TestBackend::new(120, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut app = app();
+
+    let mut handle = store.create(SessionHeader::new("E:/soak-short")).unwrap();
+    let session_id = handle.header().id;
+    let mut messages = Vec::new();
+    let mut latencies = Vec::new();
+
+    for round in 0..160usize {
+        let started = Instant::now();
+        let turn = TurnId::new(round as u32 + 1);
+        let user = Message::user(format!("turn {round}"));
+        let reply = Message::assistant(format!("reply {round}"), "mock", "mock-1");
+        handle
+            .append(&[
+                NewSessionEvent::new(SessionEventData::TurnStart { turn }),
+                NewSessionEvent::visible(SessionEventData::UserMessage {
+                    message: user.clone(),
+                }),
+                NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                    turn,
+                    step: aox_types::StepId::new(1),
+                    message: reply.clone(),
+                    usage: None,
+                    interrupted: false,
+                }),
+                NewSessionEvent::new(SessionEventData::TurnEnd {
+                    turn,
+                    reason: TurnEndReason::Completed,
+                }),
+            ])
+            .unwrap();
+        handle.flush().unwrap();
+
+        if messages.len() >= 120 {
+            messages.remove(0);
+        }
+        messages.push(user);
+        messages.push(reply);
+        app.apply_event(CoreEvent::Conversation(ConversationView {
+            session_id,
+            messages: messages.clone().into(),
+            status: AgentStatus::Idle,
+            last_error: None,
+            last_turn_end: None,
+            queued_inputs: 0,
+            usage: TokenUsage::default(),
+            tool_cards: std::sync::Arc::new(Vec::new()),
+            pending_approval: None,
+            pending_question: None,
+            goal: None,
+        }));
+        terminal
+            .draw(|frame| screens::render(frame, &mut app))
+            .unwrap();
+        record_latency(&mut latencies, started.elapsed());
+    }
+    handle.close().unwrap();
+
+    let mut reopened = store.open(session_id, Access::Read).unwrap();
+    assert_eq!(reopened.read_all().unwrap().len(), 160 * 4);
+    let p95 = percent95(&mut latencies);
+    assert!(p95 < Duration::from_secs(1), "p95 too slow: {p95:?}");
+}

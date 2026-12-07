@@ -15,15 +15,21 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct ApiElicitationHandler {
-    gate: Arc<crate::CoreQuestionGate>,
+    gate: Arc<crate::subagents::ProjectedQuestionGate>,
+    questions: bool,
     hooks: aox_hooks::HookRegistry,
     counter: AtomicU64,
 }
 
 impl ApiElicitationHandler {
-    pub(crate) fn new(gate: Arc<crate::CoreQuestionGate>, hooks: aox_hooks::HookRegistry) -> Self {
+    pub(crate) fn new(
+        gate: Arc<crate::subagents::ProjectedQuestionGate>,
+        questions: bool,
+        hooks: aox_hooks::HookRegistry,
+    ) -> Self {
         Self {
             gate,
+            questions,
             hooks,
             counter: AtomicU64::new(1),
         }
@@ -50,6 +56,9 @@ impl ElicitationHandler for ApiElicitationHandler {
         Box::pin(async move {
             if let Some(output) = self.hooks(server, &params) {
                 return hook_result(&output);
+            }
+            if !self.questions {
+                return ElicitationResult::cancel();
             }
             let Some(form) = Form::parse(&params) else {
                 return ElicitationResult::decline();

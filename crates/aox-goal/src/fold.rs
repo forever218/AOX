@@ -288,13 +288,9 @@ fn validate_snapshot(goal: &GoalSnapshot) -> Result<(), String> {
                 .blocked_reason
                 .as_ref()
                 .ok_or_else(|| "a blocked goal requires a reason".to_string())?;
-            if reason.code.is_empty()
-                || !reason
-                    .code
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-                || reason.message.trim().is_empty()
+            if reason.message.trim().is_empty()
                 || reason.message != reason.message.trim()
+                || aox_types::normalize_goal_block_reason(&reason.code, &reason.message).is_err()
             {
                 return Err("goal blocked reason is invalid".to_string());
             }

@@ -74,7 +74,10 @@ APPROVAL_LINE = 80.0
 HIGH_RISK_CRATES = {"aox-policy", "aox-session-jsonl", "aox-sandbox"}
 HIGH_RISK_FILES = {"crates/aox-session-jsonl/src/recovery.rs"}
 APPROVAL_CRATES = {"aox-policy", "aox-api", "aox-mcp"}
-EXEMPT_CRATES = {"aox-gui": "P6 egui skeleton is not a product surface"}
+EXEMPT_CRATES = {
+    "aox-gui": "P6 egui skeleton is not a product surface",
+    "aox-gui-tauri": "Excluded placeholder skeleton",
+}
 
 
 def percent(covered, count):

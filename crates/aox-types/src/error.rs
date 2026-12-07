@@ -84,6 +84,8 @@ error_taxonomy! {
     ToolError => "TOOL_ERROR" : ErrorTool => "error-tool", "The tool call failed.";
     PolicyError => "POLICY_ERROR" : ErrorPolicy => "error-policy", "The permission check failed.";
     SandboxUnavailable => "SANDBOX_UNAVAILABLE" : ErrorSandbox => "error-sandbox", "The sandbox is unavailable.";
+    SandboxDenied => "SANDBOX_DENIED" : ErrorSandboxDenied => "error-sandbox-denied", "The sandbox denied the operation.";
+    SandboxRunnerFailure => "SANDBOX_RUNNER_FAILURE" : ErrorSandboxRunnerFailure => "error-sandbox-runner-failure", "The sandbox runner failed to establish confinement.";
     InvalidInput => "INVALID_INPUT" : ErrorInvalidInput => "error-invalid-input", "The input is invalid.";
     CoreRuntime => "CORE_RUNTIME" : ErrorCoreRuntime => "error-core-runtime", "The core runtime could not be started.";
     CorePanic => "CORE_PANIC" : ErrorCorePanic => "error-core-panic", "The core panicked.";
@@ -451,6 +453,8 @@ mod tests {
             "TOOL_ERROR",
             "POLICY_ERROR",
             "SANDBOX_UNAVAILABLE",
+            "SANDBOX_DENIED",
+            "SANDBOX_RUNNER_FAILURE",
             "INVALID_INPUT",
             "CORE_RUNTIME",
             "CORE_PANIC",
@@ -602,6 +606,8 @@ mod tests {
             "error-tool",
             "error-policy",
             "error-sandbox",
+            "error-sandbox-denied",
+            "error-sandbox-runner-failure",
             "error-invalid-input",
             "error-core-runtime",
             "error-core-panic",

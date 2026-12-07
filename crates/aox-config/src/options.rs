@@ -44,7 +44,7 @@ pub const SETTINGS: &[SettingDescriptor] = &[
         kind: SettingKind::Integer,
         hot: SettingHot::Live,
         choices: &[],
-        min: Some(1),
+        min: Some(0),
         max: Some(10_000),
         advanced: false,
     },
@@ -80,6 +80,18 @@ pub const SETTINGS: &[SettingDescriptor] = &[
         kind: SettingKind::Text,
         hot: SettingHot::Live,
         choices: &[],
+        min: None,
+        max: None,
+        advanced: true,
+    },
+    SettingDescriptor {
+        key: "agent.sandbox_mode",
+        group: "agent",
+        label_key: "settings-sandbox-mode",
+        description_key: "settings-sandbox-mode-desc",
+        kind: SettingKind::Enum,
+        hot: SettingHot::Live,
+        choices: &["read_only", "workspace_write", "danger_full_access"],
         min: None,
         max: None,
         advanced: true,
@@ -151,6 +163,18 @@ pub const SETTINGS: &[SettingDescriptor] = &[
         max: None,
         advanced: false,
     },
+    SettingDescriptor {
+        key: "permissions.bypass.acknowledged",
+        group: "permissions",
+        label_key: "settings-bypass-acknowledged",
+        description_key: "settings-bypass-acknowledged-desc",
+        kind: SettingKind::Bool,
+        hot: SettingHot::Live,
+        choices: &[],
+        min: None,
+        max: None,
+        advanced: true,
+    },
 ];
 
 #[must_use]
@@ -178,6 +202,19 @@ mod tests {
             }
         }
         assert_eq!(setting("agent.max_steps").unwrap().group, "agent");
+        assert_eq!(setting("agent.max_steps").unwrap().min, Some(0));
+        assert_eq!(setting("agent.max_steps").unwrap().max, Some(10_000));
+        let sandbox = setting("agent.sandbox_mode").unwrap();
+        assert_eq!(sandbox.kind, SettingKind::Enum);
+        assert_eq!(sandbox.hot, SettingHot::Live);
+        assert_eq!(
+            sandbox.choices,
+            &["read_only", "workspace_write", "danger_full_access"]
+        );
+        let bypass_ack = setting("permissions.bypass.acknowledged").unwrap();
+        assert_eq!(bypass_ack.kind, SettingKind::Bool);
+        assert_eq!(bypass_ack.hot, SettingHot::Live);
+        assert!(bypass_ack.advanced);
         assert!(setting("missing").is_none());
     }
 }

@@ -353,6 +353,7 @@ context_window = 200000
         display_name: Some("Third".to_string()),
         context_window: Some(200_000),
         max_output_tokens: Some(8_192),
+        ..Default::default()
     })
     .unwrap();
     let text = std::fs::read_to_string(&user).unwrap();

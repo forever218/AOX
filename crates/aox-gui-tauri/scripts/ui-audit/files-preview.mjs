@@ -101,24 +101,153 @@ await page.waitForTimeout(250)
 
 await page.locator('[data-ui="files-tree"] button').filter({ hasText: 'README.md' }).first().click()
 await page.waitForTimeout(900)
+const markdown = await page.evaluate(() => {
+  const panel = document.querySelector('[data-ui="file-preview"]')
+  const view = panel?.querySelector('[data-ui="file-preview-markdown"]')
+  return {
+    hasView: Boolean(view),
+    headings: [...(view?.querySelectorAll('h1, h2') ?? [])].map((node) => ({
+      id: node.id,
+      text: node.textContent,
+    })),
+    outline: Boolean(panel?.querySelector('button[aria-label="Outline"]')),
+    rendered: panel
+      ?.querySelector('button[aria-label="Rendered"]')
+      ?.getAttribute('aria-pressed'),
+    hasWrap: Boolean(panel?.querySelector('button[aria-label="Wrap lines"]')),
+  }
+})
+check(
+  'markdown opens rendered with heading anchors',
+  markdown.hasView &&
+    markdown.headings.length === 2 &&
+    markdown.headings[0].id === 'preview-heading-aox' &&
+    markdown.headings[1].id === 'preview-heading-desktop-shell',
+  JSON.stringify(markdown),
+)
+check(
+  'markdown toolbar offers raw/rendered and an outline',
+  markdown.outline && markdown.rendered === 'true' && markdown.hasWrap === false,
+  JSON.stringify(markdown),
+)
+await page.locator('[data-ui="file-preview"]').screenshot({
+  path: `${OUT}/after/files-preview-markdown.png`,
+})
+
+await page.locator('button[aria-label="Outline"]').click()
+await page.waitForTimeout(300)
+const outline = await page.evaluate(() =>
+  [...document.querySelectorAll('[data-ui="menu"] [role="menuitem"]')].map((node) =>
+    node.textContent?.trim(),
+  ),
+)
+check(
+  'outline menu lists the document headings',
+  outline.length === 2 && outline[0] === 'AOX' && outline[1] === 'Desktop shell',
+  JSON.stringify(outline),
+)
+await page.keyboard.press('Escape')
+
+await page.locator('button[aria-label="Raw text"]').click()
+await page.waitForTimeout(900)
 const code = await page.evaluate(() => {
   const panel = document.querySelector('[data-ui="file-preview"]')
   const block = panel?.querySelector('[data-ui="file-preview-code"]')
-  const lines = block?.querySelectorAll('.line')
+  const lines = [...(block?.querySelectorAll('.line') ?? [])]
+  const pre = block?.querySelector('pre')
+  const tops = lines.slice(0, 5).map((node) => node.getBoundingClientRect().top)
   return {
     hasBlock: Boolean(block),
-    lines: lines?.length ?? 0,
-    first: lines?.[0]?.textContent?.slice(0, 20) ?? '',
+    lines: lines.length,
+    first: lines[0]?.textContent?.slice(0, 20) ?? '',
     language: [...(panel?.querySelectorAll('span') ?? [])]
       .map((node) => node.textContent?.trim())
       .find((text) => text === 'markdown'),
+    lineHeight: pre ? Number.parseFloat(getComputedStyle(pre).lineHeight) : 0,
+    gaps: tops.slice(1).map((top, index) => Math.round(top - tops[index])),
   }
 })
-check('README renders as highlighted code with line numbers', code.hasBlock && code.lines === 15, JSON.stringify(code))
+check('README raw view renders highlighted code with line numbers', code.hasBlock && code.lines === 15, JSON.stringify(code))
+check(
+  'raw code lines are single-spaced',
+  code.lineHeight === 18 && code.gaps.every((gap) => gap === code.lineHeight),
+  JSON.stringify({ lineHeight: code.lineHeight, gaps: code.gaps }),
+)
 check('language badge is visible in a wide preview', code.language === 'markdown')
 await page.locator('[data-ui="file-preview"]').screenshot({
   path: `${OUT}/after/files-preview-code.png`,
 })
+
+await page.locator('button[aria-label="Wrap lines"]').click()
+await page.waitForTimeout(300)
+const noWrap = await page.evaluate(() => {
+  const panel = document.querySelector('[data-ui="file-preview"]')
+  const line = panel?.querySelector('.line')
+  return {
+    dataWrap: panel?.getAttribute('data-wrap'),
+    whiteSpace: line ? getComputedStyle(line).whiteSpace : null,
+  }
+})
+check(
+  'wrap toggle turns line wrapping off',
+  noWrap.dataWrap === 'false' && noWrap.whiteSpace === 'pre',
+  JSON.stringify(noWrap),
+)
+await page.locator('button[aria-label="Wrap lines"]').click()
+await page.waitForTimeout(300)
+const rewrapped = await page.evaluate(() => {
+  const panel = document.querySelector('[data-ui="file-preview"]')
+  const line = panel?.querySelector('.line')
+  return {
+    dataWrap: panel?.getAttribute('data-wrap'),
+    whiteSpace: line ? getComputedStyle(line).whiteSpace : null,
+  }
+})
+check(
+  'wrap toggle turns line wrapping back on',
+  rewrapped.dataWrap === 'true' && rewrapped.whiteSpace === 'pre-wrap',
+  JSON.stringify(rewrapped),
+)
+
+async function toolbarFits(widths, mode) {
+  const rows = await page.evaluate((targets) => {
+    const panel = document.querySelector('[data-ui="file-preview"]')
+    const header = panel?.firstElementChild
+    if (!panel || !header) return []
+    return targets.map((width) => {
+      panel.style.width = `${width}px`
+      panel.style.flex = '0 0 auto'
+      const panelRect = panel.getBoundingClientRect()
+      const buttons = [...header.querySelectorAll('button')].filter(
+        (node) => getComputedStyle(node).display !== 'none',
+      )
+      const maxRight = Math.max(...buttons.map((node) => node.getBoundingClientRect().right))
+      return {
+        width,
+        overflow: header.scrollWidth - header.clientWidth,
+        clipped: Math.round((maxRight - panelRect.right) * 10) / 10,
+      }
+    })
+  }, widths)
+  check(
+    `toolbar fits the ${mode} preview at every breakpoint`,
+    rows.every((row) => row.overflow <= 1 && row.clipped <= 0.6),
+    JSON.stringify(rows),
+  )
+}
+const resetWidth = () =>
+  page.evaluate(() => {
+    const panel = document.querySelector('[data-ui="file-preview"]')
+    if (!panel) return
+    panel.style.width = ''
+    panel.style.flex = ''
+  })
+await toolbarFits([120, 160, 161, 190, 191], 'raw')
+await resetWidth()
+await page.locator('button[aria-label="Rendered"]').click()
+await page.waitForTimeout(700)
+await toolbarFits([120, 160, 161, 190, 191], 'rendered')
+await resetWidth()
 
 await page.locator('[data-ui="files-tree"] button').filter({ hasText: 'logo.svg' }).first().click()
 await page.waitForTimeout(700)

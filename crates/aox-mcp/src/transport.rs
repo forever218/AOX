@@ -156,6 +156,7 @@ pub(crate) struct StdioTransport {
     stderr_task: JoinHandle<()>,
     sandboxed: bool,
     redactions: Vec<String>,
+    send_timeout: std::time::Duration,
 }
 
 impl StdioTransport {
@@ -182,7 +183,7 @@ impl StdioTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        apply_environment(&mut command, config)?;
+        let mut redactions = apply_environment(&mut command, config)?;
         #[cfg(windows)]
         {
             command.creation_flags(0x0800_0000);
@@ -208,13 +209,9 @@ impl StdioTransport {
             }
             None => tokio::spawn(async {}),
         };
-        let mut redactions = config
-            .env
-            .values()
-            .filter(|value| value.len() >= 8)
-            .cloned()
-            .collect::<Vec<_>>();
+        redactions.retain(|value| value.len() >= 8);
         redactions.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        redactions.dedup();
         Ok(Self {
             child,
             pid,
@@ -224,6 +221,7 @@ impl StdioTransport {
             stderr_task,
             sandboxed,
             redactions,
+            send_timeout: config.tool_timeout.min(std::time::Duration::from_secs(30)),
         })
     }
 
@@ -234,8 +232,17 @@ impl StdioTransport {
     pub(crate) async fn send(&mut self, value: &Value) -> Result<(), TransportError> {
         let mut bytes = serde_json::to_vec(value).map_err(ProtocolError::Json)?;
         bytes.push(b'\n');
-        self.stdin.write_all(&bytes).await?;
-        self.stdin.flush().await?;
+        tokio::time::timeout(self.send_timeout, async {
+            self.stdin.write_all(&bytes).await?;
+            self.stdin.flush().await
+        })
+        .await
+        .map_err(|_| {
+            TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "MCP stdio send timed out",
+            ))
+        })??;
         Ok(())
     }
 
@@ -350,22 +357,27 @@ async fn read_stderr(
     }
 }
 
-fn apply_environment(command: &mut Command, config: &ServerConfig) -> Result<(), TransportError> {
+fn apply_environment(
+    command: &mut Command,
+    config: &ServerConfig,
+) -> Result<Vec<String>, TransportError> {
     command.env_clear();
     for (key, value) in std::env::vars_os() {
         if is_safe_env(&key.to_string_lossy()) {
             command.env(key, value);
         }
     }
+    let mut expanded_values = Vec::with_capacity(config.env.len());
     for (key, value) in &config.env {
         let value = crate::credentials::expand_templates(value).map_err(TransportError::Auth)?;
+        expanded_values.push(value.clone());
         command.env(key, value);
     }
     command
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
         .env("NoDefaultCurrentDirectoryInExePath", "1");
-    Ok(())
+    Ok(expanded_values)
 }
 
 fn is_safe_env(name: &str) -> bool {
@@ -651,5 +663,23 @@ mod tests {
         assert_eq!(policy.read, ReadPolicy::Unrestricted);
         assert_eq!(policy.network, NetworkPolicy::Unconfined);
         assert!(policy.additional_roots.is_empty());
+    }
+
+    #[test]
+    fn apply_environment_collects_expanded_credentials_for_redaction() {
+        let var = format!("AOX_MCP_REDACT_TEST_{}", std::process::id());
+        std::env::set_var(&var, "super-secret-expanded-value");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "API_KEY".to_string(),
+            format!("prefix-${{credential:{var}}}"),
+        );
+        let config = ServerConfig::new("s", "echo").with_env(env);
+        let mut command = Command::new("echo");
+        let expanded = apply_environment(&mut command, &config).unwrap();
+        std::env::remove_var(&var);
+        assert!(expanded
+            .iter()
+            .any(|v| v == "prefix-super-secret-expanded-value"));
     }
 }

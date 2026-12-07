@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fs2::FileExt;
@@ -49,6 +50,8 @@ pub struct TeamTask {
     pub owner: Option<String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_scopes: Vec<String>,
     /// Compare-and-swap token; every mutation increments it.
     pub version: u64,
 }
@@ -80,6 +83,8 @@ pub struct BoardProjection {
     pub version: u64,
     pub tasks: Vec<TeamTask>,
     pub unread: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub write_scope_warnings: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -106,12 +111,19 @@ pub trait TeamObserver: Send + Sync + std::fmt::Debug {
     fn event(&self, action: &str, payload: Value);
 }
 
+/// Wakes a local or subagent inbox when a team message is addressed to it.
+pub trait MailboxWake: Send + Sync + std::fmt::Debug {
+    fn wake(&self, message: &TeamMessage);
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TeamHandle {
     inner: Arc<Mutex<Board>>,
     path: Option<Arc<PathBuf>>,
     store_error: Arc<Mutex<Option<String>>>,
     observer: Arc<Mutex<Option<Arc<dyn TeamObserver>>>>,
+    wakes: Arc<Mutex<BTreeMap<String, Arc<dyn MailboxWake>>>>,
+    leads: Arc<Mutex<BTreeSet<String>>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -124,6 +136,68 @@ struct Board {
     next_message: u64,
     #[serde(default)]
     version: u64,
+    #[serde(default)]
+    journal_seq: u64,
+    #[serde(skip)]
+    pending_events: Vec<BoardJournalRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct BoardJournalRecord {
+    seq: u64,
+    event: BoardEvent,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum BoardEvent {
+    TaskAdded {
+        task: TeamTask,
+    },
+    DependenciesUpdated {
+        id: String,
+        dependencies: Vec<String>,
+        version: u64,
+    },
+    TaskClaimed {
+        id: String,
+        owner: String,
+        version: u64,
+    },
+    TaskReassigned {
+        id: String,
+        owner: Option<String>,
+        status: TeamTaskStatus,
+        version: u64,
+    },
+    TaskEdited {
+        id: String,
+        subject: Option<String>,
+        description: Option<String>,
+        write_scopes: Option<Vec<String>>,
+        version: u64,
+    },
+    TaskCompleted {
+        id: String,
+        version: u64,
+    },
+    TaskReleased {
+        id: String,
+        version: u64,
+    },
+    TaskReopened {
+        id: String,
+        version: u64,
+    },
+    TaskDeleted {
+        id: String,
+    },
+    MessageSent {
+        message: TeamMessage,
+    },
+    MessageRead {
+        id: u64,
+    },
 }
 
 enum BoardAccess<'a> {
@@ -132,7 +206,6 @@ enum BoardAccess<'a> {
         board: Board,
         path: PathBuf,
         _lock: File,
-        errors: Arc<Mutex<Option<String>>>,
     },
 }
 
@@ -156,19 +229,19 @@ impl DerefMut for BoardAccess<'_> {
     }
 }
 
-impl Drop for BoardAccess<'_> {
-    fn drop(&mut self) {
-        if let Self::Durable {
-            board,
-            path,
-            errors,
-            ..
-        } = self
-        {
-            if let Err(error) = save_board(path, board) {
-                *errors
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+impl BoardAccess<'_> {
+    fn commit(self) -> Result<(), TeamError> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::Durable {
+                mut board,
+                path,
+                _lock,
+            } => {
+                if board.pending_events.is_empty() {
+                    return Ok(());
+                }
+                save_board(&path, &mut board)
             }
         }
     }
@@ -190,7 +263,33 @@ impl TeamHandle {
             path: Some(Arc::new(path.into())),
             store_error: Arc::new(Mutex::new(None)),
             observer: Arc::new(Mutex::new(None)),
+            wakes: Arc::new(Mutex::new(BTreeMap::new())),
+            leads: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    pub fn register_lead(&self, owner: &str) {
+        self.leads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(owner.to_string());
+    }
+
+    pub fn unregister_lead(&self, owner: &str) {
+        self.leads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(owner);
+    }
+
+    fn is_lead(&self, caller: &str) -> bool {
+        caller == "parent"
+            || caller == "coordinator"
+            || self
+                .leads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(caller)
     }
 
     pub fn set_observer(&self, observer: Arc<dyn TeamObserver>) {
@@ -198,6 +297,40 @@ impl TeamHandle {
             .observer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    pub fn register_wake(&self, owner: &str, wake: Arc<dyn MailboxWake>) {
+        self.wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(owner.to_string(), wake);
+    }
+
+    pub fn unregister_wake(&self, owner: &str) {
+        self.wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(owner);
+    }
+
+    fn wake_target(&self, message: &TeamMessage) {
+        let handler = self
+            .wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&message.to)
+            .cloned();
+        if let Some(handler) = handler {
+            handler.wake(message);
+        }
+    }
+
+    /// Replays a durable team journal from empty state into a projection.
+    pub fn replay_journal(path: &Path) -> Result<BoardProjection, TeamError> {
+        let journal = journal_path(path);
+        let mut board = Board::default();
+        replay_journal_file(&journal, &mut board)?;
+        Ok(project_board(&board))
     }
 
     fn notify(&self, action: &str, payload: Value) {
@@ -223,36 +356,72 @@ impl TeamHandle {
         description: &str,
         dependencies: &[String],
     ) -> Result<TeamTask, TeamError> {
-        validate_task_id(id)?;
+        self.add_with_scopes(id, subject, description, dependencies, &[])
+    }
+
+    pub fn add_with_scopes(
+        &self,
+        id: &str,
+        subject: &str,
+        description: &str,
+        dependencies: &[String],
+        write_scopes: &[String],
+    ) -> Result<TeamTask, TeamError> {
+        self.add_internal(Some(id), subject, description, dependencies, write_scopes)
+    }
+
+    pub fn add_auto_id(
+        &self,
+        subject: &str,
+        description: &str,
+        dependencies: &[String],
+        write_scopes: &[String],
+    ) -> Result<TeamTask, TeamError> {
+        self.add_internal(None, subject, description, dependencies, write_scopes)
+    }
+
+    fn add_internal(
+        &self,
+        explicit_id: Option<&str>,
+        subject: &str,
+        description: &str,
+        dependencies: &[String],
+        write_scopes: &[String],
+    ) -> Result<TeamTask, TeamError> {
+        if let Some(id) = explicit_id {
+            validate_task_id(id)?;
+        }
         validate_text(subject, 200, "subject")?;
         if description.chars().count() > 2_000 {
             return Err(TeamError::Invalid(
                 "description must be at most 2000 characters".to_string(),
             ));
         }
+        let write_scopes = normalize_write_scopes(write_scopes)?;
         let mut board = self.lock()?;
-        if board.tasks.contains_key(id) {
-            return Err(TeamError::Conflict(
-                id.to_string(),
-                "task already exists".to_string(),
-            ));
+        let id = match explicit_id {
+            Some(id) => id.to_string(),
+            None => generate_task_id(&board),
+        };
+        if board.tasks.contains_key(&id) {
+            return Err(TeamError::Conflict(id, "task already exists".to_string()));
         }
         if board.tasks.len() >= MAX_TASKS {
             return Err(TeamError::Overflow("too many tasks".to_string()));
         }
-        let dependencies = validate_dependencies(&board, id, dependencies)?;
+        let dependencies = validate_dependencies(&board, &id, dependencies)?;
         let task = TeamTask {
-            id: id.to_string(),
+            id: id.clone(),
             subject: subject.to_string(),
             description: description.to_string(),
             status: TeamTaskStatus::Pending,
             owner: None,
             dependencies,
+            write_scopes,
             version: 1,
         };
-        board.version = board.version.saturating_add(1);
-        board.tasks.insert(id.to_string(), task.clone());
-        drop(board);
+        record_event(&mut board, BoardEvent::TaskAdded { task: task.clone() })?;
+        board.commit()?;
         self.notify(
             "task_added",
             serde_json::json!({"task_id": id, "version": task.version}),
@@ -285,11 +454,26 @@ impl TeamHandle {
             ));
         }
         let dependencies = validate_dependencies(&board, id, dependencies)?;
-        let task = board.tasks.get_mut(id).expect("checked above");
-        task.dependencies = dependencies;
-        task.version = task.version.saturating_add(1);
-        let updated = task.clone();
-        board.version = board.version.saturating_add(1);
+        let next_version = board
+            .tasks
+            .get(id)
+            .expect("checked")
+            .version
+            .saturating_add(1);
+        record_event(
+            &mut board,
+            BoardEvent::DependenciesUpdated {
+                id: id.to_string(),
+                dependencies,
+                version: next_version,
+            },
+        )?;
+        let updated = board.tasks.get(id).expect("checked").clone();
+        board.commit()?;
+        self.notify(
+            "task_dependencies_updated",
+            serde_json::json!({"task_id": id, "version": updated.version}),
+        );
         Ok(updated)
     }
 
@@ -341,13 +525,17 @@ impl TeamHandle {
                 format!("dependencies are incomplete: {}", incomplete.join(", ")),
             ));
         }
-        let task = board.tasks.get_mut(id).expect("checked above");
-        task.status = TeamTaskStatus::InProgress;
-        task.owner = Some(owner.to_string());
-        task.version = task.version.saturating_add(1);
-        let updated = task.clone();
-        board.version = board.version.saturating_add(1);
-        drop(board);
+        let next_version = task.version.saturating_add(1);
+        record_event(
+            &mut board,
+            BoardEvent::TaskClaimed {
+                id: id.to_string(),
+                owner: owner.to_string(),
+                version: next_version,
+            },
+        )?;
+        let updated = board.tasks.get(id).expect("checked").clone();
+        board.commit()?;
         self.notify(
             "task_claimed",
             serde_json::json!({"task_id": id, "owner": owner, "version": updated.version}),
@@ -379,18 +567,22 @@ impl TeamHandle {
                 format!("status is {}", task.status.label()),
             ));
         }
-        if task.owner.as_deref() != Some(owner) {
+        if !self.is_lead(owner) && task.owner.as_deref() != Some(owner) {
             return Err(TeamError::Conflict(
                 id.to_string(),
-                "only the owner may complete this task".to_string(),
+                "only the owner or team lead may complete this task".to_string(),
             ));
         }
-        let task = board.tasks.get_mut(id).expect("checked above");
-        task.status = TeamTaskStatus::Completed;
-        task.version = task.version.saturating_add(1);
-        let updated = task.clone();
-        board.version = board.version.saturating_add(1);
-        drop(board);
+        let next_version = task.version.saturating_add(1);
+        record_event(
+            &mut board,
+            BoardEvent::TaskCompleted {
+                id: id.to_string(),
+                version: next_version,
+            },
+        )?;
+        let updated = board.tasks.get(id).expect("checked").clone();
+        board.commit()?;
         self.notify(
             "task_completed",
             serde_json::json!({"task_id": id, "owner": owner, "version": updated.version}),
@@ -416,19 +608,277 @@ impl TeamHandle {
                 actual: task.version,
             });
         }
-        if task.owner.as_deref() != Some(owner) {
+        if !self.is_lead(owner) && task.owner.as_deref() != Some(owner) {
             return Err(TeamError::Conflict(
                 id.to_string(),
-                "only the owner may release this task".to_string(),
+                "only the owner or team lead may release this task".to_string(),
             ));
         }
-        let task = board.tasks.get_mut(id).expect("checked above");
-        task.status = TeamTaskStatus::Pending;
-        task.owner = None;
-        task.version = task.version.saturating_add(1);
-        let updated = task.clone();
-        board.version = board.version.saturating_add(1);
+        let next_version = task.version.saturating_add(1);
+        record_event(
+            &mut board,
+            BoardEvent::TaskReleased {
+                id: id.to_string(),
+                version: next_version,
+            },
+        )?;
+        let updated = board.tasks.get(id).expect("checked").clone();
+        board.commit()?;
+        self.notify(
+            "task_released",
+            serde_json::json!({"task_id": id, "owner": owner, "version": updated.version}),
+        );
         Ok(updated)
+    }
+
+    pub fn reassign(
+        &self,
+        id: &str,
+        caller: &str,
+        new_owner: Option<&str>,
+        expected_version: u64,
+    ) -> Result<TeamTask, TeamError> {
+        if !self.is_lead(caller) {
+            return Err(TeamError::Conflict(
+                id.to_string(),
+                "only the team lead may reassign tasks".to_string(),
+            ));
+        }
+        if let Some(owner) = new_owner {
+            validate_owner(owner)?;
+        }
+        let mut board = self.lock()?;
+        let task = board
+            .tasks
+            .get(id)
+            .ok_or_else(|| TeamError::NotFound(id.to_string()))?;
+        if task.version != expected_version {
+            return Err(TeamError::Version {
+                id: id.to_string(),
+                expected: expected_version,
+                actual: task.version,
+            });
+        }
+        if !matches!(
+            task.status,
+            TeamTaskStatus::Pending | TeamTaskStatus::InProgress
+        ) {
+            return Err(TeamError::Conflict(
+                id.to_string(),
+                format!("cannot reassign a {} task", task.status.label()),
+            ));
+        }
+        let (owner, status) = if let Some(owner) = new_owner {
+            let incomplete = task
+                .dependencies
+                .iter()
+                .filter(|dependency| {
+                    board
+                        .tasks
+                        .get(*dependency)
+                        .is_none_or(|dep| dep.status != TeamTaskStatus::Completed)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !incomplete.is_empty() {
+                return Err(TeamError::Conflict(
+                    id.to_string(),
+                    format!("dependencies are incomplete: {}", incomplete.join(", ")),
+                ));
+            }
+            (Some(owner.to_string()), TeamTaskStatus::InProgress)
+        } else {
+            (None, TeamTaskStatus::Pending)
+        };
+        let next_version = task.version.saturating_add(1);
+        record_event(
+            &mut board,
+            BoardEvent::TaskReassigned {
+                id: id.to_string(),
+                owner: owner.clone(),
+                status,
+                version: next_version,
+            },
+        )?;
+        let updated = board.tasks.get(id).expect("checked").clone();
+        board.commit()?;
+        self.notify(
+            "task_reassigned",
+            serde_json::json!({
+                "task_id": id,
+                "owner": owner,
+                "status": updated.status.label(),
+                "version": updated.version
+            }),
+        );
+        Ok(updated)
+    }
+
+    pub fn edit(
+        &self,
+        id: &str,
+        caller: &str,
+        subject: Option<&str>,
+        description: Option<&str>,
+        write_scopes: Option<&[String]>,
+        expected_version: u64,
+    ) -> Result<TeamTask, TeamError> {
+        if subject.is_none() && description.is_none() && write_scopes.is_none() {
+            return Err(TeamError::Invalid(
+                "edit requires subject, description, or write_scopes".to_string(),
+            ));
+        }
+        if let Some(subject) = subject {
+            validate_text(subject, 200, "subject")?;
+        }
+        if let Some(description) = description {
+            if description.chars().count() > 2_000 {
+                return Err(TeamError::Invalid(
+                    "description must be at most 2000 characters".to_string(),
+                ));
+            }
+        }
+        let write_scopes = write_scopes.map(normalize_write_scopes).transpose()?;
+        let mut board = self.lock()?;
+        let task = board
+            .tasks
+            .get(id)
+            .ok_or_else(|| TeamError::NotFound(id.to_string()))?;
+        if task.version != expected_version {
+            return Err(TeamError::Version {
+                id: id.to_string(),
+                expected: expected_version,
+                actual: task.version,
+            });
+        }
+        if !self.is_lead(caller) && task.owner.as_deref() != Some(caller) {
+            return Err(TeamError::Conflict(
+                id.to_string(),
+                "only the owner or team lead may edit this task".to_string(),
+            ));
+        }
+        if write_scopes.is_some() && !self.is_lead(caller) {
+            return Err(TeamError::Conflict(
+                id.to_string(),
+                "only the team lead may change write_scopes".to_string(),
+            ));
+        }
+        let next_version = task.version.saturating_add(1);
+        record_event(
+            &mut board,
+            BoardEvent::TaskEdited {
+                id: id.to_string(),
+                subject: subject.map(ToString::to_string),
+                description: description.map(ToString::to_string),
+                write_scopes,
+                version: next_version,
+            },
+        )?;
+        let updated = board.tasks.get(id).expect("checked").clone();
+        board.commit()?;
+        self.notify(
+            "task_edited",
+            serde_json::json!({"task_id": id, "version": updated.version}),
+        );
+        Ok(updated)
+    }
+
+    pub fn reopen(
+        &self,
+        id: &str,
+        caller: &str,
+        expected_version: u64,
+    ) -> Result<TeamTask, TeamError> {
+        let mut board = self.lock()?;
+        let task = board
+            .tasks
+            .get(id)
+            .ok_or_else(|| TeamError::NotFound(id.to_string()))?;
+        if task.version != expected_version {
+            return Err(TeamError::Version {
+                id: id.to_string(),
+                expected: expected_version,
+                actual: task.version,
+            });
+        }
+        if !self.is_lead(caller) && task.owner.as_deref() != Some(caller) {
+            return Err(TeamError::Conflict(
+                id.to_string(),
+                "only the owner or team lead may reopen this task".to_string(),
+            ));
+        }
+        if task.status != TeamTaskStatus::Completed {
+            return Err(TeamError::Conflict(
+                id.to_string(),
+                "only a completed task can be reopened".to_string(),
+            ));
+        }
+        let next_version = task.version.saturating_add(1);
+        record_event(
+            &mut board,
+            BoardEvent::TaskReopened {
+                id: id.to_string(),
+                version: next_version,
+            },
+        )?;
+        let updated = board.tasks.get(id).expect("checked").clone();
+        board.commit()?;
+        self.notify(
+            "task_reopened",
+            serde_json::json!({"task_id": id, "version": updated.version}),
+        );
+        Ok(updated)
+    }
+
+    pub fn delete(
+        &self,
+        id: &str,
+        caller: &str,
+        expected_version: Option<u64>,
+    ) -> Result<TeamTask, TeamError> {
+        let mut board = self.lock()?;
+        let task = board
+            .tasks
+            .get(id)
+            .ok_or_else(|| TeamError::NotFound(id.to_string()))?
+            .clone();
+        if let Some(expected) = expected_version {
+            if task.version != expected {
+                return Err(TeamError::Version {
+                    id: id.to_string(),
+                    expected,
+                    actual: task.version,
+                });
+            }
+        }
+        let can_delete = self.is_lead(caller)
+            || task.owner.as_deref() == Some(caller)
+            || (task.status == TeamTaskStatus::Pending && task.owner.is_none());
+        if !can_delete {
+            return Err(TeamError::Conflict(
+                id.to_string(),
+                "only the owner or team lead may delete this claimed task".to_string(),
+            ));
+        }
+        let dependents: Vec<String> = board
+            .tasks
+            .values()
+            .filter(|other| other.id != id && other.dependencies.iter().any(|dep| dep == id))
+            .map(|other| other.id.clone())
+            .collect();
+        if !dependents.is_empty() {
+            return Err(TeamError::Conflict(
+                id.to_string(),
+                format!("other tasks depend on this task: {}", dependents.join(", ")),
+            ));
+        }
+        record_event(&mut board, BoardEvent::TaskDeleted { id: id.to_string() })?;
+        board.commit()?;
+        self.notify(
+            "task_deleted",
+            serde_json::json!({"task_id": id, "version": task.version}),
+        );
+        Ok(task)
     }
 
     #[must_use]
@@ -444,17 +894,16 @@ impl TeamHandle {
         let Ok(board) = self.lock() else {
             return BoardProjection::default();
         };
-        let mut unread = BTreeMap::new();
-        for message in &board.messages {
-            if !message.read {
-                *unread.entry(message.to.clone()).or_insert(0) += 1;
-            }
-        }
-        BoardProjection {
-            version: board.version,
-            tasks: board.tasks.values().cloned().collect(),
-            unread,
-        }
+        project_board(&board)
+    }
+
+    /// Every message on the board, including read and permission traffic.
+    #[must_use]
+    pub fn messages(&self) -> Vec<TeamMessage> {
+        let Ok(board) = self.lock() else {
+            return Vec::new();
+        };
+        board.messages.clone()
     }
 
     pub fn send(&self, from: &str, to: &str, body: &str) -> Result<TeamMessage, TeamError> {
@@ -463,11 +912,12 @@ impl TeamHandle {
         validate_text(body, MAX_BODY_CHARS, "body")?;
         let mut board = self.lock()?;
         let message = push_message(&mut board, from, to, body, TeamMessageKind::Message, None)?;
-        drop(board);
+        board.commit()?;
         self.notify(
             "message",
             serde_json::json!({"message_id": message.id, "from": from, "to": to}),
         );
+        self.wake_target(&message);
         Ok(message)
     }
 
@@ -484,25 +934,73 @@ impl TeamHandle {
             .collect()
     }
 
-    /// Sends a permission request to the lead and returns the message id.
+    #[must_use]
+    pub fn inbox_for(&self, owners: &[String]) -> Vec<TeamMessage> {
+        let Ok(board) = self.lock() else {
+            return Vec::new();
+        };
+        board
+            .messages
+            .iter()
+            .filter(|message| owners.iter().any(|owner| owner == &message.to) && !message.read)
+            .cloned()
+            .collect()
+    }
+
+    /// Sends a permission request to the lead (`"parent"`) and returns the message id.
     pub fn request_permission(
         &self,
         from: &str,
         tool: &str,
         reason: &str,
     ) -> Result<u64, TeamError> {
+        self.request_permission_to(from, "parent", tool, reason)
+    }
+
+    /// Sends a permission request to an explicit `to` target (e.g. `"parent"` or
+    /// a depth-1 parent owner id) and wakes `to` after durable commit.
+    pub fn request_permission_to(
+        &self,
+        from: &str,
+        to: &str,
+        tool: &str,
+        reason: &str,
+    ) -> Result<u64, TeamError> {
+        self.request_permission_with_preview(from, to, tool, reason, None)
+    }
+
+    /// Sends a permission request with an optional tool input preview.
+    pub fn request_permission_with_preview(
+        &self,
+        from: &str,
+        to: &str,
+        tool: &str,
+        reason: &str,
+        input_preview: Option<&serde_json::Value>,
+    ) -> Result<u64, TeamError> {
         validate_owner(from)?;
+        validate_owner(to)?;
         validate_text(tool, 128, "tool")?;
-        let body = serde_json::json!({"tool": tool, "reason": reason}).to_string();
+        let mut payload = serde_json::json!({"tool": tool, "reason": reason});
+        if let (Some(map), Some(preview)) = (payload.as_object_mut(), input_preview) {
+            map.insert("input_preview".to_string(), preview.clone());
+        }
+        let body = payload.to_string();
         let mut board = self.lock()?;
         let message = push_message(
             &mut board,
             from,
-            "parent",
+            to,
             &body,
             TeamMessageKind::PermissionRequest,
             None,
         )?;
+        board.commit()?;
+        self.notify(
+            "permission_requested",
+            serde_json::json!({"request_id": message.id, "from": from, "to": to}),
+        );
+        self.wake_target(&message);
         Ok(message.id)
     }
 
@@ -541,7 +1039,7 @@ impl TeamHandle {
             ));
         }
         let requester = request.from.clone();
-        push_message(
+        let decision = push_message(
             &mut board,
             responder,
             &requester,
@@ -549,6 +1047,17 @@ impl TeamHandle {
             TeamMessageKind::PermissionDecision,
             Some(message_id),
         )?;
+        board.commit()?;
+        self.notify(
+            "permission_answered",
+            serde_json::json!({
+                "request_id": message_id,
+                "from": responder,
+                "to": requester,
+                "status": if allow { "allowed" } else { "denied" }
+            }),
+        );
+        self.wake_target(&decision);
         Ok(())
     }
 
@@ -572,7 +1081,7 @@ impl TeamHandle {
         let mut board = self.lock()?;
         let message = board
             .messages
-            .iter_mut()
+            .iter()
             .find(|message| message.id == message_id)
             .ok_or_else(|| TeamError::NotFound(message_id.to_string()))?;
         if message.to != owner {
@@ -581,9 +1090,73 @@ impl TeamHandle {
                 "message belongs to another agent".to_string(),
             ));
         }
-        message.read = true;
-        board.version = board.version.saturating_add(1);
-        Ok(())
+        if !message.read {
+            record_event(&mut board, BoardEvent::MessageRead { id: message_id })?;
+        }
+        board.commit()
+    }
+
+    /// Enforces `TeamTask.write_scopes` when `owner` has in-progress scoped tasks.
+    pub fn check_write_scope(
+        &self,
+        owner: &str,
+        workspace: &Path,
+        path: &Path,
+    ) -> Result<(), TeamError> {
+        let board = self.lock()?;
+        let scopes = board
+            .tasks
+            .values()
+            .filter(|task| {
+                task.status == TeamTaskStatus::InProgress
+                    && task.owner.as_deref() == Some(owner)
+                    && !task.write_scopes.is_empty()
+            })
+            .flat_map(|task| task.write_scopes.iter().cloned())
+            .collect::<Vec<_>>();
+        drop(board);
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        let workspace_norm = canonical_or_lexical(workspace)?;
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            workspace.join(path)
+        };
+        let target_norm = canonical_or_lexical(&candidate)?;
+        let rel = relative_within(&workspace_norm, &target_norm).ok_or_else(|| {
+            TeamError::Conflict(
+                owner.to_string(),
+                format!(
+                    "path {} is outside workspace for scoped task",
+                    path.display()
+                ),
+            )
+        })?;
+        let allowed = scopes.iter().any(|scope| {
+            #[cfg(windows)]
+            {
+                let rel_lower = rel.to_ascii_lowercase();
+                let scope_lower = scope.to_ascii_lowercase();
+                rel_lower == scope_lower || rel_lower.starts_with(&format!("{scope_lower}/"))
+            }
+            #[cfg(not(windows))]
+            {
+                rel == *scope || rel.starts_with(&format!("{scope}/"))
+            }
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err(TeamError::Conflict(
+                owner.to_string(),
+                format!(
+                    "path {rel} is outside assigned write_scopes [{}]",
+                    scopes.join(", ")
+                ),
+            ))
+        }
     }
 
     fn lock(&self) -> Result<BoardAccess<'_>, TeamError> {
@@ -611,9 +1184,171 @@ impl TeamHandle {
             board,
             path: path.as_ref().clone(),
             _lock: lock,
-            errors: self.store_error.clone(),
         })
     }
+}
+
+fn record_event(board: &mut Board, event: BoardEvent) -> Result<(), TeamError> {
+    apply_board_event(board, &event)?;
+    board.journal_seq = board.journal_seq.saturating_add(1);
+    board.pending_events.push(BoardJournalRecord {
+        seq: board.journal_seq,
+        event,
+    });
+    Ok(())
+}
+
+fn apply_board_event(board: &mut Board, event: &BoardEvent) -> Result<(), TeamError> {
+    match event {
+        BoardEvent::TaskAdded { task } => {
+            if board.tasks.contains_key(&task.id) {
+                return Err(TeamError::Store(format!(
+                    "duplicate task {} in team journal",
+                    task.id
+                )));
+            }
+            board.tasks.insert(task.id.clone(), task.clone());
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::DependenciesUpdated {
+            id,
+            dependencies,
+            version,
+        } => {
+            let task = board
+                .tasks
+                .get_mut(id)
+                .ok_or_else(|| TeamError::Store(format!("unknown task {id} in team journal")))?;
+            task.dependencies.clone_from(dependencies);
+            task.version = *version;
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::TaskClaimed { id, owner, version } => {
+            let task = board
+                .tasks
+                .get_mut(id)
+                .ok_or_else(|| TeamError::Store(format!("unknown task {id} in team journal")))?;
+            task.status = TeamTaskStatus::InProgress;
+            task.owner = Some(owner.clone());
+            task.version = *version;
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::TaskReassigned {
+            id,
+            owner,
+            status,
+            version,
+        } => {
+            let task = board
+                .tasks
+                .get_mut(id)
+                .ok_or_else(|| TeamError::Store(format!("unknown task {id} in team journal")))?;
+            task.owner.clone_from(owner);
+            task.status = *status;
+            task.version = *version;
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::TaskEdited {
+            id,
+            subject,
+            description,
+            write_scopes,
+            version,
+        } => {
+            let task = board
+                .tasks
+                .get_mut(id)
+                .ok_or_else(|| TeamError::Store(format!("unknown task {id} in team journal")))?;
+            if let Some(subject) = subject {
+                task.subject.clone_from(subject);
+            }
+            if let Some(description) = description {
+                task.description.clone_from(description);
+            }
+            if let Some(write_scopes) = write_scopes {
+                task.write_scopes.clone_from(write_scopes);
+            }
+            task.version = *version;
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::TaskCompleted { id, version } => {
+            let task = board
+                .tasks
+                .get_mut(id)
+                .ok_or_else(|| TeamError::Store(format!("unknown task {id} in team journal")))?;
+            task.status = TeamTaskStatus::Completed;
+            task.version = *version;
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::TaskReleased { id, version } => {
+            let task = board
+                .tasks
+                .get_mut(id)
+                .ok_or_else(|| TeamError::Store(format!("unknown task {id} in team journal")))?;
+            task.status = TeamTaskStatus::Pending;
+            task.owner = None;
+            task.version = *version;
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::TaskReopened { id, version } => {
+            let task = board
+                .tasks
+                .get_mut(id)
+                .ok_or_else(|| TeamError::Store(format!("unknown task {id} in team journal")))?;
+            task.status = TeamTaskStatus::Pending;
+            task.owner = None;
+            task.version = *version;
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::TaskDeleted { id } => {
+            if board.tasks.remove(id).is_none() {
+                return Err(TeamError::Store(format!(
+                    "unknown task {id} in team journal"
+                )));
+            }
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::MessageSent { message } => {
+            if !is_control_message(message.kind) {
+                let ordinary_count = board
+                    .messages
+                    .iter()
+                    .filter(|existing| !is_control_message(existing.kind))
+                    .count();
+                if ordinary_count >= MAX_MESSAGES {
+                    if let Some(index) = board
+                        .messages
+                        .iter()
+                        .position(|existing| !is_control_message(existing.kind) && existing.read)
+                    {
+                        board.messages.remove(index);
+                    } else {
+                        return Err(TeamError::Overflow("mailbox is full".to_string()));
+                    }
+                }
+            }
+            board.next_message = board.next_message.max(message.id);
+            board.messages.push(message.clone());
+            board.version = board.version.saturating_add(1);
+        }
+        BoardEvent::MessageRead { id } => {
+            let message = board
+                .messages
+                .iter_mut()
+                .find(|existing| existing.id == *id)
+                .ok_or_else(|| TeamError::Store(format!("unknown message {id} in team journal")))?;
+            message.read = true;
+            board.version = board.version.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
+fn is_control_message(kind: TeamMessageKind) -> bool {
+    matches!(
+        kind,
+        TeamMessageKind::PermissionRequest | TeamMessageKind::PermissionDecision
+    )
 }
 
 fn push_message(
@@ -624,16 +1359,24 @@ fn push_message(
     kind: TeamMessageKind,
     in_reply_to: Option<u64>,
 ) -> Result<TeamMessage, TeamError> {
-    if board.messages.len() >= MAX_MESSAGES {
-        if let Some(index) = board.messages.iter().position(|message| message.read) {
-            board.messages.remove(index);
-        } else {
+    if !is_control_message(kind) {
+        let ordinary_count = board
+            .messages
+            .iter()
+            .filter(|message| !is_control_message(message.kind))
+            .count();
+        if ordinary_count >= MAX_MESSAGES
+            && !board
+                .messages
+                .iter()
+                .any(|message| !is_control_message(message.kind) && message.read)
+        {
             return Err(TeamError::Overflow("mailbox is full".to_string()));
         }
     }
-    board.next_message = board.next_message.saturating_add(1);
+    let next_id = board.next_message.saturating_add(1);
     let message = TeamMessage {
-        id: board.next_message,
+        id: next_id,
         from: from.to_string(),
         to: to.to_string(),
         body: body.to_string(),
@@ -641,9 +1384,20 @@ fn push_message(
         kind,
         in_reply_to,
     };
-    board.messages.push(message.clone());
-    board.version = board.version.saturating_add(1);
+    record_event(
+        board,
+        BoardEvent::MessageSent {
+            message: message.clone(),
+        },
+    )?;
     Ok(message)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JournalLine {
+    Record(BoardJournalRecord),
+    Snapshot(Board),
 }
 
 fn journal_path(path: &Path) -> PathBuf {
@@ -651,73 +1405,113 @@ fn journal_path(path: &Path) -> PathBuf {
 }
 
 fn load_board(path: &Path) -> Result<Board, TeamError> {
-    let snapshot = match fs::read(path) {
-        Ok(bytes) => Some(
-            serde_json::from_slice::<Board>(&bytes)
-                .map_err(|error| TeamError::Store(format!("team board is corrupt: {error}")))?,
-        ),
-        Err(_) => None,
+    let mut board = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Board>(&bytes)
+            .map_err(|error| TeamError::Store(format!("team board is corrupt: {error}")))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Board::default(),
+        Err(error) => return Err(TeamError::Store(error.to_string())),
     };
-    let journaled = fs::read_to_string(journal_path(path))
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .rev()
-                .filter_map(|line| serde_json::from_str::<Board>(line).ok())
-                .max_by_key(|board| board.version)
-        });
-    Ok(match (snapshot, journaled) {
-        (Some(snapshot), Some(journaled)) => {
-            if journaled.version >= snapshot.version {
-                journaled
-            } else {
-                snapshot
+    replay_journal_file(&journal_path(path), &mut board)?;
+    Ok(board)
+}
+
+fn replay_journal_file(journal: &Path, board: &mut Board) -> Result<(), TeamError> {
+    let text = match fs::read_to_string(journal) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(TeamError::Store(error.to_string())),
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<JournalLine>(trimmed) {
+            Ok(JournalLine::Record(record)) => {
+                if record.seq <= board.journal_seq {
+                    continue;
+                }
+                if record.seq != board.journal_seq.saturating_add(1) {
+                    return Err(TeamError::Store(format!(
+                        "team journal sequence gap: expected {}, found {}",
+                        board.journal_seq.saturating_add(1),
+                        record.seq
+                    )));
+                }
+                apply_board_event(board, &record.event)?;
+                board.journal_seq = record.seq;
+            }
+            Ok(JournalLine::Snapshot(snapshot)) => {
+                if snapshot.journal_seq > board.journal_seq
+                    || (snapshot.journal_seq == 0
+                        && board.journal_seq == 0
+                        && snapshot.version > board.version)
+                {
+                    *board = snapshot;
+                }
+            }
+            Err(error) => {
+                return Err(TeamError::Store(format!(
+                    "team journal is corrupt: {error}"
+                )));
             }
         }
-        (Some(snapshot), None) => snapshot,
-        (None, Some(journaled)) => journaled,
-        (None, None) => Board::default(),
+    }
+    Ok(())
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), TeamError> {
+    use std::io::Write;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|error| TeamError::Store(error.to_string()))?;
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = target.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temp)
+        .map_err(|error| TeamError::Store(error.to_string()))?;
+    if let Err(error) = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(TeamError::Store(error.to_string()));
+    }
+    drop(file);
+    fs::rename(&temp, target).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        TeamError::Store(error.to_string())
     })
 }
 
-fn save_board(path: &Path, board: &Board) -> Result<(), TeamError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| TeamError::Store(error.to_string()))?;
-    }
+fn save_board(path: &Path, board: &mut Board) -> Result<(), TeamError> {
+    append_journal(path, board)?;
     let bytes =
         serde_json::to_vec_pretty(board).map_err(|error| TeamError::Store(error.to_string()))?;
-    let temp = path.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    fs::write(&temp, bytes).map_err(|error| TeamError::Store(error.to_string()))?;
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| TeamError::Store(error.to_string()))?;
-    }
-    fs::rename(&temp, path).map_err(|error| TeamError::Store(error.to_string()))?;
-    append_journal(path, board)
+    atomic_write_bytes(path, &bytes)
 }
 
-/// Appends one complete board snapshot. The journal is replayed only when it
-/// is at least as new as the snapshot; a >2 MiB journal is compacted to the
-/// latest board so it cannot grow without bound.
-fn append_journal(path: &Path, board: &Board) -> Result<(), TeamError> {
+/// Appends incremental operation records to the team journal. Compacting a >2 MiB
+/// journal writes one authoritative snapshot line matching `board.journal_seq`.
+fn append_journal(path: &Path, board: &mut Board) -> Result<(), TeamError> {
+    use std::io::Write;
     let journal = journal_path(path);
-    let line = serde_json::to_string(board).map_err(|error| TeamError::Store(error.to_string()))?;
     let too_large = fs::metadata(&journal).is_ok_and(|metadata| metadata.len() > 2 * 1024 * 1024);
     if too_large {
-        fs::write(
-            &journal,
-            format!(
-                "{line}
-"
-            ),
-        )
-        .map_err(|error| TeamError::Store(error.to_string()))?;
+        let line =
+            serde_json::to_string(board).map_err(|error| TeamError::Store(error.to_string()))?;
+        atomic_write_bytes(&journal, format!("{line}\n").as_bytes())?;
+        board.pending_events.clear();
+        return Ok(());
+    }
+    if board.pending_events.is_empty() {
         return Ok(());
     }
     let mut file = OpenOptions::new()
@@ -725,8 +1519,219 @@ fn append_journal(path: &Path, board: &Board) -> Result<(), TeamError> {
         .append(true)
         .open(&journal)
         .map_err(|error| TeamError::Store(error.to_string()))?;
-    use std::io::Write;
-    writeln!(file, "{line}").map_err(|error| TeamError::Store(error.to_string()))
+    for record in &board.pending_events {
+        let line =
+            serde_json::to_string(record).map_err(|error| TeamError::Store(error.to_string()))?;
+        writeln!(file, "{line}").map_err(|error| TeamError::Store(error.to_string()))?;
+    }
+    file.flush()
+        .map_err(|error| TeamError::Store(error.to_string()))?;
+    file.sync_all()
+        .map_err(|error| TeamError::Store(error.to_string()))?;
+    board.pending_events.clear();
+    Ok(())
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn canonical_or_lexical(path: &Path) -> Result<PathBuf, TeamError> {
+    if path.exists() {
+        return fs::canonicalize(path)
+            .map(strip_verbatim_prefix)
+            .map_err(|error| {
+                TeamError::Invalid(format!("invalid path {}: {error}", path.display()))
+            });
+    }
+    let mut existing = None;
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    loop {
+        if cursor.exists() {
+            existing = Some(cursor.to_path_buf());
+            break;
+        }
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        let name_str = name.to_string_lossy();
+        if name_str == ".." {
+            return Err(TeamError::Invalid(format!(
+                "path traversal is not allowed: {}",
+                path.display()
+            )));
+        }
+        if name_str != "." {
+            tail.push(name.to_os_string());
+        }
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    let mut base = if let Some(ancestor) = existing {
+        strip_verbatim_prefix(fs::canonicalize(&ancestor).map_err(|error| {
+            TeamError::Invalid(format!("invalid path {}: {error}", ancestor.display()))
+        })?)
+    } else {
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                    normalized.push(component.as_os_str());
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !normalized.pop() {
+                        return Err(TeamError::Invalid(format!(
+                            "path traversal is not allowed: {}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        return Ok(normalized);
+    };
+    for segment in tail.into_iter().rev() {
+        base.push(segment);
+    }
+    Ok(base)
+}
+
+fn relative_within(workspace: &Path, target: &Path) -> Option<String> {
+    let ws_parts = workspace.components().collect::<Vec<_>>();
+    let tg_parts = target.components().collect::<Vec<_>>();
+    if tg_parts.len() < ws_parts.len() {
+        return None;
+    }
+    for (left, right) in ws_parts.iter().zip(tg_parts.iter()) {
+        #[cfg(windows)]
+        let same = left
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy());
+        #[cfg(not(windows))]
+        let same = left == right;
+        if !same {
+            return None;
+        }
+    }
+    let mut rel = Vec::new();
+    for part in &tg_parts[ws_parts.len()..] {
+        if let Component::Normal(segment) = part {
+            rel.push(segment.to_string_lossy().to_string());
+        }
+    }
+    Some(rel.join("/"))
+}
+
+fn normalize_write_scopes(scopes: &[String]) -> Result<Vec<String>, TeamError> {
+    let mut normalized = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in scopes {
+        let cleaned = raw.trim().replace('\\', "/");
+        let cleaned = cleaned.strip_prefix("./").unwrap_or(&cleaned);
+        let cleaned = cleaned.trim_end_matches('/');
+        let has_drive = cleaned
+            .as_bytes()
+            .get(1)
+            .is_some_and(|second| *second == b':')
+            && cleaned
+                .as_bytes()
+                .first()
+                .is_some_and(|first| first.is_ascii_alphabetic());
+        if cleaned.is_empty()
+            || cleaned.starts_with('/')
+            || has_drive
+            || cleaned
+                .split('/')
+                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
+            return Err(TeamError::Invalid(format!(
+                "invalid workspace-relative write scope: {raw}"
+            )));
+        }
+        let scope = cleaned.to_string();
+        if seen.insert(scope.clone()) {
+            normalized.push(scope);
+        }
+    }
+    Ok(normalized)
+}
+
+fn scopes_overlap(left: &str, right: &str) -> bool {
+    left == right
+        || left.starts_with(&format!("{right}/"))
+        || right.starts_with(&format!("{left}/"))
+}
+
+fn project_board(board: &Board) -> BoardProjection {
+    let mut unread = BTreeMap::new();
+    for message in &board.messages {
+        if !message.read {
+            *unread.entry(message.to.clone()).or_insert(0) += 1;
+        }
+    }
+    let tasks: Vec<TeamTask> = board.tasks.values().cloned().collect();
+    let mut write_scope_warnings = BTreeMap::new();
+    for task in &tasks {
+        if !matches!(
+            task.status,
+            TeamTaskStatus::Pending | TeamTaskStatus::InProgress
+        ) || task.write_scopes.is_empty()
+        {
+            continue;
+        }
+        let mut overlaps = Vec::new();
+        for other in &tasks {
+            if other.id == task.id || other.status != TeamTaskStatus::InProgress {
+                continue;
+            }
+            if task.write_scopes.iter().any(|left| {
+                other
+                    .write_scopes
+                    .iter()
+                    .any(|right| scopes_overlap(left, right))
+            }) {
+                overlaps.push(format!("write scopes overlap with {}", other.id));
+            }
+        }
+        if !overlaps.is_empty() {
+            write_scope_warnings.insert(task.id.clone(), overlaps);
+        }
+    }
+    BoardProjection {
+        version: board.version,
+        tasks,
+        unread,
+        write_scope_warnings,
+    }
+}
+
+fn generate_task_id(board: &Board) -> String {
+    static TASK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    loop {
+        let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!("task-{now:x}-{seq}");
+        if !board.tasks.contains_key(&candidate) {
+            return candidate;
+        }
+    }
 }
 
 fn validate_task_id(id: &str) -> Result<(), TeamError> {
@@ -806,6 +1811,7 @@ fn validate_dependencies(
 pub struct TeamTool {
     team: TeamHandle,
     owner: String,
+    aliases: Vec<String>,
 }
 
 impl TeamTool {
@@ -814,7 +1820,25 @@ impl TeamTool {
         Self {
             team,
             owner: owner.into(),
+            aliases: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: impl IntoIterator<Item = String>) -> Self {
+        for alias in aliases {
+            if !alias.is_empty() && alias != self.owner && !self.aliases.contains(&alias) {
+                self.aliases.push(alias);
+            }
+        }
+        self
+    }
+
+    fn all_owners(&self) -> Vec<String> {
+        let mut owners = Vec::with_capacity(1 + self.aliases.len());
+        owners.push(self.owner.clone());
+        owners.extend(self.aliases.iter().cloned());
+        owners
     }
 }
 
@@ -823,19 +1847,21 @@ impl Tool for TeamTool {
         ToolSpec::new(
             ToolSchema::new(
                 "team",
-                "Shared task board, dependency graph, and mailbox for cooperating agents. Claim a task with its current version, complete it as its owner, and message other agents.",
+                "Shared task board, dependency graph, and mailbox for cooperating agents. Add tasks (id is optional and auto-generated if omitted), claim with expected_version (and optional owner for leads), complete or release, delete obsolete tasks, and message other agents.",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["list", "add", "set_dependencies", "claim", "complete", "release", "send", "inbox", "read", "approve", "deny"]
+                            "enum": ["list", "add", "set_dependencies", "claim", "complete", "release", "reassign", "edit", "reopen", "delete", "send", "inbox", "read", "approve", "deny"]
                         },
-                        "id": {"type": "string"},
+                        "id": {"type": "string", "description": "Task ID ([a-z0-9-]). Optional for 'add' (auto-generated when omitted)."},
                         "subject": {"type": "string"},
                         "description": {"type": "string"},
                         "dependencies": {"type": "array", "items": {"type": "string"}},
+                        "write_scopes": {"type": "array", "items": {"type": "string"}},
+                        "owner": {"type": "string", "description": "Assignee name for 'reassign' or optional owner override for 'claim' (team leads only)."},
                         "expected_version": {"type": "integer", "minimum": 1},
                         "to": {"type": "string"},
                         "body": {"type": "string"},
@@ -873,8 +1899,18 @@ impl Tool for TeamTool {
                             .tasks
                             .iter()
                             .map(|task| {
+                                let scopes = if task.write_scopes.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    task.write_scopes.join(",")
+                                };
+                                let warning = projection
+                                    .write_scope_warnings
+                                    .get(&task.id)
+                                    .map(|warnings| format!(" warn=[{}]", warnings.join("; ")))
+                                    .unwrap_or_default();
                                 format!(
-                                    "{} [{}] v{} owner={} deps={} {}",
+                                    "{} [{}] v{} owner={} deps={} scopes={} {}{}",
                                     task.id,
                                     task.status.label(),
                                     task.version,
@@ -884,7 +1920,9 @@ impl Tool for TeamTool {
                                     } else {
                                         task.dependencies.join(",")
                                     },
-                                    task.subject
+                                    scopes,
+                                    task.subject,
+                                    warning
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -893,17 +1931,34 @@ impl Tool for TeamTool {
                     ToolResult::text(context.call_id, text, false)
                 }
                 "add" => {
-                    let id = required_str(&input, "id")?;
+                    let explicit_id = input
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
                     let subject = required_str(&input, "subject")?;
                     let description = input
                         .get("description")
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let dependencies = string_list(&input, "dependencies");
-                    let task = self
-                        .team
-                        .add(&id, &subject, description, &dependencies)
-                        .map_err(tool_error)?;
+                    let write_scopes = string_list(&input, "write_scopes");
+                    let task = match explicit_id {
+                        Some(id) => self.team.add_with_scopes(
+                            id,
+                            &subject,
+                            description,
+                            &dependencies,
+                            &write_scopes,
+                        ),
+                        None => self.team.add_auto_id(
+                            &subject,
+                            description,
+                            &dependencies,
+                            &write_scopes,
+                        ),
+                    }
+                    .map_err(tool_error)?;
                     tool_json(context.call_id, &task)
                 }
                 "set_dependencies" => {
@@ -919,9 +1974,30 @@ impl Tool for TeamTool {
                 "claim" => {
                     let id = required_str(&input, "id")?;
                     let version = required_version(&input)?;
+                    let requested_owner = input
+                        .get("owner")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let target_owner = match requested_owner {
+                        Some(owner)
+                            if owner != self.owner
+                                && !self.aliases.iter().any(|alias| alias == owner) =>
+                        {
+                            if !self.team.is_lead(&self.owner) {
+                                return Err(ToolError::new(
+                                    "only the team lead may claim a task for another owner",
+                                )
+                                .with_code(ErrorCode::InvalidArguments));
+                            }
+                            owner
+                        }
+                        Some(owner) => owner,
+                        None => self.owner.as_str(),
+                    };
                     let task = self
                         .team
-                        .claim(&id, &self.owner, version)
+                        .claim(&id, target_owner, version)
                         .map_err(tool_error)?;
                     tool_json(context.call_id, &task)
                 }
@@ -943,6 +2019,56 @@ impl Tool for TeamTool {
                         .map_err(tool_error)?;
                     tool_json(context.call_id, &task)
                 }
+                "reassign" => {
+                    let id = required_str(&input, "id")?;
+                    let version = required_version(&input)?;
+                    let owner = input.get("owner").and_then(Value::as_str);
+                    let task = self
+                        .team
+                        .reassign(&id, &self.owner, owner, version)
+                        .map_err(tool_error)?;
+                    tool_json(context.call_id, &task)
+                }
+                "edit" => {
+                    let id = required_str(&input, "id")?;
+                    let version = required_version(&input)?;
+                    let subject = input.get("subject").and_then(Value::as_str);
+                    let description = input.get("description").and_then(Value::as_str);
+                    let write_scopes = input
+                        .get("write_scopes")
+                        .is_some()
+                        .then(|| string_list(&input, "write_scopes"));
+                    let task = self
+                        .team
+                        .edit(
+                            &id,
+                            &self.owner,
+                            subject,
+                            description,
+                            write_scopes.as_deref(),
+                            version,
+                        )
+                        .map_err(tool_error)?;
+                    tool_json(context.call_id, &task)
+                }
+                "reopen" => {
+                    let id = required_str(&input, "id")?;
+                    let version = required_version(&input)?;
+                    let task = self
+                        .team
+                        .reopen(&id, &self.owner, version)
+                        .map_err(tool_error)?;
+                    tool_json(context.call_id, &task)
+                }
+                "delete" => {
+                    let id = required_str(&input, "id")?;
+                    let version = input.get("expected_version").and_then(Value::as_u64);
+                    let task = self
+                        .team
+                        .delete(&id, &self.owner, version)
+                        .map_err(tool_error)?;
+                    tool_json(context.call_id, &task)
+                }
                 "send" => {
                     let to = required_str(&input, "to")?;
                     let body = required_str(&input, "body")?;
@@ -953,7 +2079,7 @@ impl Tool for TeamTool {
                     tool_json(context.call_id, &message)
                 }
                 "inbox" => {
-                    let messages = self.team.inbox(&self.owner);
+                    let messages = self.team.inbox_for(&self.all_owners());
                     let text = if messages.is_empty() {
                         "No unread messages.".to_string()
                     } else {
@@ -1065,7 +2191,11 @@ fn string_list(input: &Value, field: &str) -> Vec<String> {
 }
 
 fn tool_error(error: TeamError) -> ToolError {
-    ToolError::new(error.to_string()).with_code(ErrorCode::InvalidArguments)
+    let code = match &error {
+        TeamError::Store(_) => ErrorCode::StoreError,
+        _ => ErrorCode::InvalidArguments,
+    };
+    ToolError::new(error.to_string()).with_code(code)
 }
 
 fn tool_json<T: Serialize>(call_id: aox_types::ToolCallId, value: &T) -> ToolResult {
@@ -1191,8 +2321,228 @@ mod tests {
         assert!(team.answer_permission(request, "other", true).is_err());
         let decision = &team.inbox("child")[0];
         assert_eq!(decision.kind, TeamMessageKind::PermissionDecision);
-        assert_eq!(decision.in_reply_to, Some(request));
+        assert!(decision.in_reply_to == Some(request));
         assert_eq!(decision.body, "allow");
+    }
+
+    #[test]
+    fn write_scopes_normalize_and_warn_on_active_overlaps() {
+        let team = TeamHandle::new();
+        assert!(matches!(
+            team.add_with_scopes("bad1", "Bad", "", &[], &["".to_string()]),
+            Err(TeamError::Invalid(_))
+        ));
+        assert!(matches!(
+            team.add_with_scopes("bad2", "Bad", "", &[], &["/abs/path".to_string()]),
+            Err(TeamError::Invalid(_))
+        ));
+        assert!(matches!(
+            team.add_with_scopes("bad3", "Bad", "", &[], &["../escape".to_string()]),
+            Err(TeamError::Invalid(_))
+        ));
+
+        let t1 = team
+            .add_with_scopes(
+                "t1",
+                "Scope parent",
+                "",
+                &[],
+                &["./crates\\aox-team/".to_string()],
+            )
+            .unwrap();
+        assert_eq!(t1.write_scopes, vec!["crates/aox-team"]);
+        let t2 = team
+            .add_with_scopes(
+                "t2",
+                "Scope child",
+                "",
+                &[],
+                &["crates/aox-team/src".to_string(), "docs/".to_string()],
+            )
+            .unwrap();
+        assert_eq!(t2.write_scopes, vec!["crates/aox-team/src", "docs"]);
+
+        team.claim("t1", "worker-1", t1.version).unwrap();
+        let proj_pending = team.projection();
+        assert!(proj_pending.write_scope_warnings.contains_key("t2"));
+        assert!(!proj_pending.write_scope_warnings.contains_key("t1"));
+
+        let t2_claimed = team.claim("t2", "worker-2", t2.version).unwrap();
+        let proj_both = team.projection();
+        assert_eq!(
+            proj_both.write_scope_warnings["t1"],
+            vec!["write scopes overlap with t2"]
+        );
+        assert_eq!(
+            proj_both.write_scope_warnings["t2"],
+            vec!["write scopes overlap with t1"]
+        );
+
+        team.complete("t2", "worker-2", t2_claimed.version).unwrap();
+        assert!(team.projection().write_scope_warnings.is_empty());
+    }
+
+    #[test]
+    fn reassign_edit_and_reopen_enforce_lead_ownership_and_cas() {
+        let team = TeamHandle::new();
+        let dep = team.add("dep", "Dep", "", &[]).unwrap();
+        let t1 = team
+            .add("t1", "Initial", "Body", &["dep".to_string()])
+            .unwrap();
+
+        assert!(matches!(
+            team.reassign("t1", "worker-a", Some("worker-a"), t1.version),
+            Err(TeamError::Conflict(_, _))
+        ));
+        assert!(matches!(
+            team.reassign("t1", "parent", Some("worker-a"), t1.version),
+            Err(TeamError::Conflict(_, _))
+        ));
+
+        let dep_claimed = team.claim("dep", "worker-b", dep.version).unwrap();
+        team.complete("dep", "worker-b", dep_claimed.version)
+            .unwrap();
+
+        assert!(matches!(
+            team.reassign("t1", "parent", Some("worker-a"), t1.version + 9),
+            Err(TeamError::Version { .. })
+        ));
+        let assigned = team
+            .reassign("t1", "parent", Some("worker-a"), t1.version)
+            .unwrap();
+        assert_eq!(assigned.owner.as_deref(), Some("worker-a"));
+        assert_eq!(assigned.status, TeamTaskStatus::InProgress);
+
+        assert!(matches!(
+            team.edit("t1", "worker-b", Some("Nope"), None, None, assigned.version),
+            Err(TeamError::Conflict(_, _))
+        ));
+        assert!(matches!(
+            team.edit(
+                "t1",
+                "worker-a",
+                None,
+                None,
+                Some(&["crates/aox-team".to_string()]),
+                assigned.version,
+            ),
+            Err(TeamError::Conflict(_, _))
+        ));
+        let worker_edited = team
+            .edit(
+                "t1",
+                "worker-a",
+                Some("Updated"),
+                Some("New desc"),
+                None,
+                assigned.version,
+            )
+            .unwrap();
+        let edited = team
+            .edit(
+                "t1",
+                "parent",
+                None,
+                None,
+                Some(&["crates/aox-team".to_string()]),
+                worker_edited.version,
+            )
+            .unwrap();
+        assert_eq!(edited.subject, "Updated");
+        assert_eq!(edited.description, "New desc");
+        assert_eq!(edited.write_scopes, vec!["crates/aox-team"]);
+
+        let done = team.complete("t1", "worker-a", edited.version).unwrap();
+        assert_eq!(done.status, TeamTaskStatus::Completed);
+
+        assert!(matches!(
+            team.reopen("t1", "worker-b", done.version),
+            Err(TeamError::Conflict(_, _))
+        ));
+        let reopened = team.reopen("t1", "parent", done.version).unwrap();
+        assert_eq!(reopened.status, TeamTaskStatus::Pending);
+        assert_eq!(reopened.owner, None);
+
+        let pending_again = team
+            .reassign("t1", "parent", Some("worker-b"), reopened.version)
+            .unwrap();
+        let unassigned = team
+            .reassign("t1", "parent", None, pending_again.version)
+            .unwrap();
+        assert_eq!(unassigned.status, TeamTaskStatus::Pending);
+        assert_eq!(unassigned.owner, None);
+    }
+
+    #[test]
+    fn durable_journal_rebuilds_board_when_snapshot_is_missing_or_stale() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("team.json");
+        let team = TeamHandle::open(&path);
+
+        let t1 = team
+            .add_with_scopes("t1", "Task 1", "Desc", &[], &["src".to_string()])
+            .unwrap();
+        let t1 = team.claim("t1", "worker", t1.version).unwrap();
+        let t1 = team
+            .edit("t1", "worker", Some("Task 1b"), None, None, t1.version)
+            .unwrap();
+        let t1 = team.complete("t1", "worker", t1.version).unwrap();
+        let _t1 = team.reopen("t1", "parent", t1.version).unwrap();
+        let msg = team.send("worker", "parent", "reopened").unwrap();
+        team.mark_read("parent", msg.id).unwrap();
+        let _msg2 = team.send("worker", "parent", "unread follow-up").unwrap();
+        let req = team.request_permission("worker", "bash", "test").unwrap();
+        team.answer_permission(req, "parent", true).unwrap();
+
+        let expected = team.projection();
+        drop(team);
+
+        std::fs::remove_file(&path).unwrap();
+        let replayed = TeamHandle::replay_journal(&path).unwrap();
+        assert_eq!(replayed, expected);
+
+        let reopened = TeamHandle::open(&path);
+        assert_eq!(reopened.projection(), expected);
+        assert_eq!(reopened.permission_decision(req), Some(true));
+        drop(reopened);
+
+        // Stale snapshot (older journal_seq) must catch up cleanly from journal.
+        std::fs::write(
+            &path,
+            r#"{"tasks":{},"messages":[],"next_message":0,"version":0,"journal_seq":0}"#,
+        )
+        .unwrap();
+        let caught_up = TeamHandle::open(&path);
+        assert_eq!(caught_up.projection(), expected);
+    }
+
+    #[test]
+    fn mailbox_wake_notifies_only_matching_recipient() {
+        #[derive(Debug, Default)]
+        struct Recorder(Mutex<Vec<(String, String)>>);
+
+        impl MailboxWake for Recorder {
+            fn wake(&self, message: &TeamMessage) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((message.to.clone(), message.body.clone()));
+            }
+        }
+
+        let team = TeamHandle::new();
+        let recorder = Arc::new(Recorder::default());
+        team.register_wake("worker-b", recorder.clone());
+
+        team.send("parent", "worker-a", "for-a").unwrap();
+        team.send("parent", "worker-b", "for-b").unwrap();
+        team.unregister_wake("worker-b");
+        team.send("parent", "worker-b", "after-unregister").unwrap();
+
+        assert_eq!(
+            recorder.0.lock().unwrap().as_slice(),
+            &[("worker-b".to_string(), "for-b".to_string())]
+        );
     }
 }
 
@@ -1229,5 +2579,246 @@ mod observer_tests {
                 "message".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn commit_failure_does_not_fire_observer_or_wake() {
+        #[derive(Debug, Default)]
+        struct WakeSpy(Mutex<Vec<String>>);
+        impl MailboxWake for WakeSpy {
+            fn wake(&self, message: &TeamMessage) {
+                self.0.lock().unwrap().push(message.body.clone());
+            }
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("team.json");
+        std::fs::create_dir_all(&path).unwrap(); // directory at file path causes rename failure
+        let team = TeamHandle::open(&path);
+        let lifecycle = Arc::new(Lifecycle::default());
+        let wake = Arc::new(WakeSpy::default());
+        team.set_observer(lifecycle.clone());
+        team.register_wake("parent", wake.clone());
+
+        let err = team.send("worker", "parent", "hello").unwrap_err();
+        assert!(matches!(err, TeamError::Store(_)));
+        assert!(lifecycle.events.lock().unwrap().is_empty());
+        assert!(wake.0.lock().unwrap().is_empty());
+        assert!(team.take_store_error().is_none());
+    }
+
+    #[test]
+    fn permission_messages_are_exempt_from_max_messages_and_wake_target() {
+        #[derive(Debug, Default)]
+        struct WakeSpy(Mutex<Vec<(String, TeamMessageKind)>>);
+        impl MailboxWake for WakeSpy {
+            fn wake(&self, message: &TeamMessage) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((message.to.clone(), message.kind));
+            }
+        }
+
+        let team = TeamHandle::new();
+        let wake = Arc::new(WakeSpy::default());
+        team.register_wake("parent", wake.clone());
+        team.register_wake("lead-child", wake.clone());
+
+        for idx in 0..MAX_MESSAGES {
+            team.send("worker", "other", &format!("msg-{idx}")).unwrap();
+        }
+        assert!(matches!(
+            team.send("worker", "other", "overflow"),
+            Err(TeamError::Overflow(_))
+        ));
+
+        let req_parent = team
+            .request_permission("child-1", "write_file", "needs write")
+            .unwrap();
+        let req_hier = team
+            .request_permission_to("child-2", "lead-child", "shell", "needs shell")
+            .unwrap();
+        team.answer_permission(req_parent, "parent", true).unwrap();
+        team.answer_permission(req_hier, "lead-child", false)
+            .unwrap();
+
+        assert_eq!(team.permission_decision(req_parent), Some(true));
+        assert_eq!(team.permission_decision(req_hier), Some(false));
+        assert_eq!(
+            wake.0.lock().unwrap().as_slice(),
+            &[
+                ("parent".to_string(), TeamMessageKind::PermissionRequest),
+                ("lead-child".to_string(), TeamMessageKind::PermissionRequest),
+            ]
+        );
+
+        // Read permission messages are never evicted by ordinary traffic.
+        team.mark_read("parent", req_parent).unwrap();
+        let first_ordinary = team.inbox("other")[0].id;
+        team.mark_read("other", first_ordinary).unwrap();
+        team.send("worker", "other", "replacement").unwrap();
+        assert_eq!(team.permission_decision(req_parent), Some(true));
+    }
+
+    #[test]
+    fn coordinator_and_registered_lead_can_reassign_and_complete() {
+        let team = TeamHandle::new();
+        let t1 = team.add("t1", "Task 1", "", &[]).unwrap();
+        let assigned = team
+            .reassign("t1", "coordinator", Some("worker-a"), t1.version)
+            .unwrap();
+        let done = team
+            .complete("t1", "coordinator", assigned.version)
+            .unwrap();
+        assert_eq!(done.status, TeamTaskStatus::Completed);
+
+        let reopened = team.reopen("t1", "coordinator", done.version).unwrap();
+        team.register_lead("uuid-coord");
+        let reassigned = team
+            .reassign("t1", "uuid-coord", Some("worker-b"), reopened.version)
+            .unwrap();
+        let done2 = team
+            .complete("t1", "uuid-coord", reassigned.version)
+            .unwrap();
+        assert_eq!(done2.status, TeamTaskStatus::Completed);
+    }
+
+    #[test]
+    fn check_write_scope_enforces_assigned_paths() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let ws = temp.path();
+        std::fs::create_dir_all(ws.join("crates/aox-team/src")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/aox-team-extra/src")).unwrap();
+
+        let team = TeamHandle::new();
+        // No active tasks -> unscoped ok.
+        assert!(team
+            .check_write_scope("worker", ws, Path::new("crates/aox-team-extra/src/lib.rs"))
+            .is_ok());
+
+        let t1 = team
+            .add_with_scopes("t1", "Scoped", "", &[], &["crates/aox-team".to_string()])
+            .unwrap();
+        team.claim("t1", "worker", t1.version).unwrap();
+
+        assert!(team
+            .check_write_scope("worker", ws, Path::new("crates/aox-team/src/new_file.rs"))
+            .is_ok());
+        assert!(team
+            .check_write_scope("worker", ws, &ws.join("crates/aox-team/src/new_file.rs"))
+            .is_ok());
+        assert!(team
+            .check_write_scope("worker", ws, Path::new("crates/aox-team-extra/src/lib.rs"))
+            .is_err());
+        assert!(team
+            .check_write_scope("worker", ws, Path::new("../escape.rs"))
+            .is_err());
+    }
+
+    #[test]
+    fn journal_compaction_over_two_mib_is_atomic_and_replayable() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("team.json");
+        let journal = journal_path(&path);
+        let team = TeamHandle::open(&path);
+        team.add("t1", "Seed", "desc", &[]).unwrap();
+        // Pad journal past 2 MiB with valid snapshot line + whitespace/comment-free replayable padding.
+        let existing = std::fs::read_to_string(&journal).unwrap();
+        let padding = " ".repeat(2 * 1024 * 1024 + 64);
+        std::fs::write(&journal, format!("{existing}{padding}\n")).unwrap();
+
+        team.add("t2", "After Compact", "desc", &[]).unwrap();
+        let compacted = std::fs::read_to_string(&journal).unwrap();
+        assert!(compacted.len() < 10_000, "journal should be compacted");
+        let replayed = TeamHandle::replay_journal(&path).unwrap();
+        assert_eq!(replayed.tasks.len(), 2);
+    }
+
+    fn poll_ready<F: std::future::Future>(future: F) -> F::Output {
+        struct NoopWake;
+        impl std::task::Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = std::task::Waker::from(Arc::new(NoopWake));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let pinned = std::pin::pin!(future);
+        match pinned.poll(&mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("TeamTool future suspended unexpectedly"),
+        }
+    }
+
+    #[test]
+    fn tool_supports_auto_id_explicit_claim_owner_and_delete() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("team.json");
+        let team = TeamHandle::open(&path);
+        let lead_tool = TeamTool::new(team.clone(), "parent");
+        let worker_tool = TeamTool::new(team.clone(), "worker-a");
+        let ctx = ToolContext::new(aox_types::ToolCallId::new("c-team").unwrap(), temp.path());
+
+        let added = poll_ready(lead_tool.execute(
+            json!({"action": "add", "subject": "Auto ID task"}),
+            ctx.clone(),
+        ))
+        .unwrap();
+        let added_json: Value = serde_json::from_str(&added.text_content()).unwrap();
+        let id = added_json["id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("task-"), "{id}");
+
+        let denied = poll_ready(worker_tool.execute(
+            json!({
+                "action": "claim",
+                "id": id,
+                "expected_version": 1,
+                "owner": "worker-b"
+            }),
+            ctx.clone(),
+        ));
+        assert!(denied.is_err());
+
+        let claimed = poll_ready(lead_tool.execute(
+            json!({
+                "action": "claim",
+                "id": id,
+                "expected_version": 1,
+                "owner": "worker-a"
+            }),
+            ctx.clone(),
+        ))
+        .unwrap();
+        let claimed_json: Value = serde_json::from_str(&claimed.text_content()).unwrap();
+        assert_eq!(claimed_json["owner"], "worker-a");
+
+        // Dependency protection prevents deleting a referenced task.
+        let child = poll_ready(lead_tool.execute(
+            json!({
+                "action": "add",
+                "id": "child-task",
+                "subject": "Depends on auto",
+                "dependencies": [id]
+            }),
+            ctx.clone(),
+        ))
+        .unwrap();
+        assert!(!child.is_error);
+        assert!(
+            poll_ready(lead_tool.execute(json!({"action": "delete", "id": id}), ctx.clone()))
+                .is_err()
+        );
+
+        poll_ready(lead_tool.execute(json!({"action": "delete", "id": "child-task"}), ctx.clone()))
+            .unwrap();
+        let deleted = poll_ready(lead_tool.execute(
+            json!({"action": "delete", "id": id, "expected_version": 2}),
+            ctx,
+        ))
+        .unwrap();
+        assert!(!deleted.is_error);
+        assert!(team.tasks().is_empty());
+
+        let replayed = TeamHandle::replay_journal(&path).unwrap();
+        assert!(replayed.tasks.is_empty());
     }
 }

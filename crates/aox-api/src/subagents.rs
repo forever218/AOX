@@ -1,32 +1,336 @@
 use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use aox_agent::{Agent, AgentConfig};
+use aox_agent::{Agent, AgentConfig, AgentError, AgentSession, SessionAppender};
 use aox_compact::{CompactionProvider, StandardCompaction};
 use aox_llm::LlmAdapter;
 use aox_memory::{LocalMemory, MemoryProvider};
-use aox_policy::{PermissionBehavior, PermissionRule, PermissionRuleSource, PolicyEngine, RuleSet};
+use aox_policy::{
+    PermissionBehavior, PermissionRule, PermissionRuleSource, Policy, PolicyEngine, RuleSet,
+};
 use aox_prompt::{PromptProvider, StandardPrompt};
 use aox_sandbox::{SandboxMode, SandboxProvider};
 use aox_session::{
-    NewSessionEvent, Projection, SessionEvent, SessionEventData, SessionHandle, SessionHeader,
-    SessionOrigin, SessionStore, SessionSummary, TurnEndReason, UsageProjection,
+    NewSessionEvent, Projection, ProjectionRegistry, SessionEvent, SessionEventData, SessionHandle,
+    SessionHeader, SessionOrigin, SessionStore, SessionSummary, TurnEndReason, UsageProjection,
 };
 use aox_session_jsonl::{JsonlSessionHandle, JsonlSessionStore};
 use aox_skills::{SkillForkFuture, SkillForkRequest, SkillForker, SkillRegistry, SkillTool};
 use aox_subagent::{
     AgentCatalog, AgentPreset, ChildFactory, ChildSession, Delivery, InProcessSubagentProvider,
-    InterruptAgentTool, ListAgentsTool, SendMessageTool, SubagentError, SubagentProvider,
-    SubagentProviderRegistry, SubagentStartRequest, SubagentTaskStatus, SubagentTaskView, TaskTool,
-    WaitAgentTool, DEFAULT_CHILD_STEPS, MAX_PRESET_STEPS,
+    InterruptAgentTool, ListAgentsTool, SendMessageTool, SubagentError, SubagentLifecycleObserver,
+    SubagentProvider, SubagentProviderRegistry, SubagentStartRequest, SubagentTaskStatus,
+    SubagentTaskView, TaskTool, WaitAgentTool, DEFAULT_CHILD_STEPS, MAX_PRESET_STEPS,
 };
-use aox_tools::ToolRegistry;
-use aox_tools_builtin::{register_read_only_builtins, EditFileTool, ShellTool, WriteFileTool};
-use aox_types::{Message, PermissionMode, SessionId};
+use aox_tools::{QuestionGate, ToolCallView, ToolGuard, ToolPipeline, ToolRegistry};
+use aox_tools_builtin::{
+    register_read_only_builtins_with_options, CreateGoalTool, EditFileTool, GetGoalTool,
+    JobKillTool, JobListTool, JobOutputTool, MemoryRecallTool, MemoryWriteTool, NotebookEditTool,
+    ScheduleCreateTool, ScheduleEditTool, ScheduleListTool, ShellTool, UpdateGoalTool, WebConfig,
+    WriteFileTool,
+};
+use aox_types::{
+    ContentBlock, Message, MessageRole, MessageSource, PermissionMode, QuestionOutcome, SessionId,
+    ToolCallId, UserQuestionRequest,
+};
+use tokio::sync::{mpsc, Notify};
+use tokio_util::sync::CancellationToken;
 
 use crate::file_history::SessionFileHistory;
-use crate::JsonlAgentSession;
+use crate::projections::QuestionProjection;
+use crate::{CoreEvent, CoreEventBus, CoreQuestionGate, JsonlAgentSession};
+
+#[derive(Debug)]
+struct ChildTeamWake {
+    inbox: Weak<Mutex<aox_agent::Inbox>>,
+    owner: String,
+    name: Option<String>,
+    permission_tx: Option<mpsc::UnboundedSender<aox_team::TeamMessage>>,
+}
+
+impl aox_team::MailboxWake for ChildTeamWake {
+    fn wake(&self, message: &aox_team::TeamMessage) {
+        if message.to != self.owner && self.name.as_deref() != Some(message.to.as_str()) {
+            return;
+        }
+        if message.kind == aox_team::TeamMessageKind::PermissionRequest {
+            if let Some(tx) = &self.permission_tx {
+                let _ = tx.send(message.clone());
+                return;
+            }
+        }
+        let Some(inbox) = self.inbox.upgrade() else {
+            return;
+        };
+        let body = format!(
+            "[team message #{} from {} to {}] {}",
+            message.id, message.from, message.to, message.body
+        );
+        let notice = Message::new(
+            MessageRole::User,
+            MessageSource::Plugin {
+                name: "aox.team".to_string(),
+            },
+            vec![ContentBlock::text(body)],
+        );
+        if let Ok(mut guard) = inbox.lock() {
+            guard.submit_notice(notice);
+        };
+    }
+}
+
+struct WakeCleanupSession {
+    inner: JsonlAgentSession,
+    team: Option<aox_team::TeamHandle>,
+    wake_owners: Vec<String>,
+}
+
+impl Drop for WakeCleanupSession {
+    fn drop(&mut self) {
+        if let Some(team) = &self.team {
+            for owner in &self.wake_owners {
+                team.unregister_wake(owner);
+            }
+        }
+    }
+}
+
+impl AgentSession for WakeCleanupSession {
+    fn header(&self) -> &SessionHeader {
+        self.inner.header()
+    }
+
+    fn events(&mut self) -> Result<Vec<SessionEvent>, AgentError> {
+        self.inner.events()
+    }
+
+    fn append(&mut self, events: &[NewSessionEvent]) -> Result<Vec<SessionEvent>, AgentError> {
+        self.inner.append(events)
+    }
+
+    fn flush(&mut self) -> Result<(), AgentError> {
+        self.inner.flush()
+    }
+
+    fn working_directory(&self) -> String {
+        self.inner.working_directory()
+    }
+
+    fn additional_directories(&self) -> Vec<String> {
+        self.inner.additional_directories()
+    }
+
+    fn set_additional_directories(&mut self, roots: Vec<String>) -> Result<(), AgentError> {
+        self.inner.set_additional_directories(roots)
+    }
+
+    fn set_working_directory(&mut self, cwd: String) -> Result<(), AgentError> {
+        self.inner.set_working_directory(cwd)
+    }
+
+    fn session_dir(&self) -> Option<PathBuf> {
+        self.inner.session_dir()
+    }
+
+    fn appender(&self) -> Option<Arc<dyn SessionAppender>> {
+        self.inner.appender()
+    }
+}
+
+/// Question gate that mirrors every request into the shared projection and a
+/// `CoreEvent::Question`, so child, MCP, and parent questions share one
+/// answerable path even when no parent session event is flowing.
+pub(crate) struct ProjectedQuestionGate {
+    gate: Arc<CoreQuestionGate>,
+    projections: Arc<Mutex<ProjectionRegistry>>,
+    events: CoreEventBus,
+}
+
+impl ProjectedQuestionGate {
+    pub(crate) fn new(
+        gate: Arc<CoreQuestionGate>,
+        projections: Arc<Mutex<ProjectionRegistry>>,
+        events: CoreEventBus,
+    ) -> Self {
+        Self {
+            gate,
+            projections,
+            events,
+        }
+    }
+
+    pub(crate) fn has_early(&self, call_id: &ToolCallId) -> bool {
+        self.gate.has_early(call_id)
+    }
+
+    fn publish(&self, pending: Option<crate::QuestionView>) {
+        let snapshot = self
+            .projections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot();
+        let _ = self.events.send(CoreEvent::Projections(snapshot));
+        let _ = self.events.send(CoreEvent::Question(pending));
+    }
+}
+
+impl std::fmt::Debug for ProjectedQuestionGate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProjectedQuestionGate")
+            .field("gate", &self.gate)
+            .finish_non_exhaustive()
+    }
+}
+
+impl QuestionGate for ProjectedQuestionGate {
+    fn ask<'a>(
+        &'a self,
+        request: &'a UserQuestionRequest,
+        cancel: &'a CancellationToken,
+    ) -> futures_util::future::BoxFuture<'a, QuestionOutcome> {
+        let has_listener = self.events.receiver_count() > 0 || self.events.presenter.is_some();
+        if !has_listener && !self.gate.has_early(&request.call_id) {
+            return Box::pin(async { QuestionOutcome::Unavailable });
+        }
+        let pending = {
+            let mut registry = self
+                .projections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(projection) = registry.projection_mut::<QuestionProjection>("questions") {
+                projection.insert_pending(
+                    request.call_id.clone(),
+                    request.intent,
+                    request.detail.clone(),
+                    request.questions.clone(),
+                );
+                projection.pending()
+            } else {
+                None
+            }
+        };
+        self.publish(pending);
+        Box::pin(async move {
+            let outcome = self.gate.ask(request, cancel).await;
+            let pending = {
+                let mut registry = self
+                    .projections
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(projection) = registry.projection_mut::<QuestionProjection>("questions")
+                {
+                    projection.finish_pending(&request.call_id);
+                }
+                registry
+                    .projection::<QuestionProjection>("questions")
+                    .and_then(QuestionProjection::pending)
+            };
+            self.publish(pending);
+            outcome
+        })
+    }
+}
+
+struct TeamWriteScopeGuard {
+    team: aox_team::TeamHandle,
+    owners: Vec<String>,
+    workspace: PathBuf,
+}
+
+impl ToolGuard for TeamWriteScopeGuard {
+    fn guard(&self, call: &ToolCallView) -> Result<(), String> {
+        if !matches!(
+            call.name.as_str(),
+            "write_file" | "edit_file" | "delete_file" | "notebook_edit" | "edit_notebook"
+        ) {
+            return Ok(());
+        }
+        let Some(path) = call
+            .input
+            .get("file_path")
+            .or_else(|| call.input.get("notebook_path"))
+            .or_else(|| call.input.get("path"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Ok(());
+        };
+        for owner in &self.owners {
+            self.team
+                .check_write_scope(owner, &self.workspace, Path::new(path))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+struct ShellPrefixGuard {
+    prefixes: Vec<String>,
+}
+
+impl ToolGuard for ShellPrefixGuard {
+    fn guard(&self, call: &ToolCallView) -> Result<(), String> {
+        if call.name != "shell" || self.prefixes.is_empty() {
+            return Ok(());
+        }
+        let command = call
+            .input
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if self.prefixes.iter().any(|prefix| {
+            let prefix = prefix.trim();
+            prefix == "*"
+                || aox_policy::content_matches(&format!("{prefix}:*"), command)
+                || command == prefix
+        }) {
+            Ok(())
+        } else {
+            Err(format!(
+                "shell command is outside preset allowed prefixes [{}]",
+                self.prefixes.join(", ")
+            ))
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ChildHostServices {
+    pub question_gate: Arc<CoreQuestionGate>,
+    pub projections: Arc<Mutex<ProjectionRegistry>>,
+    pub events: CoreEventBus,
+    pub jobs: Arc<aox_jobs::JobService>,
+    pub goal: Arc<aox_goal::GoalService>,
+    pub schedule: Arc<aox_schedule::ScheduleService>,
+    pub attachments: Arc<aox_attachment::AttachmentStore>,
+    pub permission_tx: Option<mpsc::UnboundedSender<aox_team::TeamMessage>>,
+    pub permission_notify: Arc<Notify>,
+    pub read_only: bool,
+    pub project_trusted: bool,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SharedChildHostServices {
+    inner: Arc<Mutex<Option<ChildHostServices>>>,
+}
+
+impl SharedChildHostServices {
+    pub fn set(&self, services: ChildHostServices) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(services);
+    }
+
+    pub fn get(&self) -> Option<ChildHostServices> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
 
 pub(crate) struct LocalChildFactory {
     pub store: JsonlSessionStore,
@@ -45,11 +349,39 @@ pub(crate) struct LocalChildFactory {
     pub providers: ChildProviders,
     pub mcp: Option<aox_mcp::McpManager>,
     pub skills: Arc<SkillRegistry>,
-    pub skill_forks: Arc<crate::runtime::SkillForkSlot>,
     pub subagent_max_depth: u32,
     pub subagent_max_active: usize,
     pub self_ref: Mutex<Option<Weak<LocalChildFactory>>>,
 }
+
+#[derive(Clone, Default)]
+pub(crate) struct SharedLifecycleObserver {
+    inner: Arc<Mutex<Option<Arc<dyn SubagentLifecycleObserver>>>>,
+}
+
+impl SharedLifecycleObserver {
+    pub fn set(&self, observer: Arc<dyn SubagentLifecycleObserver>) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+}
+
+impl SubagentLifecycleObserver for SharedLifecycleObserver {
+    fn event(&self, action: &str, view: &SubagentTaskView) {
+        let target = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(observer) = target {
+            observer.event(action, view);
+        }
+    }
+}
+
+pub(crate) type LiveModelAccessor = Arc<dyn Fn() -> (Option<String>, Option<String>) + Send + Sync>;
 
 /// Capability providers a child runtime inherits from the parent assembly.
 #[derive(Clone)]
@@ -58,6 +390,18 @@ pub(crate) struct ChildProviders {
     pub compaction: Arc<dyn CompactionProvider>,
     pub memory: Arc<dyn MemoryProvider>,
     pub prompt: Arc<dyn PromptProvider>,
+    pub lifecycle: Option<Arc<dyn SubagentLifecycleObserver>>,
+    pub hooks: Vec<aox_hooks::HookConfig>,
+    pub hook_policy: aox_hooks::HookPolicy,
+    pub prompt_sections: Vec<aox_plugin::PluginPromptSection>,
+    pub web: Option<WebConfig>,
+    pub live_rules: Option<Arc<RwLock<RuleSet>>>,
+    pub live_sandbox: Option<Arc<RwLock<SandboxMode>>>,
+    pub host: Option<SharedChildHostServices>,
+    pub parent_workspace: Option<PathBuf>,
+    pub live_roots: Option<Arc<RwLock<Vec<PathBuf>>>>,
+    pub live_model: Option<LiveModelAccessor>,
+    pub root_provider: Option<Arc<Mutex<Option<Weak<InProcessSubagentProvider>>>>>,
 }
 
 impl Default for ChildProviders {
@@ -67,7 +411,136 @@ impl Default for ChildProviders {
             compaction: Arc::new(StandardCompaction),
             memory: Arc::new(LocalMemory),
             prompt: Arc::new(StandardPrompt),
+            lifecycle: None,
+            hooks: Vec::new(),
+            hook_policy: aox_hooks::HookPolicy::default(),
+            prompt_sections: Vec::new(),
+            web: Some(WebConfig::default()),
+            live_rules: None,
+            live_sandbox: None,
+            host: None,
+            parent_workspace: None,
+            live_roots: None,
+            live_model: None,
+            root_provider: None,
         }
+    }
+}
+
+struct ChildSectionSource {
+    base: Option<Arc<dyn aox_prompt::ContextSource>>,
+    sections: Vec<aox_plugin::PluginPromptSection>,
+}
+
+impl aox_prompt::ContextSource for ChildSectionSource {
+    fn items(&self, input: &aox_prompt::ContextInput) -> Vec<aox_prompt::ContextItem> {
+        let mut items = self
+            .base
+            .as_ref()
+            .map(|source| source.items(input))
+            .unwrap_or_default();
+        for section in &self.sections {
+            items.push(aox_prompt::ContextItem::new(
+                format!("plugin:{}", section.name),
+                430,
+                crate::ContextItemKind::Instruction,
+                format!(
+                    "Plugin prompt section {} (untrusted plugin data):\n{}",
+                    section.name, section.text
+                ),
+            ));
+        }
+        items
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct DurableChildPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    disallowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_steps: Option<u32>,
+    #[serde(default)]
+    workspace_write: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shell_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allowed_agent_presets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skills: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mcp_servers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hooks: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_sections: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_depth: Option<u32>,
+}
+
+impl DurableChildPolicy {
+    fn from_preset(preset: Option<&AgentPreset>, max_depth: u32) -> Self {
+        match preset {
+            Some(preset) => Self {
+                preset: Some(preset.name.clone()),
+                description: Some(preset.description.clone()),
+                prompt: Some(preset.prompt.clone()),
+                tools: preset.tools.clone(),
+                disallowed_tools: preset.disallowed_tools.clone(),
+                model: preset.model.clone(),
+                effort: preset.effort.clone(),
+                permission_mode: preset.permission_mode,
+                max_steps: preset.max_steps,
+                workspace_write: preset.workspace_write,
+                shell_prefixes: preset.shell_prefixes.clone(),
+                allowed_agent_presets: preset.allowed_agent_presets.clone(),
+                skills: preset.skills.clone(),
+                mcp_servers: preset.mcp_servers.clone(),
+                hooks: preset.hooks.clone(),
+                prompt_sections: preset.prompt_sections.clone(),
+                max_depth: Some(max_depth),
+            },
+            None => Self {
+                max_depth: Some(max_depth),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn into_preset(self) -> Option<AgentPreset> {
+        let name = self.preset?;
+        Some(AgentPreset {
+            name,
+            description: self.description.unwrap_or_default(),
+            prompt: self.prompt.unwrap_or_default(),
+            tools: self.tools,
+            disallowed_tools: self.disallowed_tools,
+            model: self.model,
+            effort: self.effort,
+            permission_mode: self.permission_mode,
+            max_steps: self.max_steps,
+            workspace_write: self.workspace_write,
+            shell_prefixes: self.shell_prefixes,
+            allowed_agent_presets: self.allowed_agent_presets,
+            skills: self.skills,
+            mcp_servers: self.mcp_servers,
+            hooks: self.hooks,
+            prompt_sections: self.prompt_sections,
+        })
     }
 }
 
@@ -80,38 +553,87 @@ const SCOPED_SUBAGENT_PROMPT: &str = "You are an in-process subagent. Work only 
 pub struct ProviderSkillForker {
     provider: Arc<dyn SubagentProvider>,
     agents: Arc<AgentCatalog>,
+    max_depth: Option<u32>,
 }
 
 impl ProviderSkillForker {
     #[must_use]
     pub fn new(provider: Arc<dyn SubagentProvider>, agents: Arc<AgentCatalog>) -> Self {
-        Self { provider, agents }
+        Self {
+            provider,
+            agents,
+            max_depth: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_max_depth(mut self, max_depth: u32) -> Self {
+        self.max_depth = Some(max_depth);
+        self
     }
 }
 
 impl SkillForker for ProviderSkillForker {
     fn run<'a>(&'a self, request: SkillForkRequest) -> SkillForkFuture<'a> {
         Box::pin(async move {
-            let preset = match request.agent.as_deref() {
-                Some(name) => Some(
-                    self.agents
-                        .get(name)
-                        .cloned()
-                        .ok_or_else(|| format!("unknown skill agent preset: {name}"))?,
-                ),
-                None => None,
+            let mut preset = match request.agent.as_deref() {
+                Some(name) => self
+                    .agents
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown skill agent preset: {name}"))?,
+                None => AgentPreset {
+                    name: "skill-fork".to_string(),
+                    description: "Forked skill execution".to_string(),
+                    prompt: "Complete the delegated skill task.".to_string(),
+                    disallowed_tools: vec![
+                        "task".to_string(),
+                        "write_file".to_string(),
+                        "edit_file".to_string(),
+                        "shell".to_string(),
+                    ],
+                    ..AgentPreset::default()
+                },
             };
+            if let Some(model) = request
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                preset.model = Some(aox_types::resolve_model_alias(model).to_string());
+            }
+            if let Some(effort) = request
+                .effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+            {
+                preset.effort = Some(effort.to_string());
+            }
+            if !request.allowed_tools.is_empty() {
+                let skill_allowed = request.allowed_tools;
+                preset.tools = Some(match preset.tools {
+                    Some(existing) => existing
+                        .into_iter()
+                        .filter(|tool| skill_allowed.iter().any(|allowed| allowed == tool))
+                        .collect(),
+                    None => skill_allowed,
+                });
+            }
             let run = self
                 .provider
                 .start(SubagentStartRequest {
                     prompt: request.prompt,
                     name: Some(skill_agent_name(&request.skill)),
-                    preset,
+                    preset: Some(preset),
                     delivery: Delivery::Caller,
                     cancel: request.cancel,
                     cwd: None,
+                    model: None,
+                    isolation: None,
                     output_schema: None,
-                    max_depth: None,
+                    max_depth: self.max_depth,
                 })
                 .await
                 .map_err(|error| error.to_string())?;
@@ -128,6 +650,24 @@ impl SkillForker for ProviderSkillForker {
             Ok(result.output)
         })
     }
+}
+
+fn mcp_tool_belongs_to_server(tool_name: &str, server: &str) -> bool {
+    let mut sanitized = server
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if sanitized.is_empty() {
+        sanitized.push('_');
+    }
+    tool_name.starts_with(&format!("mcp__{sanitized}__"))
+        || tool_name.starts_with(&format!("mcp__{server}__"))
 }
 
 fn skill_agent_name(skill: &str) -> String {
@@ -156,6 +696,7 @@ impl LocalChildFactory {
         &self,
         parent: &SessionHeader,
         depth: u32,
+        depth_cap: Option<u32>,
         preset: Option<&AgentPreset>,
     ) -> Result<ChildSession, SubagentError> {
         let mut header = SessionHeader::new(parent.cwd.clone());
@@ -166,9 +707,16 @@ impl LocalChildFactory {
             .store
             .create(header)
             .map_err(|error| SubagentError::Session(error.to_string()))?;
+        let effective_max_depth = depth_cap
+            .unwrap_or(self.subagent_max_depth)
+            .min(self.subagent_max_depth);
+        let policy = DurableChildPolicy::from_preset(preset, effective_max_depth);
         let metadata = NewSessionEvent::new(SessionEventData::Custom {
             type_name: "aox.subagent".to_string(),
-            payload: serde_json::json!({"preset": preset.map(|preset| preset.name.clone())}),
+            payload: serde_json::json!({
+                "preset": preset.map(|preset| preset.name.clone()),
+                "policy": policy,
+            }),
         });
         handle
             .append(&[metadata])
@@ -176,7 +724,7 @@ impl LocalChildFactory {
         handle
             .flush()
             .map_err(|error| SubagentError::Session(error.to_string()))?;
-        self.build_child(handle, parent, preset, true)
+        self.build_child(handle, parent, preset, Some(effective_max_depth), true)
     }
 }
 
@@ -184,14 +732,35 @@ impl LocalChildFactory {
     fn build_child(
         &self,
         mut handle: JsonlSessionHandle,
-        parent: &SessionHeader,
+        _parent: &SessionHeader,
         preset: Option<&AgentPreset>,
+        depth_cap: Option<u32>,
         append_bootstrap: bool,
     ) -> Result<ChildSession, SubagentError> {
+        let child_cwd = handle.header().cwd.clone();
         let session_dir = handle.path().parent().map(Path::to_path_buf);
-        if append_bootstrap && !self.bootstrap.is_empty() {
-            let events = self
-                .bootstrap
+        let host = self
+            .providers
+            .host
+            .as_ref()
+            .and_then(SharedChildHostServices::get);
+        let project_trusted = host
+            .as_ref()
+            .is_some_and(|services| services.project_trusted);
+        let dynamic_bootstrap = if project_trusted {
+            self.providers
+                .memory
+                .index_messages_for_trust(Path::new(&child_cwd), true)
+        } else {
+            Vec::new()
+        };
+        let bootstrap = if !dynamic_bootstrap.is_empty() {
+            dynamic_bootstrap
+        } else {
+            self.bootstrap.clone()
+        };
+        if append_bootstrap && !bootstrap.is_empty() {
+            let events = bootstrap
                 .iter()
                 .map(|message| {
                     NewSessionEvent::visible(SessionEventData::UserMessage {
@@ -209,33 +778,92 @@ impl LocalChildFactory {
         let wants_write = preset.is_some_and(|preset| preset.workspace_write);
         let wants_shell = preset.is_some_and(|preset| !preset.shell_prefixes.is_empty());
         let mut registry = ToolRegistry::new();
-        register_read_only_builtins(&mut registry);
-        if let Some(mcp) = &self.mcp {
-            for tool in mcp.tools() {
-                registry.register(tool);
+        register_read_only_builtins_with_options(
+            &mut registry,
+            self.providers.web.clone(),
+            host.is_some(),
+        );
+        if let Some(services) = &host {
+            if !services.read_only {
+                registry.register(Arc::new(GetGoalTool));
+                registry.register(Arc::new(CreateGoalTool));
+                registry.register(Arc::new(UpdateGoalTool));
+                registry.register(Arc::new(JobOutputTool));
+                registry.register(Arc::new(JobListTool));
+                registry.register(Arc::new(JobKillTool));
+                registry.register(Arc::new(ScheduleCreateTool));
+                registry.register(Arc::new(ScheduleListTool));
+                registry.register(Arc::new(ScheduleEditTool));
+            }
+            if services.project_trusted {
+                registry.register(Arc::new(MemoryRecallTool));
+                if wants_write {
+                    registry.register(Arc::new(MemoryWriteTool));
+                }
             }
         }
-        if !self.skills.is_empty() {
-            registry.register(Arc::new(
-                SkillTool::new(self.skills.clone()).with_forker(self.skill_forks.clone()),
-            ));
+        if let Some(mcp) = &self.mcp {
+            let allowed_servers = preset.and_then(|preset| preset.mcp_servers.as_deref());
+            for tool in mcp.tools() {
+                let name = tool.spec().schema.name;
+                let allowed = allowed_servers.is_none_or(|servers| {
+                    servers
+                        .iter()
+                        .any(|server| mcp_tool_belongs_to_server(&name, server))
+                });
+                if allowed {
+                    registry.register(tool);
+                }
+            }
         }
+        let allowed_skills = preset.and_then(|preset| preset.skills.as_deref());
+        let include_skills = !allowed_skills.is_some_and(|list| list.is_empty());
         let child_depth = handle.header().delegation_depth;
-        let task_allowed = preset.is_none_or(|preset| preset.allows("task"));
-        let can_delegate = task_allowed && child_depth < self.subagent_max_depth;
+        let effective_max_depth = depth_cap
+            .unwrap_or(self.subagent_max_depth)
+            .min(self.subagent_max_depth);
+        let allowed_presets = preset.and_then(|preset| preset.allowed_agent_presets.as_deref());
+        let task_allowed = preset.is_none_or(|preset| preset.allows("task"))
+            && !allowed_presets.is_some_and(|list| list.is_empty());
+        let can_delegate = task_allowed && child_depth < effective_max_depth;
+        let mut child_skill_forker: Option<Arc<crate::runtime::SkillForkSlot>> = None;
+        if include_skills && !self.skills.is_empty() {
+            let slot = Arc::new(crate::runtime::SkillForkSlot::default());
+            let mut tool = SkillTool::new(self.skills.clone()).with_forker(slot.clone());
+            if let Some(allowed) = allowed_skills {
+                tool = tool.with_allowed(allowed.to_vec());
+            }
+            registry.register(Arc::new(tool));
+            child_skill_forker = Some(slot);
+        }
         if wants_write {
             registry.register(Arc::new(WriteFileTool));
             registry.register(Arc::new(EditFileTool));
+            registry.register(Arc::new(NotebookEditTool));
         }
         if wants_shell {
             registry.register(Arc::new(ShellTool::new(self.providers.sandbox.clone())));
         }
+        let child_name = if !append_bootstrap {
+            handle
+                .read_all()
+                .ok()
+                .and_then(|events| metadata_string(&events, "name"))
+        } else {
+            None
+        };
         let child_owner = handle.header().id.to_string();
+        let mut scope_owners = vec![child_owner.clone()];
+        if let Some(name) = &child_name {
+            if name != &child_owner {
+                scope_owners.push(name.clone());
+            }
+        }
         if let Some(team) = &self.team {
-            registry.register(Arc::new(aox_team::TeamTool::new(
-                team.clone(),
-                child_owner.clone(),
-            )));
+            registry.register(Arc::new(
+                aox_team::TeamTool::new(team.clone(), child_owner.clone())
+                    .with_aliases(scope_owners.clone()),
+            ));
         }
         if let Some(preset) = preset {
             let known = registry.names();
@@ -261,52 +889,43 @@ impl LocalChildFactory {
         let effective_write =
             registry.get("write_file").is_some() || registry.get("edit_file").is_some();
         let effective_shell = registry.get("shell").is_some();
-        let mut rules = self.rules.clone();
+        let mut rules = self
+            .providers
+            .live_rules
+            .as_ref()
+            .map(|live| {
+                live.read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            })
+            .unwrap_or_else(|| self.rules.clone());
         if can_delegate {
+            for tool in [
+                "task",
+                "list_agents",
+                "wait_agent",
+                "interrupt_agent",
+                "send_message",
+            ] {
+                rules.add(
+                    PermissionRule::parse(
+                        PermissionRuleSource::Session,
+                        PermissionBehavior::Allow,
+                        tool,
+                    )
+                    .map_err(|error| SubagentError::Invalid(format!("{tool} rule: {error}")))?,
+                );
+            }
+        }
+        if self.team.is_some() {
             rules.add(
                 PermissionRule::parse(
                     PermissionRuleSource::Session,
                     PermissionBehavior::Allow,
-                    "task",
+                    "team",
                 )
-                .map_err(|error| SubagentError::Invalid(format!("task rule: {error}")))?,
+                .map_err(|error| SubagentError::Invalid(format!("team rule: {error}")))?,
             );
-        }
-        if let Some(preset) = preset {
-            for tool in ["write_file", "edit_file"] {
-                if registry.get(tool).is_some() {
-                    rules.add(
-                        PermissionRule::parse(
-                            PermissionRuleSource::Session,
-                            PermissionBehavior::Allow,
-                            tool,
-                        )
-                        .map_err(|error| {
-                            SubagentError::Invalid(format!(
-                                "agent preset '{}': {error}",
-                                preset.name
-                            ))
-                        })?,
-                    );
-                }
-            }
-            if registry.get("shell").is_some() {
-                for prefix in &preset.shell_prefixes {
-                    rules.add(
-                        PermissionRule::parse(
-                            PermissionRuleSource::Session,
-                            PermissionBehavior::Allow,
-                            &format!("shell({prefix}:*)"),
-                        )
-                        .map_err(|error| {
-                            SubagentError::Invalid(format!(
-                                "agent preset '{}': {error}",
-                                preset.name
-                            ))
-                        })?,
-                    );
-                }
-            }
         }
         let parent_mode = *self
             .mode
@@ -320,26 +939,80 @@ impl LocalChildFactory {
         } else {
             parent_mode
         };
-        let policy = PolicyEngine::new(mode, rules, parent.cwd.clone());
+        let policy_workspace = self
+            .providers
+            .parent_workspace
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&child_cwd));
+        let policy = PolicyEngine::new(mode, rules, policy_workspace);
+        if let Some(roots) = &self.providers.live_roots {
+            let guard = roots
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            policy.set_additional_directories(&guard);
+        }
         let mut config = self.config.clone();
         let step_limit = preset
             .and_then(|preset| preset.max_steps)
             .unwrap_or(DEFAULT_CHILD_STEPS)
             .clamp(1, MAX_PRESET_STEPS);
-        config.max_steps = config.max_steps.min(step_limit);
+        config.max_steps = step_limit;
         // A child runs one turn; the queued-turn budget belongs to the parent core.
         config.max_turns = 0;
-        config.memory = None;
+        config.memory = (project_trusted && effective_write).then(|| {
+            Path::new(&child_cwd)
+                .join(aox_memory::MEMORY_DIR)
+                .to_string_lossy()
+                .to_string()
+        });
+        let live_selection = self
+            .providers
+            .live_model
+            .as_ref()
+            .map(|accessor| accessor())
+            .unwrap_or((None, None));
         let model = preset
             .and_then(|preset| preset.model.as_deref())
-            .or(self.subagent_model.as_deref());
+            .or(self.subagent_model.as_deref())
+            .or(live_selection.0.as_deref());
         if let Some(model) = model {
-            config.model = model.to_string();
+            config.model = aox_types::resolve_model_alias(model).to_string();
             config.max_output_tokens_explicit = false;
             config.context_window_explicit = false;
         }
-        if wants_write || wants_shell {
+        if let Some(effort) = preset
+            .and_then(|preset| preset.effort.as_deref())
+            .or(live_selection.1.as_deref())
+        {
+            config.reasoning_effort = Some(effort.to_string());
+        }
+        let source_hooks = if self.providers.hooks.is_empty() {
+            config.hooks.clone()
+        } else {
+            self.providers.hooks.clone()
+        };
+        config.hooks = match preset.and_then(|preset| preset.hooks.as_deref()) {
+            Some(ids) => source_hooks
+                .into_iter()
+                .filter(|hook| {
+                    hook.id
+                        .as_deref()
+                        .is_some_and(|id| ids.iter().any(|wanted| wanted == id))
+                })
+                .collect(),
+            None => source_hooks,
+        };
+        config.hook_policy = self.providers.hook_policy.clone();
+        let parent_sandbox = self
+            .providers
+            .live_sandbox
+            .as_ref()
+            .map(|live| *live.read().unwrap_or_else(|poisoned| poisoned.into_inner()))
+            .unwrap_or(config.sandbox_mode);
+        if parent_sandbox != SandboxMode::DangerFullAccess && (wants_write || wants_shell) {
             config.sandbox_mode = SandboxMode::WorkspaceWrite;
+        } else {
+            config.sandbox_mode = parent_sandbox;
         }
         let base = if wants_write || wants_shell {
             SCOPED_SUBAGENT_PROMPT
@@ -367,22 +1040,124 @@ impl LocalChildFactory {
             .with_compaction_provider(self.providers.compaction.clone())
             .with_memory_provider(self.providers.memory.clone())
             .with_prompt_provider(self.providers.prompt.clone())
-            .with_context_providers(self.providers.prompt.context_registry());
-        if let Some(source) = &self.context_source {
+            .with_context_providers(self.providers.prompt.context_registry())
+            .with_project_trusted(project_trusted);
+        if let Some(services) = &host {
+            agent.set_question_gate(Arc::new(ProjectedQuestionGate::new(
+                services.question_gate.clone(),
+                services.projections.clone(),
+                services.events.clone(),
+            )));
+            agent.set_attachment_store(services.attachments.clone());
+            let progress_events = services.events.clone();
+            agent.set_tool_progress_observer(Some(Arc::new(
+                move |progress: aox_tools::ToolProgress| {
+                    let message: String = aox_types::redact_secrets(&progress.message)
+                        .chars()
+                        .take(240)
+                        .collect();
+                    let _ =
+                        progress_events.send(CoreEvent::Stream(crate::StreamDelta::ToolProgress {
+                            call_id: progress.call_id,
+                            tool: progress.tool,
+                            message,
+                        }));
+                },
+            )));
+            if !services.read_only {
+                if agent.has_tool("job_output")
+                    || agent.has_tool("job_list")
+                    || agent.has_tool("job_kill")
+                {
+                    agent.set_job_control(services.jobs.clone());
+                }
+                if agent.has_tool("get_goal")
+                    || agent.has_tool("create_goal")
+                    || agent.has_tool("update_goal")
+                {
+                    agent.set_goal_control(services.goal.clone());
+                }
+                if agent.has_tool("schedule_create")
+                    || agent.has_tool("schedule_list")
+                    || agent.has_tool("schedule_edit")
+                {
+                    agent.set_schedule_control(services.schedule.clone());
+                }
+            }
+        }
+        let child_sections = match preset.and_then(|preset| preset.prompt_sections.as_deref()) {
+            Some(names) => self
+                .providers
+                .prompt_sections
+                .iter()
+                .filter(|section| names.iter().any(|wanted| wanted == &section.name))
+                .cloned()
+                .collect(),
+            None => self.providers.prompt_sections.clone(),
+        };
+        if !child_sections.is_empty() {
+            agent = agent.with_context_source(Arc::new(ChildSectionSource {
+                base: self.context_source.clone(),
+                sections: child_sections,
+            }));
+        } else if let Some(source) = &self.context_source {
             agent = agent.with_context_source(source.clone());
         }
-        if let Some(team) = &self.team {
-            agent = agent.with_approval_gate(Arc::new(crate::team_gate::TeamApprovalGate::new(
-                team.clone(),
-                child_owner.clone(),
-            )));
+        let mut wake_owners = Vec::new();
+        let mut pipeline = ToolPipeline::new();
+        if let Some(prefixes) = preset
+            .map(|preset| &preset.shell_prefixes)
+            .filter(|prefixes| !prefixes.is_empty() && !prefixes.iter().any(|p| p == "*"))
+        {
+            pipeline = pipeline.with_guard(Arc::new(ShellPrefixGuard {
+                prefixes: prefixes.clone(),
+            }));
         }
+        if let Some(team) = &self.team {
+            let mut gate =
+                crate::team_gate::TeamApprovalGate::new(team.clone(), child_owner.clone())
+                    .with_target("parent");
+            if let Some(services) = &host {
+                let events = services.events.clone();
+                gate = gate
+                    .with_notify(services.permission_notify.clone())
+                    .with_interactive(Arc::new(move || {
+                        events.receiver_count() > 0 || events.presenter.is_some()
+                    }));
+            }
+            agent = agent.with_approval_gate(Arc::new(gate));
+            if can_delegate {
+                team.register_lead(&child_owner);
+            }
+            pipeline = pipeline.with_guard(Arc::new(TeamWriteScopeGuard {
+                team: team.clone(),
+                owners: scope_owners,
+                workspace: PathBuf::from(&child_cwd),
+            }));
+            let wake = Arc::new(ChildTeamWake {
+                inbox: Arc::downgrade(&agent.inbox()),
+                owner: child_owner.clone(),
+                name: child_name.clone(),
+                permission_tx: host
+                    .as_ref()
+                    .and_then(|services| services.permission_tx.clone()),
+            });
+            team.register_wake(&child_owner, wake.clone());
+            wake_owners.push(child_owner);
+            if let Some(name) = child_name {
+                if !wake_owners.contains(&name) {
+                    team.register_wake(&name, wake);
+                    wake_owners.push(name);
+                }
+            }
+        }
+        agent = agent.with_pipeline(pipeline);
         if let Some(dir) = &session_dir {
             agent = agent.with_spill_root(dir.join("artifacts").join("tool-results"));
         }
         agent = agent.with_file_history(Arc::new(SessionFileHistory::new(
             handle.path().with_extension("file-history"),
-            parent.cwd.clone(),
+            child_cwd.clone(),
         )));
         if can_delegate {
             let factory = self
@@ -391,21 +1166,48 @@ impl LocalChildFactory {
                 .ok()
                 .and_then(|guard| guard.as_ref().and_then(Weak::upgrade));
             if let Some(factory) = factory {
-                let provider: Arc<dyn SubagentProvider> = Arc::new(InProcessSubagentProvider::new(
+                let mut provider_impl = InProcessSubagentProvider::new(
                     factory,
                     handle.header().clone(),
                     agent.inbox(),
-                    self.subagent_max_depth,
+                    effective_max_depth,
                     self.subagent_max_active,
+                );
+                if let Some(handle) = self
+                    .providers
+                    .root_provider
+                    .as_ref()
+                    .and_then(|slot| {
+                        slot.lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                    })
+                    .and_then(|root| root.runtime_handle())
+                {
+                    provider_impl = provider_impl.with_runtime_handle(handle);
+                }
+                let provider_impl = Arc::new(provider_impl);
+                if let Some(observer) = &self.providers.lifecycle {
+                    provider_impl.set_lifecycle_observer(observer.clone());
+                }
+                let provider: Arc<dyn SubagentProvider> = provider_impl.clone();
+                let restricted_catalog = Arc::new(self.agents.restrict_delegation(
+                    effective_write,
+                    effective_shell,
+                    allowed_presets,
                 ));
+                if let Some(slot) = child_skill_forker {
+                    slot.set(Arc::new(
+                        ProviderSkillForker::new(provider.clone(), restricted_catalog.clone())
+                            .with_max_depth(effective_max_depth),
+                    ));
+                }
                 let providers = SubagentProviderRegistry::new("in-process", provider.clone());
                 agent = agent
                     .with_tool(Arc::new(TaskTool::with_registry(
                         Arc::new(providers),
-                        Arc::new(
-                            self.agents
-                                .restrict_capabilities(effective_write, effective_shell),
-                        ),
+                        restricted_catalog,
                     )))
                     .with_tool(Arc::new(ListAgentsTool::new(provider.clone())))
                     .with_tool(Arc::new(WaitAgentTool::new(provider.clone())))
@@ -415,7 +1217,11 @@ impl LocalChildFactory {
         }
         Ok(ChildSession {
             agent,
-            session: Box::new(JsonlAgentSession::new(handle)),
+            session: Box::new(WakeCleanupSession {
+                inner: JsonlAgentSession::new(handle),
+                team: self.team.clone(),
+                wake_owners,
+            }),
         })
     }
 }
@@ -427,7 +1233,17 @@ impl ChildFactory for LocalChildFactory {
         depth: u32,
         preset: Option<&AgentPreset>,
     ) -> Result<ChildSession, SubagentError> {
-        self.create_child(parent, depth, preset)
+        self.create_child(parent, depth, None, preset)
+    }
+
+    fn create_with_depth_cap(
+        &self,
+        parent: &SessionHeader,
+        depth: u32,
+        depth_cap: Option<u32>,
+        preset: Option<&AgentPreset>,
+    ) -> Result<ChildSession, SubagentError> {
+        self.create_child(parent, depth, depth_cap, preset)
     }
 
     fn resume(
@@ -436,6 +1252,17 @@ impl ChildFactory for LocalChildFactory {
         child: SessionId,
         fork: bool,
     ) -> Result<ChildSession, SubagentError> {
+        if fork {
+            let source_header = self
+                .store
+                .header(child)
+                .map_err(|error| SubagentError::Session(error.to_string()))?;
+            if !is_descendant_of(parent.id, &source_header, &self.store) {
+                return Err(SubagentError::Invalid(
+                    "session is not a child of this parent".to_string(),
+                ));
+            }
+        }
         let mut handle = if fork {
             self.store
                 .fork(child)
@@ -446,24 +1273,10 @@ impl ChildFactory for LocalChildFactory {
                 .map_err(|error| SubagentError::Session(error.to_string()))?
         };
         let header = handle.header().clone();
-        if !fork {
-            let same_parent = match header.origin {
-                SessionOrigin::Subagent => header.parent == Some(parent.id),
-                SessionOrigin::Fork => header
-                    .parent
-                    .and_then(|child| self.store.header(child).ok())
-                    .is_some_and(|child| {
-                        child.origin == SessionOrigin::Subagent && child.parent == Some(parent.id)
-                    }),
-                SessionOrigin::User => false,
-            };
-            // The parent may have changed directory since this child started,
-            // so identity is the parent id, not the recorded directory.
-            if !same_parent {
-                return Err(SubagentError::Invalid(
-                    "session is not a child of this parent".to_string(),
-                ));
-            }
+        if !fork && !is_descendant_of(parent.id, &header, &self.store) {
+            return Err(SubagentError::Invalid(
+                "session is not a child of this parent".to_string(),
+            ));
         }
         let events = handle
             .read_all()
@@ -484,30 +1297,77 @@ impl ChildFactory for LocalChildFactory {
                     .map_err(|error| SubagentError::Session(error.to_string()))?;
             }
         }
-        let preset = preset_name(&events).and_then(|name| self.agents.get(&name).cloned());
-        self.build_child(handle, parent, preset.as_ref(), false)
+        let (preset, depth_cap) = if let Some(policy) = durable_policy(&events) {
+            let depth_cap = policy.max_depth;
+            (policy.into_preset(), depth_cap)
+        } else {
+            (
+                preset_name(&events).and_then(|name| self.agents.get(&name).cloned()),
+                None,
+            )
+        };
+        self.build_child(handle, parent, preset.as_ref(), depth_cap, false)
+    }
+
+    fn validate_cwd(&self, parent: &SessionHeader, cwd: &Path) -> Result<(), SubagentError> {
+        let base_ws = self
+            .providers
+            .parent_workspace
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&parent.cwd));
+        let roots = self
+            .providers
+            .live_roots
+            .as_ref()
+            .map(|r| r.read().unwrap_or_else(|p| p.into_inner()).clone())
+            .unwrap_or_default();
+        let path_policy = aox_policy::PathPolicy::new(base_ws).with_roots(roots);
+        match path_policy.check_read(cwd, Path::new(&parent.cwd)) {
+            aox_policy::SafetyVerdict::Allow => Ok(()),
+            aox_policy::SafetyVerdict::Ask(reason)
+            | aox_policy::SafetyVerdict::AskProtected(reason)
+            | aox_policy::SafetyVerdict::Deny(reason) => Err(SubagentError::Invalid(format!(
+                "subagent cwd {} is outside allowed workspace roots: {reason}",
+                cwd.display()
+            ))),
+        }
     }
 
     fn catalog(&self, parent: &SessionHeader) -> Vec<SubagentTaskView> {
         let Ok(summaries) = self.store.list() else {
             return Vec::new();
         };
-        let root_children = summaries
-            .iter()
-            .filter(|summary| {
-                summary.origin == SessionOrigin::Subagent && summary.parent == Some(parent.id)
-            })
-            .map(|summary| summary.id)
-            .collect::<BTreeSet<_>>();
+        let mut owned = BTreeSet::new();
+        owned.insert(parent.id);
+        loop {
+            let mut grew = false;
+            for summary in &summaries {
+                let valid_origin = match summary.origin {
+                    SessionOrigin::Subagent => true,
+                    SessionOrigin::Fork => self
+                        .store
+                        .header(summary.id)
+                        .is_ok_and(|header| header.delegation_depth > 0),
+                    _ => false,
+                };
+                if !valid_origin {
+                    continue;
+                }
+                if summary
+                    .parent
+                    .is_some_and(|parent_id| owned.contains(&parent_id))
+                    && owned.insert(summary.id)
+                {
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
         let mut children = summaries
             .into_iter()
-            .filter(|summary| match summary.origin {
-                SessionOrigin::Subagent => summary.parent == Some(parent.id),
-                SessionOrigin::Fork => summary
-                    .parent
-                    .is_some_and(|parent| root_children.contains(&parent)),
-                SessionOrigin::User => false,
-            })
+            .filter(|summary| summary.id != parent.id && owned.contains(&summary.id))
             .collect::<Vec<_>>();
         children.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
         children.truncate(64);
@@ -557,6 +1417,29 @@ impl LocalChildFactory {
             .iter()
             .filter(|event| matches!(event.data, SessionEventData::ToolCall { .. }))
             .count();
+        let mut recent_tools = events
+            .iter()
+            .filter_map(|event| match &event.data {
+                SessionEventData::ToolCall { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if recent_tools.len() > 5 {
+            recent_tools.drain(..recent_tools.len() - 5);
+        }
+        let last_activity = events.iter().rev().find_map(|event| match &event.data {
+            SessionEventData::ToolCall { name, .. } => Some(format!("tool {name}")),
+            SessionEventData::ToolResult { result, .. } => Some(if result.is_error {
+                "tool failed".to_string()
+            } else {
+                "tool finished".to_string()
+            }),
+            SessionEventData::AssistantMessage { message, .. } => {
+                let text = message.text();
+                (!text.trim().is_empty()).then(|| truncate(&aox_types::redact_secrets(&text), 160))
+            }
+            _ => None,
+        });
         let interrupted = events
             .iter()
             .rev()
@@ -575,11 +1458,53 @@ impl LocalChildFactory {
             usage: usage.total(),
             tool_uses,
             duration_ms: 0,
-            last_activity: None,
-            recent_tools: Vec::new(),
+            last_activity,
+            recent_tools,
             interrupted,
+            run_seq: 1,
         })
     }
+}
+
+fn is_descendant_of(root: SessionId, child: &SessionHeader, store: &JsonlSessionStore) -> bool {
+    let is_child_origin = child.origin == SessionOrigin::Subagent
+        || (child.origin == SessionOrigin::Fork && child.delegation_depth > 0);
+    if !is_child_origin {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut cursor = child.parent;
+    for _ in 0..32 {
+        let Some(parent_id) = cursor else {
+            return false;
+        };
+        if parent_id == root {
+            return true;
+        }
+        if !visited.insert(parent_id) {
+            return false;
+        }
+        let Ok(header) = store.header(parent_id) else {
+            return false;
+        };
+        let valid_ancestor = header.origin == SessionOrigin::Subagent
+            || (header.origin == SessionOrigin::Fork && header.delegation_depth > 0);
+        if !valid_ancestor {
+            return false;
+        }
+        cursor = header.parent;
+    }
+    false
+}
+
+fn durable_policy(events: &[SessionEvent]) -> Option<DurableChildPolicy> {
+    events.iter().rev().find_map(|event| match &event.data {
+        SessionEventData::Custom { type_name, payload } if type_name == "aox.subagent" => payload
+            .get("policy")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok()),
+        _ => None,
+    })
 }
 
 fn preset_name(events: &[SessionEvent]) -> Option<String> {
@@ -698,7 +1623,6 @@ mod tests {
             providers: ChildProviders::default(),
             mcp: None,
             skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
-            skill_forks: Arc::new(crate::runtime::SkillForkSlot::default()),
             subagent_max_depth: 1,
             subagent_max_active: 4,
             self_ref: Mutex::new(None),
@@ -742,7 +1666,6 @@ mod tests {
             providers: ChildProviders::default(),
             mcp: None,
             skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
-            skill_forks: Arc::new(crate::runtime::SkillForkSlot::default()),
             subagent_max_depth: 1,
             subagent_max_active: 4,
             self_ref: Mutex::new(None),
@@ -758,6 +1681,7 @@ mod tests {
             max_steps: Some(12),
             workspace_write: false,
             shell_prefixes: Vec::new(),
+            ..AgentPreset::default()
         };
         let child = factory.create(&parent, 1, Some(&preset)).unwrap();
         assert!(child.agent.has_tool("read_file"));
@@ -800,7 +1724,6 @@ mod tests {
             providers: ChildProviders::default(),
             mcp: None,
             skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
-            skill_forks: Arc::new(crate::runtime::SkillForkSlot::default()),
             subagent_max_depth: 1,
             subagent_max_active: 4,
             self_ref: Mutex::new(None),
@@ -833,7 +1756,6 @@ mod tests {
             providers: ChildProviders::default(),
             mcp: None,
             skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
-            skill_forks: Arc::new(crate::runtime::SkillForkSlot::default()),
             subagent_max_depth: 1,
             subagent_max_active: 4,
             self_ref: Mutex::new(None),
@@ -853,6 +1775,7 @@ mod tests {
             max_steps: Some(10),
             workspace_write: true,
             shell_prefixes: vec!["cargo test".to_string()],
+            ..AgentPreset::default()
         };
         let child = factory.create(&parent, 1, Some(&preset)).unwrap();
         assert!(child.agent.has_tool("read_file"));
@@ -951,7 +1874,6 @@ mod provider_tests {
             },
             mcp: None,
             skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
-            skill_forks: Arc::new(crate::runtime::SkillForkSlot::default()),
             subagent_max_depth: 1,
             subagent_max_active: 4,
             self_ref: Mutex::new(None),
@@ -1017,7 +1939,6 @@ mod scope_tests {
             providers: ChildProviders::default(),
             mcp: None,
             skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
-            skill_forks: Arc::new(crate::runtime::SkillForkSlot::default()),
             subagent_max_depth: 1,
             subagent_max_active: 4,
             self_ref: Mutex::new(None),
@@ -1033,8 +1954,52 @@ mod scope_tests {
             max_steps: Some(4),
             workspace_write: true,
             shell_prefixes: Vec::new(),
+            ..AgentPreset::default()
         };
-        let mut child = factory.create(&parent, 1, Some(&preset)).unwrap();
+        // In Default mode with no approval gate, preset writes are NOT auto-allowed.
+        let mut denied_child = factory.create(&parent, 1, Some(&preset)).unwrap();
+        let denied_outcome = denied_child
+            .agent
+            .run_turn_with_abort_reason(
+                &mut *denied_child.session,
+                Message::user("write result.txt"),
+                CancellationToken::new(),
+                Arc::new(std::sync::Mutex::new(AbortReason::UserCancel)),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_outcome.reason, aox_session::TurnEndReason::Completed);
+        assert!(!workspace.join("result.txt").exists());
+
+        // In AcceptEdits mode, the scoped write preset writes inside the workspace.
+        let accept_factory = LocalChildFactory {
+            store: JsonlSessionStore::new(temp.path().join("sessions-accept")),
+            llm: Arc::new(MockAdapter::new(vec![
+                MockResponse::tool_call(
+                    ToolCallId::new("write-2").unwrap(),
+                    "write_file",
+                    r#"{"file_path":"result.txt","content":"ok"}"#,
+                ),
+                MockResponse::text("done"),
+            ])),
+            config: AgentConfig::default(),
+            mode: Arc::new(Mutex::new(PermissionMode::AcceptEdits)),
+            rules: RuleSet::default(),
+            bootstrap: Vec::new(),
+            context_source: None,
+            subagent_model: None,
+            subagent_prompt: None,
+            agents: Arc::new(AgentCatalog::builtins()),
+            team: None,
+            providers: ChildProviders::default(),
+            mcp: None,
+            skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
+            subagent_max_depth: 1,
+            subagent_max_active: 4,
+            self_ref: Mutex::new(None),
+        };
+        let mut child = accept_factory.create(&parent, 1, Some(&preset)).unwrap();
         let outcome = child
             .agent
             .run_turn_with_abort_reason(
@@ -1065,7 +2030,10 @@ mod resume_tests {
     use aox_types::{AbortReason, TurnId};
     use tokio_util::sync::CancellationToken;
 
-    fn factory(temp: &tempfile::TempDir, responses: Vec<MockResponse>) -> LocalChildFactory {
+    pub(super) fn factory(
+        temp: &tempfile::TempDir,
+        responses: Vec<MockResponse>,
+    ) -> LocalChildFactory {
         LocalChildFactory {
             store: JsonlSessionStore::new(temp.path().join("sessions")),
             llm: Arc::new(MockAdapter::new(responses)),
@@ -1081,7 +2049,6 @@ mod resume_tests {
             providers: ChildProviders::default(),
             mcp: None,
             skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
-            skill_forks: Arc::new(crate::runtime::SkillForkSlot::default()),
             subagent_max_depth: 1,
             subagent_max_active: 4,
             self_ref: Mutex::new(None),
@@ -1108,6 +2075,7 @@ mod resume_tests {
                 prompt: "Ship it.".to_string(),
                 agent: None,
                 cancel: CancellationToken::new(),
+                ..SkillForkRequest::default()
             })
             .await
             .unwrap();
@@ -1118,7 +2086,7 @@ mod resume_tests {
         assert!(tasks[0].prompt.contains("Ship it."));
     }
 
-    async fn run(child: &mut ChildSession, prompt: &str) -> aox_agent::TurnOutcome {
+    pub(super) async fn run(child: &mut ChildSession, prompt: &str) -> aox_agent::TurnOutcome {
         child
             .agent
             .run_turn_with_abort_reason(
@@ -1243,6 +2211,8 @@ mod resume_tests {
                 delivery: Delivery::Caller,
                 cancel: CancellationToken::new(),
                 cwd: None,
+                model: None,
+                isolation: None,
                 output_schema: None,
                 max_depth: None,
             })
@@ -1276,8 +2246,9 @@ mod resume_tests {
 
 #[cfg(test)]
 mod nested_tests {
+    use super::resume_tests::{factory, run};
     use super::*;
-    use aox_agent::AgentConfig;
+    use aox_agent::{AgentConfig, Inbox};
     use aox_llm::{MockAdapter, MockResponse};
     use aox_types::{AbortReason, ToolCallId};
     use tokio_util::sync::CancellationToken;
@@ -1311,7 +2282,6 @@ mod nested_tests {
             providers: ChildProviders::default(),
             mcp: None,
             skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
-            skill_forks: Arc::new(crate::runtime::SkillForkSlot::default()),
             subagent_max_depth: 2,
             subagent_max_active: 4,
             self_ref: Mutex::new(None),
@@ -1337,5 +2307,309 @@ mod nested_tests {
             SessionEventData::ToolResult { result, .. }
                 if result.text_content().contains("grand result")
         )));
+    }
+
+    #[tokio::test]
+    async fn allowed_agent_presets_and_durable_resume_policy_survive_catalog_removal() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = JsonlSessionStore::new(temp.path().join("sessions"));
+        let agents_dir = workspace.join(".aox/agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("delegate.md"),
+            "---\nname: delegate\ndescription: Delegates only to explore\ntools: [read_file, task]\nallowed_agent_presets: [explore]\n---\nDelegate carefully.\n",
+        )
+        .unwrap();
+        let catalog = AgentCatalog::discover(&workspace, true);
+        let delegate = catalog.get("delegate").unwrap().clone();
+        assert_eq!(
+            delegate.allowed_agent_presets,
+            Some(vec!["explore".to_string()])
+        );
+
+        let mock = Arc::new(MockAdapter::new(vec![
+            MockResponse::tool_call(
+                ToolCallId::new("nested-denied").unwrap(),
+                "task",
+                r#"{"prompt":"plan work","agent":"plan"}"#,
+            ),
+            MockResponse::tool_call(
+                ToolCallId::new("nested-ok").unwrap(),
+                "task",
+                r#"{"prompt":"explore work","agent":"explore","name":"grand-explore"}"#,
+            ),
+            MockResponse::text("grand explore done"),
+            MockResponse::text("delegate finished"),
+        ]));
+        let lifecycle_events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        #[derive(Clone)]
+        struct Obs(Arc<Mutex<Vec<(String, String)>>>);
+        impl SubagentLifecycleObserver for Obs {
+            fn event(&self, action: &str, view: &SubagentTaskView) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((action.to_string(), view.name.clone()));
+            }
+        }
+        let factory = Arc::new(LocalChildFactory {
+            store: store.clone(),
+            llm: mock.clone(),
+            config: AgentConfig::default(),
+            mode: Arc::new(Mutex::new(PermissionMode::Auto)),
+            rules: RuleSet::default(),
+            bootstrap: Vec::new(),
+            context_source: None,
+            subagent_model: None,
+            subagent_prompt: None,
+            agents: Arc::new(catalog),
+            team: None,
+            providers: ChildProviders {
+                lifecycle: Some(Arc::new(Obs(lifecycle_events.clone()))),
+                ..ChildProviders::default()
+            },
+            mcp: None,
+            skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
+            subagent_max_depth: 2,
+            subagent_max_active: 4,
+            self_ref: Mutex::new(None),
+        });
+        *factory.self_ref.lock().unwrap() = Some(Arc::downgrade(&factory));
+        let parent = SessionHeader::new(workspace.to_string_lossy());
+        let mut child = factory
+            .create_with_depth_cap(&parent, 1, Some(2), Some(&delegate))
+            .unwrap();
+        let child_id = child.session.header().id;
+        child
+            .agent
+            .run_turn_with_abort_reason(
+                &mut *child.session,
+                Message::user("start delegate"),
+                CancellationToken::new(),
+                Arc::new(std::sync::Mutex::new(AbortReason::UserCancel)),
+                None,
+            )
+            .await
+            .unwrap();
+        let child_events = child.session.events().unwrap();
+        assert!(child_events.iter().any(|event| matches!(
+            &event.data,
+            SessionEventData::ToolResult { result, .. }
+                if result.is_error
+                    && result
+                        .text_content()
+                        .contains("not one of the allowed values")
+        )));
+        assert!(child_events.iter().any(|event| matches!(
+            &event.data,
+            SessionEventData::ToolResult { result, .. }
+                if !result.is_error && result.text_content().contains("grand explore done")
+        )));
+        drop(child);
+
+        // Catalog recovers nested grandchild AND populates recent tools/activity.
+        let catalog_views = factory.catalog(&parent);
+        let grand = catalog_views
+            .iter()
+            .find(|view| view.name == "grand-explore")
+            .expect("nested grandchild recovered");
+        assert!(grand.id != child_id);
+        assert!(lifecycle_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(action, name)| action == "settled" && name == "grand-explore"));
+
+        // Even after removing delegate preset from disk catalog, resuming both child & grandchild keeps policy.
+        let bare_factory = LocalChildFactory {
+            store: store.clone(),
+            llm: mock,
+            config: AgentConfig::default(),
+            mode: Arc::new(Mutex::new(PermissionMode::Auto)),
+            rules: RuleSet::default(),
+            bootstrap: Vec::new(),
+            context_source: None,
+            subagent_model: None,
+            subagent_prompt: None,
+            agents: Arc::new(AgentCatalog::builtins()),
+            team: None,
+            providers: ChildProviders::default(),
+            mcp: None,
+            skills: Arc::new(SkillRegistry::discover(std::path::Path::new("."), false)),
+            subagent_max_depth: 2,
+            subagent_max_active: 4,
+            self_ref: Mutex::new(None),
+        };
+        let resumed_child = bare_factory.resume(&parent, child_id, false).unwrap();
+        assert!(resumed_child
+            .agent
+            .config()
+            .system_prompt_append
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Delegate carefully."));
+        assert!(bare_factory.resume(&parent, grand.id, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn g3_preset_composes_skills_hooks_and_prompt_sections_intersected_with_parent() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let skills_root = workspace.join(".aox/skills");
+        for (name, desc) in [("alpha", "Alpha skill"), ("beta", "Beta skill")] {
+            std::fs::create_dir_all(skills_root.join(name)).unwrap();
+            std::fs::write(
+                skills_root.join(name).join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {desc}\n---\nRun {name}.\n"),
+            )
+            .unwrap();
+        }
+        let skills = Arc::new(SkillRegistry::discover(&workspace, true));
+        let hook_a = aox_hooks::HookConfig {
+            event: aox_hooks::HookEvent::PreToolUse,
+            id: Some("hook-a".to_string()),
+            matcher: None,
+            command: "echo hook".to_string(),
+            http: None,
+            prompt: None,
+            timeout_ms: 1_000,
+        };
+        let hook_b = aox_hooks::HookConfig {
+            event: aox_hooks::HookEvent::PreToolUse,
+            id: Some("hook-b".to_string()),
+            matcher: None,
+            command: "echo hook".to_string(),
+            http: None,
+            prompt: None,
+            timeout_ms: 1_000,
+        };
+        let sec_a = aox_plugin::PluginPromptSection {
+            name: "sec-a".to_string(),
+            text: "ONLY_SEC_A".to_string(),
+        };
+        let sec_b = aox_plugin::PluginPromptSection {
+            name: "sec-b".to_string(),
+            text: "SECRET_SEC_B".to_string(),
+        };
+        let mock = Arc::new(MockAdapter::new(vec![
+            MockResponse::tool_call(
+                ToolCallId::new("skill-beta").unwrap(),
+                "skill",
+                r#"{"name":"beta"}"#,
+            ),
+            MockResponse::text("child ok"),
+        ]));
+        let mut rules = RuleSet::default();
+        rules.add(
+            PermissionRule::parse(
+                PermissionRuleSource::Session,
+                PermissionBehavior::Allow,
+                "skill",
+            )
+            .unwrap(),
+        );
+        let factory = LocalChildFactory {
+            store: JsonlSessionStore::new(temp.path().join("sessions")),
+            llm: mock.clone(),
+            config: AgentConfig::default(),
+            mode: Arc::new(Mutex::new(PermissionMode::Auto)),
+            rules,
+            bootstrap: Vec::new(),
+            context_source: None,
+            subagent_model: None,
+            subagent_prompt: None,
+            agents: Arc::new(AgentCatalog::builtins()),
+            team: None,
+            providers: ChildProviders {
+                hooks: vec![hook_a, hook_b],
+                prompt_sections: vec![sec_a, sec_b],
+                ..ChildProviders::default()
+            },
+            mcp: None,
+            skills,
+            subagent_max_depth: 1,
+            subagent_max_active: 4,
+            self_ref: Mutex::new(None),
+        };
+        let preset = AgentPreset {
+            name: "composed".to_string(),
+            description: "Composed child".to_string(),
+            prompt: "Follow composed rules.".to_string(),
+            skills: Some(vec!["alpha".to_string()]),
+            mcp_servers: Some(vec![]),
+            hooks: Some(vec!["hook-a".to_string()]),
+            prompt_sections: Some(vec!["sec-a".to_string()]),
+            model: Some("sonnet".to_string()),
+            ..AgentPreset::default()
+        };
+        let parent = SessionHeader::new(workspace.to_string_lossy());
+        let mut child = factory.create(&parent, 1, Some(&preset)).unwrap();
+        assert_eq!(child.agent.config().model, "claude-sonnet-5-5");
+        assert_eq!(child.agent.config().hooks.len(), 1);
+        assert_eq!(child.agent.config().hooks[0].id.as_deref(), Some("hook-a"));
+        assert!(child.agent.has_tool("skill"));
+        run(&mut child, "invoke beta").await;
+        let events = child.session.events().unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.data,
+                SessionEventData::ToolResult { result, .. }
+                    if result.is_error && result.text_content().contains("not available")
+            )),
+            "expected 'not available' ToolResult, got: {events:?}"
+        );
+        let reqs = mock.requests();
+        let req_text = format!(
+            "{}\n{}",
+            reqs[0].system.as_deref().unwrap_or_default(),
+            reqs[0]
+                .messages
+                .iter()
+                .map(|msg| msg.text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(req_text.contains("ONLY_SEC_A"), "{req_text}");
+        assert!(!req_text.contains("SECRET_SEC_B"), "{req_text}");
+    }
+
+    #[tokio::test]
+    async fn c5_forked_skill_forwards_model_alias_effort_and_allowed_tools() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = JsonlSessionStore::new(temp.path().join("sessions"));
+        let parent = SessionHeader::new(workspace.to_string_lossy());
+        let provider = Arc::new(InProcessSubagentProvider::new(
+            Arc::new(factory(&temp, vec![MockResponse::text("fork ok")])),
+            parent.clone(),
+            Arc::new(std::sync::Mutex::new(Inbox::new())),
+            1,
+            4,
+        ));
+        let forker = ProviderSkillForker::new(provider.clone(), Arc::new(AgentCatalog::builtins()));
+        let report = forker
+            .run(SkillForkRequest {
+                skill: "audit".to_string(),
+                prompt: "Audit src.".to_string(),
+                agent: None,
+                model: Some("opus".to_string()),
+                effort: Some("high".to_string()),
+                allowed_tools: vec!["read_file".to_string()],
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(report, "fork ok");
+        let task = provider.tasks().into_iter().next().unwrap();
+        let mut handle = store.open(task.id, aox_session::Access::Read).unwrap();
+        let events = handle.read_all().unwrap();
+        let policy = durable_policy(&events).unwrap();
+        assert_eq!(policy.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(policy.effort.as_deref(), Some("high"));
+        assert_eq!(policy.tools, Some(vec!["read_file".to_string()]));
     }
 }

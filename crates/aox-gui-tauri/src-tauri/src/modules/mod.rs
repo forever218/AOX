@@ -1,3 +1,10 @@
+pub mod browser;
+pub mod catalog;
 pub mod files;
+pub mod fonts;
 pub mod git;
+pub mod global_settings;
 pub mod session_api;
+pub mod team;
+pub mod updater;
+pub mod worktree;

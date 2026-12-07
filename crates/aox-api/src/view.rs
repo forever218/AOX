@@ -33,6 +33,21 @@ impl SessionView {
     }
 
     pub(crate) fn apply(&mut self, event: &SessionEvent) -> Result<(), DeriveError> {
+        let out_of_order = self.events.last().is_some_and(|last| event.seq <= last.seq);
+        if out_of_order {
+            let index = self.events.partition_point(|seen| seen.seq < event.seq);
+            if self
+                .events
+                .get(index)
+                .is_some_and(|seen| seen.seq == event.seq)
+            {
+                return Ok(());
+            }
+            let mut next = self.events.clone();
+            next.insert(index, event.clone());
+            *self = Self::rebuild(next)?;
+            return Ok(());
+        }
         let event_index = self.events.len();
         let before = self.surface.replace_generation();
         self.surface.apply(event)?;

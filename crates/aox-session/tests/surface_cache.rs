@@ -296,3 +296,60 @@ fn sync_stops_before_a_rejected_event_and_retries_it() {
     );
     assert_eq!(cache.rows(), try_derive_surface(&log[..5]).unwrap());
 }
+
+#[test]
+fn sync_rebuilds_when_interleaved_events_shift_indices() {
+    let mut cache = SurfaceCache::new();
+    let mut assembler = aox_session::RequestAssembler::new();
+
+    // Turn 1 log snapshot (without out-of-band InboxSpliced at seq 1).
+    let turn_local = vec![
+        append(
+            0,
+            SessionEventData::UserMessage {
+                message: Message::user("first"),
+            },
+        ),
+        append(
+            2,
+            SessionEventData::UserMessage {
+                message: Message::user("steer"),
+            },
+        ),
+    ];
+    cache.sync(&turn_local).unwrap();
+    assembler.sync(&cache);
+    assert_eq!(assembler.messages().len(), 2);
+
+    // Full log reloaded on Turn 2 includes the interleaved InboxSpliced at seq 1
+    // plus a trailing AssistantMessage at seq 3.
+    let full_log = vec![
+        turn_local[0].clone(),
+        SessionEvent::materialize_at(
+            NewSessionEvent::new(SessionEventData::TurnStart {
+                turn: TurnId::new(1),
+            }),
+            EventSeq::new(1),
+            1_700_000_000_000,
+        ),
+        turn_local[1].clone(),
+        append(
+            3,
+            SessionEventData::AssistantMessage {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                message: Message::assistant("ok", "mock", "mock-1"),
+                usage: None,
+                interrupted: false,
+            },
+        ),
+    ];
+    cache.sync(&full_log).unwrap();
+    assembler.sync(&cache);
+
+    let messages = assembler.messages();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].text(), "first");
+    assert_eq!(messages[1].text(), "steer");
+    assert_eq!(messages[2].text(), "ok");
+}

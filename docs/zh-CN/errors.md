@@ -17,6 +17,8 @@
 | `TOOL_ERROR` | `error-tool` | 工具调用失败。 |
 | `POLICY_ERROR` | `error-policy` | 权限检查失败。 |
 | `SANDBOX_UNAVAILABLE` | `error-sandbox` | 沙箱不可用。 |
+| `SANDBOX_DENIED` | `error-sandbox-denied` | 沙箱拒绝了该操作。 |
+| `SANDBOX_RUNNER_FAILURE` | `error-sandbox-runner-failure` | 沙箱运行器未能建立隔离环境。 |
 | `INVALID_INPUT` | `error-invalid-input` | 输入无效。 |
 | `CORE_RUNTIME` | `error-core-runtime` | 无法启动 core 运行时。 |
 | `CORE_PANIC` | `error-core-panic` | core 发生 panic。 |

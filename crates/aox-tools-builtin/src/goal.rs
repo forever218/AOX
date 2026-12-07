@@ -55,6 +55,12 @@ fn mutation_result(
     mutation: GoalMutation,
     suffix: &str,
 ) -> Result<ToolResult, aox_tools::ToolError> {
+    if let Some(sink) = &context.goal_change_sink {
+        if let Err(error) = sink.persist(&mutation.change) {
+            sink.rollback();
+            return Ok(goal_error(context, error));
+        }
+    }
     let mut text = serde_json::to_string(&goal_value(mutation.view.as_ref()))
         .map_err(|error| aox_tools::ToolError::new(error.to_string()))?;
     if !suffix.is_empty() {

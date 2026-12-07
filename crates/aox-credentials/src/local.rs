@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -53,24 +54,20 @@ pub struct LocalCredentialStore {
     /// `None` reads the process environment live; an explicit map is a
     /// snapshot used by embedding code and tests.
     launch_env: Option<BTreeMap<String, String>>,
-    project_env: BTreeMap<String, String>,
+    project_env: RwLock<BTreeMap<String, String>>,
     user_env: BTreeMap<String, String>,
 }
 
 impl LocalCredentialStore {
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        let project_env = std::env::current_dir()
-            .ok()
-            .map(|directory| read_env_file(&directory.join(ENV_FILE)))
-            .unwrap_or_default();
         let user_env = default_home()
             .map(|home| read_env_file(&home.join(".config").join("aox").join(ENV_FILE)))
             .unwrap_or_default();
         Self {
             path: Some(path.into()),
             launch_env: None,
-            project_env,
+            project_env: RwLock::new(BTreeMap::new()),
             user_env,
         }
     }
@@ -87,7 +84,7 @@ impl LocalCredentialStore {
         Self {
             path: Some(path.into()),
             launch_env: Some(launch_env),
-            project_env,
+            project_env: RwLock::new(project_env),
             user_env,
         }
     }
@@ -95,19 +92,33 @@ impl LocalCredentialStore {
     /// Builds the process default without requiring a writable file.
     #[must_use]
     pub fn default_local() -> Self {
-        let project_env = std::env::current_dir()
-            .ok()
-            .map(|directory| read_env_file(&directory.join(ENV_FILE)))
-            .unwrap_or_default();
         let user_env = default_home()
             .map(|home| read_env_file(&home.join(".config").join("aox").join(ENV_FILE)))
             .unwrap_or_default();
         Self {
             path: default_path(),
             launch_env: None,
-            project_env,
+            project_env: RwLock::new(BTreeMap::new()),
             user_env,
         }
+    }
+
+    /// Loads `<workspace>/.env` into the project fallback layer. Callers must
+    /// enforce workspace trust before calling this.
+    pub fn load_project_env(&mut self, workspace: &Path) {
+        let values = read_env_file(&workspace.join(ENV_FILE));
+        *self
+            .project_env
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = values;
+    }
+
+    /// Clears any previously loaded workspace `.env` layer.
+    pub fn clear_project_env(&mut self) {
+        self.project_env
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     #[must_use]
@@ -126,11 +137,23 @@ impl LocalCredentialStore {
         let Some(path) = &self.path else {
             return Ok(Document::default());
         };
-        if !path.exists() {
-            return Ok(Document::default());
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                #[cfg(unix)]
+                if metadata.file_type().is_symlink() {
+                    return Err(CredentialError::Corrupt(
+                        "the credential store must not be a symlink".to_string(),
+                    ));
+                }
+                let _ = metadata;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Document::default());
+            }
+            Err(error) => return Err(CredentialError::Io(error.to_string())),
         }
-        let data = std::fs::read(path).map_err(|error| CredentialError::Io(error.to_string()))?;
         check_permissions(path)?;
+        let data = std::fs::read(path).map_err(|error| CredentialError::Io(error.to_string()))?;
         if data.len() <= STORE_MAGIC.len() || &data[..STORE_MAGIC.len()] != STORE_MAGIC {
             return Err(CredentialError::Corrupt(
                 "the file is not an AOX credential store".to_string(),
@@ -163,12 +186,10 @@ impl LocalCredentialStore {
         }
         let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
         write_private(&temporary, &framed)?;
-        std::fs::rename(&temporary, path).or_else(|_| {
-            std::fs::write(path, &framed)
-                .map_err(|error| CredentialError::Io(error.to_string()))?;
+        if let Err(error) = std::fs::rename(&temporary, path) {
             let _ = std::fs::remove_file(&temporary);
-            Ok(())
-        })?;
+            return Err(CredentialError::Io(error.to_string()));
+        }
         Ok(())
     }
 
@@ -206,11 +227,18 @@ impl LocalCredentialStore {
 
 impl fmt::Debug for LocalCredentialStore {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let project_keys = self
+            .project_env
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
         formatter
             .debug_struct("LocalCredentialStore")
             .field("path", &self.path)
             .field("launch_env", &self.launch_env.as_ref().map(BTreeMap::len))
-            .field("project_env", &self.project_env.keys().collect::<Vec<_>>())
+            .field("project_env", &project_keys)
             .field("user_env", &self.user_env.keys().collect::<Vec<_>>())
             .finish()
     }
@@ -237,6 +265,8 @@ impl CredentialProvider for LocalCredentialStore {
             (
                 CredentialSource::ProjectEnv,
                 self.project_env
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(name)
                     .filter(|value| !value.is_empty())
                     .cloned(),
@@ -358,6 +388,16 @@ impl CredentialProvider for LocalCredentialStore {
             document.records.remove(key.to_string().as_str());
             Ok(())
         })
+    }
+
+    fn refresh_project_env(&self, workspace: Option<&Path>) {
+        let values = workspace
+            .map(|dir| read_env_file(&dir.join(ENV_FILE)))
+            .unwrap_or_default();
+        *self
+            .project_env
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = values;
     }
 }
 
@@ -697,5 +737,52 @@ mod tests {
             })
             .is_err());
         assert!(store.read_record(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn new_and_default_local_do_not_load_untrusted_project_dotenv() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join(".env"),
+            "AOX_TEST_UNTRUSTED_ENV=secret-from-repo\n",
+        )
+        .unwrap();
+
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&workspace).unwrap();
+        let mut store = LocalCredentialStore::new(temp.path().join("credentials.bin"));
+        let default_store = LocalCredentialStore::default_local();
+        std::env::set_current_dir(previous).unwrap();
+
+        let key = reference("AOX_TEST_UNTRUSTED_ENV");
+        assert!(store.resolve(&key).unwrap().is_none());
+        assert!(default_store.resolve(&key).unwrap().is_none());
+
+        store.load_project_env(&workspace);
+        let resolved = store.resolve(&key).unwrap().unwrap();
+        assert_eq!(resolved.source, CredentialSource::ProjectEnv);
+        assert_eq!(resolved.value.expose(), "secret-from-repo");
+
+        store.clear_project_env();
+        assert!(store.resolve(&key).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_checks_permissions_before_reading_corrupt_or_valid_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("credentials.bin");
+        // Write non-AOXCRED1 bytes and wide permissions; permission check must run first.
+        std::fs::write(&path, b"not-aox-magic").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let store = LocalCredentialStore::new(&path);
+        let err = store.resolve(&reference("SECRET")).unwrap_err();
+        assert!(
+            matches!(&err, CredentialError::Corrupt(msg) if msg.contains("chmod 600")),
+            "expected chmod 600 error before magic check, got: {err:?}"
+        );
     }
 }

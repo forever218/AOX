@@ -21,7 +21,7 @@ pub use notebook::{NotebookEditTool, NotebookReadTool};
 pub use pdf::PdfReadTool;
 pub use present::PresentTool;
 pub use schedule::{ScheduleCreateTool, ScheduleEditTool, ScheduleListTool};
-pub use web::{WebConfig, WebFetchTool, WebSearchTool};
+pub use web::{WebConfig, WebCredentialProvider, WebFetchTool, WebSearchTool};
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -30,29 +30,35 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use aox_sandbox::{ConfinedArgv, SandboxOutcome, SandboxPolicy, SandboxProvider};
+use aox_sandbox::{
+    ConfinedArgv, SandboxError, SandboxMode, SandboxOutcome, SandboxPolicy, SandboxProvider,
+};
 use aox_tools::{
     digest_bytes, digest_file, FileSnapshot, FileStateError, JobRequest, Tool, ToolCapabilities,
     ToolContext, ToolError, ToolRegistry, ToolScopeContext, ToolSpec,
 };
 use aox_types::{
-    plan_review_question, redact_secrets, ErrorCode, PermissionMode, QuestionIntent,
+    plan_review_question, redact_secrets, ContentBlock, ErrorCode, PermissionMode, QuestionIntent,
     QuestionOutcome, TodoCounts, TodoItem, TodoStatus, ToolResult, ToolSchema, UserQuestionRequest,
     EXIT_PLAN_MODE_TOOL, PLAN_APPROVE_LABEL, PLAN_REVIEW_QUESTION_ID,
 };
+use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use globset::GlobBuilder;
 use ignore::WalkBuilder;
-use regex::Regex;
 use serde_json::{json, Value};
 
 const MAX_READ_BYTES: u64 = 256 * 1024;
+const MAX_EDIT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IMAGE_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_LINE_CHARS: usize = 2_000;
 const MAX_READ_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_GLOB_RESULTS: usize = 100;
 const MAX_GREP_MATCHES: usize = 100;
 const MAX_GREP_BYTES: u64 = 2 * 1024 * 1024;
+const GREP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FOREGROUND_SPILL_READ_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) fn spec(
     name: &str,
@@ -214,29 +220,10 @@ fn reject_binary(bytes: &[u8], path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn read_text_file(path: &Path) -> Result<TextFile, ToolError> {
-    let metadata = fs::metadata(path)
-        .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
-    if !metadata.is_file() {
-        return Err(ToolError::new(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-    if metadata.len() > MAX_READ_BYTES {
-        return Err(ToolError::new(format!(
-            "{} is {} bytes; the read limit is {} bytes. Read a line window instead.",
-            path.display(),
-            metadata.len(),
-            MAX_READ_BYTES
-        ))
-        .with_code(ErrorCode::FileTooLarge));
-    }
-    let bytes =
-        fs::read(path).map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
-    reject_binary(&bytes, path)?;
+fn parse_text_bytes(bytes: &[u8], path: &Path) -> Result<TextFile, ToolError> {
+    reject_binary(bytes, path)?;
     let bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
-    let body = if bom { &bytes[3..] } else { &bytes[..] };
+    let body = if bom { &bytes[3..] } else { bytes };
     let text = String::from_utf8(body.to_vec()).map_err(|_| {
         ToolError::new(format!("{} is binary or not UTF-8", path.display()))
             .with_code(ErrorCode::FileNotUtf8)
@@ -379,6 +366,45 @@ fn record_read(context: &ToolContext, path: &Path, digest: String, bytes: u64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_read_coverage(
+    context: &ToolContext,
+    path: &Path,
+    digest: String,
+    bytes: u64,
+    offset: usize,
+    limit: usize,
+    covered: Option<(usize, usize)>,
+    total_lines: usize,
+    full_read: bool,
+) {
+    if let Ok(mut state) = context.file_state.lock() {
+        state.record_read_coverage(
+            path,
+            digest,
+            bytes,
+            offset,
+            limit,
+            covered,
+            total_lines,
+            full_read,
+        );
+    }
+}
+
+fn is_unchanged_read(
+    context: &ToolContext,
+    path: &Path,
+    digest: &str,
+    offset: usize,
+    limit: usize,
+) -> bool {
+    context
+        .file_state
+        .lock()
+        .is_ok_and(|state| state.is_unchanged_read(path, digest, offset, limit))
+}
+
 fn check_write(
     context: &ToolContext,
     path: &Path,
@@ -392,6 +418,19 @@ fn check_write(
         .map_err(|error| ToolError::new(error.to_string()).with_code(file_state_code(error)))
 }
 
+fn check_edit(
+    context: &ToolContext,
+    path: &Path,
+    current_digest: Option<&str>,
+) -> Result<(), ToolError> {
+    let state = context.file_state.lock().map_err(|_| {
+        ToolError::new("file state is poisoned").with_code(ErrorCode::FileStatePoisoned)
+    })?;
+    state
+        .check_edit(path, current_digest)
+        .map_err(|error| ToolError::new(error.to_string()).with_code(file_state_code(error)))
+}
+
 fn mark_written(context: &ToolContext, path: &Path, digest: String, bytes: u64) {
     if let Ok(mut state) = context.file_state.lock() {
         state.mark_written(path, digest, bytes);
@@ -400,8 +439,34 @@ fn mark_written(context: &ToolContext, path: &Path, digest: String, bytes: u64) 
 
 fn file_state_code(error: FileStateError) -> ErrorCode {
     match error {
-        FileStateError::NotRead => ErrorCode::FileNotRead,
+        FileStateError::NotRead | FileStateError::PartialRead => ErrorCode::FileNotRead,
         FileStateError::Stale => ErrorCode::FileStale,
+    }
+}
+
+fn detect_image_media_type(path: &Path, header: &[u8]) -> Option<&'static str> {
+    if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if header.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        _ => None,
     }
 }
 
@@ -412,7 +477,7 @@ impl Tool for ReadFileTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "read_file",
-            "Read a UTF-8 text file with line numbers.",
+            "Read a UTF-8 text file with line numbers, or an image file (PNG, JPEG, WebP, GIF).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -434,15 +499,7 @@ impl Tool for ReadFileTool {
         context: ToolContext,
     ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
         Box::pin(async move {
-            let path = resolve_file(&context, required_str(&input, "file_path")?)?;
-            let metadata = fs::metadata(&path)
-                .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
-            if !metadata.is_file() {
-                return Err(ToolError::new(format!(
-                    "{} is not a regular file",
-                    path.display()
-                )));
-            }
+            let raw_path = required_str(&input, "file_path")?.to_string();
             let offset = input
                 .get("offset")
                 .and_then(Value::as_u64)
@@ -454,81 +511,231 @@ impl Tool for ReadFileTool {
                 .unwrap_or(MAX_READ_LINES as u64)
                 .clamp(1, MAX_READ_LINES as u64) as usize;
             let bounded = input.get("limit").is_some();
-            let selected_only = metadata.len() > MAX_READ_BYTES;
-            let (text, total_lines) = if selected_only {
-                if !bounded {
-                    return Err(ToolError::new(format!(
-                        "{} is {} bytes; the read limit is {} bytes. Provide limit (and optionally offset) to read a line window.",
-                        path.display(),
-                        metadata.len(),
-                        MAX_READ_BYTES
-                    ))
-                    .with_code(ErrorCode::FileTooLarge));
-                }
-                read_line_window(&path, offset, limit)?
-            } else {
-                let file = read_text_file(&path)?;
-                let total = if file.text.is_empty() {
-                    0
-                } else {
-                    file.text.lines().count()
-                };
-                (file.text, total)
-            };
-            if metadata.len() == 0 {
-                let (digest, bytes) = digest_file(&path)
-                    .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
-                record_read(&context, &path, digest, bytes);
-                return Ok(text_result(
-                    &context,
-                    "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>",
-                    false,
-                ));
-            }
-            if offset > total_lines {
-                return Ok(text_result(
-                    &context,
-                    format!(
-                        "<system-reminder>Warning: the file has {total_lines} lines; offset {offset} is past the end.</system-reminder>"
-                    ),
-                    false,
-                ));
-            }
-            let (digest, bytes) = digest_file(&path)
-                .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
-            record_read(&context, &path, digest, bytes);
-            let lines = text.lines().collect::<Vec<_>>();
-            let line_start = if selected_only { 0 } else { offset - 1 };
-            let end = if selected_only {
-                lines.len()
-            } else {
-                (offset - 1 + limit).min(lines.len())
-            };
-            let mut output = String::new();
-            if line_start < end {
-                for (index, line) in lines[line_start..end].iter().enumerate() {
-                    let line_number = offset + index;
-                    output.push_str(&format!("{line_number:>6}→{}\n", truncate_read_line(line)));
-                }
-            }
-            let last = offset
-                .saturating_add(end.saturating_sub(line_start))
-                .saturating_sub(1);
-            if end < total_lines {
-                output.push_str(&format!(
-                    "\n\n(Showing lines {offset}-{last} of {total_lines}. Use offset={} to continue.)",
-                    last.saturating_add(1)
-                ));
-            } else if total_lines > 0 {
-                output.push_str(&format!("\n\n(End of file - total {total_lines} lines)"));
-            }
-            if output.len() > MAX_READ_OUTPUT_BYTES {
-                output = truncate_utf8(&output, MAX_READ_OUTPUT_BYTES);
-                output.push_str("\n\n(Output capped. Use offset to continue.)");
-            }
-            Ok(text_result(&context, output, false))
+            let ctx = context.clone();
+            tokio::task::spawn_blocking(move || {
+                read_file_blocking(&ctx, &raw_path, offset, limit, bounded)
+            })
+            .await
+            .map_err(|error| ToolError::new(format!("read_file worker failed: {error}")))?
         })
     }
+}
+
+fn read_file_blocking(
+    context: &ToolContext,
+    raw_path: &str,
+    offset: usize,
+    limit: usize,
+    bounded: bool,
+) -> Result<ToolResult, ToolError> {
+    let path = resolve_file(context, raw_path)?;
+    let metadata = fs::metadata(&path)
+        .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
+    if !metadata.is_file() {
+        return Err(ToolError::new(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut header = [0u8; 16];
+    let header_len = {
+        use std::io::Read as _;
+        let mut file = fs::File::open(&path)
+            .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
+        file.read(&mut header)
+            .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?
+    };
+    if let Some(media_type) = detect_image_media_type(&path, &header[..header_len]) {
+        if metadata.len() > MAX_IMAGE_READ_BYTES {
+            return Err(ToolError::new(format!(
+                "{} is {} bytes; the image read limit is {} bytes",
+                path.display(),
+                metadata.len(),
+                MAX_IMAGE_READ_BYTES
+            ))
+            .with_code(ErrorCode::FileTooLarge));
+        }
+        let bytes = fs::read(&path)
+            .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
+        let digest = digest_bytes(&bytes);
+        let len = bytes.len() as u64;
+        if is_unchanged_read(context, &path, &digest, 1, 1) {
+            let mut result = text_result(
+                context,
+                "<system-reminder>File is unchanged since it was last read in this session.</system-reminder>",
+                false,
+            );
+            result.meta = Some(json!({"unchanged": true}));
+            return Ok(result);
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string);
+        let (summary, block) = if let Some(sink) = &context.attachment_sink {
+            let attachment = sink
+                .save_image(&bytes, Some(media_type), file_name.as_deref())
+                .map_err(|error| ToolError::new(error.message).with_code(error.code))?;
+            let size_detail = if attachment.bytes == len {
+                format!("{len} bytes")
+            } else {
+                format!("{len} bytes on disk; normalized {} bytes", attachment.bytes)
+            };
+            let summary = format!(
+                "Read image {} ({}, {}x{}, {size_detail})",
+                path.display(),
+                attachment.media_type,
+                attachment.width,
+                attachment.height,
+            );
+            (summary, ContentBlock::ImageRef { attachment })
+        } else {
+            let source = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let summary = format!("Read image {} ({media_type}, {len} bytes)", path.display());
+            (
+                summary,
+                ContentBlock::Image {
+                    source,
+                    media_type: media_type.to_string(),
+                },
+            )
+        };
+        record_read_coverage(context, &path, digest, len, 1, 1, None, 0, true);
+        let mut result = text_result(context, summary, false);
+        result.content.push(block);
+        return Ok(result);
+    }
+
+    if metadata.len() == 0 {
+        let (digest, bytes) = digest_file(&path)
+            .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
+        if is_unchanged_read(context, &path, &digest, offset, limit) {
+            let mut result = text_result(
+                context,
+                "<system-reminder>File is unchanged since it was last read in this session.</system-reminder>",
+                false,
+            );
+            result.meta = Some(json!({"unchanged": true}));
+            return Ok(result);
+        }
+        record_read_coverage(context, &path, digest, bytes, offset, limit, None, 0, true);
+        return Ok(text_result(
+            context,
+            "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>",
+            false,
+        ));
+    }
+
+    let selected_only = metadata.len() > MAX_READ_BYTES;
+    let (text, total_lines, digest, bytes) = if selected_only {
+        if !bounded {
+            return Err(ToolError::new(format!(
+                "{} is {} bytes; the read limit is {} bytes. Provide limit (and optionally offset) to read a line window.",
+                path.display(),
+                metadata.len(),
+                MAX_READ_BYTES
+            ))
+            .with_code(ErrorCode::FileTooLarge));
+        }
+        let (text, total) = read_line_window(&path, offset, limit)?;
+        let (digest, bytes) = digest_file(&path)
+            .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
+        (text, total, digest, bytes)
+    } else {
+        let raw_bytes = fs::read(&path)
+            .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
+        let digest = digest_bytes(&raw_bytes);
+        let len = raw_bytes.len() as u64;
+        let file = parse_text_bytes(&raw_bytes, &path)?;
+        let total = if file.text.is_empty() {
+            0
+        } else {
+            file.text.lines().count()
+        };
+        (file.text, total, digest, len)
+    };
+    if offset > total_lines {
+        return Ok(text_result(
+            context,
+            format!(
+                "<system-reminder>Warning: the file has {total_lines} lines; offset {offset} is past the end.</system-reminder>"
+            ),
+            false,
+        ));
+    }
+    if is_unchanged_read(context, &path, &digest, offset, limit) {
+        let mut result = text_result(
+            context,
+            "<system-reminder>File is unchanged since it was last read in this session.</system-reminder>",
+            false,
+        );
+        result.meta = Some(json!({"unchanged": true}));
+        return Ok(result);
+    }
+    let lines = text.lines().collect::<Vec<_>>();
+    let line_start = if selected_only { 0 } else { offset - 1 };
+    let end = if selected_only {
+        lines.len()
+    } else {
+        (offset - 1 + limit).min(lines.len())
+    };
+    let mut output = String::new();
+    let mut emitted_lines = 0usize;
+    let mut output_truncated = false;
+    if line_start < end {
+        for (index, line) in lines[line_start..end].iter().enumerate() {
+            let line_number = offset + index;
+            let formatted = format!("{line_number:>6}→{}\n", truncate_read_line(line));
+            if !output.is_empty()
+                && output.len().saturating_add(formatted.len()) > MAX_READ_OUTPUT_BYTES
+            {
+                output_truncated = true;
+                break;
+            }
+            if output.is_empty() && formatted.len() > MAX_READ_OUTPUT_BYTES {
+                output.push_str(&truncate_utf8(&formatted, MAX_READ_OUTPUT_BYTES));
+                emitted_lines += 1;
+                output_truncated = true;
+                break;
+            }
+            output.push_str(&formatted);
+            emitted_lines += 1;
+        }
+    }
+    let last = if emitted_lines > 0 {
+        offset.saturating_add(emitted_lines).saturating_sub(1)
+    } else {
+        offset.saturating_sub(1)
+    };
+    if last < total_lines {
+        if output_truncated {
+            output.push_str(&format!(
+                "\n\n(Output capped; showing lines {offset}-{last} of {total_lines}. Use offset={} to continue.)",
+                last.saturating_add(1)
+            ));
+        } else {
+            output.push_str(&format!(
+                "\n\n(Showing lines {offset}-{last} of {total_lines}. Use offset={} to continue.)",
+                last.saturating_add(1)
+            ));
+        }
+    } else if total_lines > 0 {
+        output.push_str(&format!("\n\n(End of file - total {total_lines} lines)"));
+    }
+    let covered = (emitted_lines > 0 && last >= offset).then_some((offset, last));
+    let full_read = !output_truncated && offset == 1 && last >= total_lines;
+    record_read_coverage(
+        context,
+        &path,
+        digest,
+        bytes,
+        offset,
+        limit,
+        covered,
+        total_lines,
+        full_read,
+    );
+    Ok(text_result(context, output, false))
 }
 
 #[derive(Debug, Default)]
@@ -538,13 +745,16 @@ impl Tool for WriteFileTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "write_file",
-            "Write a UTF-8 text file.",
+            "Write a UTF-8 text file. Content is written literally without escape-sequence decoding (pass actual newline characters, not literal '\\n' or '\\r\\n').",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "file_path": {"type": "string"},
-                    "content": {"type": "string"}
+                    "content": {
+                        "type": "string",
+                        "description": "Exact UTF-8 text to write; written literally without unescaping \\n or \\r\\n."
+                    }
                 },
                 "required": ["file_path", "content"]
             }),
@@ -558,46 +768,58 @@ impl Tool for WriteFileTool {
         context: ToolContext,
     ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
         Box::pin(async move {
-            let path = resolve_file(&context, required_str(&input, "file_path")?)?;
-            let content = required_str(&input, "content")?;
-            let current = path.exists();
-            let current_digest = if current {
-                Some(
-                    digest_file(&path)
-                        .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?
-                        .0,
-                )
-            } else {
-                None
-            };
-            check_write(&context, &path, current_digest.as_deref())?;
-            if let Some(history) = &context.file_history {
-                if current {
-                    match std::fs::read(&path) {
-                        Ok(bytes) => {
-                            history.record(context.turn, &path, FileSnapshot::Bytes(&bytes));
-                        }
-                        Err(_) => history.record(context.turn, &path, FileSnapshot::Unavailable),
-                    }
-                } else {
-                    history.record(context.turn, &path, FileSnapshot::Absent);
-                }
-            }
-            let bytes = content.as_bytes().to_vec();
-            atomic_write(&path, &bytes)?;
-            if let Some(history) = &context.file_history {
-                history.record_after(context.turn, &path, Some(&bytes));
-            }
-            let digest = digest_bytes(&bytes);
-            mark_written(&context, &path, digest, bytes.len() as u64);
-            let action = if current { "Updated" } else { "Created" };
-            Ok(text_result(
-                &context,
-                format!("{action} {} ({} bytes)", path.display(), bytes.len()),
-                false,
-            ))
+            let raw_path = required_str(&input, "file_path")?.to_string();
+            let content = required_str(&input, "content")?.to_string();
+            let ctx = context.clone();
+            tokio::task::spawn_blocking(move || write_file_blocking(&ctx, &raw_path, &content))
+                .await
+                .map_err(|error| ToolError::new(format!("write_file worker failed: {error}")))?
         })
     }
+}
+
+fn write_file_blocking(
+    context: &ToolContext,
+    raw_path: &str,
+    content: &str,
+) -> Result<ToolResult, ToolError> {
+    let path = resolve_file(context, raw_path)?;
+    let current = path.exists();
+    let current_digest = if current {
+        Some(
+            digest_file(&path)
+                .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?
+                .0,
+        )
+    } else {
+        None
+    };
+    check_write(context, &path, current_digest.as_deref())?;
+    if let Some(history) = &context.file_history {
+        if current {
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    history.record(context.turn, &path, FileSnapshot::Bytes(&bytes));
+                }
+                Err(_) => history.record(context.turn, &path, FileSnapshot::Unavailable),
+            }
+        } else {
+            history.record(context.turn, &path, FileSnapshot::Absent);
+        }
+    }
+    let bytes = content.as_bytes().to_vec();
+    atomic_write(&path, &bytes)?;
+    if let Some(history) = &context.file_history {
+        history.record_after(context.turn, &path, Some(&bytes));
+    }
+    let digest = digest_bytes(&bytes);
+    mark_written(context, &path, digest, bytes.len() as u64);
+    let action = if current { "Updated" } else { "Created" };
+    Ok(text_result(
+        context,
+        format!("{action} {} ({} bytes)", path.display(), bytes.len()),
+        false,
+    ))
 }
 
 const MEMORY_DIR: &str = ".aox/memory";
@@ -707,13 +929,41 @@ impl Tool for MemoryRecallTool {
     }
 }
 
-fn save_memory(
-    context: &ToolContext,
-    name: &str,
-    description: &str,
-    kind: &str,
-    content: &str,
-) -> Result<ToolResult, ToolError> {
+#[derive(Debug, Default)]
+pub struct MemoryDeleteTool;
+
+impl Tool for MemoryDeleteTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "memory_delete",
+            "Delete an obsolete or temporary project memory under .aox/memory and remove its entry from MEMORY.md.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "name": {"type": "string", "description": "Lowercase file stem (without .md), e.g. host_tool_test_marker"}
+                },
+                "required": ["name"]
+            }),
+            ToolCapabilities {
+                read_only: false,
+                concurrency_safe: false,
+                destructive: false,
+                open_world: false,
+            },
+        )
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move { delete_memory(&context, required_str(&input, "name")?) })
+    }
+}
+
+fn normalize_memory_name(name: &str) -> Result<String, ToolError> {
     let name = name.trim().trim_end_matches(".md").to_ascii_lowercase();
     if name.is_empty()
         || name.chars().count() > MAX_MEMORY_NAME_CHARS
@@ -727,6 +977,92 @@ fn save_memory(
         )
         .with_code(ErrorCode::InvalidArguments));
     }
+    Ok(name)
+}
+
+fn delete_memory(context: &ToolContext, name: &str) -> Result<ToolResult, ToolError> {
+    let name = normalize_memory_name(name)?;
+    let workspace = if context.workspace.as_os_str().is_empty() {
+        context.cwd.clone()
+    } else {
+        context.workspace.clone()
+    };
+    let dir = workspace.join(MEMORY_DIR);
+    if !dir.is_dir() {
+        return Err(
+            ToolError::new(format!("memory {MEMORY_DIR}/{name}.md not found"))
+                .with_code(ErrorCode::ToolError),
+        );
+    }
+    let canonical_workspace = workspace
+        .canonicalize()
+        .map_err(|error| ToolError::new(format!("{}: {error}", workspace.display())))?;
+    let canonical_dir = dir
+        .canonicalize()
+        .map_err(|error| ToolError::new(format!("{}: {error}", dir.display())))?;
+    if !canonical_dir.starts_with(&canonical_workspace) {
+        return Err(ToolError::new("memory directory escapes the workspace")
+            .with_code(ErrorCode::ToolError));
+    }
+
+    let file_name = format!("{name}.md");
+    let target = dir.join(&file_name);
+    let removed_file = if target.is_file() {
+        fs::remove_file(&target)
+            .map_err(|error| ToolError::new(format!("{}: {error}", target.display())))?;
+        true
+    } else {
+        false
+    };
+
+    let index_path = dir.join(MEMORY_INDEX);
+    let mut removed_index = false;
+    if index_path.is_file() {
+        let existing = fs::read_to_string(&index_path)
+            .map_err(|error| ToolError::new(format!("{}: {error}", index_path.display())))?;
+        let marker = format!("]({file_name})");
+        let kept = existing
+            .lines()
+            .filter(|line| {
+                let matched = line.contains(&marker);
+                if matched {
+                    removed_index = true;
+                }
+                !matched
+            })
+            .collect::<Vec<_>>();
+        if removed_index {
+            let updated = if kept.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", kept.join("\n"))
+            };
+            atomic_write(&index_path, updated.as_bytes())?;
+        }
+    }
+
+    if !removed_file && !removed_index {
+        return Err(
+            ToolError::new(format!("memory {MEMORY_DIR}/{file_name} not found"))
+                .with_code(ErrorCode::ToolError),
+        );
+    }
+
+    Ok(text_result(
+        context,
+        format!("Deleted memory {MEMORY_DIR}/{file_name} and updated {MEMORY_DIR}/{MEMORY_INDEX}."),
+        false,
+    ))
+}
+
+fn save_memory(
+    context: &ToolContext,
+    name: &str,
+    description: &str,
+    kind: &str,
+    content: &str,
+) -> Result<ToolResult, ToolError> {
+    let name = normalize_memory_name(name)?;
     let description = description.trim();
     if description.is_empty()
         || description.chars().count() > MAX_MEMORY_DESCRIPTION_CHARS
@@ -891,14 +1227,20 @@ impl Tool for EditFileTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "edit_file",
-            "Replace a unique string in a UTF-8 text file.",
+            "Replace a unique string in a UTF-8 text file. Strings are matched and written literally without escape-sequence decoding (pass actual newline characters).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "file_path": {"type": "string"},
-                    "old_string": {"type": "string"},
-                    "new_string": {"type": "string"},
+                    "old_string": {
+                        "type": "string",
+                        "description": "Exact text to replace; matched literally without unescaping \\n or \\r\\n."
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "Replacement text; written literally without unescaping \\n or \\r\\n."
+                    },
                     "replace_all": {"type": "boolean"}
                 },
                 "required": ["file_path", "old_string", "new_string"]
@@ -913,7 +1255,7 @@ impl Tool for EditFileTool {
         context: ToolContext,
     ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
         Box::pin(async move {
-            let path = resolve_file(&context, required_str(&input, "file_path")?)?;
+            let raw_path = required_str(&input, "file_path")?.to_string();
             let old = normalize_line_endings(required_str(&input, "old_string")?);
             let new = normalize_line_endings(required_str(&input, "new_string")?);
             let replace_all = input
@@ -928,61 +1270,279 @@ impl Tool for EditFileTool {
                 return Err(ToolError::new("old_string and new_string are identical")
                     .with_code(ErrorCode::InvalidEdit));
             }
-            let current_digest = digest_file(&path)
-                .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?
-                .0;
-            check_write(&context, &path, Some(current_digest.as_str()))?;
-            let current = read_text_file(&path)?;
-            let matches = current.text.matches(&old).count();
-            if matches == 0 {
-                return Err(ToolError::new(format!(
-                    "String to replace not found in {}.\nString: {old}",
-                    path.display()
-                ))
-                .with_code(ErrorCode::StringNotFound));
-            }
-            if matches > 1 && !replace_all {
-                return Err(ToolError::new(format!(
-                    "Found {matches} matches in {}; provide more context or set replace_all=true.",
-                    path.display()
-                ))
-                .with_code(ErrorCode::AmbiguousEdit));
-            }
-            let updated = if replace_all {
-                current.text.replace(&old, &new)
-            } else {
-                current.text.replacen(&old, &new, 1)
-            };
-            let restored = restore_line_endings(&updated, current.line_endings);
-            let bytes = with_bom(restored, current.bom);
-            if let Some(history) = &context.file_history {
-                match std::fs::read(&path) {
-                    Ok(before) => {
-                        history.record(context.turn, &path, FileSnapshot::Bytes(&before));
-                    }
-                    Err(_) => history.record(context.turn, &path, FileSnapshot::Unavailable),
-                }
-            }
-            atomic_write(&path, &bytes)?;
-            if let Some(history) = &context.file_history {
-                history.record_after(context.turn, &path, Some(&bytes));
-            }
-            mark_written(&context, &path, digest_bytes(&bytes), bytes.len() as u64);
-            Ok(text_result(
-                &context,
-                format!(
-                    "Edited {} ({matches} {})",
-                    path.display(),
-                    if matches == 1 {
-                        "occurrence"
-                    } else {
-                        "occurrences"
-                    }
-                ),
-                false,
-            ))
+            let ctx = context.clone();
+            tokio::task::spawn_blocking(move || {
+                edit_file_blocking(&ctx, &raw_path, &old, &new, replace_all)
+            })
+            .await
+            .map_err(|error| ToolError::new(format!("edit_file worker failed: {error}")))?
         })
     }
+}
+
+fn edit_file_blocking(
+    context: &ToolContext,
+    raw_path: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<ToolResult, ToolError> {
+    let path = resolve_file(context, raw_path)?;
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+    {
+        return Err(ToolError::new(
+            "edit_file cannot edit .ipynb notebooks; use edit_notebook instead",
+        )
+        .with_code(ErrorCode::InvalidEdit));
+    }
+    let metadata = fs::metadata(&path)
+        .map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
+    if !metadata.is_file() {
+        return Err(ToolError::new(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if metadata.len() > MAX_EDIT_BYTES {
+        return Err(ToolError::new(format!(
+            "{} is {} bytes; the edit size limit is {} bytes",
+            path.display(),
+            metadata.len(),
+            MAX_EDIT_BYTES
+        ))
+        .with_code(ErrorCode::FileTooLarge));
+    }
+    let before_bytes =
+        fs::read(&path).map_err(|error| ToolError::new(format!("{}: {error}", path.display())))?;
+    let current_digest = digest_bytes(&before_bytes);
+    check_edit(context, &path, Some(current_digest.as_str()))?;
+    let current = parse_text_bytes(&before_bytes, &path)?;
+    let matches = current.text.matches(old).count();
+    if matches == 0 {
+        return Err(ToolError::new(format!(
+            "String to replace not found in {}.\nString: {old}",
+            path.display()
+        ))
+        .with_code(ErrorCode::StringNotFound));
+    }
+    if matches > 1 && !replace_all {
+        return Err(ToolError::new(format!(
+            "Found {matches} matches in {}; provide more context or set replace_all=true.",
+            path.display()
+        ))
+        .with_code(ErrorCode::AmbiguousEdit));
+    }
+    let updated = if replace_all {
+        current.text.replace(old, new)
+    } else {
+        current.text.replacen(old, new, 1)
+    };
+    let restored = restore_line_endings(&updated, current.line_endings);
+    let bytes = with_bom(restored, current.bom);
+    if let Some(history) = &context.file_history {
+        history.record(context.turn, &path, FileSnapshot::Bytes(&before_bytes));
+    }
+    atomic_write(&path, &bytes)?;
+    if let Some(history) = &context.file_history {
+        history.record_after(context.turn, &path, Some(&bytes));
+    }
+    mark_written(context, &path, digest_bytes(&bytes), bytes.len() as u64);
+    Ok(text_result(
+        context,
+        format!(
+            "Edited {} ({matches} {})",
+            path.display(),
+            if matches == 1 {
+                "occurrence"
+            } else {
+                "occurrences"
+            }
+        ),
+        false,
+    ))
+}
+
+#[derive(Debug, Default)]
+pub struct DeleteFileTool;
+
+impl Tool for DeleteFileTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "delete_file",
+            "Delete a file, symlink, or empty directory. Set recursive=true to remove a non-empty directory. Does not follow symlinks; protected control paths (.git, .aox) and workspace roots cannot be deleted.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Set true to recursively remove a non-empty directory. Never follows symlinks or junctions."
+                    }
+                },
+                "required": ["file_path"]
+            }),
+            mutating(),
+        )
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        context: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let raw_path = required_str(&input, "file_path")?.to_string();
+            let recursive = input
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let ctx = context.clone();
+            tokio::task::spawn_blocking(move || delete_file_blocking(&ctx, &raw_path, recursive))
+                .await
+                .map_err(|error| ToolError::new(format!("delete_file worker failed: {error}")))?
+        })
+    }
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| lexically_normalize_path(path))
+}
+
+fn delete_file_blocking(
+    context: &ToolContext,
+    raw_path: &str,
+    recursive: bool,
+) -> Result<ToolResult, ToolError> {
+    let path = lexically_normalize_path(&resolve(context, raw_path));
+    let metadata = fs::symlink_metadata(&path).map_err(|error| {
+        ToolError::new(format!("{}: {error}", path.display())).with_code(ErrorCode::ToolError)
+    })?;
+    let is_reparse = is_reparse_point(&metadata);
+
+    if !is_reparse {
+        let target_id = canonical_or_lexical(&path);
+        let is_root = std::iter::once(&context.workspace)
+            .chain(context.additional_roots.iter())
+            .any(|root| canonical_or_lexical(root) == target_id);
+        if is_root {
+            return Err(ToolError::new(format!(
+                "refusing to delete workspace root {}",
+                path.display()
+            ))
+            .with_code(ErrorCode::ToolDenied));
+        }
+    }
+
+    if is_reparse {
+        // Never follow symlinks or Windows junctions into their targets; unlink only the link itself.
+        let removed = if metadata.is_dir() {
+            fs::remove_dir(&path).or_else(|_| fs::remove_file(&path))
+        } else {
+            fs::remove_file(&path).or_else(|_| fs::remove_dir(&path))
+        };
+        removed.map_err(|error| {
+            ToolError::new(format!("failed to unlink {}: {error}", path.display()))
+                .with_code(ErrorCode::FileWriteFailed)
+        })?;
+        return Ok(text_result(
+            context,
+            format!("Deleted symlink {}", path.display()),
+            false,
+        ));
+    }
+
+    if metadata.is_file() {
+        if let Some(history) = &context.file_history {
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    history.record(context.turn, &path, FileSnapshot::Bytes(&bytes));
+                }
+                Err(_) => history.record(context.turn, &path, FileSnapshot::Unavailable),
+            }
+        }
+        fs::remove_file(&path).map_err(|error| {
+            ToolError::new(format!("failed to delete {}: {error}", path.display()))
+                .with_code(ErrorCode::FileWriteFailed)
+        })?;
+        if let Some(history) = &context.file_history {
+            history.record_after(context.turn, &path, None);
+        }
+        return Ok(text_result(
+            context,
+            format!("Deleted file {}", path.display()),
+            false,
+        ));
+    }
+
+    if metadata.is_dir() {
+        if recursive {
+            fs::remove_dir_all(&path).map_err(|error| {
+                ToolError::new(format!(
+                    "failed to recursively delete directory {}: {error}",
+                    path.display()
+                ))
+                .with_code(ErrorCode::FileWriteFailed)
+            })?;
+        } else {
+            fs::remove_dir(&path).map_err(|error| {
+                ToolError::new(format!(
+                    "failed to delete directory {}: {error} (pass recursive=true to remove non-empty directories)",
+                    path.display()
+                ))
+                .with_code(ErrorCode::FileWriteFailed)
+            })?;
+        }
+        return Ok(text_result(
+            context,
+            format!("Deleted directory {}", path.display()),
+            false,
+        ));
+    }
+
+    fs::remove_file(&path).map_err(|error| {
+        ToolError::new(format!("failed to delete {}: {error}", path.display()))
+            .with_code(ErrorCode::FileWriteFailed)
+    })?;
+    Ok(text_result(
+        context,
+        format!("Deleted {}", path.display()),
+        false,
+    ))
 }
 
 #[derive(Debug, Default)]
@@ -1013,10 +1573,15 @@ impl Tool for ListDirTool {
                 &context,
                 input.get("path").and_then(Value::as_str).unwrap_or("."),
             );
-            let mut rows = vec![format!("d\t{}", path.display())];
-            collect_dir(&path, 1, &mut rows)?;
-            rows.sort();
-            Ok(text_result(&context, rows.join("\n"), false))
+            let ctx = context.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut rows = vec![format!("d\t{}", path.display())];
+                collect_dir(&path, 1, &mut rows)?;
+                rows.sort();
+                Ok(text_result(&ctx, rows.join("\n"), false))
+            })
+            .await
+            .map_err(|error| ToolError::new(format!("list_dir worker failed: {error}")))?
         })
     }
 }
@@ -1055,7 +1620,7 @@ impl Tool for GlobTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "glob",
-            "Find files matching a glob pattern.",
+            "Find files matching a glob pattern (relative or absolute, e.g. '**/*.rs' or 'E:\\dir\\*.md'). Returns paths relative to the workspace when inside it, or display paths otherwise.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1075,17 +1640,14 @@ impl Tool for GlobTool {
         context: ToolContext,
     ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
         Box::pin(async move {
-            let pattern = required_str(&input, "pattern")?;
-            validate_pattern(pattern)?;
-            let root = resolve(
+            let raw_pattern = required_str(&input, "pattern")?;
+            let (root, pattern, from_abs) = split_glob_pattern(
+                raw_pattern,
+                input.get("path").and_then(Value::as_str),
                 &context,
-                input.get("path").and_then(Value::as_str).unwrap_or("."),
-            );
-            let root = root
-                .canonicalize()
-                .map_err(|error| ToolError::new(format!("{}: {error}", root.display())))?;
+            )?;
             let has_separator = pattern.contains('/');
-            let glob = GlobBuilder::new(pattern)
+            let glob = GlobBuilder::new(&pattern)
                 .literal_separator(true)
                 .build()
                 .map_err(|error| {
@@ -1093,51 +1655,62 @@ impl Tool for GlobTool {
                         .with_code(ErrorCode::InvalidArguments)
                 })?
                 .compile_matcher();
-            let mut found = Vec::new();
-            let mut total = 0usize;
-            let mut walker = WalkBuilder::new(&root);
-            walker
-                .hidden(false)
-                .git_ignore(false)
-                .git_global(false)
-                .git_exclude(false)
-                .ignore(false)
-                .follow_links(false);
-            for entry in walker.build().flatten() {
-                let path = entry.path();
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                    continue;
+            let ctx = context.clone();
+            tokio::task::spawn_blocking(move || {
+                if from_abs && !root.exists() {
+                    return Ok(text_result(&ctx, "No files found", false));
                 }
-                if is_vcs_path(path) {
-                    continue;
+                let root = root
+                    .canonicalize()
+                    .map_err(|error| ToolError::new(format!("{}: {error}", root.display())))?;
+                let mut found = Vec::new();
+                let mut walker = WalkBuilder::new(&root);
+                walker.hidden(false).follow_links(false);
+                let root_gitignore = root.join(".gitignore");
+                if root_gitignore.is_file() {
+                    let _ = walker.add_ignore(&root_gitignore);
                 }
-                let relative = path.strip_prefix(&root).unwrap_or(path);
-                let candidate = if has_separator {
-                    relative
-                } else {
-                    Path::new(relative.file_name().unwrap_or(relative.as_os_str()))
-                };
-                if !glob.is_match(candidate) {
-                    continue;
-                }
-                total += 1;
-                if found.len() < MAX_GLOB_RESULTS {
+                for entry in walker.build().flatten() {
+                    let path = entry.path();
+                    if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                        continue;
+                    }
+                    if is_vcs_path(path) {
+                        continue;
+                    }
+                    let relative = path.strip_prefix(&root).unwrap_or(path);
+                    let matched = if has_separator {
+                        let normalized = relative.to_string_lossy().replace('\\', "/");
+                        glob.is_match(normalized.as_str())
+                    } else {
+                        glob.is_match(Path::new(
+                            relative.file_name().unwrap_or(relative.as_os_str()),
+                        ))
+                    };
+                    if !matched {
+                        continue;
+                    }
                     found.push((path.to_path_buf(), modified(path)));
                 }
-            }
-            found.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-            if found.is_empty() {
-                return Ok(text_result(&context, "No files found", false));
-            }
-            let mut output = found
-                .iter()
-                .map(|(path, _)| display_path(&context, path))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if total > found.len() {
-                output.push_str(&format!("\n\n[showing {} of {total} files]", found.len()));
-            }
-            Ok(text_result(&context, output, false))
+                let total = found.len();
+                found
+                    .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+                found.truncate(MAX_GLOB_RESULTS);
+                if found.is_empty() {
+                    return Ok(text_result(&ctx, "No files found", false));
+                }
+                let mut output = found
+                    .iter()
+                    .map(|(path, _)| display_path(&ctx, path))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if total > found.len() {
+                    output.push_str(&format!("\n\n[showing {} of {total} files]", found.len()));
+                }
+                Ok(text_result(&ctx, output, false))
+            })
+            .await
+            .map_err(|error| ToolError::new(format!("glob worker failed: {error}")))?
         })
     }
 }
@@ -1156,7 +1729,14 @@ impl Tool for GrepTool {
                 "properties": {
                     "pattern": {"type": "string"},
                     "path": {"type": "string"},
-                    "include": {"type": "string"}
+                    "include": {"type": "string"},
+                    "output_mode": {
+                        "type": "string",
+                        "enum": ["content", "files_with_matches", "count"]
+                    },
+                    "head_limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "case_insensitive": {"type": "boolean"}
                 },
                 "required": ["pattern"]
             }),
@@ -1170,18 +1750,22 @@ impl Tool for GrepTool {
         context: ToolContext,
     ) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
         Box::pin(async move {
-            let pattern = required_str(&input, "pattern")?;
-            let regex = Regex::new(pattern).map_err(|error| {
-                ToolError::new(format!("invalid regex: {error}"))
-                    .with_code(ErrorCode::InvalidArguments)
-            })?;
+            let pattern = required_str(&input, "pattern")?.to_string();
+            let case_insensitive = input
+                .get("case_insensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let regex = regex::RegexBuilder::new(&pattern)
+                .case_insensitive(case_insensitive)
+                .build()
+                .map_err(|error| {
+                    ToolError::new(format!("invalid regex: {error}"))
+                        .with_code(ErrorCode::InvalidArguments)
+                })?;
             let root = resolve(
                 &context,
                 input.get("path").and_then(Value::as_str).unwrap_or("."),
             );
-            let root = root
-                .canonicalize()
-                .map_err(|error| ToolError::new(format!("{}: {error}", root.display())))?;
             let include = input
                 .get("include")
                 .and_then(Value::as_str)
@@ -1196,58 +1780,188 @@ impl Tool for GrepTool {
                         .map(|glob| glob.compile_matcher())
                 })
                 .transpose()?;
-            let mut matches = Vec::new();
-            let mut walker = WalkBuilder::new(&root);
-            walker.follow_links(false).hidden(true);
-            for entry in walker.build().flatten() {
-                if matches.len() >= MAX_GREP_MATCHES {
-                    break;
-                }
-                let path = entry.path();
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) || is_vcs_path(path) {
-                    continue;
-                }
-                let relative = path.strip_prefix(&root).unwrap_or(path);
-                if let Some(include) = &include {
-                    if !include.is_match(relative)
-                        && !relative
-                            .file_name()
-                            .is_some_and(|name| include.is_match(name))
-                    {
+            let output_mode = input
+                .get("output_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("content")
+                .to_string();
+            let head_limit = input
+                .get("head_limit")
+                .and_then(Value::as_u64)
+                .map_or(MAX_GREP_MATCHES, |limit| (limit as usize).clamp(1, 1_000));
+            let offset = input
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map_or(0, |offset| offset as usize);
+            let ctx = context.clone();
+            tokio::task::spawn_blocking(move || {
+                let root = root
+                    .canonicalize()
+                    .map_err(|error| ToolError::new(format!("{}: {error}", root.display())))?;
+                let deadline = std::time::Instant::now() + GREP_TIMEOUT;
+                let mut entries_out = Vec::new();
+                let mut seen = 0usize;
+                let mut truncated = false;
+                let mut skipped_large = 0usize;
+                let mut timed_out = false;
+                let mut cancelled = false;
+                let mut walker = WalkBuilder::new(&root);
+                walker.follow_links(false).hidden(true);
+                'walk: for entry in walker.build().flatten() {
+                    if ctx.cancel.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        timed_out = true;
+                        break;
+                    }
+                    let path = entry.path();
+                    if !entry.file_type().is_some_and(|kind| kind.is_file()) || is_vcs_path(path) {
                         continue;
                     }
-                }
-                let Ok(metadata) = entry.metadata() else {
-                    continue;
-                };
-                if metadata.len() > MAX_GREP_BYTES {
-                    continue;
-                }
-                let Ok(text) = fs::read_to_string(path) else {
-                    continue;
-                };
-                for (index, line) in text.lines().enumerate() {
-                    if regex.is_match(line) {
-                        matches.push(format!(
-                            "{}:{}:{}",
-                            display_path(&context, path),
-                            index + 1,
-                            truncate_line(line)
-                        ));
-                        if matches.len() >= MAX_GREP_MATCHES {
-                            break;
+                    let relative = path.strip_prefix(&root).unwrap_or(path);
+                    if let Some(include) = &include {
+                        if !include.is_match(relative)
+                            && !relative
+                                .file_name()
+                                .is_some_and(|name| include.is_match(name))
+                        {
+                            continue;
+                        }
+                    }
+                    let Ok(metadata) = entry.metadata() else {
+                        continue;
+                    };
+                    if metadata.len() > MAX_GREP_BYTES {
+                        skipped_large += 1;
+                        continue;
+                    }
+                    let Ok(text) = fs::read_to_string(path) else {
+                        continue;
+                    };
+                    let shown_path = display_path(&ctx, path);
+                    match output_mode.as_str() {
+                        "files_with_matches" => {
+                            let mut matched = false;
+                            for (index, line) in text.lines().enumerate() {
+                                if index % 256 == 0 {
+                                    if ctx.cancel.is_cancelled() {
+                                        cancelled = true;
+                                        break 'walk;
+                                    }
+                                    if std::time::Instant::now() >= deadline {
+                                        timed_out = true;
+                                        break 'walk;
+                                    }
+                                }
+                                if regex.is_match(line) {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                            if matched {
+                                if seen >= offset {
+                                    if entries_out.len() >= head_limit {
+                                        truncated = true;
+                                        break 'walk;
+                                    }
+                                    entries_out.push(shown_path);
+                                }
+                                seen += 1;
+                            }
+                        }
+                        "count" => {
+                            let mut count = 0usize;
+                            for (index, line) in text.lines().enumerate() {
+                                if index % 256 == 0 {
+                                    if ctx.cancel.is_cancelled() {
+                                        cancelled = true;
+                                        break 'walk;
+                                    }
+                                    if std::time::Instant::now() >= deadline {
+                                        timed_out = true;
+                                        break 'walk;
+                                    }
+                                }
+                                if regex.is_match(line) {
+                                    count += 1;
+                                }
+                            }
+                            if count > 0 {
+                                if seen >= offset {
+                                    if entries_out.len() >= head_limit {
+                                        truncated = true;
+                                        break 'walk;
+                                    }
+                                    entries_out.push(format!("{shown_path}:{count}"));
+                                }
+                                seen += 1;
+                            }
+                        }
+                        _ => {
+                            for (index, line) in text.lines().enumerate() {
+                                if index % 256 == 0 {
+                                    if ctx.cancel.is_cancelled() {
+                                        cancelled = true;
+                                        break 'walk;
+                                    }
+                                    if std::time::Instant::now() >= deadline {
+                                        timed_out = true;
+                                        break 'walk;
+                                    }
+                                }
+                                if regex.is_match(line) {
+                                    if seen >= offset {
+                                        if entries_out.len() >= head_limit {
+                                            truncated = true;
+                                            break 'walk;
+                                        }
+                                        entries_out.push(format!(
+                                            "{shown_path}:{}:{}",
+                                            index + 1,
+                                            truncate_line(line)
+                                        ));
+                                    }
+                                    seen += 1;
+                                }
+                            }
                         }
                     }
                 }
-            }
-            if matches.is_empty() {
-                return Ok(text_result(&context, "No matches found", false));
-            }
-            let mut output = matches.join("\n");
-            if matches.len() >= MAX_GREP_MATCHES {
-                output.push_str("\n\n[showing 100 matches]");
-            }
-            Ok(text_result(&context, output, false))
+                if cancelled {
+                    return Ok(tool_error(&ctx, ErrorCode::Aborted, "grep cancelled"));
+                }
+                if timed_out {
+                    let msg = if entries_out.is_empty() {
+                        format!("grep timed out after {}ms", GREP_TIMEOUT.as_millis())
+                    } else {
+                        format!(
+                            "grep timed out after {}ms (partial results):\n{}",
+                            GREP_TIMEOUT.as_millis(),
+                            entries_out.join("\n")
+                        )
+                    };
+                    return Ok(tool_error(&ctx, ErrorCode::Timeout, msg));
+                }
+                if entries_out.is_empty() {
+                    let mut msg = "No matches found".to_string();
+                    if skipped_large > 0 {
+                        msg.push_str(&format!(" [skipped {skipped_large} files > 2 MiB]"));
+                    }
+                    return Ok(text_result(&ctx, msg, false));
+                }
+                let mut output = entries_out.join("\n");
+                if truncated {
+                    output.push_str(&format!("\n\n[showing {} matches]", entries_out.len()));
+                }
+                if skipped_large > 0 {
+                    output.push_str(&format!("\n[skipped {skipped_large} files > 2 MiB]"));
+                }
+                Ok(text_result(&ctx, output, false))
+            })
+            .await
+            .map_err(|error| ToolError::new(format!("grep worker failed: {error}")))?
         })
     }
 }
@@ -1383,14 +2097,18 @@ impl Tool for ShellTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "shell",
-            "Run a shell command with a timeout.",
+            shell_description(),
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "command": {"type": "string"},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000},
-                    "run_in_background": {"type": "boolean"}
+                    "run_in_background": {"type": "boolean"},
+                    "dangerously_disable_sandbox": {
+                        "type": "boolean",
+                        "description": "Set true ONLY when a command genuinely cannot run inside the OS sandbox. Always requires explicit user approval."
+                    }
                 },
                 "required": ["command"]
             }),
@@ -1409,6 +2127,15 @@ impl Tool for ShellTool {
                 .get("run_in_background")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let disable_sandbox = input
+                .get("dangerously_disable_sandbox")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let effective_mode = if disable_sandbox {
+                SandboxMode::DangerFullAccess
+            } else {
+                context.sandbox_mode
+            };
             let timeout = Duration::from_millis(
                 input
                     .get("timeout_ms")
@@ -1416,26 +2143,29 @@ impl Tool for ShellTool {
                     .unwrap_or(120_000)
                     .clamp(1, 600_000),
             );
-            let policy = SandboxPolicy::new(context.sandbox_mode, &context.workspace)
+            let policy = SandboxPolicy::new(effective_mode, &context.workspace)
                 .with_roots(context.additional_roots.clone())
                 .with_session(context.session_id)
                 .with_read(context.sandbox_read)
                 .with_network(context.sandbox_network);
             let argv = if cfg!(windows) {
-                let wrapped = format!(
-                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
-{command}
-; $_ec = if ($null -ne $LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }}
-; exit $_ec"
-                );
+                let shell_exe = resolve_windows_shell();
+                let wrapped = wrap_windows_command(command);
+                let encoded = encode_powershell_command(&wrapped);
+                let (flag, payload) = if encoded.len() <= 28_000 {
+                    ("-EncodedCommand", encoded)
+                } else {
+                    ("-Command", wrapped)
+                };
                 vec![
-                    "powershell.exe".to_string(),
+                    shell_exe,
+                    "-NoLogo".to_string(),
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
                     "-ExecutionPolicy".to_string(),
                     "Bypass".to_string(),
-                    "-Command".to_string(),
-                    wrapped,
+                    flag.to_string(),
+                    payload,
                 ]
             } else {
                 vec!["sh".to_string(), "-c".to_string(), command.to_string()]
@@ -1443,13 +2173,19 @@ impl Tool for ShellTool {
             let confined = match self.sandbox.confine(&argv, &policy) {
                 Ok(confined) => confined,
                 Err(error) => {
-                    return Ok(tool_error(
-                        &context,
-                        ErrorCode::SandboxUnavailable,
-                        error.to_string(),
-                    ));
+                    let mut message = error.to_string();
+                    if cfg!(windows) && matches!(&error, SandboxError::Unavailable) {
+                        message.push_str(
+                            "; build aox-sandbox-win.exe outside the workspace (or point \
+                             AOX_SANDBOX_WIN at an install outside it) and retry, or set \
+                             agent.sandbox_mode = \"danger_full_access\" to run shell commands \
+                             without sandboxing",
+                        );
+                    }
+                    return Ok(tool_error(&context, ErrorCode::SandboxUnavailable, message));
                 }
             };
+            let env = shell_environment_with_mode(&context, effective_mode);
             if background {
                 let Some(control) = context.job_control.clone() else {
                     return Ok(tool_error(
@@ -1463,7 +2199,7 @@ impl Tool for ShellTool {
                     label: command.trim().to_string(),
                     argv: confined.argv.clone(),
                     cwd: context.cwd.clone(),
-                    env: shell_environment(),
+                    env,
                 };
                 return Ok(match control.start(request) {
                     Ok(view) => {
@@ -1477,6 +2213,7 @@ impl Tool for ShellTool {
                             "kind": view.kind,
                             "label": view.label,
                             "sandbox": self.sandbox.name(),
+                            "sandbox_disabled": disable_sandbox,
                             "enforcement": format!("{:?}", confined.enforcement),
                             "unenforced": confined
                                 .unenforced
@@ -1496,56 +2233,111 @@ impl Tool for ShellTool {
                     label: command.trim().to_string(),
                     argv: confined.argv.clone(),
                     cwd: context.cwd.clone(),
-                    env: shell_environment(),
+                    env: env.clone(),
                 };
-                let view = match control.start(request) {
-                    Ok(view) => view,
+                let view = match control.start_foreground(request) {
+                    Ok(view) => Some(view),
+                    // Foreground commands share the background-job budget.
+                    // Run directly instead of failing once that budget is full.
+                    Err(error) if error.code == ErrorCode::JobLimitReached => None,
                     Err(error) => {
                         return Ok(tool_error(&context, error.code, error.message));
                     }
                 };
-                let job_id = view.id;
-                let wait_control = control.clone();
-                let waited = tokio::select! {
-                    result = tokio::task::spawn_blocking(move || wait_control.wait(job_id, timeout)) => {
-                        match result {
-                            Ok(Ok(view)) => view,
-                            Ok(Err(error)) => {
-                                return Ok(tool_error(&context, error.code, error.message));
-                            }
-                            Err(error) => {
-                                return Ok(tool_error(
-                                    &context,
-                                    ErrorCode::JobUnavailable,
-                                    format!("job wait failed: {error}"),
-                                ));
+                if let Some(view) = view {
+                    let job_id = view.id;
+                    let wait_control = control.clone();
+                    let waited = tokio::select! {
+                        result = tokio::task::spawn_blocking(move || wait_control.wait(job_id, timeout)) => {
+                            match result {
+                                Ok(Ok(view)) => view,
+                                Ok(Err(error)) => {
+                                    return Ok(tool_error(&context, error.code, error.message));
+                                }
+                                Err(error) => {
+                                    return Ok(tool_error(
+                                        &context,
+                                        ErrorCode::JobUnavailable,
+                                        format!("job wait failed: {error}"),
+                                    ));
+                                }
                             }
                         }
-                    }
-                    _ = context.cancel.cancelled() => {
-                        let _ = control.kill(job_id, Some("cancelled"));
+                        _ = context.cancel.cancelled() => {
+                            let _ = control.kill(job_id, Some("cancelled"));
+                            let settle_control = control.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                settle_control.wait(job_id, Duration::from_millis(500))
+                            })
+                            .await;
+                            let partial = control
+                                .read(job_id)
+                                .ok()
+                                .map(|read| format_job_output(&read).0)
+                                .unwrap_or_default();
+                            let message = if partial.is_empty() {
+                                "command cancelled".to_string()
+                            } else {
+                                format!("command cancelled\n{partial}")
+                            };
+                            return Ok(shell_error(
+                                &context,
+                                &confined,
+                                ErrorCode::Aborted,
+                                message,
+                            ));
+                        }
+                    };
+                    if !waited.status.is_terminal() {
+                        let _ = control.kill(job_id, Some("timeout"));
+                        let settle_control = control.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            settle_control.wait(job_id, Duration::from_millis(500))
+                        })
+                        .await;
+                        let partial = control
+                            .read(job_id)
+                            .ok()
+                            .map(|read| format_job_output(&read).0)
+                            .unwrap_or_default();
+                        let header = format!("command timed out after {}ms", timeout.as_millis());
+                        let message = if partial.is_empty() {
+                            header
+                        } else {
+                            format!("{header}\n{partial}")
+                        };
                         return Ok(shell_error(
                             &context,
                             &confined,
-                            ErrorCode::Aborted,
-                            "command cancelled",
+                            ErrorCode::Timeout,
+                            message,
                         ));
                     }
-                };
-                if !waited.status.is_terminal() {
-                    let mut result = text_result(
-                        &context,
-                        format!(
-                            "command is still running as background job {job_id}\n{}",
-                            waited.status_line()
-                        ),
-                        false,
-                    );
+                    let read = match control.read(job_id) {
+                        Ok(read) => read,
+                        Err(error) => {
+                            return Ok(tool_error(&context, error.code, error.message));
+                        }
+                    };
+                    let (mut text, stdout, stderr) = format_job_output(&read);
+                    if waited.status == aox_types::JobStatus::Failed && waited.exit_code.is_none() {
+                        if let Some(detail) = waited.detail.as_deref() {
+                            let detail = detail.trim();
+                            if !detail.is_empty() && !text.contains(detail) {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(detail);
+                            }
+                        }
+                    }
+                    let outcome = confined.classify_output(waited.exit_code, &stdout, &stderr);
+                    let mut result =
+                        shell_result(&context, command, waited.exit_code, text, outcome);
                     result.meta = Some(json!({
-                        "job_id": job_id.to_string(),
-                        "kind": waited.kind,
-                        "label": waited.label,
+                        "exit_code": waited.exit_code,
                         "sandbox": self.sandbox.name(),
+                        "sandbox_disabled": disable_sandbox,
                         "enforcement": format!("{:?}", confined.enforcement),
                         "unenforced": confined
                             .unenforced
@@ -1553,52 +2345,11 @@ impl Tool for ShellTool {
                             .map(|dimension| dimension.as_str())
                             .collect::<Vec<_>>(),
                         "session": context.session_id.map(|session| session.to_string()),
-                        "backgrounded": true,
+                        "outcome": format!("{outcome:?}"),
                     }));
+                    let _ = control.remove(job_id);
                     return Ok(result);
                 }
-                let read = match control.read(job_id) {
-                    Ok(read) => read,
-                    Err(error) => {
-                        return Ok(tool_error(&context, error.code, error.message));
-                    }
-                };
-                let stdout = read
-                    .chunks
-                    .iter()
-                    .filter(|chunk| chunk.channel == aox_types::JobChannel::Stdout)
-                    .map(|chunk| chunk.text.as_str())
-                    .collect::<String>();
-                let stderr = read
-                    .chunks
-                    .iter()
-                    .filter(|chunk| chunk.channel == aox_types::JobChannel::Stderr)
-                    .map(|chunk| chunk.text.as_str())
-                    .collect::<String>();
-                let mut text = stdout;
-                if !stderr.is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str("[stderr]\n");
-                    text.push_str(&stderr);
-                }
-                let outcome = confined.classify(waited.exit_code, &stderr);
-                let mut result = shell_result(&context, command, waited.exit_code, text, outcome);
-                result.meta = Some(json!({
-                    "exit_code": waited.exit_code,
-                    "sandbox": self.sandbox.name(),
-                    "enforcement": format!("{:?}", confined.enforcement),
-                    "unenforced": confined
-                        .unenforced
-                        .iter()
-                        .map(|dimension| dimension.as_str())
-                        .collect::<Vec<_>>(),
-                    "session": context.session_id.map(|session| session.to_string()),
-                    "outcome": format!("{outcome:?}"),
-                }));
-                let _ = control.remove(job_id);
-                return Ok(result);
             }
             let mut process = tokio::process::Command::new(&confined.argv[0]);
             process
@@ -1607,36 +2358,102 @@ impl Tool for ShellTool {
                 .kill_on_drop(true)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            apply_environment(&mut process);
-            let output = tokio::select! {
-                result = process.output() => result,
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                process.creation_flags(CREATE_NO_WINDOW);
+            }
+            apply_environment(&mut process, &env);
+            let mut child = process
+                .spawn()
+                .map_err(|error| ToolError::new(format!("shell failed: {error}")))?;
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let stdout_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let stdout_task = stdout_pipe.map(|pipe| {
+                let buf = stdout_buf.clone();
+                tokio::spawn(async move { drain_pipe_bounded(pipe, buf).await })
+            });
+            let stderr_task = stderr_pipe.map(|pipe| {
+                let buf = stderr_buf.clone();
+                tokio::spawn(async move { drain_pipe_bounded(pipe, buf).await })
+            });
+            let status = tokio::select! {
+                result = child.wait() => {
+                    result.map_err(|error| ToolError::new(format!("shell failed: {error}")))?
+                }
                 _ = tokio::time::sleep(timeout) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Some(task) = stdout_task {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                    }
+                    if let Some(task) = stderr_task {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                    }
+                    let partial = format_raw_streams(&stdout_buf, &stderr_buf);
+                    let header = format!("command timed out after {}ms", timeout.as_millis());
+                    let message = if partial.is_empty() {
+                        header
+                    } else {
+                        format!("{header}\n{partial}")
+                    };
                     return Ok(shell_error(
                         &context,
                         &confined,
                         ErrorCode::Timeout,
-                        format!("command timed out after {}ms", timeout.as_millis()),
+                        message,
                     ));
                 }
                 _ = context.cancel.cancelled() => {
-                    return Ok(shell_error(&context, &confined, ErrorCode::Aborted, "command cancelled"));
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Some(task) = stdout_task {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                    }
+                    if let Some(task) = stderr_task {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                    }
+                    let partial = format_raw_streams(&stdout_buf, &stderr_buf);
+                    let message = if partial.is_empty() {
+                        "command cancelled".to_string()
+                    } else {
+                        format!("command cancelled\n{partial}")
+                    };
+                    return Ok(shell_error(&context, &confined, ErrorCode::Aborted, message));
                 }
+            };
+            if let Some(task) = stdout_task {
+                let _ = task.await;
             }
-            .map_err(|error| ToolError::new(format!("shell failed: {error}")))?;
-            let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-            if !output.stderr.is_empty() {
+            if let Some(task) = stderr_task {
+                let _ = task.await;
+            }
+            let stdout_bytes = stdout_buf
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let stderr_bytes = stderr_buf
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let mut text = stdout.clone();
+            if !stderr.is_empty() {
                 if !text.is_empty() {
                     text.push('\n');
                 }
                 text.push_str("[stderr]\n");
-                text.push_str(&String::from_utf8_lossy(&output.stderr));
+                text.push_str(&stderr);
             }
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let outcome = confined.classify(output.status.code(), &stderr);
-            let mut result = shell_result(&context, command, output.status.code(), text, outcome);
+            let outcome = confined.classify_output(status.code(), &stdout, &stderr);
+            let mut result = shell_result(&context, command, status.code(), text, outcome);
             result.meta = Some(json!({
-                "exit_code": output.status.code(),
+                "exit_code": status.code(),
                 "sandbox": self.sandbox.name(),
+                "sandbox_disabled": disable_sandbox,
                 "enforcement": format!("{:?}", confined.enforcement),
                 "unenforced": confined
                     .unenforced
@@ -1651,6 +2468,118 @@ impl Tool for ShellTool {
     }
 }
 
+fn shell_description() -> &'static str {
+    if cfg!(windows) {
+        let exe = resolve_windows_shell();
+        if exe.to_ascii_lowercase().ends_with("pwsh.exe") {
+            "Run a PowerShell 7+ (pwsh) command with an optional timeout. Prefer dedicated file/search tools (read_file, write_file, edit_file, delete_file, glob, grep, list_dir) over shell commands. Commands must be non-interactive. Set run_in_background=true for long-running processes instead of polling. Use `-Encoding utf8` with Set-Content/Out-File, and `@'...'@` here-strings for multiline arguments such as `git commit -m`. Note: redirected native stderr (`2>&1`) can emit PowerShell ErrorRecord objects; check exit status or capture stderr separately when needed. Under restricted sandbox tokens on Windows, WMI/CIM process queries (e.g. `Get-CimInstance Win32_Process`) may be denied."
+        } else {
+            "Run a Windows PowerShell 5.1 command with an optional timeout. Prefer dedicated file/search tools (read_file, write_file, edit_file, delete_file, glob, grep, list_dir) over shell commands. Commands must be non-interactive. Set run_in_background=true for long-running processes. IMPORTANT for Windows PowerShell 5.1: `&&` and `||` are NOT valid syntax (use `; if ($?) { ... }` or `$LASTEXITCODE` checks instead); use `-Encoding utf8` with Set-Content/Out-File; use `@'...'@` here-strings for multiline arguments such as `git commit -m`; and avoid `2>&1` on native executables like `cargo` or `git` unless necessary because PS 5.1 wraps native stderr lines into NativeCommandError records. Under restricted sandbox tokens on Windows, WMI/CIM process queries (e.g. `Get-CimInstance Win32_Process`) may be denied."
+        }
+    } else {
+        "Run a shell command (`sh -c`) with an optional timeout. Prefer dedicated file/search tools (read_file, write_file, edit_file, delete_file, glob, grep, list_dir) over shell commands. Commands must be non-interactive. Set run_in_background=true for long-running processes."
+    }
+}
+
+async fn drain_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    use tokio::io::AsyncReadExt as _;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let mut guard = buf.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.len() < MAX_FOREGROUND_SPILL_READ_BYTES {
+                    let take = (MAX_FOREGROUND_SPILL_READ_BYTES - guard.len()).min(n);
+                    guard.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+}
+
+fn format_raw_streams(
+    stdout_buf: &Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr_buf: &Arc<std::sync::Mutex<Vec<u8>>>,
+) -> String {
+    let stdout = stdout_buf
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stderr = stderr_buf
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut text = String::from_utf8_lossy(&stdout).to_string();
+    let stderr_str = String::from_utf8_lossy(&stderr);
+    if !stderr_str.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(&stderr_str);
+    }
+    text
+}
+
+fn read_spill_bounded(path: &str, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let len = meta.len();
+    if len == 0 {
+        return Some(String::new());
+    }
+    let mut buf = Vec::with_capacity((len as usize).min(max_bytes));
+    let mut limited = (&mut file).take(max_bytes as u64);
+    limited.read_to_end(&mut buf).ok()?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if len > max_bytes as u64 {
+        text.push_str(&format!(
+            "\n... [{} bytes omitted from foreground job buffer]",
+            len - max_bytes as u64
+        ));
+    }
+    Some(text)
+}
+
+fn format_job_output(read: &aox_types::JobRead) -> (String, String, String) {
+    let mut stdout = read
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.channel == aox_types::JobChannel::Stdout)
+        .map(|chunk| chunk.text.as_str())
+        .collect::<String>();
+    let mut stderr = read
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.channel == aox_types::JobChannel::Stderr)
+        .map(|chunk| chunk.text.as_str())
+        .collect::<String>();
+    if read.lossy {
+        if let Some(path) = read.job.output.spill_paths.first() {
+            if let Some(full_out) = read_spill_bounded(path, MAX_FOREGROUND_SPILL_READ_BYTES) {
+                stdout = full_out;
+            }
+        }
+        if let Some(path) = read.job.output.spill_paths.get(1) {
+            if let Some(full_err) = read_spill_bounded(path, MAX_FOREGROUND_SPILL_READ_BYTES) {
+                stderr = full_err;
+            }
+        }
+    }
+    let mut text = stdout.clone();
+    if !stderr.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(&stderr);
+    }
+    (text, stdout, stderr)
+}
+
 fn shell_result(
     context: &ToolContext,
     command: &str,
@@ -1659,9 +2588,17 @@ fn shell_result(
     outcome: SandboxOutcome,
 ) -> ToolResult {
     let base = command_base(command);
-    let semantic_success = match base.as_str() {
-        "grep" | "rg" | "find" | "diff" | "test" | "[" => code == Some(0) || code == Some(1),
-        _ => code == Some(0),
+    let semantic_success = if cfg!(windows) {
+        match base.as_str() {
+            "grep" | "rg" | "findstr" => code == Some(0) || code == Some(1),
+            "robocopy" => code.is_some_and(|c| (0..=7).contains(&c)),
+            _ => code == Some(0),
+        }
+    } else {
+        match base.as_str() {
+            "grep" | "rg" | "find" | "diff" | "test" | "[" => code == Some(0) || code == Some(1),
+            _ => code == Some(0),
+        }
     };
     let denied = matches!(
         outcome,
@@ -1669,9 +2606,57 @@ fn shell_result(
     );
     let is_error = denied || !semantic_success;
     if matches!(outcome, SandboxOutcome::Denied) {
-        text = format!("[sandbox denied]\n{text}");
+        let lower_cmd = command.to_ascii_lowercase();
+        let lower_text = text.to_ascii_lowercase();
+        let is_protected_control = mentions_protected_control_dir(&lower_cmd)
+            || mentions_protected_control_dir(&lower_text);
+        let is_cim_denial =
+            lower_text.contains("0x80041003") || lower_text.contains("wbem_e_access_denied");
+        let is_build_eperm = lower_text.contains("eperm")
+            || lower_text.contains("operation not permitted")
+            || lower_text.contains("failed to load config");
+        let mut prefix = if is_protected_control {
+            format!(
+                "[sandbox denied]\n[sandbox policy: protected control path (.aox, .git/config, .git/hooks) is read-only under {} mode; use dedicated tools such as memory_write or memory_delete instead]\n",
+                context.sandbox_mode.as_str()
+            )
+        } else if is_cim_denial {
+            "[sandbox denied]\n[sandbox policy: WMI/CIM system query is unavailable under the restricted sandbox token]\n".to_string()
+        } else {
+            format!(
+                "[sandbox denied]\n[sandbox: file access denied under {} mode]\n",
+                context.sandbox_mode.as_str()
+            )
+        };
+        if !is_protected_control && !is_cim_denial && is_build_eperm {
+            prefix.push_str(
+                "[sandbox hint: build/bundler failed with EPERM (sandbox write permission failure on a temp or output file, not a config syntax error); check workspace integrity labels or retry with dangerously_disable_sandbox=true if trusted]\n",
+            );
+        } else if cfg!(windows)
+            && !is_protected_control
+            && !is_cim_denial
+            && (text.contains("CommandNotFoundException")
+                || lower_text.contains("access is denied")
+                || lower_text.contains("access to the path")
+                || text.contains("拒绝访问")
+                || text.contains("访问被拒绝"))
+        {
+            prefix.push_str(
+                "[sandbox hint: Windows Low-integrity restricted tokens cannot read or modify directories carrying foreign AppContainer (S-1-15-2-*) ACEs or Medium+ labels; check directory ACLs or retry with dangerously_disable_sandbox=true if trusted]\n",
+            );
+        }
+        text = format!("{prefix}{text}");
     } else if matches!(outcome, SandboxOutcome::RunnerFailure) {
         text = format!("[sandbox runner failure]\n{text}");
+    }
+    if is_error
+        && cfg!(windows)
+        && (text.contains("is not a valid statement separator")
+            || text.contains("不是此版本中的有效语句分隔符"))
+    {
+        text = format!(
+            "[shell hint: Windows PowerShell 5.1 does not support '&&' or '||'; chain commands with ';' and check '$?' or '$LASTEXITCODE' (e.g. 'cmd1; if ($?) {{ cmd2 }}')]\n{text}"
+        );
     }
     if is_error {
         if let Some(code) = code {
@@ -1682,31 +2667,231 @@ fn shell_result(
                 text.push_str(&format!("Exit code {code}"));
             }
         }
-    } else if code == Some(1) && matches!(base.as_str(), "grep" | "rg") {
+    } else if code == Some(1) && matches!(base.as_str(), "grep" | "rg" | "findstr") {
         if !text.is_empty() {
             text.push('\n');
         }
         text.push_str("No matches found");
-    } else if code == Some(1) && base == "diff" {
+    } else if !cfg!(windows) && code == Some(1) && base == "diff" {
         if !text.is_empty() {
             text.push('\n');
         }
         text.push_str("Files differ");
     }
-    text_result(context, text, is_error)
+    let mut result = text_result(context, text, is_error);
+    match outcome {
+        SandboxOutcome::Denied => {
+            result.error = Some(aox_types::ToolErrorInfo::new(
+                ErrorCode::SandboxDenied,
+                "the sandbox denied the operation",
+            ));
+        }
+        SandboxOutcome::RunnerFailure => {
+            result.error = Some(aox_types::ToolErrorInfo::new(
+                ErrorCode::SandboxRunnerFailure,
+                "the sandbox runner failed to establish confinement",
+            ));
+        }
+        SandboxOutcome::Allowed | SandboxOutcome::Unknown => {}
+    }
+    result
+}
+
+fn candidate_pwsh_paths(
+    program_files: Option<&str>,
+    path_var: Option<&str>,
+    system_root: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let pf = program_files
+        .filter(|value| !value.is_empty())
+        .unwrap_or(r"C:\Program Files");
+    candidates.push(
+        PathBuf::from(pf)
+            .join("PowerShell")
+            .join("7")
+            .join("pwsh.exe"),
+    );
+    if let Some(paths) = path_var {
+        for entry in paths.split(';') {
+            let trimmed = entry.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed).join("pwsh.exe"));
+            }
+        }
+    }
+    let sr = system_root
+        .filter(|value| !value.is_empty())
+        .unwrap_or(r"C:\Windows");
+    candidates.push(
+        PathBuf::from(sr)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe"),
+    );
+    candidates
+}
+
+fn resolve_windows_shell() -> String {
+    let program_files = std::env::var("ProgramFiles").ok();
+    let path_var = std::env::var("PATH").ok();
+    let system_root = std::env::var("SystemRoot").ok();
+    for candidate in candidate_pwsh_paths(
+        program_files.as_deref(),
+        path_var.as_deref(),
+        system_root.as_deref(),
+    ) {
+        if fs::symlink_metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink())
+        {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "powershell.exe".to_string()
+}
+
+fn mentions_protected_control_dir(text: &str) -> bool {
+    for needle in [
+        ".aox",
+        ".git/config",
+        ".git\\config",
+        ".git/hooks",
+        ".git\\hooks",
+    ] {
+        for (idx, _) in text.match_indices(needle) {
+            let before_ok = idx == 0
+                || matches!(
+                    text.as_bytes()[idx - 1],
+                    b'/' | b'\\' | b' ' | b'\t' | b'"' | b'\'' | b';'
+                );
+            let after_idx = idx + needle.len();
+            let after_ok = after_idx == text.len()
+                || matches!(
+                    text.as_bytes()[after_idx],
+                    b'/' | b'\\' | b' ' | b'\t' | b'"' | b'\'' | b';' | b'\r' | b'\n'
+                );
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn encode_powershell_command(script: &str) -> String {
+    let utf16_bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(&utf16_bytes)
+}
+
+fn wrap_windows_command(command: &str) -> String {
+    format!(
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         if ($PSVersionTable.PSVersion.Major -lt 6) {{\n\
+             $PSDefaultParameterValues['Invoke-WebRequest:UseBasicParsing'] = $true\n\
+             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12\n\
+         }}\n\
+         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n\
+         $OutputEncoding = [Console]::OutputEncoding\n\
+         $global:LASTEXITCODE = $null\n\
+         $Error.Clear()\n\
+         $global:__aox_ok = $true\n\
+         & {{\n\
+         {command}\n\
+         $global:__aox_ok = $?\n\
+         }} | Out-Default\n\
+         if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{\n\
+             exit $LASTEXITCODE\n\
+         }} elseif (-not $global:__aox_ok) {{\n\
+             if ($LASTEXITCODE -eq 0 -and $Error.Count -gt 0 -and @($Error | Where-Object {{ $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }}).Count -eq 0) {{\n\
+                 exit 0\n\
+             }} else {{\n\
+                 exit 1\n\
+             }}\n\
+         }} else {{\n\
+             exit 0\n\
+         }}"
+    )
 }
 
 fn command_base(command: &str) -> String {
-    command
-        .split(['&', '|', ';', '\n'])
-        .filter(|segment| !segment.trim().is_empty())
-        .next_back()
-        .unwrap_or(command)
-        .split_whitespace()
+    let last_segment = split_command_segments(command)
+        .into_iter()
+        .rfind(|segment| !segment.trim().is_empty())
+        .unwrap_or(command);
+    let mut tokens = last_segment.split_whitespace();
+    let mut token = tokens.next().unwrap_or_default();
+    while matches!(token, "&" | ".")
+        || (token.contains('=')
+            && !token.starts_with('=')
+            && !token.starts_with('"')
+            && !token.starts_with('\''))
+    {
+        let Some(next) = tokens.next() else {
+            break;
+        };
+        token = next;
+    }
+    let trimmed = token.trim_matches(|ch| matches!(ch, '"' | '\'' | '\\'));
+    let file_name = trimmed
+        .rsplit(['/', '\\'])
         .next()
-        .unwrap_or_default()
-        .trim_matches(|character| character == '"' || character == '\\')
-        .to_ascii_lowercase()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    for suffix in [".exe", ".cmd", ".bat", ".ps1"] {
+        if let Some(stem) = file_name.strip_suffix(suffix) {
+            return stem.to_string();
+        }
+    }
+    file_name
+}
+
+fn split_command_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b';' | b'\n' | b'\r' => {
+                segments.push(&command[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'|' => {
+                segments.push(&command[start..i]);
+                if bytes.get(i + 1) == Some(&b'|') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                segments.push(&command[start..i]);
+                i += 2;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start <= command.len() {
+        segments.push(&command[start..]);
+    }
+    segments
 }
 
 fn shell_error(
@@ -1723,91 +2908,209 @@ fn shell_error(
     result
 }
 
-const SAFE_ENV: &[&str] = &[
-    "PATH",
-    "PATHEXT",
-    "SYSTEMROOT",
-    "SYSTEMDRIVE",
-    "WINDIR",
-    "COMSPEC",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "PSMODULEPATH",
-    "PROCESSOR_ARCHITECTURE",
-    "PROCESSOR_IDENTIFIER",
-    "NUMBER_OF_PROCESSORS",
-    "OS",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "USERPROFILE",
-    "HOME",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "COMMONPROGRAMFILES",
-    "USERNAME",
-    "USERDOMAIN",
-    "LOGONSERVER",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "RUSTUP_TOOLCHAIN",
-    "CARGO_TARGET_DIR",
-    "CARGO_BUILD_TARGET",
-];
-
 fn is_safe_env(name: &str) -> bool {
-    SAFE_ENV.iter().any(|safe| safe.eq_ignore_ascii_case(name))
+    let upper = name.to_ascii_uppercase();
+    if upper.is_empty() || upper.starts_with("AOX_") {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "DATABASE_URL"
+            | "REDIS_URL"
+            | "MONGO_URI"
+            | "MONGODB_URI"
+            | "AMQP_URL"
+            | "DOCKER_AUTH_CONFIG"
+            | "SSH_AUTH_SOCK"
+            | "SSH_AGENT_PID"
+            | "GPG_AGENT_INFO"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+    ) {
+        return false;
+    }
+    if upper.starts_with("AWS_") || upper.starts_with("GCP_") || upper.starts_with("AZURE_CLIENT_")
+    {
+        return false;
+    }
+    if matches!(upper.as_str(), "KEYMAP" | "KEYBOARD" | "SESSIONNAME") {
+        return true;
+    }
+    for token in [
+        "KEY",
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
+        "CREDENTIAL",
+        "PRIVATE",
+    ] {
+        if upper.contains(token) {
+            return false;
+        }
+    }
+    for marker in ["_PAT", "_JWT", "_COOKIE", "_AUTH"] {
+        if upper.ends_with(marker) || upper.contains(&format!("{marker}_")) {
+            return false;
+        }
+    }
+    true
 }
 
-fn safe_environment() -> Vec<(OsString, OsString)> {
-    std::env::vars_os()
-        .filter(|(key, _)| is_safe_env(&key.to_string_lossy()))
-        .collect()
+fn temp_overlaps_roots(value: &std::ffi::OsStr, workspace: &Path, roots: &[PathBuf]) -> bool {
+    let raw = PathBuf::from(value);
+    if raw.as_os_str().is_empty() {
+        return false;
+    }
+    let resolved = if raw.is_absolute() {
+        raw
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw)
+    } else {
+        raw
+    };
+    let canonical_temp = resolved.canonicalize().unwrap_or(resolved);
+    std::iter::once(workspace)
+        .chain(roots.iter().map(PathBuf::as_path))
+        .any(|root| {
+            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            canonical_temp.starts_with(&canonical_root)
+                || canonical_root.starts_with(&canonical_temp)
+        })
 }
 
-fn shell_environment() -> Vec<(OsString, OsString)> {
-    let mut environment = safe_environment();
+#[cfg_attr(not(test), allow(dead_code))]
+fn shell_environment_for(context: &ToolContext) -> Vec<(OsString, OsString)> {
+    shell_environment_with_mode(context, context.sandbox_mode)
+}
+
+fn shell_environment_with_mode(
+    context: &ToolContext,
+    sandbox_mode: SandboxMode,
+) -> Vec<(OsString, OsString)> {
+    let filter_temp = sandbox_mode != SandboxMode::DangerFullAccess;
+    let mut environment: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(key, value)| {
+            let name = key.to_string_lossy();
+            if !is_safe_env(&name) {
+                return false;
+            }
+            if cfg!(windows) && name.eq_ignore_ascii_case("TERM") && value == "dumb" {
+                return false;
+            }
+            if filter_temp
+                && (name.eq_ignore_ascii_case("TEMP")
+                    || name.eq_ignore_ascii_case("TMP")
+                    || name.eq_ignore_ascii_case("TMPDIR"))
+                && temp_overlaps_roots(value, &context.workspace, &context.additional_roots)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
     for (key, value) in [
         ("NO_COLOR", "1"),
         ("PAGER", "cat"),
         ("GIT_PAGER", "cat"),
         ("GIT_EDITOR", "true"),
-        ("TERM", "dumb"),
     ] {
         environment.push((OsString::from(key), OsString::from(value)));
+    }
+    #[cfg(not(windows))]
+    {
+        environment.push((OsString::from("TERM"), OsString::from("dumb")));
     }
     environment
 }
 
-fn apply_environment(process: &mut tokio::process::Command) {
+fn apply_environment(process: &mut tokio::process::Command, environment: &[(OsString, OsString)]) {
     process.env_clear();
-    for (key, value) in shell_environment() {
+    for (key, value) in environment {
         process.env(key, value);
     }
 }
 
-fn validate_pattern(pattern: &str) -> Result<(), ToolError> {
-    if pattern.trim().is_empty() {
+fn has_glob_meta(segment: &str) -> bool {
+    segment
+        .chars()
+        .any(|ch| matches!(ch, '*' | '?' | '[' | '{'))
+}
+
+fn is_windows_drive_abs(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn split_glob_pattern(
+    pattern: &str,
+    explicit_path: Option<&str>,
+    context: &ToolContext,
+) -> Result<(PathBuf, String, bool), ToolError> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
         return Err(
             ToolError::new("pattern must not be empty").with_code(ErrorCode::InvalidArguments)
         );
     }
-    if pattern.starts_with('/') || pattern.starts_with('\\') {
-        return Err(
-            ToolError::new("glob pattern must be relative").with_code(ErrorCode::InvalidArguments)
-        );
-    }
-    if Path::new(pattern)
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
+    if trimmed.split(['/', '\\']).any(|segment| segment == "..") {
         return Err(ToolError::new("glob pattern must not contain ..")
             .with_code(ErrorCode::InvalidArguments));
     }
-    Ok(())
+
+    let is_abs = Path::new(trimmed).is_absolute()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("\\\\")
+        || is_windows_drive_abs(trimmed);
+    if !is_abs {
+        let root = resolve(context, explicit_path.unwrap_or("."));
+        let normalized = trimmed.replace('\\', "/");
+        return Ok((root, normalized, false));
+    }
+
+    let mut base = PathBuf::new();
+    let mut rel_parts: Vec<String> = Vec::new();
+    let mut in_glob = false;
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::Prefix(prefix) => base.push(prefix.as_os_str()),
+            Component::RootDir => base.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(ToolError::new("glob pattern must not contain ..")
+                    .with_code(ErrorCode::InvalidArguments));
+            }
+            Component::Normal(part) => {
+                let text = part.to_string_lossy();
+                if !in_glob && !has_glob_meta(&text) {
+                    base.push(part);
+                } else {
+                    in_glob = true;
+                    rel_parts.push(text.into_owned());
+                }
+            }
+        }
+    }
+
+    if rel_parts.is_empty() {
+        if let Some(last) = base
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        {
+            base.pop();
+            rel_parts.push(last);
+        } else {
+            return Err(ToolError::new("glob pattern has no match segment")
+                .with_code(ErrorCode::InvalidArguments));
+        }
+    }
+    if base.as_os_str().is_empty() {
+        base = resolve(context, explicit_path.unwrap_or("."));
+    }
+    Ok((base, rel_parts.join("/"), true))
 }
 
 fn is_vcs_path(path: &Path) -> bool {
@@ -1846,6 +3149,14 @@ fn truncate_line(line: &str) -> String {
 }
 
 pub fn register_read_only_builtins(registry: &mut ToolRegistry) {
+    register_read_only_builtins_with_options(registry, Some(WebConfig::default()), true);
+}
+
+pub fn register_read_only_builtins_with_options(
+    registry: &mut ToolRegistry,
+    web: Option<WebConfig>,
+    has_question_gate: bool,
+) {
     registry.register(Arc::new(ReadFileTool));
     registry.register(Arc::new(NotebookReadTool));
     registry.register(Arc::new(PdfReadTool));
@@ -1854,9 +3165,14 @@ pub fn register_read_only_builtins(registry: &mut ToolRegistry) {
     registry.register(Arc::new(GrepTool));
     registry.register(Arc::new(TodoWriteTool));
     registry.register(Arc::new(PresentTool));
-    // A child can enter Plan through a preset; without a question answerer
-    // the call fails closed instead of leaving the plan prompt without a tool.
-    registry.register(Arc::new(ExitPlanModeTool));
+    if let Some(config) = web {
+        registry.register(Arc::new(WebFetchTool::new(config.clone())));
+        registry.register(Arc::new(WebSearchTool::new(config)));
+    }
+    if has_question_gate {
+        registry.register(Arc::new(AskUserTool));
+        registry.register(Arc::new(ExitPlanModeTool));
+    }
 }
 
 /// Asks the user one to four structured questions and returns the answer batch
@@ -1867,6 +3183,10 @@ pub struct AskUserTool;
 impl Tool for AskUserTool {
     fn is_interactive(&self) -> bool {
         true
+    }
+
+    fn is_active(&self, context: &ToolScopeContext) -> bool {
+        context.question_available
     }
 
     fn spec(&self) -> ToolSpec {
@@ -2004,7 +3324,7 @@ impl Tool for ExitPlanModeTool {
     }
 
     fn is_active(&self, context: &ToolScopeContext) -> bool {
-        context.permission_mode == PermissionMode::Plan
+        context.permission_mode == PermissionMode::Plan && context.question_available
     }
 
     fn execute<'a>(
@@ -2103,6 +3423,7 @@ pub fn register_builtins(registry: &mut ToolRegistry, sandbox: Arc<dyn SandboxPr
     registry.register(Arc::new(NotebookEditTool));
     registry.register(Arc::new(WriteFileTool));
     registry.register(Arc::new(EditFileTool));
+    registry.register(Arc::new(DeleteFileTool));
     registry.register(Arc::new(ListDirTool));
     registry.register(Arc::new(GlobTool));
     registry.register(Arc::new(GrepTool));
@@ -2138,6 +3459,56 @@ mod tests {
         );
         assert!(result.is_error);
         assert!(result.text_content().starts_with("[sandbox denied]"));
+        assert_eq!(
+            result.error.as_ref().map(|e| e.code.as_str()),
+            Some("SANDBOX_DENIED")
+        );
+
+        let protected = shell_result(
+            &context,
+            r"New-Item -ItemType Directory E:\work\.aox\host-test",
+            Some(1),
+            r"New-Item : 对路径“E:\work\.aox\host-test”的访问被拒绝。".to_string(),
+            SandboxOutcome::Denied,
+        );
+        assert!(
+            protected.text_content().contains(
+                "[sandbox policy: protected control path (.aox, .git/config, .git/hooks)"
+            ),
+            "{}",
+            protected.text_content()
+        );
+        assert!(!protected.text_content().contains("AppContainer"));
+        assert!(mentions_protected_control_dir(r".git\config"));
+        assert!(mentions_protected_control_dir(r".git\hooks\pre-commit"));
+        assert!(!mentions_protected_control_dir(r"git add .git/index"));
+
+        let eperm = shell_result(
+            &context,
+            "npm run build",
+            Some(1),
+            "failed to load config from docs/.vitepress/config.mts\nError: EPERM: operation not permitted, open 'docs/.vitepress/config.mts.timestamp-1.mjs'".to_string(),
+            SandboxOutcome::Denied,
+        );
+        assert!(
+            eperm.text_content().contains("not a config syntax error"),
+            "{}",
+            eperm.text_content()
+        );
+
+        let cim = shell_result(
+            &context,
+            "Get-CimInstance Win32_Process",
+            Some(1),
+            "Get-CimInstance : 拒绝访问 (HRESULT 0x80041003)".to_string(),
+            SandboxOutcome::Denied,
+        );
+        assert!(
+            cim.text_content()
+                .contains("[sandbox policy: WMI/CIM system query is unavailable"),
+            "{}",
+            cim.text_content()
+        );
     }
 
     #[test]
@@ -2154,6 +3525,10 @@ mod tests {
         assert!(result
             .text_content()
             .starts_with("[sandbox runner failure]"));
+        assert_eq!(
+            result.error.as_ref().map(|e| e.code.as_str()),
+            Some("SANDBOX_RUNNER_FAILURE")
+        );
     }
 
     #[test]
@@ -2161,6 +3536,28 @@ mod tests {
         assert!(is_safe_env("PATH"));
         assert!(is_safe_env("SystemRoot"));
         assert!(is_safe_env("TEMP"));
+        for allowed in [
+            "ALLUSERSPROFILE",
+            "PUBLIC",
+            "COMPUTERNAME",
+            "CommonProgramFiles(x86)",
+            "ProgramW6432",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "VIRTUAL_ENV",
+            "CONDA_DEFAULT_ENV",
+            "JAVA_HOME",
+            "GOPATH",
+            "DOTNET_ROOT",
+            "LANG",
+            "LC_ALL",
+            "INCLUDE",
+            "LIB",
+            "VCToolsInstallDir",
+        ] {
+            assert!(is_safe_env(allowed), "{allowed} should pass");
+        }
         for name in [
             "GITHUB_PAT",
             "AWS_SECRET_ACCESS_KEY",
@@ -2168,9 +3565,87 @@ mod tests {
             "DOCKER_AUTH_CONFIG",
             "SSH_AUTH_SOCK",
             "CI_JOB_JWT",
+            "AOX_ALLOW_BYPASS",
+            "AOX_SANDBOX_WIN",
+            "MY_API_KEY",
+            "OPENAI_API_KEY_2",
+            "ANTHROPIC_API_KEY_BACKUP",
+            "SECRET",
+            "TOKEN",
+            "APP_PASSWORD",
         ] {
             assert!(!is_safe_env(name), "{name} should not pass");
         }
+    }
+
+    #[test]
+    fn shell_environment_omits_term_dumb_on_windows_and_filters_overlapping_temp() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let inside = ws.join("tmp");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert!(temp_overlaps_roots(inside.as_os_str(), &ws, &[]));
+        let outside = dir.path().join("external-tmp");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(!temp_overlaps_roots(outside.as_os_str(), &ws, &[]));
+
+        let context = ToolContext::new(aox_types::ToolCallId::new("call-env").unwrap(), &ws);
+        let env = shell_environment_for(&context);
+        let has_term_dumb = env.iter().any(|(key, value)| {
+            key.to_string_lossy().eq_ignore_ascii_case("TERM") && value == "dumb"
+        });
+        if cfg!(windows) {
+            assert!(
+                !has_term_dumb,
+                "TERM=dumb must be omitted on Windows PowerShell"
+            );
+        } else {
+            assert!(has_term_dumb);
+        }
+    }
+
+    #[test]
+    fn windows_pwsh_candidates_prefer_pwsh_before_powershell_51() {
+        let candidates = candidate_pwsh_paths(
+            Some(r"C:\Program Files"),
+            Some(r#"C:\Users\me\AppData\Local\Microsoft\WindowsApps;"D:\Tools\pwsh""#),
+            Some(r"C:\Windows"),
+        );
+        assert_eq!(
+            candidates[0],
+            PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe")
+        );
+        assert_eq!(
+            candidates[1],
+            PathBuf::from(r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh.exe")
+        );
+        assert_eq!(candidates[2], PathBuf::from(r"D:\Tools\pwsh\pwsh.exe"));
+        assert_eq!(
+            candidates.last().unwrap(),
+            &PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+    }
+
+    #[test]
+    fn command_base_strips_redirections_paths_and_extensions() {
+        assert_eq!(command_base("grep needle notes.txt 2>&1"), "grep");
+        assert_eq!(command_base(r"C:\bin\rg.exe foo bar"), "rg");
+        assert_eq!(command_base(r#""/usr/local/bin/diff" a b"#), "diff");
+        assert_eq!(command_base("echo ok && FOO=1 grep x y"), "grep");
+    }
+
+    #[test]
+    fn question_tools_respect_question_available_scope() {
+        let active = ToolScopeContext::new(".")
+            .with_permission_mode(PermissionMode::Plan)
+            .with_question_available(true);
+        let disabled = ToolScopeContext::new(".")
+            .with_permission_mode(PermissionMode::Plan)
+            .with_question_available(false);
+        assert!(AskUserTool.is_active(&active));
+        assert!(ExitPlanModeTool.is_active(&active));
+        assert!(!AskUserTool.is_active(&disabled));
+        assert!(!ExitPlanModeTool.is_active(&disabled));
     }
 
     #[derive(Debug)]
@@ -2448,5 +3923,218 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("two to four options"));
+    }
+
+    #[tokio::test]
+    async fn delete_file_handles_files_dirs_symlinks_roots_and_history() {
+        #[derive(Debug, Default)]
+        struct RecordingHistory {
+            events: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl aox_tools::FileHistorySink for RecordingHistory {
+            fn record(
+                &self,
+                _turn: Option<aox_types::TurnId>,
+                path: &Path,
+                before: FileSnapshot<'_>,
+            ) {
+                let kind = match before {
+                    FileSnapshot::Bytes(b) => format!("before:bytes:{}", b.len()),
+                    FileSnapshot::Absent => "before:absent".to_string(),
+                    FileSnapshot::Unavailable => "before:unavailable".to_string(),
+                };
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{}", path.display(), kind));
+            }
+
+            fn record_after(
+                &self,
+                _turn: Option<aox_types::TurnId>,
+                path: &Path,
+                after: Option<&[u8]>,
+            ) {
+                let kind = match after {
+                    Some(b) => format!("after:bytes:{}", b.len()),
+                    None => "after:none".to_string(),
+                };
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{}", path.display(), kind));
+            }
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let target_file = workspace.join("sample.txt");
+        std::fs::write(&target_file, b"hello delete").unwrap();
+
+        let history = Arc::new(RecordingHistory::default());
+        let mut ctx = ToolContext::new(aox_types::ToolCallId::new("call-del").unwrap(), &workspace);
+        ctx.file_history = Some(history.clone());
+
+        let res = DeleteFileTool
+            .execute(json!({"file_path": "sample.txt"}), ctx.clone())
+            .await
+            .unwrap();
+        assert!(!res.is_error);
+        assert!(!target_file.exists());
+        let recorded = history.events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert!(recorded[0].ends_with("before:bytes:12"), "{recorded:?}");
+        assert!(recorded[1].ends_with("after:none"), "{recorded:?}");
+
+        let empty_dir = workspace.join("empty-dir");
+        std::fs::create_dir(&empty_dir).unwrap();
+        let res = DeleteFileTool
+            .execute(json!({"file_path": "empty-dir"}), ctx.clone())
+            .await
+            .unwrap();
+        assert!(!res.is_error);
+        assert!(!empty_dir.exists());
+
+        let full_dir = workspace.join("full-dir");
+        std::fs::create_dir_all(full_dir.join("sub")).unwrap();
+        std::fs::write(full_dir.join("sub").join("a.txt"), "keep").unwrap();
+        let err = DeleteFileTool
+            .execute(json!({"file_path": "full-dir"}), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("recursive=true"), "{err}");
+        assert!(full_dir.exists());
+
+        let res = DeleteFileTool
+            .execute(
+                json!({"file_path": "full-dir", "recursive": true}),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error);
+        assert!(!full_dir.exists());
+
+        let root_err = DeleteFileTool
+            .execute(json!({"file_path": "."}), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            root_err.to_string().contains("workspace root"),
+            "{root_err}"
+        );
+        assert!(workspace.is_dir());
+
+        #[cfg(unix)]
+        {
+            let real_dir = workspace.join("real-target");
+            std::fs::create_dir(&real_dir).unwrap();
+            std::fs::write(real_dir.join("precious.txt"), "stay").unwrap();
+            let link_path = workspace.join("sym-dir");
+            std::os::unix::fs::symlink(&real_dir, &link_path).unwrap();
+            let res = DeleteFileTool
+                .execute(
+                    json!({"file_path": "sym-dir", "recursive": true}),
+                    ctx.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(!res.is_error);
+            assert!(!link_path.exists());
+            assert!(real_dir.join("precious.txt").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_tool_passes_danger_full_access_when_dangerously_disable_sandbox_is_true() {
+        #[derive(Debug, Default)]
+        struct CaptureSandbox {
+            modes: std::sync::Mutex<Vec<SandboxMode>>,
+        }
+
+        impl SandboxProvider for CaptureSandbox {
+            fn name(&self) -> &str {
+                "capture"
+            }
+
+            fn available(&self) -> bool {
+                true
+            }
+
+            fn confine(
+                &self,
+                argv: &[String],
+                policy: &SandboxPolicy,
+            ) -> Result<ConfinedArgv, SandboxError> {
+                self.modes.lock().unwrap().push(policy.mode);
+                Ok(ConfinedArgv {
+                    argv: argv.to_vec(),
+                    enforcement: aox_sandbox::Enforcement::Full,
+                    unenforced: Vec::new(),
+                    denial_signatures: Vec::new(),
+                    runner_failure_rules: Vec::new(),
+                })
+            }
+        }
+
+        let sandbox = Arc::new(CaptureSandbox::default());
+        let tool = ShellTool::new(sandbox.clone());
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut ctx =
+            ToolContext::new(aox_types::ToolCallId::new("call-esc").unwrap(), temp.path());
+        ctx.sandbox_mode = SandboxMode::WorkspaceWrite;
+
+        let res = tool
+            .execute(
+                json!({
+                    "command": "echo ok",
+                    "dangerously_disable_sandbox": true
+                }),
+                ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_content());
+        assert_eq!(
+            *sandbox.modes.lock().unwrap(),
+            vec![SandboxMode::DangerFullAccess]
+        );
+        assert_eq!(
+            res.meta
+                .as_ref()
+                .and_then(|m| m["sandbox_disabled"].as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn windows_wrapper_sets_use_basic_parsing_and_tls12() {
+        let wrapped = wrap_windows_command("Invoke-WebRequest https://example.com");
+        assert!(wrapped.contains("UseBasicParsing"));
+        assert!(wrapped.contains("Tls12"));
+        assert!(wrapped.contains("ProgressPreference = 'SilentlyContinue'"));
+    }
+
+    #[test]
+    fn ps51_and_and_hint_is_emitted_on_statement_separator_error() {
+        let context = ToolContext::new(aox_types::ToolCallId::new("call").unwrap(), ".");
+        let result = shell_result(
+            &context,
+            "echo a && echo b",
+            Some(1),
+            "The token '&&' is not a valid statement separator in this version.".to_string(),
+            SandboxOutcome::Allowed,
+        );
+        assert!(result.is_error);
+        if cfg!(windows) {
+            assert!(
+                result.text_content().contains("does not support '&&'"),
+                "{}",
+                result.text_content()
+            );
+        }
     }
 }

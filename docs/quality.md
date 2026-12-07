@@ -148,7 +148,11 @@ Fault injection lives in `crates/aox-session-jsonl/tests/faults.rs`:
   filesystem, because the store has no portable failure-injection hook;
 - torn-tail recovery is already covered by `torn_tail_is_truncated_before_append`,
   `an_ignorable_row_without_a_newline_is_repaired_before_append`, and
-  `recovery_reports_the_discarded_byte_count` in `tests/store.rs`.
+  `recovery_reports_the_discarded_byte_count` in `tests/store.rs`;
+- chaos and cross-subsystem fault injection live in
+  `crates/aox-api/tests/fault_matrix.rs` (unwritable team journals, corrupt
+  schedule stores, orphan temp files, corrupt job metadata, and mid-tool crash
+  recovery on reopen).
 
 ## Soak budgets
 

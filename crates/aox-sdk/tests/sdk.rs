@@ -30,15 +30,34 @@ impl Client {
         config: &std::path::Path,
         env: &[(&str, &str)],
     ) -> Self {
+        Self::start_in_dir_with_env(workspace.path(), config, env).await
+    }
+
+    async fn start_in_dir_with_env(
+        process_dir: &std::path::Path,
+        config: &std::path::Path,
+        env: &[(&str, &str)],
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_aox-sdk"));
         command
             .arg("--config")
             .arg(config)
-            .current_dir(workspace.path())
+            .current_dir(process_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if !env.iter().any(|(name, _)| *name == "HOME") {
+            command.env("HOME", process_dir);
+        }
+        if !env.iter().any(|(name, _)| *name == "USERPROFILE") {
+            let fallback = env
+                .iter()
+                .find(|(name, _)| *name == "HOME")
+                .map(|(_, value)| std::path::Path::new(*value))
+                .unwrap_or(process_dir);
+            command.env("USERPROFILE", fallback);
+        }
         for (name, value) in env {
             command.env(name, value);
         }
@@ -736,6 +755,17 @@ async fn sdk_lists_dispatches_and_reloads_native_commands() {
     assert!(!names.contains(&"cost"));
 
     let id = session_id();
+    let entered = client
+        .call(
+            "commands/dispatch",
+            json!({"sessionId": id, "name": "plan"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered["kind"], "native");
+    assert_eq!(entered["command"], "plan");
+    assert_eq!(entered["permissionMode"], "plan");
+
     let result = client
         .call(
             "commands/dispatch",
@@ -745,6 +775,7 @@ async fn sdk_lists_dispatches_and_reloads_native_commands() {
         .unwrap();
     assert_eq!(result["kind"], "native");
     assert_eq!(result["command"], "plan");
+    assert_ne!(result["permissionMode"], "plan");
     assert!(!client.notifications.iter().any(|value| {
         value
             .get("params")
@@ -927,4 +958,455 @@ async fn sdk_lists_selects_and_persists_models() {
         .notifications
         .iter()
         .any(|value| value["method"] == "session/model/changed"));
+}
+
+#[tokio::test]
+async fn a5_sdk_bypass_requires_explicit_acknowledgement() {
+    let workspace = TempDir::new().unwrap();
+    let cfg = config(&workspace);
+    let mut client = Client::start(&workspace, &cfg).await;
+    let init_err = client
+        .call(
+            "initialize",
+            json!({
+                "cwd": workspace.path(),
+                "provider": "mock",
+                "model": "mock-1",
+                "permissionMode": "bypass_permissions"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(init_err["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("bypassAcknowledged"));
+
+    initialize(&mut client, &workspace).await;
+    let id = session_id();
+    let _ = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [{"type": "text", "text": "hello"}]
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call("session/wait", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    client.shutdown().await;
+
+    let mut resume_client = Client::start(&workspace, &cfg).await;
+    initialize(&mut resume_client, &workspace).await;
+    let resume_err = resume_client
+        .call(
+            "session/resume",
+            json!({
+                "sessionId": id,
+                "permissionMode": "bypass_permissions"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(resume_err["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("bypassAcknowledged"));
+    let ok = resume_client
+        .call(
+            "session/resume",
+            json!({
+                "sessionId": id,
+                "permissionMode": "bypass_permissions",
+                "bypassAcknowledged": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(ok.is_object());
+    resume_client.shutdown().await;
+}
+
+#[tokio::test]
+async fn d4_sdk_sessions_query_forwards_filters() {
+    let workspace = TempDir::new().unwrap();
+    let cfg = config(&workspace);
+    let mut client = Client::start(&workspace, &cfg).await;
+    initialize(&mut client, &workspace).await;
+
+    let id1 = "018f4e2a-7b3c-7abc-8def-0123456789ab".to_string();
+    let _ = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id1,
+                "contentBlocks": [{"type": "text", "text": "Release Audit"}]
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call("session/wait", json!({"sessionId": id1}))
+        .await
+        .unwrap();
+
+    let id2 = "018f4e2a-7b3c-7abc-8def-0123456789ac".to_string();
+    let _ = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id2,
+                "contentBlocks": [{"type": "text", "text": "beta task"}]
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call("session/wait", json!({"sessionId": id2}))
+        .await
+        .unwrap();
+    client.shutdown().await;
+
+    let mut q_client = Client::start(&workspace, &cfg).await;
+    initialize(&mut q_client, &workspace).await;
+    let res = q_client
+        .call(
+            "sessions/query",
+            json!({
+                "title": "Release",
+                "origin": "user",
+                "errorsOnly": false,
+                "sinceMs": 0
+            }),
+        )
+        .await
+        .unwrap();
+    let list = res["sessions"].as_array().expect("sessions array");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["sessionId"], id1);
+
+    let beta_res = q_client
+        .call("sessions/query", json!({"title": "beta"}))
+        .await
+        .unwrap();
+    let beta_list = beta_res["sessions"].as_array().expect("beta sessions");
+    assert_eq!(beta_list.len(), 1);
+    assert_eq!(beta_list[0]["sessionId"], id2);
+
+    let miss_res = q_client
+        .call("sessions/query", json!({"title": "nonexistent-title-xyz"}))
+        .await
+        .unwrap();
+    assert!(miss_res["sessions"].as_array().unwrap().is_empty());
+
+    let err_res = q_client
+        .call("sessions/query", json!({"errorsOnly": true}))
+        .await
+        .unwrap();
+    assert!(err_res["sessions"].as_array().unwrap().is_empty());
+    q_client.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_resolves_relative_file_blocks_against_workspace_not_process_cwd() {
+    let process_dir = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    std::fs::create_dir_all(process_dir.path().join("notes")).unwrap();
+    std::fs::write(process_dir.path().join("notes/readme.txt"), "wrong").unwrap();
+    std::fs::create_dir_all(workspace.path().join("notes")).unwrap();
+    let expected = b"workspace-file-bytes-unique";
+    std::fs::write(workspace.path().join("notes/readme.txt"), expected).unwrap();
+
+    let cfg = config(&workspace);
+    let mut client = Client::start_in_dir_with_env(process_dir.path(), &cfg, &[]).await;
+    initialize(&mut client, &workspace).await;
+
+    let id = session_id();
+    let outside = client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [
+                    {"type": "text", "text": "check outside"},
+                    {"type": "file", "path": "../outside.txt"}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(outside["code"], -32602);
+
+    client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [
+                    {"type": "text", "text": "read relative"},
+                    {"type": "file", "path": "notes/readme.txt"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call("session/wait", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    client.shutdown().await;
+
+    let store = JsonlSessionStore::new(workspace.path().join("sessions"));
+    let mut handle = store
+        .open(id.parse::<SessionId>().unwrap(), Access::Read)
+        .unwrap();
+    let events = handle.read_all().unwrap();
+    let has_workspace_attachment = events.iter().any(|event| match &event.data {
+        SessionEventData::UserMessage { message } => message.content.iter().any(|block| {
+            matches!(
+                block,
+                aox_types::ContentBlock::FileRef { attachment }
+                    if attachment.name == "readme.txt"
+                        && attachment.bytes == expected.len() as u64
+            )
+        }),
+        _ => false,
+    });
+    assert!(
+        has_workspace_attachment,
+        "relative file block must resolve against workspace, not process cwd"
+    );
+}
+
+#[tokio::test]
+async fn sdk_streams_deltas_and_cancels_active_turn() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"streamed \"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"reply\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_delay(Duration::from_secs(5))
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+
+    let workspace = TempDir::new().unwrap();
+    let root = workspace.path().join("sessions");
+    let cfg = workspace.path().join("aox.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[provider]\nname = \"openai-compatible\"\nmodel = \"mock-1\"\nbase_url = \"{}/v1\"\napi_key_env = \"AOX_SDK_STREAM_KEY\"\n\n[session]\nroot = \"{}\"\n",
+            server.uri(),
+            root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    let mut client =
+        Client::start_with_env(&workspace, &cfg, &[("AOX_SDK_STREAM_KEY", "test")]).await;
+    client
+        .call(
+            "initialize",
+            json!({
+                "cwd": workspace.path(),
+                "provider": "openai-compatible",
+                "model": "mock-1",
+                "approvalRequests": false
+            }),
+        )
+        .await
+        .unwrap();
+
+    let id = session_id();
+    client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [{"type": "text", "text": "hello"}]
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call("session/wait", json!({"sessionId": id}))
+        .await
+        .unwrap();
+
+    let streamed: String = client
+        .notifications
+        .iter()
+        .filter(|value| value.get("method").and_then(Value::as_str) == Some("session/stream"))
+        .filter_map(|value| {
+            let delta = value.pointer("/params/delta")?;
+            (delta.get("type").and_then(Value::as_str) == Some("text"))
+                .then(|| delta.get("data").and_then(Value::as_str))
+                .flatten()
+        })
+        .collect();
+    assert!(
+        streamed.contains("streamed reply"),
+        "expected session/stream text deltas, got {streamed:?}"
+    );
+
+    client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [{"type": "text", "text": "slow"}]
+            }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancel_res = client
+        .call("session/cancel", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert_eq!(cancel_res, json!({}));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        client.call("session/wait", json!({"sessionId": id})),
+    )
+    .await
+    .expect("session/wait should finish promptly after session/cancel")
+    .unwrap();
+
+    let missing_cancel = client
+        .call("session/cancel", json!({"sessionId": "nonexistent"}))
+        .await
+        .unwrap_err();
+    assert_eq!(missing_cancel["data"]["code"], "SESSION_NOT_FOUND");
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_emits_real_time_subagent_notifications_during_task_wait() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let task_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-sub\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"name\\\":\\\"explorer\\\",\\\"prompt\\\":\\\"inspect\\\",\\\"agent\\\":\\\"explore\\\",\\\"wait\\\":true}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let final_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(task_body),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(final_body),
+        )
+        .mount(&server)
+        .await;
+
+    let workspace = TempDir::new().unwrap();
+    let root = workspace.path().join("sessions");
+    let cfg = workspace.path().join("aox.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[provider]\nname = \"openai-compatible\"\nmodel = \"mock-1\"\nbase_url = \"{}/v1\"\napi_key_env = \"AOX_SDK_SUBAGENT_KEY\"\n\n[session]\nroot = \"{}\"\n",
+            server.uri(),
+            root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    let mut client =
+        Client::start_with_env(&workspace, &cfg, &[("AOX_SDK_SUBAGENT_KEY", "test")]).await;
+    client
+        .call(
+            "initialize",
+            json!({
+                "cwd": workspace.path(),
+                "provider": "openai-compatible",
+                "model": "mock-1",
+                "approvalRequests": false
+            }),
+        )
+        .await
+        .unwrap();
+
+    let id = session_id();
+    client
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "contentBlocks": [{"type": "text", "text": "delegate"}]
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call("session/wait", json!({"sessionId": id}))
+        .await
+        .unwrap();
+
+    let started = client
+        .notifications
+        .iter()
+        .position(|value| value.get("method").and_then(Value::as_str) == Some("subagent.started"))
+        .expect("subagent.started notification");
+    let finished = client
+        .notifications
+        .iter()
+        .position(|value| value.get("method").and_then(Value::as_str) == Some("subagent.finished"))
+        .expect("subagent.finished notification");
+    assert!(started < finished);
+    assert_eq!(
+        client.notifications[started]["params"]["parentSessionId"],
+        id
+    );
+    assert_eq!(
+        client.notifications[finished]["params"]["parentSessionId"],
+        id
+    );
+    assert_eq!(client.notifications[finished]["params"]["status"], "ok");
+    client.shutdown().await;
 }

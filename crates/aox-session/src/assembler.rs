@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use aox_types::{ContentBlock, Message, MessageId, MessageRole, MessageSource, ToolCallId};
 
-use crate::{normalize_for_request, SurfaceCache};
+use crate::{normalize_for_request, SurfaceCache, SurfaceRow};
 
 #[derive(Clone, Default)]
 pub struct RequestAssembler {
     messages: Arc<Vec<Message>>,
     rows: usize,
     replace_generation: u64,
+    rebuild_generation: u64,
     last_seq: Option<aox_types::EventSeq>,
     last_id: Option<MessageId>,
 }
@@ -32,10 +33,19 @@ impl RequestAssembler {
         self.rows
     }
 
-    /// Applies rows appended since the last sync. A replacement generation or
-    /// a shorter surface rebuilds the merged vector.
+    /// Applies rows appended since the last sync. A replacement generation,
+    /// rebuild generation, shorter surface, or boundary mismatch rebuilds the
+    /// merged vector.
     pub fn sync(&mut self, surface: &SurfaceCache) {
-        if surface.replace_generation() != self.replace_generation || surface.len() < self.rows {
+        let prefix_matches = self.rows == 0
+            || surface.rows().get(self.rows - 1).is_some_and(|row| {
+                Some(row.seq) == self.last_seq && Some(row.message.id) == self.last_id
+            });
+        if surface.replace_generation() != self.replace_generation
+            || surface.rebuild_generation() != self.rebuild_generation
+            || surface.len() < self.rows
+            || !prefix_matches
+        {
             let mut messages = Vec::with_capacity(surface.len());
             for row in surface.rows() {
                 merge_fragment(&mut messages, row.message.clone());
@@ -49,6 +59,7 @@ impl RequestAssembler {
         }
         self.rows = surface.len();
         self.replace_generation = surface.replace_generation();
+        self.rebuild_generation = surface.rebuild_generation();
         let last = surface.rows().last();
         self.last_seq = last.map(|row| row.seq);
         self.last_id = last.map(|row| row.message.id);
@@ -63,6 +74,21 @@ impl RequestAssembler {
         } else {
             Arc::clone(&self.messages)
         }
+    }
+}
+
+/// Assembles a slice of surface rows using the exact same fragment merging and
+/// normalization path as [`RequestAssembler::messages`].
+#[must_use]
+pub fn assemble_rows(rows: &[SurfaceRow]) -> Vec<Message> {
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in rows {
+        merge_fragment(&mut messages, row.message.clone());
+    }
+    if needs_fixes(&messages) {
+        normalize_for_request(messages)
+    } else {
+        messages
     }
 }
 

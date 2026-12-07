@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aox_adapter::{
-    notification, parse_line, request, result, Incoming, Loader, RpcError, METHOD_NOT_FOUND,
+    notification, parse_line, read_limited, request, resolve_workspace_path, result, Incoming,
+    Loader, RpcError, MAX_LINE_BYTES, METHOD_NOT_FOUND,
 };
 use aox_api::{
     provider_adapter, AbortReason, AgentStatus, ApprovalId, ApprovalOutcome, CoreError, CoreEvent,
     CoreHandle, CoreSettings, ErrorCode, Message, MessageId, MessageRole, MessageSource,
     ModelSelection, Notice, PermissionMode, SelectionSource, SessionEventData, SessionId,
-    SubagentTaskStatus,
+    SubagentLifecycleEvent, SubagentTaskStatus,
 };
 use aox_commands::{Builtin, CommandRegistry, ParsedCommand};
 use aox_session_jsonl::JsonlSessionStore;
@@ -19,12 +20,12 @@ use aox_types::{
     supported_image_mime, ContentBlock, MAX_IMAGE_BASE64_BYTES, MAX_MEDIA_PER_REQUEST,
 };
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REQUESTED_APPROVALS: usize = 256;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const QUIET_CHECK: Duration = Duration::from_millis(25);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -68,13 +69,16 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         buffer.clear();
         let read = tokio::select! {
             _ = shared.closed.cancelled() => break,
-            read = reader.read_until(b'\n', &mut buffer) => read?,
+            read = read_limited(&mut reader, &mut buffer, MAX_LINE_BYTES) => match read {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    eprintln!("aox-sdk: inbound frame exceeds the size limit");
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            },
         };
         if read == 0 {
-            break;
-        }
-        if buffer.len() > MAX_LINE_BYTES {
-            eprintln!("aox-sdk: inbound frame exceeds the size limit");
             break;
         }
         if buffer.last() == Some(&b'\n') {
@@ -109,7 +113,14 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
                     }
                 });
             }
-            Incoming::Notification { .. } => {}
+            Incoming::Notification { method, params } => {
+                if method == "session/cancel" {
+                    let shared = shared.clone();
+                    requests.spawn(async move {
+                        let _ = session_cancel(&shared, params).await;
+                    });
+                }
+            }
             Incoming::Response { id, result } => {
                 let Some(id) = id.as_u64() else {
                     continue;
@@ -176,8 +187,9 @@ struct Factory {
 }
 
 impl Factory {
-    fn settings(&self, mode: Option<PermissionMode>) -> CoreSettings {
+    fn settings(&self, mode: Option<PermissionMode>, bypass_acknowledged: bool) -> CoreSettings {
         let mut settings = self.settings.clone();
+        settings.bypass_acknowledged |= bypass_acknowledged;
         if let Some(mode) = mode {
             settings.permission_mode = mode;
         }
@@ -481,6 +493,22 @@ impl Session {
         }
     }
 
+    async fn cancel(&self, keep_inbox: bool) -> Result<(), RpcError> {
+        self.core
+            .cancel(AbortReason::UserCancel, keep_inbox)
+            .map_err(|error| RpcError::core_failure(&error))?;
+        if !keep_inbox {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.pending_messages.clear();
+            state.queued = 0;
+        }
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
     fn cwd(&self) -> String {
         self.core.working_directory()
     }
@@ -555,12 +583,17 @@ async fn pump_events(
                         )
                         .await;
                 }
+                let turn_ended = matches!(&event.data, SessionEventData::TurnEnd { .. });
                 let mut state = state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 state.seq = seq;
                 if let Some(message_id) = user_message {
                     state.pending_messages.remove(&message_id);
+                }
+                drop(state);
+                if turn_ended {
+                    requested.clear();
                 }
             }
             Ok(CoreEvent::Conversation(view)) => {
@@ -574,6 +607,10 @@ async fn pump_events(
                 state.queued = queued;
                 drop(state);
                 if let Some(approval) = &view.pending_approval {
+                    requested.retain(|existing| *existing == approval.id);
+                    if requested.len() >= MAX_REQUESTED_APPROVALS {
+                        requested.clear();
+                    }
                     if requested.insert(approval.id) {
                         if approval_requests {
                             tokio::spawn(request_approval(
@@ -586,6 +623,8 @@ async fn pump_events(
                             let _ = core.respond_permission(approval.id, ApprovalOutcome::Rejected);
                         }
                     }
+                } else {
+                    requested.clear();
                 }
                 let pending_question = view
                     .pending_question
@@ -610,6 +649,27 @@ async fn pump_events(
                     }
                 }
             }
+            Ok(CoreEvent::Question(question)) => {
+                let pending_question = question.as_ref().map(|question| question.call_id.clone());
+                if pending_question != requested_question {
+                    requested_question = pending_question;
+                    if let Some(question) = question {
+                        if user_questions {
+                            tokio::spawn(request_user_questions(
+                                shared.clone(),
+                                core.clone(),
+                                id.clone(),
+                                question,
+                            ));
+                        } else {
+                            let _ = core.respond_question(
+                                question.call_id,
+                                aox_api::QuestionOutcome::Unavailable,
+                            );
+                        }
+                    }
+                }
+            }
             Ok(CoreEvent::Status(status)) => {
                 // Maintenance and Disposed are core-local; the SDK wire keeps
                 // the DSH-shaped idle/running pair and emits only transitions.
@@ -624,6 +684,9 @@ async fn pump_events(
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let changed = state.status != status;
                     state.status = status;
+                    if matches!(status, AgentStatus::Idle | AgentStatus::Disposed) {
+                        requested.clear();
+                    }
                     if status == AgentStatus::Disposed {
                         state.closed = true;
                     }
@@ -635,6 +698,9 @@ async fn pump_events(
                             .notify("session.status", json!({"sessionId": id, "status": value}))
                             .await;
                     }
+                }
+                if matches!(status, AgentStatus::Idle | AgentStatus::Disposed) {
+                    requested.clear();
                 }
                 if status == AgentStatus::Disposed {
                     shared
@@ -661,7 +727,20 @@ async fn pump_events(
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .queued = queued;
             }
-            Ok(CoreEvent::Stream(_)) => {}
+            Ok(CoreEvent::Stream(delta)) => {
+                shared
+                    .notify(
+                        "session/stream",
+                        json!({
+                            "sessionId": id,
+                            "delta": delta,
+                        }),
+                    )
+                    .await;
+            }
+            Ok(CoreEvent::Subagent(subagent)) => {
+                emit_subagent_event(&shared, &id, &subagent).await;
+            }
             Ok(CoreEvent::Projections(_)) => {}
             Err(broadcast::error::RecvError::Closed) => {
                 state
@@ -685,12 +764,150 @@ async fn pump_events(
                     break;
                 }
                 eprintln!("aox-sdk: session event stream lagged ({skipped})");
+                let after_seq = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .seq;
+                for event in core.events_since(after_seq) {
+                    let seq = event.seq.get();
+                    let user_message = match &event.data {
+                        SessionEventData::UserMessage { message } => Some(message.id),
+                        _ => None,
+                    };
+                    shared
+                        .notify("session.event", json!({"sessionId": id, "event": event}))
+                        .await;
+                    let turn_ended = matches!(&event.data, SessionEventData::TurnEnd { .. });
+                    {
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.seq = guard.seq.max(seq);
+                        if let Some(message_id) = user_message {
+                            guard.pending_messages.remove(&message_id);
+                        }
+                    }
+                    if turn_ended {
+                        requested.clear();
+                    }
+                }
+                if let Some(view) = core.conversation_view() {
+                    let queued = core
+                        .queue()
+                        .map_or(view.queued_inputs, |queue| queue.next_turn.len());
+                    {
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.status = view.status;
+                        guard.queued = queued;
+                    }
+                    if let Some(approval) = &view.pending_approval {
+                        requested.retain(|existing| *existing == approval.id);
+                        if requested.insert(approval.id) {
+                            if approval_requests {
+                                tokio::spawn(request_approval(
+                                    shared.clone(),
+                                    core.clone(),
+                                    id.clone(),
+                                    approval.clone(),
+                                ));
+                            } else {
+                                let _ =
+                                    core.respond_permission(approval.id, ApprovalOutcome::Rejected);
+                            }
+                        }
+                    } else {
+                        requested.clear();
+                    }
+                    let pending_question = view
+                        .pending_question
+                        .as_ref()
+                        .map(|question| question.call_id.clone());
+                    if pending_question != requested_question {
+                        requested_question = pending_question;
+                        if let Some(question) = &view.pending_question {
+                            if user_questions {
+                                tokio::spawn(request_user_questions(
+                                    shared.clone(),
+                                    core.clone(),
+                                    id.clone(),
+                                    question.clone(),
+                                ));
+                            } else {
+                                let _ = core.respond_question(
+                                    question.call_id.clone(),
+                                    aox_api::QuestionOutcome::Unavailable,
+                                );
+                            }
+                        }
+                    }
+                }
                 notify.notify_waiters();
             }
         }
         notify.notify_waiters();
     }
+    requested.clear();
     notify.notify_waiters();
+}
+
+async fn emit_subagent_event(
+    shared: &Arc<Shared>,
+    session_id: &str,
+    subagent: &SubagentLifecycleEvent,
+) {
+    let duration_ms = u64::try_from(subagent.duration_ms).unwrap_or(u64::MAX);
+    match subagent.action.as_str() {
+        "started" => {
+            shared
+                .notify(
+                    "subagent.started",
+                    json!({
+                        "parentSessionId": session_id,
+                        "childSessionId": subagent.child_id.to_string(),
+                        "name": subagent.name,
+                        "status": subagent.status,
+                    }),
+                )
+                .await;
+        }
+        "progress" => {
+            shared
+                .notify(
+                    "subagent.progress",
+                    json!({
+                        "parentSessionId": session_id,
+                        "childSessionId": subagent.child_id.to_string(),
+                        "name": subagent.name,
+                        "status": subagent.status,
+                        "toolUses": subagent.tool_uses,
+                        "durationMs": duration_ms,
+                    }),
+                )
+                .await;
+        }
+        other => {
+            let ok = other == "completed";
+            shared
+                .notify(
+                    "subagent.finished",
+                    json!({
+                        "provider": "local",
+                        "agentId": subagent.child_id.to_string(),
+                        "parentSessionId": session_id,
+                        "childSessionId": subagent.child_id.to_string(),
+                        "name": subagent.name,
+                        "status": if ok { "ok" } else { "error" },
+                        "stopReason": other,
+                        "taskStatus": subagent.status,
+                        "toolUses": subagent.tool_uses,
+                        "durationMs": duration_ms,
+                    }),
+                )
+                .await;
+        }
+    }
 }
 
 async fn request_user_questions(
@@ -768,9 +985,12 @@ async fn request_approval(
 
 fn approval_outcome(value: &Value) -> ApprovalOutcome {
     match value.get("outcome").and_then(Value::as_str) {
-        Some("allowed-once") => ApprovalOutcome::AllowedOnce,
-        Some("rejected") => ApprovalOutcome::Rejected,
-        Some("cancelled") => ApprovalOutcome::Cancelled,
+        Some("allowed-once" | "allowed_once" | "allow_once") => ApprovalOutcome::AllowedOnce,
+        Some("allowed-always" | "allowed_always" | "allow_always") => {
+            ApprovalOutcome::AllowedAlways
+        }
+        Some("rejected" | "deny") => ApprovalOutcome::Rejected,
+        Some("cancelled" | "cancel") => ApprovalOutcome::Cancelled,
         _ => ApprovalOutcome::Unavailable,
     }
 }
@@ -801,6 +1021,7 @@ async fn handle_request(
         "session/prompt" => session_prompt(shared, params).await,
         "session/resume" => session_resume(shared, params).await,
         "session/wait" => session_wait(shared, params).await,
+        "session/cancel" => session_cancel(shared, params).await,
         "session/working-directory/get" => working_directory(shared, params).await,
         "session/working-directory/set" => set_working_directory(shared, params).await,
         "session/query" => session_query(shared, params).await,
@@ -860,6 +1081,16 @@ async fn initialize(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcErr
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(RpcError::invalid_input("hostHooks must be a boolean")),
     };
+    let bypass_ack = bypass_acknowledged(&params)?;
+    let requested_mode = match params.get("permissionMode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(parse_permission_mode(value)?),
+        Some(_) => {
+            return Err(RpcError::invalid_input(
+                "permissionMode must be a permission mode string",
+            ))
+        }
+    };
     let max_tokens = match params.get("maxTokens") {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -899,6 +1130,21 @@ async fn initialize(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcErr
         RpcError::notice_invalid(&Notice::new(ErrorCode::ConfigError, error.to_string()))
     })?;
     let mut settings = shared.loader.settings(&config, &cwd, trusted);
+    settings.bypass_acknowledged |= bypass_ack;
+    if let Some(mode) = requested_mode {
+        if mode == PermissionMode::BypassPermissions && !settings.bypass_acknowledged {
+            return Err(RpcError::invalid_input(
+                "bypass_permissions mode requires bypassAcknowledged: true",
+            ));
+        }
+        if !settings.managed_policy.modes.allows(mode) {
+            return Err(RpcError::invalid_input(format!(
+                "the managed policy disables {} mode",
+                mode.as_str()
+            )));
+        }
+        settings.permission_mode = mode;
+    }
     settings.provider = provider.clone();
     settings.model = model.clone();
     if let Some(max_tokens) = max_tokens {
@@ -1188,23 +1434,34 @@ async fn session_query(shared: &Arc<Shared>, params: Value) -> Result<Value, Rpc
         Some(store.as_ref()),
         Some(std::path::Path::new(&workspace)),
     )?;
-    let mut events = session.core.subscribe();
     let message = Message::new(MessageRole::User, MessageSource::User, content);
+    let prompt_id = message.id;
     session.prompt(message).await?;
     session.wait().await?;
-    let mut text = String::new();
-    while let Ok(event) = events.try_recv() {
-        if let CoreEvent::Conversation(view) = event {
-            if let Some(last) = view
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == MessageRole::Assistant)
-            {
-                text = last.text();
-            }
-        }
+    let view = session
+        .core
+        .conversation_view()
+        .ok_or_else(|| RpcError::internal_error("session view is unavailable"))?;
+    if let Some(error) = &view.last_error {
+        return Err(RpcError::notice_internal(error));
     }
+    if let Some(aox_api::TurnEndReason::Error { code, message }) = &view.last_turn_end {
+        return Err(RpcError::notice_internal(&Notice::new(
+            ErrorCode::parse(code).unwrap_or(ErrorCode::CoreRuntime),
+            message.clone(),
+        )));
+    }
+    let start = view
+        .messages
+        .iter()
+        .position(|msg| msg.id == prompt_id)
+        .map_or(0, |index| index.saturating_add(1));
+    let text = view.messages[start..]
+        .iter()
+        .rev()
+        .find(|msg| msg.role == MessageRole::Assistant)
+        .map(Message::text)
+        .unwrap_or_default();
     Ok(json!({"content": [{"type": "text", "text": text}]}))
 }
 
@@ -1229,12 +1486,44 @@ async fn sessions_query(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
             .filter(|value| (1..=200).contains(value))
             .ok_or_else(|| RpcError::invalid_input("limit must be between 1 and 200"))?,
     };
+    let integer = |key: &str| -> Result<Option<i64>, RpcError> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_i64()
+                .map(Some)
+                .ok_or_else(|| RpcError::invalid_input(format!("{key} must be an integer"))),
+        }
+    };
+    let errors_only = match params.get("errorsOnly") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(RpcError::invalid_input("errorsOnly must be a boolean")),
+    };
+    let origin = match string("origin")?.as_deref() {
+        None => None,
+        Some("user") => Some(aox_session::SessionOrigin::User),
+        Some("fork") => Some(aox_session::SessionOrigin::Fork),
+        Some("subagent") => Some(aox_session::SessionOrigin::Subagent),
+        Some(_) => {
+            return Err(RpcError::invalid_input(
+                "origin must be user, fork, or subagent",
+            ))
+        }
+    };
     let store = JsonlSessionStore::new(factory.session_root.clone());
     let hits = store
         .query(&aox_session_jsonl::SessionQuery {
             text: string("text")?,
             cwd: string("cwd")?,
             model: string("model")?,
+            provider: string("provider")?,
+            title: string("title")?,
+            tool: string("tool")?,
+            since_ms: integer("sinceMs")?,
+            until_ms: integer("untilMs")?,
+            errors_only,
+            origin,
             limit,
         })
         .map_err(|error| RpcError::internal_error(error.to_string()))?;
@@ -1267,6 +1556,15 @@ async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
             ))
         }
     };
+    let bypass_ack = bypass_acknowledged(&params)?;
+    if permission_mode == Some(PermissionMode::BypassPermissions)
+        && !bypass_ack
+        && !factory.settings.bypass_acknowledged
+    {
+        return Err(RpcError::invalid_input(
+            "bypass_permissions mode requires bypassAcknowledged: true",
+        ));
+    }
     let _guard = shared.creating.lock().await;
     if shared.session(&session_id).is_some() {
         return Err(RpcError::notice_invalid(&Notice::new(
@@ -1278,7 +1576,7 @@ async fn session_resume(shared: &Arc<Shared>, params: Value) -> Result<Value, Rp
         return Err(RpcError::internal_error("SDK server is shutting down"));
     }
     ensure_resume_workspace(&factory, &session_id).await?;
-    let core = open_core(&factory, &session_id, permission_mode, false).await?;
+    let core = open_core(&factory, &session_id, permission_mode, bypass_ack, false).await?;
     let session = Session::start(
         shared.clone(),
         core,
@@ -1329,6 +1627,21 @@ async fn session_wait(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcE
     Ok(json!({}))
 }
 
+async fn session_cancel(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
+    shared.factory()?;
+    let session_id = session_id(&params)?;
+    let keep_inbox = match params.get("keepInbox") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(RpcError::invalid_input("keepInbox must be a boolean")),
+    };
+    let session = shared
+        .session(&session_id)
+        .ok_or_else(|| RpcError::notice_invalid(&Notice::plain(ErrorCode::SessionNotFound)))?;
+    session.cancel(keep_inbox).await?;
+    Ok(json!({}))
+}
+
 async fn working_directory(shared: &Arc<Shared>, params: Value) -> Result<Value, RpcError> {
     let factory = shared.factory()?;
     let session_id = session_id(&params)?;
@@ -1376,7 +1689,7 @@ async fn get_or_create_session(
     if shared.shutting_down.load(Ordering::SeqCst) {
         return Err(RpcError::internal_error("SDK server is shutting down"));
     }
-    let core = open_core(factory, sdk_id, None, true).await?;
+    let core = open_core(factory, sdk_id, None, false, true).await?;
     let session = Session::start(
         shared.clone(),
         core,
@@ -1423,17 +1736,19 @@ async fn open_core(
     factory: &Factory,
     sdk_id: &str,
     mode: Option<PermissionMode>,
+    bypass_acknowledged: bool,
     create: bool,
 ) -> Result<CoreHandle, RpcError> {
     let session_id = local_session_id(sdk_id);
-    let settings = factory.settings(mode);
+    let settings = factory.settings(mode, bypass_acknowledged);
     let root = factory.session_root.clone();
     let cwd = factory.cwd.to_string_lossy().to_string();
+    let builder = aox_api::RuntimeBuilder::new().with_questions(factory.user_questions);
     tokio::task::spawn_blocking(move || {
         if create {
-            CoreHandle::create_local(&root, session_id, cwd, &settings)
+            CoreHandle::create_local_with_builder(&root, session_id, cwd, &settings, builder)
         } else {
-            CoreHandle::open_local(&root, Some(session_id), cwd, &settings)
+            CoreHandle::open_local_with_builder(&root, Some(session_id), cwd, &settings, builder)
         }
     })
     .await
@@ -1560,27 +1875,17 @@ fn prompt_content(
                     .map(ToOwned::to_owned);
                 attachments += 1;
                 if let Some(store) = store {
-                    let allowed = workspace.is_some_and(|workspace| {
-                        let workspace = std::fs::canonicalize(workspace)
-                            .unwrap_or_else(|_| workspace.to_path_buf());
-                        let candidate = std::path::Path::new(path);
-                        let candidate = if candidate.is_absolute() {
-                            candidate.to_path_buf()
-                        } else {
-                            workspace.join(candidate)
-                        };
-                        std::fs::canonicalize(candidate.as_path())
-                            .unwrap_or(candidate)
-                            .starts_with(&workspace)
-                    });
-                    if !allowed {
-                        return Err(RpcError::invalid_input(
-                            "file block path is outside the workspace",
-                        ));
-                    }
-                    match std::fs::read(path) {
+                    let workspace = workspace.ok_or_else(|| {
+                        RpcError::invalid_input("file block path is outside the workspace")
+                    })?;
+                    let canonical_candidate = resolve_workspace_path(
+                        workspace,
+                        path,
+                        "file block path is outside the workspace",
+                    )?;
+                    match std::fs::read(&canonical_candidate) {
                         Ok(bytes) => {
-                            let name = std::path::Path::new(&path).file_name().map_or_else(
+                            let name = canonical_candidate.file_name().map_or_else(
                                 || path.to_string(),
                                 |value| value.to_string_lossy().to_string(),
                             );
@@ -1618,6 +1923,19 @@ fn prompt_content(
         ));
     }
     Ok(content)
+}
+
+fn bypass_acknowledged(params: &Value) -> Result<bool, RpcError> {
+    for key in ["bypassAcknowledged", "allowDangerouslySkipPermissions"] {
+        match params.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(value)) => return Ok(*value),
+            Some(_) => {
+                return Err(RpcError::invalid_input(format!("{key} must be a boolean")));
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn parse_permission_mode(value: &str) -> Result<PermissionMode, RpcError> {
@@ -1747,12 +2065,15 @@ async fn commands_dispatch(shared: &Arc<Shared>, params: Value) -> Result<Value,
                     "permissionMode": mode.as_str()
                 }));
             }
-            session.core.set_permission_mode(PermissionMode::Plan);
+            session
+                .core
+                .try_set_permission_mode(PermissionMode::Plan)
+                .map_err(|error| RpcError::core_failure(&error))?;
             if args.is_empty() {
                 return Ok(json!({
                     "kind": "native",
                     "command": "plan",
-                    "permissionMode": "plan"
+                    "permissionMode": PermissionMode::Plan.as_str()
                 }));
             }
             let message_id = session.prompt(Message::user(args)).await?;
@@ -1830,25 +2151,31 @@ async fn commands_dispatch(shared: &Arc<Shared>, params: Value) -> Result<Value,
                 .map_err(|error| RpcError::core_failure(&error))?;
             Ok(json!({"kind": "mcp_prompt", "server": server, "name": name}))
         }
-        ParsedCommand::Builtin(Builtin::Compact) => {
+        ParsedCommand::Builtin {
+            builtin: Builtin::Compact,
+            ..
+        } => {
             session
                 .core
                 .compact()
                 .map_err(|error| RpcError::core_failure(&error))?;
             Ok(json!({"kind": "native", "command": "compact"}))
         }
-        ParsedCommand::Builtin(Builtin::Rewind) => {
+        ParsedCommand::Builtin {
+            builtin: Builtin::Rewind,
+            ..
+        } => {
             let restored = session
                 .core
                 .rewind_last_turn()
                 .map_err(|error| RpcError::core_failure(&error))?;
             Ok(json!({"kind": "native", "command": "rewind", "restored": restored}))
         }
-        ParsedCommand::Builtin(Builtin::Cancel) => {
-            session
-                .core
-                .cancel(AbortReason::UserCancel, false)
-                .map_err(|error| RpcError::core_failure(&error))?;
+        ParsedCommand::Builtin {
+            builtin: Builtin::Cancel,
+            ..
+        } => {
+            session.cancel(false).await?;
             Ok(json!({"kind": "native", "command": "cancel"}))
         }
         _ => Err(RpcError::invalid_input(format!(
@@ -1985,6 +2312,14 @@ mod tests {
         );
         assert_eq!(
             approval_outcome(&json!({"outcome": "allowed-always"})),
+            ApprovalOutcome::AllowedAlways
+        );
+        assert_eq!(
+            approval_outcome(&json!({"outcome": "allow_always"})),
+            ApprovalOutcome::AllowedAlways
+        );
+        assert_eq!(
+            approval_outcome(&json!({"outcome": "unknown"})),
             ApprovalOutcome::Unavailable
         );
         assert_eq!(approval_outcome(&json!({})), ApprovalOutcome::Unavailable);
@@ -2186,5 +2521,126 @@ mod tests {
         let resolved = initialize_cwd(&json!({"cwd": "."}), base.path()).unwrap();
         assert_eq!(resolved, base.path().canonicalize().unwrap());
         assert!(initialize_cwd(&json!({}), base.path()).is_err());
+    }
+
+    #[test]
+    fn prompt_content_resolves_relative_files_against_workspace_not_cwd() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let store = aox_attachment::AttachmentStore::new(workspace.path().join("attachments"));
+        std::fs::create_dir_all(workspace.path().join("notes")).unwrap();
+        std::fs::write(workspace.path().join("notes/hello.txt"), "from-workspace").unwrap();
+
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+
+        let blocks = prompt_content(
+            Some(&json!([
+                {"type": "text", "text": "read"},
+                {"type": "file", "path": "notes/hello.txt"}
+            ])),
+            Some(&store),
+            Some(workspace.path()),
+        )
+        .unwrap();
+        match &blocks[1] {
+            ContentBlock::FileRef { attachment } => {
+                assert_eq!(store.read_file(attachment).unwrap(), b"from-workspace");
+            }
+            other => panic!("expected FileRef, got {other:?}"),
+        }
+
+        assert!(prompt_content(
+            Some(&json!([
+                {"type": "text", "text": "read"},
+                {"type": "file", "path": "../outside.txt"}
+            ])),
+            Some(&store),
+            Some(workspace.path()),
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn pump_events_forwards_stream_deltas_and_subagent_lifecycle() {
+        let (writer, mut receiver) = mpsc::channel(16);
+        let shared = Arc::new(Shared {
+            writer,
+            loader: Arc::new(Loader {
+                config_path: None,
+                trust_store: None,
+                process_cwd: std::env::current_dir().unwrap(),
+                trust_project: false,
+            }),
+            factory: Mutex::new(None),
+            initializing: tokio::sync::Mutex::new(()),
+            creating: tokio::sync::Mutex::new(()),
+            sessions: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            next_request: Arc::new(AtomicU64::new(1)),
+            host_pending: Arc::new(Mutex::new(HashMap::new())),
+            shutting_down: AtomicBool::new(false),
+            closed: CancellationToken::new(),
+        });
+        let core = CoreHandle::mock().unwrap();
+        let (tx, rx) = broadcast::channel(16);
+        let state = Arc::new(Mutex::new(SessionState::default()));
+        let notify = Arc::new(Notify::new());
+        let closed = CancellationToken::new();
+        let pump = tokio::spawn(pump_events(
+            shared.clone(),
+            core,
+            "s-1".to_string(),
+            false,
+            false,
+            rx,
+            state,
+            notify,
+            closed.clone(),
+        ));
+
+        tx.send(CoreEvent::Stream(aox_api::StreamDelta::Text(
+            "chunk".to_string(),
+        )))
+        .unwrap();
+        let child_id = SessionId::new();
+        tx.send(CoreEvent::Subagent(SubagentLifecycleEvent {
+            action: "started".to_string(),
+            child_id,
+            name: "worker".to_string(),
+            status: "running".to_string(),
+            tool_uses: 0,
+            duration_ms: 0,
+        }))
+        .unwrap();
+        tx.send(CoreEvent::Subagent(SubagentLifecycleEvent {
+            action: "completed".to_string(),
+            child_id,
+            name: "worker".to_string(),
+            status: "completed".to_string(),
+            tool_uses: 2,
+            duration_ms: 42,
+        }))
+        .unwrap();
+
+        let stream = receiver.recv().await.unwrap();
+        assert_eq!(stream["method"], "session/stream");
+        assert_eq!(stream["params"]["sessionId"], "s-1");
+        assert_eq!(stream["params"]["delta"]["type"], "text");
+        assert_eq!(stream["params"]["delta"]["data"], "chunk");
+
+        let started = receiver.recv().await.unwrap();
+        assert_eq!(started["method"], "subagent.started");
+        assert_eq!(started["params"]["parentSessionId"], "s-1");
+        assert_eq!(started["params"]["childSessionId"], child_id.to_string());
+
+        let finished = receiver.recv().await.unwrap();
+        assert_eq!(finished["method"], "subagent.finished");
+        assert_eq!(finished["params"]["parentSessionId"], "s-1");
+        assert_eq!(finished["params"]["childSessionId"], child_id.to_string());
+        assert_eq!(finished["params"]["status"], "ok");
+        assert_eq!(finished["params"]["toolUses"], 2);
+
+        closed.cancel();
+        pump.await.unwrap();
     }
 }

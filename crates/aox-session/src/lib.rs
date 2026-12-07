@@ -12,7 +12,7 @@ mod resume;
 mod store;
 mod surface;
 
-pub use assembler::RequestAssembler;
+pub use assembler::{assemble_rows, RequestAssembler};
 pub use chain::{ChainLink, SessionChain};
 pub use derive::{
     derive_messages, try_derive_messages, try_derive_surface, DeriveError, SurfaceCache, SurfaceRow,
@@ -26,10 +26,10 @@ pub use event::{
 };
 pub use normalize::normalize_for_request;
 pub use projection::{
-    EventCountProjection, InboxProjection, InboxState, MessageCountProjection,
-    ModelSelectionProjection, PermissionProjection, PolicyAuditProjection, Projection,
-    ProjectionRegistry, ProjectionSnapshot, RequestProjection, TodoProjection, TurnProjection,
-    UsageProjection, WorkingDirectoryProjection,
+    EventCountProjection, InboxProjection, InboxState, LifecycleEntry, LifecycleProjection,
+    MessageCountProjection, ModelSelectionProjection, PermissionProjection, PolicyAuditProjection,
+    Projection, ProjectionRegistry, ProjectionSnapshot, RequestProjection, TodoProjection,
+    TurnProjection, UsageProjection, WorkingDirectoryProjection,
 };
 pub use resume::{continuation_message, resume_state, ResumeState, CONTINUATION_TEXT};
 pub use store::{

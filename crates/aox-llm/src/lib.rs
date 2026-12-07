@@ -3,11 +3,13 @@
 
 mod collect;
 mod mock;
+pub mod sse;
 
 pub use collect::{
     collect_stream, collect_stream_with, finalize_collected, ChunkObserver, CollectionFailure,
 };
 pub use mock::{MockAdapter, MockResponse};
+pub use sse::{SseDecoder, SseFrame};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -21,14 +23,14 @@ use tokio_util::sync::CancellationToken;
 
 pub use aox_types::MAX_MEDIA_PER_REQUEST;
 
-/// Per-message block indices of images that exceed the request media cap,
-/// oldest first.
+/// Per-message block indices of images and documents that exceed the request
+/// media cap, oldest first.
 #[must_use]
 pub fn excess_media(messages: &[Message]) -> BTreeMap<usize, BTreeSet<usize>> {
     let mut positions = Vec::new();
     for (message_index, message) in messages.iter().enumerate() {
         for (block_index, block) in message.content.iter().enumerate() {
-            if block.is_image() {
+            if block.is_image() || block.is_document() {
                 positions.push((message_index, block_index));
             }
         }
@@ -107,6 +109,7 @@ pub enum FinishReason {
     Stop,
     ToolCalls,
     Length,
+    PauseTurn,
     Interrupted,
     Error,
 }
@@ -227,6 +230,35 @@ impl LlmError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdapterTelemetryEvent {
+    HttpResponse {
+        provider: String,
+        model: String,
+        status: u16,
+        request_id: Option<String>,
+        retry_after_ms: Option<u64>,
+        elapsed_ms: u64,
+    },
+    StreamRecovery {
+        provider: String,
+        model: String,
+        code: ErrorCode,
+        detail: String,
+    },
+    OAuthRefresh {
+        provider: String,
+        succeeded: bool,
+        status: Option<u16>,
+        retryable: bool,
+        detail: Option<String>,
+    },
+}
+
+pub trait LlmTelemetryObserver: Send + Sync {
+    fn on_event(&self, event: AdapterTelemetryEvent);
+}
+
 pub trait LlmAdapter: Send + Sync {
     fn name(&self) -> &str;
 
@@ -291,7 +323,10 @@ impl Assembler {
             StreamChunk::ReasoningSignatureDelta { index, signature } => {
                 let partial = self.ensure(index, BlockType::Reasoning);
                 if partial.block.is_none() {
-                    partial.reasoning_signature = Some(signature);
+                    partial
+                        .reasoning_signature
+                        .get_or_insert_with(String::new)
+                        .push_str(&signature);
                 }
             }
             StreamChunk::ToolCallDelta {
@@ -411,7 +446,11 @@ impl Assembler {
                             .or_else(|| ToolCallId::new(format!("call-{index}")).ok())
                             .expect("valid fallback id"),
                         name: partial.tool_call_name.clone(),
-                        arguments: partial.tool_call_arguments.clone(),
+                        arguments: if partial.tool_call_arguments.trim().is_empty() {
+                            "{}".to_string()
+                        } else {
+                            partial.tool_call_arguments.clone()
+                        },
                     },
                 }
             })
@@ -427,7 +466,8 @@ fn block_type(block: &ContentBlock) -> BlockType {
         ContentBlock::Image { .. }
         | ContentBlock::File { .. }
         | ContentBlock::ImageRef { .. }
-        | ContentBlock::FileRef { .. } => BlockType::Text,
+        | ContentBlock::FileRef { .. }
+        | ContentBlock::Document { .. } => BlockType::Text,
     }
 }
 
@@ -437,6 +477,7 @@ impl fmt::Display for FinishReason {
             Self::Stop => "stop",
             Self::ToolCalls => "tool_calls",
             Self::Length => "length",
+            Self::PauseTurn => "pause_turn",
             Self::Interrupted => "interrupted",
             Self::Error => "error",
         };

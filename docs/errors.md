@@ -20,6 +20,8 @@ rename is a breaking data change.
 | `TOOL_ERROR` | `error-tool` | The tool call failed. |
 | `POLICY_ERROR` | `error-policy` | The permission check failed. |
 | `SANDBOX_UNAVAILABLE` | `error-sandbox` | The sandbox is unavailable. |
+| `SANDBOX_DENIED` | `error-sandbox-denied` | The sandbox denied the operation. |
+| `SANDBOX_RUNNER_FAILURE` | `error-sandbox-runner-failure` | The sandbox runner failed to establish confinement. |
 | `INVALID_INPUT` | `error-invalid-input` | The input is invalid. |
 | `CORE_RUNTIME` | `error-core-runtime` | The core runtime could not be started. |
 | `CORE_PANIC` | `error-core-panic` | The core panicked. |

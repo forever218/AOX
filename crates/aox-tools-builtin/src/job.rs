@@ -42,6 +42,7 @@ fn public_job(view: &JobView) -> Value {
         "detail": view.status_detail(),
         "started_at": view.started_at,
         "finished_at": view.finished_at,
+        "spill_paths": view.output.spill_paths,
     })
 }
 
@@ -112,7 +113,16 @@ impl Tool for JobOutputTool {
             };
             let body = render_job_delta(&read.chunks, read.lossy, &read.job.output.spill_paths);
             let body = if body.is_empty() {
-                "(no new output)".to_string()
+                if !read.job.status.is_terminal() {
+                    "(running; no new output yet)".to_string()
+                } else if read.job.output.total > 0 && !read.job.output.spill_paths.is_empty() {
+                    format!(
+                        "(no new output; logs: {})",
+                        read.job.output.spill_paths.join(", ")
+                    )
+                } else {
+                    "(no new output)".to_string()
+                }
             } else {
                 body
             };

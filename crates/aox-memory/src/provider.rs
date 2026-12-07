@@ -1,11 +1,13 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use aox_session::{SessionEvent, SurfaceRow};
 use aox_types::Message;
 
 use crate::context::{
-    conditional_rule_messages, memory_index_messages, post_compact_messages,
-    project_instructions_body, recall_message, touched_paths,
+    conditional_rule_messages, memory_index_messages, memory_index_messages_for_trust,
+    post_compact_messages, post_compact_messages_for_trust, project_instructions_body,
+    recall_message, recall_message_excluding, touched_paths,
 };
 use crate::session::{
     current_session_memory, session_memory, write_session_memory_if_changed, SessionMemoryWrite,
@@ -23,6 +25,14 @@ pub trait MemoryProvider: Send + Sync {
         memory_index_messages(workspace)
     }
 
+    fn index_messages_for_trust(&self, workspace: &Path, project_trusted: bool) -> Vec<Message> {
+        if project_trusted {
+            self.index_messages(workspace)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn conditional_rules(&self, workspace: &Path, touched: &[String]) -> Vec<Message> {
         conditional_rule_messages(workspace, touched)
     }
@@ -36,8 +46,36 @@ pub trait MemoryProvider: Send + Sync {
         post_compact_messages(workspace, events, surface)
     }
 
+    fn post_compact_for_trust(
+        &self,
+        workspace: &Path,
+        events: &[SessionEvent],
+        surface: &[SurfaceRow],
+        project_trusted: bool,
+    ) -> Vec<Message> {
+        if project_trusted {
+            self.post_compact(workspace, events, surface)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn recall(&self, workspace: &Path, query: &str) -> Option<Message> {
         recall_message(workspace, query)
+    }
+
+    fn recall_for(
+        &self,
+        workspace: &Path,
+        query: &str,
+        already_surfaced: &BTreeSet<String>,
+        project_trusted: bool,
+    ) -> Option<Message> {
+        if project_trusted && already_surfaced.is_empty() {
+            self.recall(workspace, query)
+        } else {
+            recall_message_excluding(workspace, query, already_surfaced, project_trusted)
+        }
     }
 
     fn touched_paths(&self, events: &[SessionEvent], workspace: &Path) -> Vec<String> {
@@ -65,4 +103,28 @@ pub trait MemoryProvider: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LocalMemory;
 
-impl MemoryProvider for LocalMemory {}
+impl MemoryProvider for LocalMemory {
+    fn index_messages_for_trust(&self, workspace: &Path, project_trusted: bool) -> Vec<Message> {
+        memory_index_messages_for_trust(workspace, project_trusted)
+    }
+
+    fn post_compact_for_trust(
+        &self,
+        workspace: &Path,
+        events: &[SessionEvent],
+        surface: &[SurfaceRow],
+        project_trusted: bool,
+    ) -> Vec<Message> {
+        post_compact_messages_for_trust(workspace, events, surface, project_trusted)
+    }
+
+    fn recall_for(
+        &self,
+        workspace: &Path,
+        query: &str,
+        already_surfaced: &BTreeSet<String>,
+        project_trusted: bool,
+    ) -> Option<Message> {
+        recall_message_excluding(workspace, query, already_surfaced, project_trusted)
+    }
+}

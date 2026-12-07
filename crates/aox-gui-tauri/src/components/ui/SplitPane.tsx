@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { cn } from '../../lib/cn'
+import { tr } from '../../i18n'
 
 export function SplitPane({
   first,
@@ -8,7 +9,7 @@ export function SplitPane({
   min = 0.22,
   max = 0.78,
   reset = 0.42,
-  label = 'Resize panes',
+  label = tr("Resize panes"),
   orientation = 'horizontal',
   onCommit,
 }: {

@@ -78,12 +78,16 @@ async fn mock_core_streams_a_reply_and_returns_idle() {
         match event {
             CoreEvent::Conversation(view) => {
                 messages = view.messages;
-                idle |= view.status == AgentStatus::Idle && messages.len() >= 2;
+                idle = view.status == AgentStatus::Idle;
             }
-            CoreEvent::Status(AgentStatus::Idle) => idle = true,
+            CoreEvent::Status(status) => idle = status == AgentStatus::Idle,
             _ => {}
         }
-        if idle && messages.len() >= 2 {
+        if idle
+            && messages
+                .iter()
+                .any(|message| message.text() == "Mock reply: hello")
+        {
             break;
         }
     }
@@ -2416,6 +2420,7 @@ async fn projections_match_a_replay_and_drive_the_view() {
     replay.register(Box::new(DeliverablesProjection::default()));
     replay.register(Box::new(WorkspaceChangesProjection::default()));
     replay.register(Box::new(aox_session::ModelSelectionProjection::default()));
+    replay.register(Box::new(aox_session::LifecycleProjection::default()));
     replay.replay(&session_events);
     assert_eq!(live, replay.snapshot());
     assert_eq!(live.as_of_seq, session_events.last().unwrap().seq);
@@ -2789,7 +2794,7 @@ async fn a_blocked_turn_recovers_after_manual_compaction() {
         )
     }
 
-    let long = "history ".repeat(3_000);
+    let long = "history ".repeat(5_000);
     let session = MemorySession::from_events(
         SessionHeader::new("."),
         vec![
@@ -3231,7 +3236,8 @@ async fn working_directory_changes_and_survives_reopen() {
             _ => None,
         })
         .expect("working-directory notice");
-    let quoted = serde_json::to_string(&changed).unwrap();
+    let shown = aox_types::display_path(std::path::Path::new(&changed));
+    let quoted = serde_json::to_string(&shown).unwrap();
     assert!(notice.contains(&quoted), "{notice}");
     assert!(notice.contains("first"), "{notice}");
 }

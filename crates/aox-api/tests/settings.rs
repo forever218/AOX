@@ -19,7 +19,7 @@ fn settings_expose_agent_and_compaction_values() {
         .settings
         .iter()
         .any(|setting| setting.key == "agent.max_steps"));
-    assert_eq!(value(&view, "agent.max_steps"), SettingValue::Integer(8));
+    assert_eq!(value(&view, "agent.max_steps"), SettingValue::Integer(100));
     assert_eq!(value(&view, "agent.max_retries"), SettingValue::Integer(4));
     assert_eq!(value(&view, "agent.system_prompt"), SettingValue::Null);
     assert!(matches!(
@@ -51,11 +51,14 @@ fn settings_update_at_runtime_and_validate_ranges() {
         .unwrap();
     assert_eq!(core.agent_options().compaction.retain_percent, 50);
 
+    core.update_setting("agent.max_steps", SettingValue::Integer(0))
+        .unwrap();
+    assert_eq!(core.agent_options().max_steps, 0);
     let error = core
-        .update_setting("agent.max_steps", SettingValue::Integer(0))
+        .update_setting("agent.max_steps", SettingValue::Integer(-1))
         .unwrap_err();
     assert!(matches!(error, SettingsError::Invalid { .. }));
-    assert_eq!(core.agent_options().max_steps, 3);
+    assert_eq!(core.agent_options().max_steps, 0);
     let error = core
         .update_setting("missing.key", SettingValue::Null)
         .unwrap_err();

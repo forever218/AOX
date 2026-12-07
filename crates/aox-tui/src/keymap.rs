@@ -52,6 +52,7 @@ pub enum Action {
     JobsOpen,
     ScheduleOpen,
     QueueOpen,
+    TimelineOpen,
     TabNext,
     TabPrev,
     OpenNotifications,

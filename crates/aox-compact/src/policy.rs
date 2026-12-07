@@ -40,15 +40,31 @@ impl CompactionPolicy {
     #[must_use]
     pub fn trigger_tokens(&self, context_window: u64, max_output_tokens: u64) -> u64 {
         self.trigger_tokens.unwrap_or_else(|| {
-            self.effective_window(context_window, max_output_tokens)
-                .saturating_sub(AUTO_COMPACT_BUFFER_TOKENS)
+            let effective = self.effective_window(context_window, max_output_tokens);
+            if effective <= AUTO_COMPACT_BUFFER_TOKENS {
+                if effective >= 2 {
+                    (effective * 80 / 100).max(1)
+                } else {
+                    0
+                }
+            } else {
+                effective - AUTO_COMPACT_BUFFER_TOKENS
+            }
         })
     }
 
     #[must_use]
     pub fn blocking_tokens(&self, context_window: u64, max_output_tokens: u64) -> u64 {
-        self.effective_window(context_window, max_output_tokens)
-            .saturating_sub(BLOCKING_BUFFER_TOKENS)
+        let effective = self.effective_window(context_window, max_output_tokens);
+        if effective <= AUTO_COMPACT_BUFFER_TOKENS {
+            if effective >= 2 {
+                (effective * 95 / 100).max(1)
+            } else {
+                0
+            }
+        } else {
+            effective - BLOCKING_BUFFER_TOKENS
+        }
     }
 
     #[must_use]
@@ -175,7 +191,9 @@ pub fn last_usage_anchor(events: &[SessionEvent]) -> Option<(EventSeq, TokenUsag
     if events[index + 1..].iter().any(|event| {
         matches!(
             event.data,
-            SessionEventData::ToolResultReplaced { .. } | SessionEventData::ToolResultPruned { .. }
+            SessionEventData::ToolResultReplaced { .. }
+                | SessionEventData::ToolResultPruned { .. }
+                | SessionEventData::CompactionSummary { .. }
         )
     }) {
         return None;

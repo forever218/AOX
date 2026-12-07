@@ -1,5 +1,6 @@
 import type { DiffLine, DiffView } from '../backend/types'
 import { cn } from '../lib/cn'
+import { tr } from '../i18n'
 
 const STRIPE = {
   add: 'repeating-linear-gradient(135deg, var(--diff-add) 0 2px, transparent 2px 4px)',
@@ -44,7 +45,7 @@ export function DiffBlock({ diff, maxHeight }: { diff: DiffView; maxHeight?: num
       </div>
       {diff.truncated ? (
         <div className="px-[var(--gap-3)] py-[var(--gap-1)] text-xs-ui text-tertiary">
-          Diff truncated
+          {tr("Diff truncated")}
         </div>
       ) : null}
     </div>

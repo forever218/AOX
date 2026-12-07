@@ -27,9 +27,13 @@ pub(crate) struct HttpTransport {
     headers: std::collections::BTreeMap<String, String>,
     last_token: Option<String>,
     session: Option<String>,
+    last_initialize: Option<Value>,
     queue: VecDeque<Incoming>,
-    sse_rx: Option<mpsc::Receiver<Incoming>>,
+    stream_tx: mpsc::Sender<Result<Incoming, TransportError>>,
+    stream_rx: mpsc::Receiver<Result<Incoming, TransportError>>,
+    post_sse_tasks: Vec<JoinHandle<()>>,
     sse_task: Option<JoinHandle<()>>,
+    sse_task_shutdown: Option<CancellationToken>,
     sse_shutdown: CancellationToken,
     idle_rx: mpsc::UnboundedReceiver<()>,
     idle_tx: mpsc::UnboundedSender<()>,
@@ -69,6 +73,7 @@ impl HttpTransport {
             .build()
             .map_err(|error| TransportError::Network(error.to_string()))?;
         let (idle_tx, idle_rx) = mpsc::unbounded_channel();
+        let (stream_tx, stream_rx) = mpsc::channel(MAX_SSE_QUEUE);
         Ok(Self {
             client,
             config: config.clone(),
@@ -78,9 +83,13 @@ impl HttpTransport {
             headers,
             last_token: None,
             session: None,
+            last_initialize: None,
             queue: VecDeque::new(),
-            sse_rx: None,
+            stream_tx,
+            stream_rx,
+            post_sse_tasks: Vec::new(),
             sse_task: None,
+            sse_task_shutdown: None,
             sse_shutdown: CancellationToken::new(),
             idle_rx,
             idle_tx,
@@ -114,6 +123,7 @@ impl HttpTransport {
         };
         let mut last = None;
         let mut auth_retried = false;
+        let mut session_retried = false;
         for attempt in 0..attempts {
             if attempt > 0 {
                 let backoff = self.config.retry_backoff.saturating_mul(1 << (attempt - 1));
@@ -121,16 +131,43 @@ impl HttpTransport {
             }
             match self.send_once(value, &method, None).await {
                 Ok(()) => return Ok(()),
+                Err(TransportError::SessionExpired)
+                    if !session_retried && method != "initialize" =>
+                {
+                    session_retried = true;
+                    self.reinitialize_session().await?;
+                    match self.send_once(value, &method, None).await {
+                        Ok(()) => return Ok(()),
+                        Err(error) if retryable && error.is_retryable() => last = Some(error),
+                        Err(error) => return Err(error),
+                    }
+                }
                 Err(TransportError::Auth(challenge)) if !auth_retried && self.auth.is_some() => {
                     auth_retried = true;
                     let auth = self.auth.clone().expect("auth was checked");
                     match auth.refresh(&challenge).await {
-                        Ok(Some(token)) => match self.send_once(value, &method, Some(&token)).await
-                        {
-                            Ok(()) => return Ok(()),
-                            Err(error) if retryable && error.is_retryable() => last = Some(error),
-                            Err(error) => return Err(error),
-                        },
+                        Ok(Some(token)) => {
+                            match self.send_once(value, &method, Some(&token)).await {
+                                Ok(()) => return Ok(()),
+                                Err(TransportError::SessionExpired)
+                                    if !session_retried && method != "initialize" =>
+                                {
+                                    session_retried = true;
+                                    self.reinitialize_session().await?;
+                                    match self.send_once(value, &method, Some(&token)).await {
+                                        Ok(()) => return Ok(()),
+                                        Err(error) if retryable && error.is_retryable() => {
+                                            last = Some(error)
+                                        }
+                                        Err(error) => return Err(error),
+                                    }
+                                }
+                                Err(error) if retryable && error.is_retryable() => {
+                                    last = Some(error)
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
                         Ok(None) => return Err(TransportError::Auth(challenge)),
                         Err(message) => return Err(TransportError::Auth(message)),
                     }
@@ -142,12 +179,88 @@ impl HttpTransport {
         Err(last.unwrap_or(TransportError::Closed))
     }
 
+    async fn reinitialize_session(&mut self) -> Result<(), TransportError> {
+        self.session = None;
+        if let Some(cancel) = self.sse_task_shutdown.take() {
+            cancel.cancel();
+        }
+        if let Some(task) = self.sse_task.take() {
+            task.abort();
+        }
+        let Some(mut init_value) = self.last_initialize.clone() else {
+            return Err(TransportError::SessionExpired);
+        };
+        if let Some(obj) = init_value.as_object_mut() {
+            obj.insert("id".to_string(), Value::from(0));
+        }
+        self.send_once(&init_value, "initialize", None).await?;
+        let mut found = false;
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        while let Some(item) = self.queue.pop_front() {
+            if !found && matches!(&item, Incoming::Response { id: 0, .. }) {
+                found = true;
+                if let Incoming::Response {
+                    result: Err(err), ..
+                } = item
+                {
+                    return Err(TransportError::Http {
+                        status: 0,
+                        message: err.message,
+                    });
+                }
+            } else {
+                kept.push_back(item);
+            }
+        }
+        self.queue = kept;
+        if !found {
+            let deadline = tokio::time::Instant::now() + self.config.startup_timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(TransportError::Network(
+                        "MCP session re-initialization timed out".to_string(),
+                    ));
+                }
+                match tokio::time::timeout(remaining, self.stream_rx.recv()).await {
+                    Ok(Some(Ok(Incoming::Response { id: 0, result }))) => {
+                        if let Err(err) = result {
+                            return Err(TransportError::Http {
+                                status: 0,
+                                message: err.message,
+                            });
+                        }
+                        break;
+                    }
+                    Ok(Some(Ok(other))) => self.queue.push_back(other),
+                    Ok(Some(Err(error))) => return Err(error),
+                    Ok(None) => return Err(TransportError::Closed),
+                    Err(_) => {
+                        return Err(TransportError::Network(
+                            "MCP session re-initialization timed out".to_string(),
+                        ))
+                    }
+                }
+            }
+        }
+        let initialized = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        self.send_once(&initialized, "notifications/initialized", None)
+            .await?;
+        Ok(())
+    }
+
     async fn send_once(
         &mut self,
         value: &Value,
         method: &str,
         token_override: Option<&str>,
     ) -> Result<(), TransportError> {
+        if method == "initialize" && value.get("id").and_then(Value::as_u64) != Some(0) {
+            self.last_initialize = Some(value.clone());
+        }
         let timeout = if method == "initialize" {
             self.config.startup_timeout
         } else {
@@ -169,7 +282,6 @@ impl HttpTransport {
         let mut request = self
             .client
             .post(&self.url)
-            .timeout(timeout)
             .header(ACCEPT, "application/json, text/event-stream")
             .header(CONTENT_TYPE, "application/json")
             .header("MCP-Protocol-Version", PROTOCOL_VERSION)
@@ -186,9 +298,9 @@ impl HttpTransport {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        let response = request
-            .send()
+        let response = tokio::time::timeout(timeout, request.send())
             .await
+            .map_err(|_| TransportError::Network("request timed out".to_string()))?
             .map_err(|error| TransportError::Network(sanitize_error(&error)))?;
         self.capture_session(&response)?;
         let status = response.status();
@@ -212,7 +324,9 @@ impl HttpTransport {
             return Err(TransportError::SessionExpired);
         }
         if !status.is_success() {
-            let body = bounded_text(response, MAX_ERROR_BODY_BYTES).await?;
+            let body = tokio::time::timeout(timeout, bounded_text(response, MAX_ERROR_BODY_BYTES))
+                .await
+                .map_err(|_| TransportError::Network("request timed out".to_string()))??;
             return Err(TransportError::Http {
                 status: status.as_u16(),
                 message: sanitize_bounded(&body),
@@ -225,12 +339,20 @@ impl HttpTransport {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if content_type.contains("text/event-stream") {
-            let body = bounded_text(response, MAX_HTTP_BODY_BYTES).await?;
-            self.enqueue_sse_body(&body)?;
+            self.post_sse_tasks.retain(|task| !task.is_finished());
+            let tx = self.stream_tx.clone();
+            let shutdown = self.sse_shutdown.clone();
+            let idle = self.idle_tx.clone();
+            let handle = tokio::spawn(async move {
+                stream_post_sse(response, timeout, tx, shutdown, idle).await;
+            });
+            self.post_sse_tasks.push(handle);
         } else if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
             // Acknowledgement without a body.
         } else {
-            let body = bounded_text(response, MAX_HTTP_BODY_BYTES).await?;
+            let body = tokio::time::timeout(timeout, bounded_text(response, MAX_HTTP_BODY_BYTES))
+                .await
+                .map_err(|_| TransportError::Network("request timed out".to_string()))??;
             if !body.trim().is_empty() {
                 self.enqueue_json_body(&body)?;
             }
@@ -279,16 +401,6 @@ impl HttpTransport {
         Ok(())
     }
 
-    fn enqueue_sse_body(&mut self, body: &str) -> Result<(), TransportError> {
-        for data in parse_sse(body) {
-            let value: Value = serde_json::from_str(&data).map_err(|error| {
-                TransportError::Protocol(crate::protocol::ProtocolError::Json(error))
-            })?;
-            self.enqueue_value(value)?;
-        }
-        Ok(())
-    }
-
     fn enqueue_value(&mut self, value: Value) -> Result<(), TransportError> {
         let incoming = parse_incoming_value(value)?;
         self.queue.push_back(incoming);
@@ -299,15 +411,26 @@ impl HttpTransport {
         let Some(session) = self.session.clone() else {
             return;
         };
-        let (tx, rx) = mpsc::channel(MAX_SSE_QUEUE);
-        self.sse_rx = Some(rx);
         let client = self.client.clone();
         let url = self.url.clone();
-        let token = self.last_token.clone().or_else(|| self.token.clone());
+        let static_token = self.token.clone();
+        let auth = self.auth.clone();
         let headers = self.headers.clone();
-        let shutdown = self.sse_shutdown.clone();
+        let tx = self.stream_tx.clone();
+        let shutdown = self.sse_shutdown.child_token();
+        self.sse_task_shutdown = Some(shutdown.clone());
         self.sse_task = Some(tokio::spawn(async move {
-            sse_loop(client, url, token, headers, session, tx, shutdown).await;
+            sse_loop(
+                client,
+                url,
+                static_token,
+                auth,
+                headers,
+                session,
+                tx,
+                shutdown,
+            )
+            .await;
         }));
     }
 
@@ -319,15 +442,19 @@ impl HttpTransport {
             if self.ended {
                 return Err(TransportError::Closed);
             }
-            if let Some(rx) = &mut self.sse_rx {
-                match rx.recv().await {
-                    Some(message) => return Ok(message),
-                    None => self.sse_rx = None,
+            tokio::select! {
+                item = self.stream_rx.recv() => {
+                    match item {
+                        Some(Ok(message)) => return Ok(message),
+                        Some(Err(error)) => return Err(error),
+                        None => return Err(TransportError::Closed),
+                    }
                 }
-            }
-            let _ = self.idle_rx.recv().await;
-            if let Some(message) = self.queue.pop_front() {
-                return Ok(message);
+                _ = self.idle_rx.recv() => {
+                    if let Some(message) = self.queue.pop_front() {
+                        return Ok(message);
+                    }
+                }
             }
         }
     }
@@ -335,7 +462,13 @@ impl HttpTransport {
     pub(crate) async fn close(&mut self) {
         self.ended = true;
         self.sse_shutdown.cancel();
+        if let Some(cancel) = self.sse_task_shutdown.take() {
+            cancel.cancel();
+        }
         if let Some(task) = self.sse_task.take() {
+            task.abort();
+        }
+        for task in self.post_sse_tasks.drain(..) {
             task.abort();
         }
         let _ = self.idle_tx.send(());
@@ -345,7 +478,13 @@ impl HttpTransport {
 impl Drop for HttpTransport {
     fn drop(&mut self) {
         self.sse_shutdown.cancel();
+        if let Some(cancel) = self.sse_task_shutdown.take() {
+            cancel.cancel();
+        }
         if let Some(task) = self.sse_task.take() {
+            task.abort();
+        }
+        for task in self.post_sse_tasks.drain(..) {
             task.abort();
         }
     }
@@ -393,6 +532,7 @@ fn sanitize_bounded(text: &str) -> String {
     aox_types::redact_secrets(text).chars().take(400).collect()
 }
 
+#[cfg(test)]
 fn parse_sse(text: &str) -> Vec<String> {
     let mut events = Vec::new();
     let mut data = String::new();
@@ -417,23 +557,127 @@ fn parse_sse(text: &str) -> Vec<String> {
     events
 }
 
-async fn sse_loop(
-    client: Client,
-    url: String,
-    token: Option<String>,
-    headers: std::collections::BTreeMap<String, String>,
-    session: String,
-    sender: mpsc::Sender<Incoming>,
+async fn stream_post_sse(
+    mut response: Response,
+    chunk_timeout: Duration,
+    sender: mpsc::Sender<Result<Incoming, TransportError>>,
     shutdown: CancellationToken,
+    idle: mpsc::UnboundedSender<()>,
 ) {
-    let mut backoff = Duration::from_secs(1);
+    let mut parser = SseBuffer::default();
+    let mut total_bytes = 0usize;
+    let mut yielded_any = false;
     loop {
         if shutdown.is_cancelled() {
             return;
         }
+        let chunk = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            chunk = tokio::time::timeout(chunk_timeout, response.chunk()) => match chunk {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = sender
+                        .send(Err(TransportError::Network("SSE stream timed out".to_string())))
+                        .await;
+                    let _ = idle.send(());
+                    return;
+                }
+            }
+        };
+        match chunk {
+            Ok(Some(bytes)) => {
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if total_bytes > MAX_HTTP_BODY_BYTES {
+                    let _ = sender.send(Err(TransportError::TooLarge)).await;
+                    let _ = idle.send(());
+                    return;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let events = match parser.feed(&text) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        let _ = sender.send(Err(error)).await;
+                        let _ = idle.send(());
+                        return;
+                    }
+                };
+                for data in events {
+                    let value: Value = match serde_json::from_str(&data) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            let _ = sender
+                                .send(Err(TransportError::Protocol(
+                                    crate::protocol::ProtocolError::Json(error),
+                                )))
+                                .await;
+                            let _ = idle.send(());
+                            return;
+                        }
+                    };
+                    let incoming = match parse_incoming_value(value) {
+                        Ok(incoming) => incoming,
+                        Err(error) => {
+                            let _ = sender.send(Err(TransportError::Protocol(error))).await;
+                            let _ = idle.send(());
+                            return;
+                        }
+                    };
+                    if tokio::select! {
+                        result = sender.send(Ok(incoming)) => result.is_err(),
+                        _ = shutdown.cancelled() => true,
+                    } {
+                        return;
+                    }
+                    yielded_any = true;
+                    let _ = idle.send(());
+                }
+            }
+            Ok(None) => {
+                if !yielded_any {
+                    let _ = sender.send(Err(TransportError::Closed)).await;
+                    let _ = idle.send(());
+                }
+                return;
+            }
+            Err(error) => {
+                let _ = sender
+                    .send(Err(TransportError::Network(sanitize_error(&error))))
+                    .await;
+                let _ = idle.send(());
+                return;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sse_loop(
+    client: Client,
+    url: String,
+    static_token: Option<String>,
+    auth: Option<std::sync::Arc<dyn TokenSource>>,
+    headers: std::collections::BTreeMap<String, String>,
+    session: String,
+    sender: mpsc::Sender<Result<Incoming, TransportError>>,
+    shutdown: CancellationToken,
+) {
+    let mut backoff = Duration::from_secs(1);
+    let mut token_override: Option<String> = None;
+    loop {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let token = if let Some(refreshed) = token_override.take() {
+            Some(refreshed)
+        } else if let Some(token) = &static_token {
+            Some(token.clone())
+        } else if let Some(auth) = &auth {
+            auth.token().await.unwrap_or_default()
+        } else {
+            None
+        };
         let mut request = client
             .get(&url)
-            .timeout(Duration::from_secs(300))
             .header(ACCEPT, "text/event-stream")
             .header("MCP-Protocol-Version", PROTOCOL_VERSION)
             .header("Mcp-Session-Id", &session);
@@ -443,7 +687,16 @@ async fn sse_loop(
         for (name, value) in &headers {
             request = request.header(name, value);
         }
-        let response = request.send().await;
+        let response = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            res = tokio::time::timeout(Duration::from_secs(30), request.send()) => match res {
+                Ok(res) => res,
+                Err(_) => {
+                    sleep_or_shutdown(&mut backoff, &shutdown).await;
+                    continue;
+                }
+            }
+        };
         let Ok(mut response) = response else {
             sleep_or_shutdown(&mut backoff, &shutdown).await;
             if shutdown.is_cancelled() {
@@ -451,6 +704,26 @@ async fn sse_loop(
             }
             continue;
         };
+        if (response.status() == StatusCode::UNAUTHORIZED
+            || response.status() == StatusCode::FORBIDDEN)
+            && auth.is_some()
+        {
+            let challenge = response
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok())
+                .map(sanitize_bounded)
+                .unwrap_or_default();
+            if let Some(auth) = &auth {
+                if let Ok(Some(refreshed)) = auth.refresh(&challenge).await {
+                    token_override = Some(refreshed);
+                    backoff = Duration::from_secs(1);
+                    continue;
+                }
+            }
+            sleep_or_shutdown(&mut backoff, &shutdown).await;
+            continue;
+        }
         if response.status() == StatusCode::METHOD_NOT_ALLOWED
             || response.status() == StatusCode::NOT_FOUND
         {
@@ -467,7 +740,10 @@ async fn sse_loop(
                 return;
             }
             let chunk = tokio::select! {
-                chunk = response.chunk() => chunk,
+                chunk = tokio::time::timeout(Duration::from_secs(300), response.chunk()) => match chunk {
+                    Ok(chunk) => chunk,
+                    Err(_) => break,
+                },
                 _ = shutdown.cancelled() => return,
             };
             match chunk {
@@ -481,7 +757,7 @@ async fn sse_loop(
                         if let Ok(value) = serde_json::from_str::<Value>(&data) {
                             if let Ok(incoming) = parse_incoming_value(value) {
                                 if tokio::select! {
-                                    result = sender.send(incoming) => result.is_err(),
+                                    result = sender.send(Ok(incoming)) => result.is_err(),
                                     _ = shutdown.cancelled() => true,
                                 } {
                                     return;

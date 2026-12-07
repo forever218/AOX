@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "bili-quiz",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["E:\\AOX\\target\\tmp\\redirect-server.js"],
+      "port": 8899
+    },
+    {
+      "name": "aox-gui",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "crates/aox-gui-tauri", "run", "dev"],
+      "port": 1420
+    }
+  ]
+}

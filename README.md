@@ -231,7 +231,9 @@ the 40 MB and 150 MB budgets. `benchmarks/size.md` records the binary-size
 snapshot.
 
 `cargo build --workspace` also builds `aox-sandbox-win.exe`, `aox-acp.exe`, and
-`aox-sdk.exe`; keep the helper next to `aox.exe`. `cargo run -p aox-tui` builds
+`aox-sdk.exe`; keep the helper next to `aox.exe` (or in a sibling
+`target/{debug,release}` during development) and outside the session workspace.
+`cargo run -p aox-tui` builds
 only the TUI, so the Windows shell fails closed until the helper is built or
 packaged. Test-only MCP and stdio fixture binaries are built by the workspace
 but are not packaged.

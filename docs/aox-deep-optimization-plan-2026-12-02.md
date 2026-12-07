@@ -379,11 +379,11 @@ and retries once. This closes B8 without adding a second context store.
 
 | Status | Items |
 |---|---|
-| DONE | A1, A2, A3, A4, A5, A6, A7, B1, B2, B3, B4, B5, B6, B7, B8, B9, B10, C1, C2, C3, C4, C5, C6, C7, D1–D6, D8, E1, E2, E4, E7, F1, F2, G2, H1 |
+| DONE | A1, A2, A3, A4, A5, A6, A7, B1, B2, B3, B4, B5, B6, B7, B8, B9, B10, C1, C2, C3, C4, C5, C6, C7, C8, D1–D8, E1, E2, E3, E4, E5, E6, E7, F1, F2, F3, F4, G1, G2, G3, H1, H2 |
 | PARTIAL | — |
-| REVIEW FOLLOW-UPS (2026-12-03 fidelity pass) | B2 per-message grouping and read-file skip set; B4 cache-break attribution; B6 recall filtering; C5 turn-scoped overrides and fork-child model/tools; C6 managed hook allowlists and Stop decisions; C7 sampling consent/accounting; D1/D3/D4/D5/D6/D8 remaining depth; E1 durable delegation policy and preset allowlists; E2 nested recovery/live progress; E4 takeover and target identity; A5 bypass acknowledgement from config/SDK/resume. Full list: [aox-fidelity-review-2026-12-03.md](aox-fidelity-review-2026-12-03.md) |
-| DEFERRED (architecture or scope) | C8 (signatures/remote market), D7 (job/team/schedule log events), E3, E5–E6, F3–F4, G1, G3, H2 |
-| CLOSED (non-goal) | F5 (tmux/iTerm2 backends), F6 (output styles/voice/IDE/remote), G4 (in-process plugin runtime), G5 (web frontend/remote relay) — ADR-013 |
+| REVIEW FOLLOW-UPS (2026-12-03 fidelity pass) | Resolved in Waves 1–4 (2026-12-04): B1–B4, B6, C5–C8, D1–D8, E1–E6, F3–F4, G1–G3, H2, and A5. See [aox-fidelity-review-2026-12-03.md](aox-fidelity-review-2026-12-03.md) |
+| DEFERRED (architecture or scope) | — |
+| CLOSED (non-goal) | F5 (tmux/iTerm2 backends), F6 (output styles/voice/IDE/remote), G4 (in-process plugin runtime), G5 (web frontend/remote relay), and `aox-gui-tauri` (`Cargo.toml` exclude; ratatui TUI `aox` is the product surface) — ADR-013 |
 | BLOCKED (external) | A8 (external audit), H3 (release publication/signing), H4 (provenance review), H5 (hosted provider/external plugin) |
 
 The status board is the completion record for this pass: every item has a
@@ -451,6 +451,22 @@ changes in `aox-config`/`profiles.rs`, the selection tests, and the
 `profile_capabilities.rs` integration test.
 
 Status 2026-12-04: accepted by the user; C3 and G2 are DONE.
+
+### Stage 3: D7 lifecycle timeline, E5 team replay/wake/scopes, F3 notebook & PDF tools (2026-12-04)
+
+- **D7 lifecycle events & TUI timeline**: `aox-jobs` (`kill`), `aox-team` (all task/mailbox/permission mutations), and `aox-schedule` emit lifecycle events into the session JSONL log (`aox.job`, `aox.team`, `aox.schedule`). `LifecycleProjection` (key `"lifecycle"`, bounded to 128 entries) replays them across restarts and feeds `CoreHandle::lifecycle_timeline()` plus the `Timeline` tab in `Activity` (`'5'` / `Action::TimelineOpen`).
+- **E5 durable team journal, write scopes, & mailbox wake**: `TeamHandle` appends incremental `BoardJournalRecord` entries to `team.journal.jsonl`, rebuilds when `team.json` is absent or behind, and exposes `TeamHandle::replay_journal`. Tasks carry normalized workspace-relative `write_scopes` with overlap warnings on active tasks in `BoardProjection`, plus lead `reassign` and owner/lead `edit` and `reopen` actions. `MailboxWake` wakes both the parent core (`CoreTeamWake` via `Command::Notice`) and active subagent inboxes (`ChildTeamWake`) on `team.send`.
+- **F3 notebook & PDF input**: `ContentBlock::Document` represents base64 PDFs (up to 4 MiB) across `aox-types`, `aox-compact`, `aox-llm` media caps/offload strip, `aox-llm-anthropic` (`document` blocks), and `aox-llm-openai` (`[document: ...]` fallback). `PdfReadTool` attaches image-only PDFs as documents, `NotebookReadTool` records read history and extracts image outputs/cell ids, and `NotebookEditTool` supports `replace`/`insert`/`delete` by cell index or `cell_id`.
+
+Tests: `aox-session` lifecycle projection test, `aox-api/tests/lifecycle_events.rs` (log/replay & idle parent mailbox wake), `aox-team` journal replay/write-scope/reassign/edit/reopen/wake tests, `aox-tools-builtin` notebook/PDF tests, `aox-llm-anthropic` document serialization test, and `aox-tui` smoke/snapshot timeline tests.
+
+Status 2026-12-04: implemented and verified (D7, E5, F3 DONE).
+
+### Wave 2–4 closure (2026-12-04)
+
+- **Wave 2 (`E3`, `E1`, `E2`, `E4`, `E6`, `H2`)**: added durable job JSONL records and kill/purge semantics (`aox-jobs`), persisted delegation policies on resume and `allowed_agent_presets` frontmatter checks, nested child recovery/live progress, passive schedule inspection and explicit owner-lock takeover metadata (`aox-schedule`), and fault-injection/burn-in chaos harnesses (`crates/aox-api/tests/fault_matrix.rs`).
+- **Wave 3 (`C5`, `C6`, `C7`, `C8`, `G1`, `G3`)**: added turn-scoped skill overrides and forked child capability/model isolation (`aox-skills`/`aox-agent`), managed HTTP-hook URL/env allowlists and recorded `Stop` decision propagation (`aox-hooks`), MCP sampling human consent/token accounting and live workspace `roots/list` notifications (`aox-mcp`), Ed25519 manifest signature verification and bounded remote marketplace catalog transport (`aox-plugin`/`aox-config`), `RuntimeProviders` composition seams (`aox-api`), and child-parent intersected agent preset composition (`aox-subagent`).
+- **Wave 4 (`A5`, `F4`, `B1–B4`, `B6`, `D1`, `D3`, `D4`, `D5`, `D6`, `D8`)**: added explicit bypass-permission acknowledgements across config, `CoreHandle`, TUI, SDK, ACP, and resume; OAuth bearer token refresh/401 retry plus AWS Bedrock SigV4/EventStream and Google Vertex AI `:streamRawPredict` (`aox-llm-anthropic`/`aox-credentials`/`aox-api`); API-round `MessageId` compaction grouping, pre-prune summary prefix preservation via `assemble_rows`, per-message `(turn, step)` tool budgets with `read_file` unchanged-window skip/invalidation, fine-grained `CacheBreakTracker` root-cause attribution, and memory recall ranking/already-surfaced exclusion/trust gating (`aox-compact`, `aox-tools`, `aox-memory`, `aox-session`, `aox-agent`); and remaining observability depth (TTFT/decode/per-tool/turn-outcome metrics, `TelemetryProvider` + off-runtime OTLP batching/redaction/retries, extended `SessionQuery` filters, `AOX_LOG_REQUESTS` gating, `PolicyDecided` / `PolicyAuditProjection` identity ledger, and `llm.step`/`tool.call`/`compaction` trace spans).
 
 ## 5. Acceptance for the program
 

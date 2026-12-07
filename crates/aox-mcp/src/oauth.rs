@@ -329,12 +329,31 @@ impl OAuthTokenProvider {
         let Some(refresh_token) = grant.refresh_token.clone() else {
             return Err(OAuthError::Expired);
         };
+        let mut scopes = Vec::new();
+        let required_scopes = self
+            .required_scopes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for scope in grant
+            .scopes
+            .iter()
+            .chain(self.config.scopes.iter())
+            .chain(required_scopes.iter())
+        {
+            if !scopes.contains(scope) {
+                scopes.push(scope.clone());
+            }
+        }
         let client = oauth_client(&self.config)?;
         let mut form = vec![
             ("grant_type", "refresh_token".to_string()),
             ("refresh_token", refresh_token.clone()),
             ("client_id", grant.client_id.clone()),
         ];
+        if !scopes.is_empty() {
+            form.push(("scope", scopes.join(" ")));
+        }
         if let Some(secret) = &grant.client_secret {
             form.push(("client_secret", secret.clone()));
         }
@@ -352,12 +371,17 @@ impl OAuthTokenProvider {
             access_token,
             refresh_token: new_refresh,
             expires_at,
-            ..
+            scope: token_scopes,
         } = Tokens::parse(&value)?;
         let updated = OAuthGrant {
             access_token,
             refresh_token: new_refresh.or(Some(refresh_token)),
             expires_at,
+            scopes: if token_scopes.is_empty() {
+                scopes
+            } else {
+                token_scopes
+            },
             ..grant
         };
         self.store_grant(&updated)?;
@@ -634,16 +658,32 @@ async fn run_flow_inner(
     let (mut stream, _) = callback.map_err(|error| OAuthError::Network(error.to_string()))?;
     let mut buffer = vec![0u8; MAX_CALLBACK_REQUEST];
     let mut read = 0usize;
+    let read_deadline = tokio::time::Instant::now() + config.request_timeout;
     loop {
         if read == buffer.len() {
             return Err(OAuthError::Invalid(
                 "OAuth callback is too large".to_string(),
             ));
         }
-        let count = stream
-            .read(&mut buffer[read..])
-            .await
-            .map_err(|error| OAuthError::Network(error.to_string()))?;
+        let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(OAuthError::Network(
+                "OAuth callback read timed out".to_string(),
+            ));
+        }
+        let count = tokio::select! {
+            _ = cancel.cancelled() => return Err(OAuthError::AuthorizationRequired),
+            res = tokio::time::timeout(remaining, stream.read(&mut buffer[read..])) => {
+                match res {
+                    Ok(read_res) => read_res.map_err(|error| OAuthError::Network(error.to_string()))?,
+                    Err(_) => {
+                        return Err(OAuthError::Network(
+                            "OAuth callback read timed out".to_string(),
+                        ))
+                    }
+                }
+            }
+        };
         if count == 0 {
             break;
         }
@@ -845,7 +885,7 @@ async fn discover(
     config: &OAuthConfig,
 ) -> Result<OAuthMetadata, OAuthError> {
     let server = validate_oauth_url(server_url).map_err(OAuthError::Invalid)?;
-    let origin = origin_of(&server);
+    let origin = scheme_host_port(&server);
     let authorization_base = match &config.authorization_server {
         Some(base) => validate_oauth_url(base).map_err(OAuthError::Invalid)?,
         None => match protected_resource_metadata(client, &server, config).await? {
@@ -856,12 +896,28 @@ async fn discover(
         },
     };
     let base = origin_of(&authorization_base);
+    let auth_origin = scheme_host_port(&authorization_base);
+    let auth_path = authorization_base.path().trim_matches('/');
+    let mut candidates = Vec::new();
+    if !auth_path.is_empty() {
+        candidates.push(format!(
+            "{auth_origin}/.well-known/oauth-authorization-server/{auth_path}"
+        ));
+        candidates.push(format!(
+            "{auth_origin}/.well-known/openid-configuration/{auth_path}"
+        ));
+        candidates.push(format!("{base}/.well-known/openid-configuration"));
+        candidates.push(format!("{base}/.well-known/oauth-authorization-server"));
+    }
+    candidates.push(format!(
+        "{auth_origin}/.well-known/oauth-authorization-server"
+    ));
+    candidates.push(format!("{auth_origin}/.well-known/openid-configuration"));
+    if origin != auth_origin {
+        candidates.push(format!("{origin}/.well-known/oauth-authorization-server"));
+    }
     let mut last = None;
-    for candidate in [
-        format!("{base}/.well-known/oauth-authorization-server"),
-        format!("{base}/.well-known/openid-configuration"),
-        format!("{origin}/.well-known/oauth-authorization-server"),
-    ] {
+    for candidate in candidates {
         match get_json(client, &candidate, config.request_timeout).await {
             Ok(value) => {
                 let issuer = value
@@ -911,7 +967,7 @@ async fn protected_resource_metadata(
     server: &Url,
     config: &OAuthConfig,
 ) -> Result<Option<Vec<String>>, OAuthError> {
-    let origin = origin_of(server);
+    let origin = scheme_host_port(server);
     let path = server.path().trim_matches('/');
     let mut candidates = vec![format!("{origin}/.well-known/oauth-protected-resource")];
     if !path.is_empty() {
@@ -1067,11 +1123,20 @@ fn oauth_client(config: &OAuthConfig) -> Result<Client, OAuthError> {
         .map_err(|error| OAuthError::Network(safe_network(&error)))
 }
 
-fn origin_of(url: &Url) -> String {
+fn scheme_host_port(url: &Url) -> String {
     let mut origin = url.clone();
     origin.set_path("");
     origin.set_query(None);
     origin.set_fragment(None);
+    origin.to_string().trim_end_matches('/').to_string()
+}
+
+fn origin_of(url: &Url) -> String {
+    let mut origin = url.clone();
+    origin.set_query(None);
+    origin.set_fragment(None);
+    let path = origin.path().trim_end_matches('/').to_string();
+    origin.set_path(&path);
     origin.to_string().trim_end_matches('/').to_string()
 }
 
@@ -1299,5 +1364,59 @@ mod refresh_tests {
         let body = String::from_utf8_lossy(&requests[0].body);
         assert!(body.contains("grant_type=refresh_token"));
         assert!(body.contains("refresh_token=refresh"));
+    }
+
+    #[tokio::test]
+    async fn refresh_preserves_step_up_scopes_and_origin_preserves_issuer_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "stepped-up",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = OAuthStore::new(temp.path().join("oauth.json"));
+        store
+            .save(
+                "fixture",
+                &OAuthGrant {
+                    server_url: "https://example.com/mcp".to_string(),
+                    issuer: "https://example.com/tenants/acme".to_string(),
+                    client_id: "client".to_string(),
+                    client_secret: None,
+                    scopes: vec!["read".to_string()],
+                    resource: Some("https://example.com/mcp".to_string()),
+                    authorization_endpoint: "https://example.com/tenants/acme/auth".to_string(),
+                    token_endpoint: format!("{}/token", server.uri()),
+                    registration_endpoint: None,
+                    access_token: "one".to_string(),
+                    refresh_token: Some("refresh".to_string()),
+                    expires_at: Some(now_seconds() + 3600),
+                },
+            )
+            .unwrap();
+        let provider = OAuthTokenProvider::new(
+            store.clone(),
+            "fixture".to_string(),
+            "https://example.com/mcp".to_string(),
+            OAuthConfig::default(),
+        )
+        .unwrap();
+        let token = provider
+            .refresh("Bearer error=\"insufficient_scope\", scope=\"write admin\"")
+            .await
+            .unwrap();
+        assert_eq!(token.as_deref(), Some("stepped-up"));
+        let saved = store.read("fixture").unwrap().unwrap();
+        assert_eq!(saved.scopes, vec!["read", "write", "admin"]);
+        let requests = server.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("scope=read%20write%20admin"), "{body}");
+
+        let url = Url::parse("https://auth.example.com/tenants/acme/").unwrap();
+        assert_eq!(origin_of(&url), "https://auth.example.com/tenants/acme");
     }
 }

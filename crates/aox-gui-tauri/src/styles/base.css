@@ -361,25 +361,54 @@ select:focus-visible {
   padding: var(--gap-2) 0;
 }
 
-@container (max-width: 380px) {
-  .file-preview .file-code .shiki,
-  .file-preview .file-code .shiki code {
-    min-width: 0;
-  }
+/* Shiki separates line spans with newlines; each line span is a block, so a
+   preserved newline between them would add an empty line. Collapse whitespace
+   at the pre and restore it per line. */
+.code-preview .shiki,
+.file-preview .file-plain-code pre {
+  white-space: normal;
+}
 
-  .file-preview .file-code .line,
-  .file-preview .file-plain-code pre {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
+.code-preview .line,
+.file-preview .file-plain-code .line {
+  white-space: pre;
+}
 
-  .file-preview .file-plain-code pre {
-    min-width: 0;
-  }
+/* Hanging indent: wrapped continuation lines align with the code instead of
+   sliding under the line numbers, while empty lines keep the gutter height. */
+.file-preview .file-code .line {
+  --gutter: calc(2.4em + var(--gap-2));
+  padding-left: var(--gutter);
+  text-indent: calc(-1 * var(--gutter));
+}
+
+.file-preview[data-wrap='true'] .file-code .shiki,
+.file-preview[data-wrap='true'] .file-plain-code pre {
+  min-width: 0;
+}
+
+.file-preview[data-wrap='true'] .file-code .line,
+.file-preview[data-wrap='true'] .file-plain-code .line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .file-preview {
   container-type: inline-size;
+}
+
+.markdown-preview {
+  max-width: calc(var(--space) * 200);
+  margin: 0 auto;
+}
+
+.markdown-preview .prose-aox img {
+  max-width: 100%;
+  height: auto;
+}
+
+.markdown-preview .prose-aox :is(h1, h2, h3, h4, h5, h6) {
+  scroll-margin-top: var(--gap-2);
 }
 
 @container (max-width: 380px) {
@@ -388,14 +417,27 @@ select:focus-visible {
   }
 }
 
-@container (max-width: 160px) {
+@container (max-width: 190px) {
   .file-preview .preview-copy {
     display: none;
   }
 }
 
-@container (max-width: 120px) {
+@container (max-width: 160px) {
+  .file-preview .preview-outline,
+  .file-preview .preview-wrap {
+    display: none;
+  }
+}
+
+@container (max-width: 140px) {
   .file-preview .preview-refresh {
+    display: none;
+  }
+}
+
+@container (max-width: 88px) {
+  .file-preview .preview-markdown-view {
     display: none;
   }
 }

@@ -1,6 +1,6 @@
 # Observability
 
-Date: 2026-11-28. Status: implemented for the Windows v1 TUI.
+Date: 2026-12-04. Status: complete (D1–D8 DONE).
 
 AOX records runtime diagnostics without changing the session log or exposing
 prompt, tool, and credential content. The session JSONL remains the source of
@@ -25,40 +25,59 @@ Recorded events:
 | Event | Fields | Content |
 |---|---|---|
 | `core.start` / `core.loop` | `session`, `duration_ms` | no paths or prompts |
-| `turn` / `turn.ended` | `ok`, `duration_ms`, reason, error code | no message text |
+| `turn` / `turn.ended` | `ok`, `duration_ms`, reason, error code | no message text (`TurnEndReason::MaxSteps`, `Error`, and `Blocked` end `turn` at `"warn"` with `"ok": false`) |
+| `llm.step` | `turn`, `step`, `ttft_ms`, `decode_ms`, `duration_ms` | no prompts or model output |
+| `llm.http_response` / `llm.stream_recovery` / `llm.oauth_refresh` | provider, model, status, request_id, retry_after_ms, elapsed_ms, code | adapter-level HTTP/stream/OAuth telemetry via `LlmTelemetryObserver` (redacted, no secrets or prompts) |
+| `telemetry.otlp_error` / `telemetry.otlp_truncated` / `telemetry.otlp_dropped` | redacted endpoint, status, error, byte counts | OTLP transport failures and 4 MB batch-cap truncations/drops (`"warn"`) |
 | `tool.started` / `tool.finished` | tool name, ok, error code | no arguments or output |
+| `tool.call` | `turn`, `step`, `call_id`, `name`, `ok`, `code`, `duration_ms` | no arguments, paths, or output |
 | `approval.asked` / `approval.decided` | allowed boolean | no rule text |
 | `turn.failed` | error code | no provider message |
 | `session.recovered` | interrupted turn, closed tools/approvals/compaction, truncated bytes | no paths or content |
 | `cwd.changed` / `cwd.rejected` | inside/trusted/granted booleans or rejection reason | no paths |
 | `request.header` | reason, tool count | level `debug`, no prompt text |
-| `compaction.started` / `compaction.finished` | turn, ok, tokens | no summary text |
+| `compaction` / `compaction.started` / `compaction.finished` | `turn`, `ok`, `tokens`, `duration_ms` | no summary text |
 
 Every field passes through `aox_types::redact_value`, so credential-shaped
 keys and bearer/private-key material become `[REDACTED]` even if a future
 caller adds them. Spans are explicit start/end guards around a core loop and
 each turn; `duration_ms` is added automatically.
 
-## Runtime metrics
+## Runtime metrics and audit
 
-The core keeps session counters: turns started/completed, steps, tool
-calls/failures, approvals, token totals, cache creation/read tokens, token-size
-histogram, compactions, errors, the last error code, and observed provider
-health. Counters are replayed from the recorded session log when a session is
-opened, so a resumed session reports session totals rather than process-local
-totals. Provider health is derived from actual responses (`assistant message` =
-reachable, `LLM_ERROR` = failed); there is no background network probe.
+The core keeps session counters: turns started/completed/failed/aborted
+(`turns_failed` includes `TurnEndReason::Error`, `Blocked`, and `MaxSteps`),
+steps, tool calls/failures (plus per-tool `tool_metrics` call/failure/duration maps),
+approvals, token totals, cache creation/read tokens, token-size histogram,
+compactions, errors, the last error code, and observed provider health. Counters
+are replayed from the recorded session log when a session is opened, so a
+resumed session reports session totals rather than process-local totals.
+Provider health is derived from actual responses (`assistant message` or
+2xx `AdapterTelemetryEvent::HttpResponse` = reachable, `LLM_ERROR` or 429/5xx
+adapter responses = error/failed); there is no background network probe.
+`CoreLlmTelemetryObserver` implements `aox_llm::LlmTelemetryObserver` on
+`OpenAiAdapter` and `AnthropicAdapter`, forwarding `HttpResponse`,
+`StreamRecovery`, and `OAuthRefresh` events to `Metrics`, `TraceSink`, and all
+attached `TelemetrySink`s.
 
 The cost estimate multiplies usage by advisory per-million prices for catalog
 models and is reported only when the model has a price (`mock` does not). The
-provider invoice remains authoritative. Cache-break counts and their reasons
-come from recorded request headers: tools changed, system prefix changed,
-parameters/model changed, retry, or compaction. A cache break is a diagnostic
-fact, not a provider error.
+provider invoice remains authoritative. Cache-break counts and attributed causes
+come from `CacheBreakTracker` and recorded request headers: added/removed/changed
+tool schemas, stable system-prefix digests and boundary shifts, model/provider/
+effort/parameter switches, TTL/prefix evictions, retry, or compaction. A cache
+break is a diagnostic fact, not a provider error.
 
-Automatic policy decisions are counted separately from approval prompts:
-allow, review, and deny counts in Auto mode. The F3 diagnostics panel also
-shows the policy-audit projection with the same three buckets.
+Policy decisions across rule matches, plan mode, self-checks, safety checks,
+mode transitions, and Auto-mode risk assessments record `PolicyDecided` with
+`call_id`, `turn`, `step`, and `source` identity; `PolicyAuditProjection` folds a
+bounded 128-entry decision ledger and per-source breakdown (`entries`,
+`by_source`). Full per-step request envelopes (`request_log`) and compaction
+summary envelopes (`compaction_request`) are gated behind opt-in
+`AOX_LOG_REQUESTS` / `AgentConfig.log_requests`, while content-addressed
+`request_system` entries avoid repeating unchanged system prompts. Cross-session
+queries (`SessionQuery` and SDK `sessions/query`) filter by text, cwd, model,
+provider, title, tool, time range (`since_ms`/`until_ms`), origin, and errors.
 
 ## Diagnostics and export
 
@@ -95,21 +114,29 @@ Review an export before sharing it.
 
 ## Latency and context pressure
 
-Runtime metrics now include LLM wall time, tool wall time, completed-turn wall
-time, and a timed-turn count, derived from the timestamps of `StepStart`,
-`AssistantMessage`, `ToolStarted`, `ToolResult`, `TurnStart`, and `TurnEnd`.
-They also carry the latest assistant total-token count, the latest request's
-context window, the resulting occupancy percentage, and an input/output/
-cache-read/cache-creation breakdown. The F3 diagnostics panel renders the
-latency and occupancy inline with the runtime and usage rows.
+Runtime metrics include LLM wall time, TTFT (`ttft_ms`, `ttft_samples`,
+`last_ttft_ms`), decode duration (`decode_ms`, `last_decode_ms` via
+`llm_timing`), tool wall time (`tool_ms` and per-tool totals), completed-turn
+wall time, and a timed-turn count, derived from session timestamps and stream
+timings. They also carry the latest assistant total-token count, the latest
+request's context window, the resulting occupancy percentage, and an
+input/output/cache-read/cache-creation breakdown. The F3 diagnostics panel
+renders latency, cache breaks, and occupancy inline with runtime rows.
 
 ## Telemetry sink
 
-`TelemetrySink` is the optional copy-consumer seam. `JsonlTelemetry` appends one
-redacted JSON object per committed `SessionEvent`; `OtlpTelemetry` maps the
-same events to OTLP/HTTP JSON logs when `AOX_OTLP_ENDPOINT` is set (headers in
-`AOX_OTLP_HEADERS`). Both use a bounded or streamed local path;
-`CoreHandle::with_telemetry_sink` subscribes a sink to the core event stream.
+`TelemetryProvider` / `DefaultTelemetryProvider` (`RuntimeProviders::telemetry`)
+and `TelemetrySink` form the optional copy-consumer seam. `JsonlTelemetry`
+appends one redacted JSON object per committed `SessionEvent`; `OtlpTelemetry`
+batches redacted events with `service.name` and `telemetry.sdk.language`
+attributes into OTLP/HTTP JSON logs (`OtlpConfig`, `AOX_OTLP_ENDPOINT`,
+`AOX_OTLP_HEADERS`, `AOX_OTLP_BATCH_SIZE`, `AOX_OTLP_FLUSH_MS`,
+`AOX_OTLP_RETRIES`), falls back to a dedicated `aox-otlp` worker thread outside a
+Tokio runtime (such as the TUI main thread), retries transient 429/5xx failures,
+enforces a 4 MB (`MAX_OTLP_BATCH_BYTES = 4_000_000`) JSON payload cap per POST
+batch (splitting oversized batches and truncating/dropping oversized records),
+surfaces HTTP/transport failures via `last_error()` / `failed_batches()` and
+`telemetry.otlp_error` trace events, and supports bounded `flush()` plus
+synchronous drain and worker-thread join on `shutdown()` (`CoreHandle::shutdown()`).
 The session log remains the source of truth: a sink cannot mutate it, and a
-slow or failed sink does not block a turn. There is no durable outbox or
-delivery acknowledgement; a full OTLP queue drops records.
+full queue drops records rather than blocking.

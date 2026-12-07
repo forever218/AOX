@@ -13,6 +13,17 @@ export const en = {
   files: 'Files',
   diff: 'Diff',
   browser: 'Browser',
+  subagents: 'Subagents',
+  subagentRunning: 'Running',
+  subagentCompleted: 'Completed',
+  subagentInput: 'Input',
+  subagentOutput: 'Output',
+  subagentEmpty: 'No subagents yet',
+  subagentEmptyHint: 'Subagents started by the model appear here.',
+  subagentWaiting: 'Waiting for output…',
+  subagentNoOutput: 'No output.',
+  subagentInterrupted: 'Interrupted',
+  subagentFallback: 'Subagent',
   workspace: 'Workspace',
   composerPlaceholder: 'Describe a task or ask a question',
   composerRunning: 'Enter to send, Ctrl+Enter to queue for later',
@@ -82,8 +93,8 @@ export const en = {
   retry: 'Retry',
   showDetails: 'Show details',
   hideDetails: 'Hide details',
-  importSessions: 'Import AOX CLI sessions',
-  importHint: 'Sessions already in this project are available in the sidebar.',
+  importSessions: (n: number) =>
+    `Open latest session (${n} available)`,
   brandFooter: 'profile · Gateway',
   commandPalette: 'Command palette',
   searchSessions: 'Search sessions',
@@ -100,6 +111,8 @@ export const en = {
   bypassWarning:
     'Bypass permissions lets sessions skip approval checks. That is risky; it can lead to data loss or unintended system changes.',
   allowBypass: 'Allow bypass permissions mode',
+  bypassTitle: 'Enable bypass permissions?',
+  enableBypass: 'Enable bypass',
   dynamicWorkflows: 'Dynamic workflows',
   dynamicWorkflowsHint:
     'Let the agent run multiple subagents in parallel for complex tasks. Uses more of your usage limit.',
@@ -156,6 +169,8 @@ export const en = {
   pin: 'Pin',
   unpin: 'Unpin',
   archive: 'Archive',
+  unarchive: 'Unarchive',
+  archived: 'Archived',
   delete: 'Delete',
   fork: 'Fork',
   rewind: 'Rewind',
@@ -168,6 +183,9 @@ export const en = {
   runtimeSettingsHint:
     'These apply to the active session immediately when the option supports it. Stored config is not rewritten.',
   readOnlySession: 'This session is read-only.',
+  resumeInterruptedHint:
+    'The previous turn ended before the model finished. You can continue from the same log.',
+  continueTurn: 'Continue turn',
   imageAttach: 'Images and files are attached by path in this build.',
   terminalNote: 'Shell runs in the selected project folder.',
   trustNote: 'Project config is only loaded for trusted projects.',
@@ -208,7 +226,6 @@ export const en = {
   restore: 'Restore',
   windowClose: 'Close',
   aoxMark: 'AOX',
-  importCount: (n: number) => `${n} AOX CLI session${n === 1 ? '' : 's'} found`,
   sessionCount: (n: number) => `${n} session${n === 1 ? '' : 's'}`,
   fileCount: (n: number) => `${n} file${n === 1 ? '' : 's'}`,
   filePreviewEmpty: 'Select a file to preview',
@@ -222,6 +239,13 @@ export const en = {
   previewLineLimit: (n: number) => `Showing the first ${n.toLocaleString('en-US')} lines`,
   previewUnavailable: 'Preview unavailable',
   previewRetry: 'Retry',
+  previewWrap: 'Wrap lines',
+  previewRaw: 'Raw text',
+  previewRendered: 'Rendered',
+  previewMarkdownView: 'Markdown view',
+  previewOutline: 'Outline',
+  previewNoHeadings: 'No headings in this file',
+  previewMarkdownTooLarge: 'File is too large to render markdown',
   resizePreview: 'Resize file list and preview',
   linesCount: (n: number) => `${n} line${n === 1 ? '' : 's'}`,
   ranCommands: (n: number) => `Ran ${n} command${n === 1 ? '' : 's'}`,
@@ -230,10 +254,16 @@ export const en = {
   readFiles: (n: number) => `read ${n} file${n === 1 ? '' : 's'}`,
   searched: (n: number) => `searched ${n} time${n === 1 ? '' : 's'}`,
   mcpCalls: (n: number) => `called ${n} tool${n === 1 ? '' : 's'}`,
+  subagentTools: (n: number) => `${n} tool${n === 1 ? '' : 's'}`,
+  subagentTokens: (n: number) => `${n.toLocaleString('en-US')} tokens`,
 } as const
 
 export type MessageKey = keyof typeof en
-export const t = en
+
+/** Strings widened from their literal values so other locales can satisfy it. */
+export type GuiMessages = {
+  [K in keyof typeof en]: (typeof en)[K] extends string ? string : (typeof en)[K]
+}
 
 // Mirrors the labels the core publishes (locales/en-US/main.ftl). The settings
 // registry sends label_key and description_key, never display text.

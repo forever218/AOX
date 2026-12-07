@@ -184,6 +184,32 @@ pub fn model_max_output_tokens(model: &str) -> u32 {
     model_info(model).map_or(DEFAULT_MAX_OUTPUT_TOKENS, |info| info.max_output_tokens)
 }
 
+/// Resolves short model aliases (`opus`, `sonnet`, `haiku`, `fable`, `flash`, `pro`)
+/// into their canonical catalog model identifier. Unrecognized strings are
+/// returned trimmed as-is.
+#[must_use]
+pub fn resolve_model_alias(model_or_alias: &str) -> &str {
+    let trimmed = model_or_alias.trim();
+    let base = trimmed
+        .split_once('[')
+        .map_or(trimmed, |(prefix, _)| prefix.trim());
+    if base.eq_ignore_ascii_case("opus") {
+        "claude-opus-5-5"
+    } else if base.eq_ignore_ascii_case("sonnet") {
+        "claude-sonnet-5-5"
+    } else if base.eq_ignore_ascii_case("haiku") {
+        "claude-haiku-5-5"
+    } else if base.eq_ignore_ascii_case("fable") {
+        "claude-fable-5-2"
+    } else if base.eq_ignore_ascii_case("flash") {
+        "deepseek-flash"
+    } else if base.eq_ignore_ascii_case("pro") || base.eq_ignore_ascii_case("reasoner") {
+        "deepseek-v4-pro"
+    } else {
+        trimmed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -31,6 +31,13 @@ pub enum ContentBlock {
     FileRef {
         attachment: FileAttachmentRef,
     },
+    /// An inline base64-encoded document (e.g., PDF) for native document models.
+    Document {
+        data: String,
+        media_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     ToolCall {
         id: ToolCallId,
         name: String,
@@ -67,6 +74,12 @@ impl ContentBlock {
     #[must_use]
     pub fn is_file(&self) -> bool {
         matches!(self, Self::File { .. } | Self::FileRef { .. })
+    }
+
+    /// Whether this block carries an inline document payload.
+    #[must_use]
+    pub fn is_document(&self) -> bool {
+        matches!(self, Self::Document { .. })
     }
 
     #[must_use]

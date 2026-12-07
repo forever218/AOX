@@ -45,6 +45,8 @@ async fn start(
             delivery: Delivery::Caller,
             cancel: CancellationToken::new(),
             cwd,
+            model: None,
+            isolation: None,
             output_schema: None,
             max_depth: None,
         })
@@ -139,6 +141,8 @@ async fn acp_provider_capabilities_reject_unsupported_options() {
             delivery: Delivery::Caller,
             cancel: CancellationToken::new(),
             cwd: None,
+            model: None,
+            isolation: None,
             output_schema: Some(json!({"type": "object"})),
             max_depth: None,
         })

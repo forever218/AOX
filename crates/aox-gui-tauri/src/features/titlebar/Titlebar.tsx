@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  Bot,
   ChevronDown,
   Code2,
   Command,
@@ -20,7 +21,7 @@ import { isTauri } from '../../backend'
 import { IconButton } from '../../components/ui/Button'
 import { Menu, MenuItem, MenuLabel, MenuSeparator, MenuCheckboxItem } from '../../components/ui/Overlay'
 import { SlotHost } from '../../core/modules'
-import { t } from '../../i18n/en'
+import { t, tr } from '../../i18n'
 import { sessionTitle, useSessionStore } from '../../stores/sessionStore'
 import { usePrefsStore } from '../../stores/prefsStore'
 import { useDockStore } from '../dock/dockStore'
@@ -82,6 +83,7 @@ function WindowControls() {
 }
 
 const PANE_TOGGLES = [
+  { id: 'subagents', label: t.subagents, icon: Bot, shortcut: '' },
   { id: 'terminal', label: t.terminal, icon: TerminalSquare, shortcut: 'Ctrl+`' },
   { id: 'diff', label: t.diff, icon: GitCompare, shortcut: 'Ctrl+Shift+D' },
   { id: 'browser', label: t.browser, icon: Globe, shortcut: '' },
@@ -102,10 +104,13 @@ export function Titlebar() {
   const closeAllPanes = useDockStore((state) => state.closeAll)
   const toggleSidebar = usePrefsStore((state) => state.toggleSidebar)
   const sidebarCollapsed = usePrefsStore((state) => state.sidebarCollapsed)
-  const transcriptView = usePrefsStore((state) => state.transcriptView)
-  const setTranscriptView = usePrefsStore((state) => state.setTranscriptView)
-  const togglePin = usePrefsStore((state) => state.togglePin)
-  const pinnedSessions = usePrefsStore((state) => state.pinnedSessions)
+  const defaultTranscriptView = usePrefsStore((state) => state.transcriptView)
+  const sessionTranscriptViews = usePrefsStore((state) => state.sessionTranscriptViews)
+  const setSessionTranscriptView = usePrefsStore((state) => state.setSessionTranscriptView)
+  const transcriptView =
+    (activeSessionId ? sessionTranscriptViews[activeSessionId] : undefined) ??
+    defaultTranscriptView
+  const pinSession = useSessionStore((state) => state.pinSession)
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen)
   const setPaletteOpen = useUiStore((state) => state.setPaletteOpen)
   const setSearchOpen = useUiStore((state) => state.setSearchOpen)
@@ -114,7 +119,7 @@ export function Titlebar() {
     .flatMap((project) => project.sessions)
     .find((session) => session.id === activeSessionId)
   const title = activeSessionId ? sessionTitle(snapshot, summary) : t.newSession
-  const pinned = activeSessionId ? pinnedSessions.includes(activeSessionId) : false
+  const pinned = Boolean(summary?.pinned)
 
   const workspaceOpen = openPanes.length > 0
 
@@ -139,7 +144,7 @@ export function Titlebar() {
         </IconButton>
         <div className="ml-[var(--gap-1)] hidden items-center rounded-[var(--r-md)] bg-[var(--bg-canvas)] p-[calc(var(--space)*0.5)] min-[1100px]:flex">
           <span
-            aria-label="Code"
+            aria-label={tr("Code")}
             className="grid h-[calc(var(--icon-btn)-4px)] w-[calc(var(--icon-btn)-4px)] place-items-center rounded-[var(--r-sm)] bg-raised text-primary"
           >
             <Code2 size={15} />
@@ -163,27 +168,43 @@ export function Titlebar() {
             }
           >
             <MenuLabel>{t.sessionMenu}</MenuLabel>
-            <MenuItem onSelect={() => togglePin(activeSessionId)}>
+            <MenuItem
+              onSelect={() =>
+                activeSessionId &&
+                void pinSession(activeProject, activeSessionId, !pinned)
+              }
+            >
               {pinned ? t.unpin : t.pin}
             </MenuItem>
-            <MenuItem onSelect={() => void forkActive()}>{t.fork}</MenuItem>
+            <MenuItem
+              disabled={snapshot?.status === 'running'}
+              onSelect={() => void forkActive()}
+            >
+              {t.fork}
+            </MenuItem>
             <MenuSeparator />
             <MenuLabel>{t.transcript}</MenuLabel>
             <MenuCheckboxItem
               checked={transcriptView === 'normal'}
-              onCheckedChange={() => setTranscriptView('normal')}
+              onCheckedChange={() =>
+                activeSessionId && setSessionTranscriptView(activeSessionId, 'normal')
+              }
             >
               {t.normal}
             </MenuCheckboxItem>
             <MenuCheckboxItem
               checked={transcriptView === 'thinking'}
-              onCheckedChange={() => setTranscriptView('thinking')}
+              onCheckedChange={() =>
+                activeSessionId && setSessionTranscriptView(activeSessionId, 'thinking')
+              }
             >
               {t.thinking}
             </MenuCheckboxItem>
             <MenuCheckboxItem
               checked={transcriptView === 'verbose'}
-              onCheckedChange={() => setTranscriptView('verbose')}
+              onCheckedChange={() =>
+                activeSessionId && setSessionTranscriptView(activeSessionId, 'verbose')
+              }
             >
               {t.verbose}
             </MenuCheckboxItem>
@@ -193,7 +214,11 @@ export function Titlebar() {
         ) : (
           <span className="text-sm-ui font-medium text-primary">{t.newSession}</span>
         )}
-        <span className="ml-[var(--gap-2)] truncate text-xs-ui text-tertiary">{activeProject}</span>
+        {activeSessionId ? (
+          <span className="ml-[var(--gap-2)] truncate text-xs-ui text-tertiary">
+            {activeProject}
+          </span>
+        ) : null}
       </div>
 
       <div className="flex items-center gap-[calc(var(--space)*0.5)] px-[var(--gap-1)]">
@@ -232,7 +257,7 @@ export function Titlebar() {
             onSelect={closeAllPanes}
             disabled={!workspaceOpen}
           >
-            Close all panes
+            {tr("Close all panes")}
           </MenuItem>
         </Menu>
       </div>

@@ -13,10 +13,17 @@ pub use presets::{
 };
 pub use tools::{InterruptAgentTool, ListAgentsTool, SendMessageTool, WaitAgentTool};
 
+/// Observes subagent lifecycle milestones (`started`, `progress`, `settled`).
+pub trait SubagentLifecycleObserver: Send + Sync {
+    fn event(&self, action: &str, view: &SubagentTaskView);
+}
+
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,14 +38,15 @@ use aox_types::{
     SessionId, TokenUsage, ToolResult, ToolSchema,
 };
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-pub const DEFAULT_MAX_DEPTH: u32 = 1;
+pub const DEFAULT_MAX_DEPTH: u32 = 2;
 pub const DEFAULT_MAX_ACTIVE: usize = 8;
 pub const NOTIFICATION_SOURCE: &str = "aox.subagent";
 const MAX_PROMPT_CHARS: usize = 16_000;
-const MAX_RESULT_CHARS: usize = 8_000;
+pub const MAX_RESULT_CHARS: usize = 32_000;
+pub const DEFAULT_CHILD_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SubagentError {
@@ -76,6 +84,11 @@ pub enum Delivery {
     Caller,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubagentIsolation {
+    Worktree,
+}
+
 #[derive(Clone, Debug)]
 pub struct SubagentStartRequest {
     pub prompt: String,
@@ -89,6 +102,10 @@ pub struct SubagentStartRequest {
     pub output_schema: Option<Value>,
     /// Absolute delegation-depth cap for this activation.
     pub max_depth: Option<u32>,
+    /// Optional model override for this activation.
+    pub model: Option<String>,
+    /// Optional workspace isolation mode for this activation.
+    pub isolation: Option<SubagentIsolation>,
 }
 
 /// Start-time options a provider supports. The provider rejects a request that
@@ -98,6 +115,7 @@ pub struct SubagentCapabilities {
     pub agent_preset: bool,
     pub output_schema: bool,
     pub depth_limit: bool,
+    pub isolation: bool,
 }
 
 impl Default for SubagentCapabilities {
@@ -106,6 +124,7 @@ impl Default for SubagentCapabilities {
             agent_preset: true,
             output_schema: true,
             depth_limit: true,
+            isolation: true,
         }
     }
 }
@@ -125,6 +144,11 @@ impl SubagentCapabilities {
         if request.max_depth.is_some() && !self.depth_limit {
             return Err(SubagentError::Invalid(
                 "this subagent provider does not support depth limits".to_string(),
+            ));
+        }
+        if request.isolation.is_some() && !self.isolation {
+            return Err(SubagentError::Invalid(
+                "this subagent provider does not support worktree isolation".to_string(),
             ));
         }
         Ok(())
@@ -174,6 +198,7 @@ impl SubagentStopReason {
 pub struct SubagentResult {
     pub child_id: SessionId,
     pub name: String,
+    pub run_seq: u64,
     pub output: String,
     /// Parsed result when the request declared an output schema.
     pub structured: Option<Value>,
@@ -220,6 +245,7 @@ impl SubagentTaskStatus {
 pub struct SubagentTaskView {
     pub id: SessionId,
     pub name: String,
+    pub run_seq: u64,
     pub prompt: String,
     pub status: SubagentTaskStatus,
     pub output: String,
@@ -234,6 +260,7 @@ pub struct SubagentTaskView {
 #[derive(Clone, Debug)]
 struct TaskRecord {
     name: String,
+    run_seq: u64,
     prompt: String,
     status: SubagentTaskStatus,
     started: Instant,
@@ -259,6 +286,17 @@ pub trait ChildFactory: Send + Sync {
         preset: Option<&AgentPreset>,
     ) -> Result<ChildSession, SubagentError>;
 
+    /// Creates a child session carrying an explicit delegation depth ceiling.
+    fn create_with_depth_cap(
+        &self,
+        parent: &SessionHeader,
+        depth: u32,
+        _depth_cap: Option<u32>,
+        preset: Option<&AgentPreset>,
+    ) -> Result<ChildSession, SubagentError> {
+        self.create(parent, depth, preset)
+    }
+
     /// Reopens an existing child session, optionally forking it first.
     fn resume(
         &self,
@@ -274,6 +312,22 @@ pub trait ChildFactory: Send + Sync {
     /// Durable child sessions known to the store.
     fn catalog(&self, _parent: &SessionHeader) -> Vec<SubagentTaskView> {
         Vec::new()
+    }
+
+    /// Validates an optional child `cwd` override before creating a session or worktree.
+    fn validate_cwd(&self, parent: &SessionHeader, cwd: &Path) -> Result<(), SubagentError> {
+        let parent_dir =
+            std::fs::canonicalize(&parent.cwd).unwrap_or_else(|_| PathBuf::from(&parent.cwd));
+        let candidate = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        if candidate.starts_with(&parent_dir) {
+            Ok(())
+        } else {
+            Err(SubagentError::Invalid(format!(
+                "subagent cwd {} escapes parent workspace {}",
+                cwd.display(),
+                parent.cwd
+            )))
+        }
     }
 }
 
@@ -300,8 +354,21 @@ pub trait SubagentProvider: Send + Sync {
         Vec::new()
     }
 
+    fn subscribe_updates(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
     fn stop_task(&self, _id: SessionId) -> bool {
         false
+    }
+
+    fn set_working_directory(&self, _cwd: String) {}
+
+    fn shutdown_provider(
+        &self,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
     }
 }
 
@@ -314,9 +381,36 @@ pub struct InProcessSubagentProvider {
     max_active: usize,
     active: Arc<AtomicUsize>,
     tasks: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
+    active_inboxes: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Inbox>>>>>,
     records: Arc<Mutex<HashMap<SessionId, TaskRecord>>>,
+    state_tx: Arc<watch::Sender<u64>>,
     closed: Arc<AtomicBool>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    shared_runtime: Option<tokio::runtime::Handle>,
+    lifecycle: Mutex<Option<Arc<dyn SubagentLifecycleObserver>>>,
+    turn_timeout: Duration,
+}
+
+impl SubagentTaskView {
+    fn from_record(id: SessionId, record: &TaskRecord) -> Self {
+        Self {
+            id,
+            name: record.name.clone(),
+            run_seq: record.run_seq,
+            prompt: record.prompt.clone(),
+            status: record.status,
+            output: record.output.clone(),
+            usage: record.usage,
+            tool_uses: record.tool_uses,
+            duration_ms: record
+                .duration
+                .unwrap_or_else(|| record.started.elapsed())
+                .as_millis(),
+            last_activity: record.last_activity.clone(),
+            recent_tools: record.recent_tools.clone(),
+            interrupted: record.interrupted,
+        }
+    }
 }
 
 impl InProcessSubagentProvider {
@@ -334,6 +428,7 @@ impl InProcessSubagentProvider {
                 view.id,
                 TaskRecord {
                     name: view.name,
+                    run_seq: view.run_seq.max(1),
                     prompt: view.prompt,
                     status: view.status,
                     started: Instant::now(),
@@ -349,6 +444,7 @@ impl InProcessSubagentProvider {
                 },
             );
         }
+        let (state_tx, _state_rx) = watch::channel(0u64);
         Self {
             factory,
             parent,
@@ -358,10 +454,64 @@ impl InProcessSubagentProvider {
             max_active,
             active: Arc::new(AtomicUsize::new(0)),
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            active_inboxes: Arc::new(Mutex::new(HashMap::new())),
             records: Arc::new(Mutex::new(records)),
+            state_tx: Arc::new(state_tx),
             closed: Arc::new(AtomicBool::new(false)),
             runtime: Mutex::new(None),
+            shared_runtime: None,
+            lifecycle: Mutex::new(None),
+            turn_timeout: DEFAULT_CHILD_TIMEOUT,
         }
+    }
+
+    #[must_use]
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_runtime_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.shared_runtime = Some(handle);
+        self
+    }
+
+    #[must_use]
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        if let Some(handle) = &self.shared_runtime {
+            return Some(handle.clone());
+        }
+        let mut runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if runtime.is_none() {
+            *runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(self.max_active.clamp(2, 8))
+                .enable_all()
+                .build()
+                .ok();
+        }
+        runtime.as_ref().map(|rt| rt.handle().clone())
+    }
+
+    fn notify_state_change(&self) {
+        self.state_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    pub fn set_lifecycle_observer(&self, observer: Arc<dyn SubagentLifecycleObserver>) {
+        *self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    fn lifecycle_observer(&self) -> Option<Arc<dyn SubagentLifecycleObserver>> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// New children start in the parent's live directory, not its origin.
@@ -410,22 +560,7 @@ impl InProcessSubagentProvider {
         ordered.sort_by_key(|(_, record)| std::cmp::Reverse(record.started));
         ordered
             .into_iter()
-            .map(|(id, record)| SubagentTaskView {
-                id: *id,
-                name: record.name.clone(),
-                prompt: record.prompt.clone(),
-                status: record.status,
-                output: record.output.clone(),
-                usage: record.usage,
-                tool_uses: record.tool_uses,
-                duration_ms: record
-                    .duration
-                    .unwrap_or_else(|| record.started.elapsed())
-                    .as_millis(),
-                last_activity: record.last_activity.clone(),
-                recent_tools: record.recent_tools.clone(),
-                interrupted: record.interrupted,
-            })
+            .map(|(id, record)| SubagentTaskView::from_record(*id, record))
             .collect()
     }
 
@@ -458,21 +593,7 @@ impl InProcessSubagentProvider {
     }
 
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        let handle = {
-            let mut runtime = self
-                .runtime
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if runtime.is_none() {
-                *runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(self.max_active.clamp(2, 8))
-                    .enable_all()
-                    .build()
-                    .ok();
-            }
-            runtime.as_ref().map(|runtime| runtime.handle().clone())
-        };
-        if let Some(handle) = handle {
+        if let Some(handle) = self.runtime_handle() {
             handle.spawn(future);
         } else {
             tokio::spawn(future);
@@ -535,11 +656,54 @@ impl InProcessSubagentProvider {
             } else {
                 std::path::Path::new(&parent.cwd).join(cwd)
             };
+            if let Err(error) = self.factory.validate_cwd(&parent, &cwd) {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                return Err(error);
+            }
             parent.cwd = aox_types::display_path(&cwd);
         }
-        let child = match self.factory.create(&parent, depth, request.preset.as_ref()) {
+        let worktree = match request.isolation {
+            Some(SubagentIsolation::Worktree) => {
+                match create_git_worktree(Path::new(&parent.cwd)) {
+                    Ok(handle) => {
+                        parent.cwd = aox_types::display_path(&handle.worktree_path);
+                        Some(handle)
+                    }
+                    Err(error) => {
+                        self.active.fetch_sub(1, Ordering::SeqCst);
+                        return Err(error);
+                    }
+                }
+            }
+            None => None,
+        };
+        let mut effective_preset = request.preset;
+        if let Some(model) = request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            let mut preset = effective_preset.unwrap_or_else(|| AgentPreset {
+                name: DEFAULT_PRESET.to_string(),
+                description: String::new(),
+                prompt: String::new(),
+                ..AgentPreset::default()
+            });
+            preset.model = Some(model.to_string());
+            effective_preset = Some(preset);
+        }
+        let child = match self.factory.create_with_depth_cap(
+            &parent,
+            depth,
+            Some(depth_cap),
+            effective_preset.as_ref(),
+        ) {
             Ok(child) => child,
             Err(error) => {
+                if let Some(handle) = worktree {
+                    remove_git_worktree(&handle);
+                }
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 return Err(error);
             }
@@ -551,9 +715,11 @@ impl InProcessSubagentProvider {
             request.delivery,
             request.cancel,
             request.output_schema,
+            worktree,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch(
         &self,
         mut child: ChildSession,
@@ -562,6 +728,7 @@ impl InProcessSubagentProvider {
         delivery: Delivery,
         request_cancel: CancellationToken,
         output_schema: Option<Value>,
+        worktree: Option<WorktreeHandle>,
     ) -> SubagentRun {
         let child_id = child.session.header().id;
         let name = name.unwrap_or_else(|| generated_name(child_id));
@@ -575,77 +742,116 @@ impl InProcessSubagentProvider {
             Delivery::Caller => request_cancel,
             Delivery::Parent => CancellationToken::new(),
         };
-        {
+        let child_inbox = child.agent.inbox();
+        let lifecycle = self.lifecycle_observer();
+        let run_seq = {
             self.tasks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(child_id, cancel.clone());
+            self.active_inboxes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(child_id, child_inbox);
             let mut records = self
                 .records
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            records.insert(
-                child_id,
-                TaskRecord {
-                    name: name.clone(),
-                    prompt: truncate(&prompt, 2_000),
-                    status: SubagentTaskStatus::Running,
-                    started: Instant::now(),
-                    output: String::new(),
-                    usage: TokenUsage::default(),
-                    tool_uses: 0,
-                    duration: None,
-                    last_activity: None,
-                    recent_tools: Vec::new(),
-                    interrupted: false,
-                },
-            );
+            let next_seq = records
+                .get(&child_id)
+                .map_or(1, |existing| existing.run_seq.saturating_add(1));
+            let record = TaskRecord {
+                name: name.clone(),
+                run_seq: next_seq,
+                prompt: truncate(&prompt, 2_000),
+                status: SubagentTaskStatus::Running,
+                started: Instant::now(),
+                output: String::new(),
+                usage: TokenUsage::default(),
+                tool_uses: 0,
+                duration: None,
+                last_activity: None,
+                recent_tools: Vec::new(),
+                interrupted: false,
+            };
+            let started_view = SubagentTaskView::from_record(child_id, &record);
+            records.insert(child_id, record);
             prune_records(&mut records);
-        }
+            drop(records);
+            self.notify_state_change();
+            if let Some(observer) = &lifecycle {
+                observer.event("started", &started_view);
+            }
+            next_seq
+        };
         let (sender, receiver) = oneshot::channel();
         let inbox = self.inbox.clone();
         let guard = TaskGuard {
             active: self.active.clone(),
             tasks: self.tasks.clone(),
+            active_inboxes: self.active_inboxes.clone(),
             records: self.records.clone(),
+            state_tx: self.state_tx.clone(),
             id: child_id,
         };
         let run_name = name.clone();
         let run_cancel = cancel.clone();
         let records = self.records.clone();
+        let state_tx = self.state_tx.clone();
+        let turn_timeout = self.turn_timeout;
         let progress_records = records.clone();
+        let progress_lifecycle = lifecycle.clone();
+        let activity_notify = Arc::new(tokio::sync::Notify::new());
+        let progress_activity = activity_notify.clone();
         let progress: EventObserver = Arc::new(move |event| {
-            let Ok(mut records) = progress_records.lock() else {
-                return;
-            };
-            let Some(record) = records.get_mut(&child_id) else {
-                return;
-            };
-            match &event.data {
-                SessionEventData::ToolCall { name, .. } => {
-                    record.last_activity = Some(format!("tool {name}"));
-                    record.recent_tools.push(name.clone());
-                    if record.recent_tools.len() > 5 {
-                        record.recent_tools.remove(0);
+            progress_activity.notify_waiters();
+            let view = {
+                let Ok(mut records) = progress_records.lock() else {
+                    return;
+                };
+                let Some(record) = records.get_mut(&child_id) else {
+                    return;
+                };
+                let mut changed = false;
+                match &event.data {
+                    SessionEventData::ToolCall { name, .. } => {
+                        record.tool_uses = record.tool_uses.saturating_add(1);
+                        record.last_activity = Some(format!("tool {name}"));
+                        record.recent_tools.push(name.clone());
+                        if record.recent_tools.len() > 5 {
+                            record.recent_tools.remove(0);
+                        }
+                        changed = true;
                     }
-                }
-                SessionEventData::ToolResult { result, .. } => {
-                    record.last_activity = Some(if result.is_error {
-                        "tool failed".to_string()
-                    } else {
-                        "tool finished".to_string()
-                    });
-                }
-                SessionEventData::AssistantMessage { message, .. } => {
-                    let text = message.text();
-                    if !text.trim().is_empty() {
-                        record.last_activity =
-                            Some(truncate(&aox_types::redact_secrets(&text), 160));
+                    SessionEventData::ToolResult { result, .. } => {
+                        record.last_activity = Some(if result.is_error {
+                            "tool failed".to_string()
+                        } else {
+                            "tool finished".to_string()
+                        });
+                        changed = true;
                     }
+                    SessionEventData::AssistantMessage { message, usage, .. } => {
+                        if let Some(usage) = usage {
+                            record.usage.merge(*usage);
+                            changed = true;
+                        }
+                        let text = message.text();
+                        if !text.trim().is_empty() {
+                            record.last_activity =
+                                Some(truncate(&aox_types::redact_secrets(&text), 160));
+                            changed = true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                changed.then(|| SubagentTaskView::from_record(child_id, record))
+            };
+            if let (Some(observer), Some(view)) = (&progress_lifecycle, view) {
+                observer.event("progress", &view);
             }
         });
+        let finish_lifecycle = lifecycle;
         self.spawn(async move {
             let result = run_child(
                 child,
@@ -655,11 +861,15 @@ impl InProcessSubagentProvider {
                 inbox,
                 child_id,
                 run_name,
+                run_seq,
                 output_schema,
                 Some(progress),
+                turn_timeout,
+                activity_notify,
+                worktree,
             )
             .await;
-            if let Some(record) = records
+            let settled_view = if let Some(record) = records
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get_mut(&child_id)
@@ -669,8 +879,15 @@ impl InProcessSubagentProvider {
                 record.usage = result.usage;
                 record.tool_uses = result.tool_uses;
                 record.duration = Some(result.duration);
-            }
+                Some(SubagentTaskView::from_record(child_id, record))
+            } else {
+                None
+            };
+            state_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
             drop(guard);
+            if let (Some(observer), Some(view)) = (&finish_lifecycle, settled_view) {
+                observer.event("settled", &view);
+            }
             let _ = sender.send(result);
         });
         SubagentRun {
@@ -693,18 +910,54 @@ impl InProcessSubagentProvider {
                 "prompt must be 1-{MAX_PROMPT_CHARS} characters"
             )));
         }
-        {
-            let records = self
-                .records
+        if !request.fork {
+            let running_inbox = self
+                .active_inboxes
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if records
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&request.child_id)
-                .is_some_and(|record| record.status == SubagentTaskStatus::Running)
-            {
-                return Err(SubagentError::Invalid(
-                    "subagent is already running".to_string(),
-                ));
+                .cloned();
+            if let Some(child_inbox) = running_inbox {
+                let steered_info = {
+                    let mut records = self
+                        .records
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    records.get_mut(&request.child_id).and_then(|record| {
+                        (record.status == SubagentTaskStatus::Running).then(|| {
+                            record.last_activity = Some("steered".to_string());
+                            (record.name.clone(), record.run_seq)
+                        })
+                    })
+                };
+                if let Some((name, run_seq)) = steered_info {
+                    child_inbox
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .submit_notice(Message::user(request.prompt));
+                    self.notify_state_change();
+                    let (sender, receiver) = oneshot::channel();
+                    let _ = sender.send(SubagentResult {
+                        child_id: request.child_id,
+                        name: name.clone(),
+                        run_seq,
+                        output: format!(
+                            "Delivered message to running subagent \"{name}\" (session {}).",
+                            request.child_id
+                        ),
+                        structured: None,
+                        usage: TokenUsage::default(),
+                        tool_uses: 0,
+                        stop_reason: SubagentStopReason::Completed,
+                        duration: Duration::ZERO,
+                    });
+                    return Ok(SubagentRun {
+                        child_id: request.child_id,
+                        name,
+                        cancel: CancellationToken::new(),
+                        result: receiver,
+                    });
+                }
             }
         }
         let depth = self.parent.delegation_depth.saturating_add(1);
@@ -724,21 +977,19 @@ impl InProcessSubagentProvider {
                 return Err(error);
             }
         };
-        let name = if request.fork {
-            None
-        } else {
-            self.records
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&request.child_id)
-                .map(|record| record.name.clone())
-        };
+        let name = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&request.child_id)
+            .map(|record| record.name.clone());
         Ok(self.launch(
             child,
             request.prompt,
             name,
             request.delivery,
             request.cancel,
+            None,
             None,
         ))
     }
@@ -747,7 +998,9 @@ impl InProcessSubagentProvider {
 struct TaskGuard {
     active: Arc<AtomicUsize>,
     tasks: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
+    active_inboxes: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Inbox>>>>>,
     records: Arc<Mutex<HashMap<SessionId, TaskRecord>>>,
+    state_tx: Arc<watch::Sender<u64>>,
     id: SessionId,
 }
 
@@ -758,6 +1011,11 @@ impl Drop for TaskGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.id);
+        self.active_inboxes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+        let mut changed = false;
         if let Some(record) = self
             .records
             .lock()
@@ -766,7 +1024,11 @@ impl Drop for TaskGuard {
         {
             if record.status == SubagentTaskStatus::Running {
                 record.status = SubagentTaskStatus::Aborted;
+                changed = true;
             }
+        }
+        if changed {
+            self.state_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
         }
     }
 }
@@ -797,8 +1059,23 @@ impl SubagentProvider for InProcessSubagentProvider {
         Self::tasks(self)
     }
 
+    fn subscribe_updates(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.state_tx.subscribe())
+    }
+
     fn stop_task(&self, id: SessionId) -> bool {
         Self::stop_task(self, id)
+    }
+
+    fn set_working_directory(&self, cwd: String) {
+        Self::set_working_directory(self, cwd);
+    }
+
+    fn shutdown_provider(
+        &self,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(Self::shutdown(self, timeout))
     }
 }
 
@@ -828,6 +1105,119 @@ fn prune_records(records: &mut HashMap<SessionId, TaskRecord>) {
     }
 }
 
+struct WorktreeHandle {
+    git_root: PathBuf,
+    worktree_path: PathBuf,
+    branch: String,
+    head_commit: String,
+}
+
+static WORKTREE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn git_command(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command.output()
+}
+
+fn create_git_worktree(base_dir: &Path) -> Result<WorktreeHandle, SubagentError> {
+    let top = git_command(base_dir, &["rev-parse", "--show-toplevel"]).map_err(|error| {
+        SubagentError::Invalid(format!("isolation \"worktree\" failed to run git: {error}"))
+    })?;
+    if !top.status.success() {
+        return Err(SubagentError::Invalid(
+            "isolation \"worktree\" requires a git repository".to_string(),
+        ));
+    }
+    let git_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let head = git_command(&git_root, &["rev-parse", "HEAD"]).map_err(|error| {
+        SubagentError::Invalid(format!(
+            "isolation \"worktree\" failed to read HEAD: {error}"
+        ))
+    })?;
+    if !head.status.success() {
+        return Err(SubagentError::Invalid(
+            "isolation \"worktree\" requires an initial git commit (HEAD)".to_string(),
+        ));
+    }
+    let head_commit = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    let seq = WORKTREE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let slug = format!("agent-{}-{seq}", std::process::id());
+    let branch = format!("worktree-{slug}");
+    let worktrees_dir = git_root.join(".aox").join("worktrees");
+    std::fs::create_dir_all(&worktrees_dir).map_err(|error| {
+        SubagentError::Session(format!(
+            "failed to create worktree parent directory: {error}"
+        ))
+    })?;
+    let worktree_path = worktrees_dir.join(&slug);
+    let wt_str = worktree_path.to_string_lossy().to_string();
+    let added = git_command(
+        &git_root,
+        &["worktree", "add", "-b", &branch, &wt_str, "HEAD"],
+    )
+    .map_err(|error| SubagentError::Session(format!("failed to create git worktree: {error}")))?;
+    if !added.status.success() {
+        let stderr = String::from_utf8_lossy(&added.stderr);
+        return Err(SubagentError::Session(format!(
+            "failed to create git worktree: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(WorktreeHandle {
+        git_root,
+        worktree_path,
+        branch,
+        head_commit,
+    })
+}
+
+fn remove_git_worktree(handle: &WorktreeHandle) {
+    let wt_str = handle.worktree_path.to_string_lossy().to_string();
+    let _ = git_command(
+        &handle.git_root,
+        &["worktree", "remove", "--force", &wt_str],
+    );
+    let _ = git_command(&handle.git_root, &["branch", "-D", &handle.branch]);
+}
+
+fn finalize_git_worktree(handle: WorktreeHandle) -> Option<String> {
+    let has_dirty = git_command(&handle.worktree_path, &["status", "--porcelain"])
+        .map_or(true, |out| {
+            !out.status.success() || !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+        });
+    let range = format!("{}..HEAD", handle.head_commit);
+    let has_commits =
+        git_command(&handle.worktree_path, &["rev-list", "--count", &range]).map_or(true, |out| {
+            !out.status.success()
+                || String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(1)
+                    > 0
+        });
+    if has_dirty || has_commits {
+        Some(format!(
+            "\n\n[Worktree kept with changes at {} (branch {})]",
+            aox_types::display_path(&handle.worktree_path),
+            handle.branch
+        ))
+    } else {
+        remove_git_worktree(&handle);
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_child(
     mut child: ChildSession,
@@ -837,42 +1227,76 @@ async fn run_child(
     inbox: Arc<Mutex<Inbox>>,
     child_id: SessionId,
     name: String,
+    run_seq: u64,
     output_schema: Option<Value>,
     observer: Option<EventObserver>,
+    turn_timeout: Duration,
+    activity: Arc<tokio::sync::Notify>,
+    worktree: Option<WorktreeHandle>,
 ) -> SubagentResult {
     let start = Instant::now();
     let abort_reason: AbortReasonHandle = Arc::new(Mutex::new(AbortReason::UserCancel));
-    let outcome = child
-        .agent
-        .run_turn_with_abort_reason(
+    let mut timed_out = false;
+    let hard_deadline =
+        tokio::time::Instant::now() + turn_timeout.saturating_mul(6).max(turn_timeout);
+    let mut idle_deadline = tokio::time::Instant::now() + turn_timeout;
+    let prompt_with_schema = match &output_schema {
+        Some(schema) => build_schema_prompt(&prompt, schema),
+        None => prompt,
+    };
+    let outcome = {
+        let mut turn = std::pin::pin!(child.agent.run_turn_with_abort_reason(
             &mut *child.session,
-            Message::user(prompt),
+            Message::user(prompt_with_schema),
             cancel.clone(),
             abort_reason,
             observer,
-        )
-        .await;
+        ));
+        loop {
+            let deadline = idle_deadline.min(hard_deadline);
+            tokio::select! {
+                result = &mut turn => break Some(result),
+                _ = activity.notified() => {
+                    idle_deadline = (tokio::time::Instant::now() + turn_timeout).min(hard_deadline);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    cancel.cancel();
+                    break tokio::time::timeout(Duration::from_secs(2), &mut turn).await.ok();
+                }
+            }
+        }
+    };
     let _ = child.session.flush();
     let events = child.session.events().unwrap_or_default();
     drop(child);
-    let mut stop_reason = match &outcome {
-        Ok(TurnOutcome { reason, .. }) => stop_reason_for(reason),
-        Err(error) => SubagentStopReason::Error {
-            code: error.error_code(),
-            message: error.to_string(),
-        },
+    let mut stop_reason = if timed_out {
+        SubagentStopReason::Error {
+            code: ErrorCode::Timeout,
+            message: format!("subagent timed out after {} ms", turn_timeout.as_millis()),
+        }
+    } else {
+        match outcome.as_ref() {
+            Some(Ok(TurnOutcome { reason, .. })) => stop_reason_for(reason),
+            Some(Err(error)) => SubagentStopReason::Error {
+                code: error.error_code(),
+                message: error.to_string(),
+            },
+            None => SubagentStopReason::Aborted,
+        }
     };
-    let output = final_assistant_text(&events);
+    let mut output = final_assistant_text(&events);
     let mut structured = None;
     if let (Some(schema), SubagentStopReason::Completed) = (&output_schema, &stop_reason) {
-        match serde_json::from_str::<Value>(output.trim()) {
+        match parse_structured_json(&output) {
             Ok(value) => match validate_instance(schema, &value) {
                 Ok(()) => structured = Some(value),
                 Err(error) => {
                     stop_reason = SubagentStopReason::Error {
                         code: ErrorCode::SubagentFailed,
                         message: format!(
-                            "subagent output did not match the requested schema: {error}"
+                            "subagent output did not match the requested schema: {error}\nRaw output preview:\n{}",
+                            raw_output_preview(&output)
                         ),
                     };
                 }
@@ -880,9 +1304,17 @@ async fn run_child(
             Err(error) => {
                 stop_reason = SubagentStopReason::Error {
                     code: ErrorCode::SubagentFailed,
-                    message: format!("subagent output is not JSON: {error}"),
+                    message: format!(
+                        "subagent output is not JSON: {error}\nRaw output preview:\n{}",
+                        raw_output_preview(&output)
+                    ),
                 };
             }
+        }
+    }
+    if let Some(handle) = worktree {
+        if let Some(note) = finalize_git_worktree(handle) {
+            output.push_str(&note);
         }
     }
     let usage = usage_for(&events);
@@ -893,6 +1325,7 @@ async fn run_child(
     let result = SubagentResult {
         child_id,
         name: name.clone(),
+        run_seq,
         output,
         structured,
         usage,
@@ -983,6 +1416,7 @@ pub fn recovery_notice(view: &SubagentTaskView) -> Message {
     let result = SubagentResult {
         child_id: view.id,
         name: view.name.clone(),
+        run_seq: view.run_seq.max(1),
         output: view.output.clone(),
         structured: None,
         usage: view.usage,
@@ -1015,10 +1449,15 @@ fn notification_message(result: &SubagentResult) -> Message {
     } else {
         truncate(&result.output, MAX_RESULT_CHARS)
     };
+    let usage = result.usage;
     let text = format!(
-        "<task-notification>\n{status}\nSession: {}\nResult:\n{output}\nUsage: {} tokens, {} tool calls, {} ms.\n</task-notification>",
+        "<task-notification>\n{status}\nSession: {}\nResult:\n{output}\nUsage: {} tokens processed ({} uncached input, {} cache read, {} cache write, {} output), {} tool calls, {} ms. Cache reads are reused context, not new work.\n</task-notification>",
         result.child_id,
-        result.usage.total_tokens(),
+        usage.total_tokens(),
+        usage.input_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
+        usage.output_tokens,
         result.tool_uses,
         result.duration.as_millis()
     );
@@ -1030,7 +1469,10 @@ fn notification_message(result: &SubagentResult) -> Message {
         },
         vec![ContentBlock::text(text)],
     );
-    message.id = MessageId::from_seed(format!("subagent-notice:{}", result.child_id));
+    message.id = MessageId::from_seed(format!(
+        "subagent-notice:{}:{}",
+        result.child_id, result.run_seq
+    ));
     message.is_error = !result.stop_reason.is_completed();
     message
 }
@@ -1044,6 +1486,60 @@ fn truncate(text: &str, limit: usize) -> String {
         .nth(limit)
         .map_or(text.len(), |(index, _)| index);
     format!("{}\n[truncated]", &text[..cut])
+}
+
+fn build_schema_prompt(prompt: &str, schema: &Value) -> String {
+    let schema_json = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
+    format!(
+        "{prompt}\n\n<output-schema-requirement>\n\
+         Your final response MUST be a single valid JSON object conforming to this JSON Schema.\n\
+         Output raw JSON only with no surrounding prose and no Markdown code fences.\n\
+         Schema:\n{schema_json}\n\
+         </output-schema-requirement>"
+    )
+}
+
+fn strip_code_fence(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let after_open = trimmed.strip_prefix("```")?;
+    let newline = after_open.find('\n')?;
+    let body = &after_open[newline + 1..];
+    body.trim_end().strip_suffix("```").map(str::trim)
+}
+
+fn parse_structured_json(output: &str) -> Result<Value, serde_json::Error> {
+    let trimmed = output.trim();
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => Ok(value),
+        Err(first_err) => {
+            if let Some(inner) = strip_code_fence(trimmed) {
+                if let Ok(value) = serde_json::from_str::<Value>(inner) {
+                    return Ok(value);
+                }
+            }
+            if let Some(last_fence) = trimmed.rfind("\n```") {
+                let before_close = &trimmed[..last_fence];
+                if let Some(open) = before_close.rfind("```") {
+                    if let Some(nl) = before_close[open..].find('\n') {
+                        let candidate = before_close[open + nl + 1..].trim();
+                        if let Ok(value) = serde_json::from_str::<Value>(candidate) {
+                            return Ok(value);
+                        }
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+fn raw_output_preview(output: &str) -> String {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return "(empty)".to_string();
+    }
+    let redacted = aox_types::redact_secrets(trimmed);
+    truncate(&redacted, 500)
 }
 
 /// Named subagent providers. The default is used when `task` omits a
@@ -1168,6 +1664,19 @@ impl Tool for TaskTool {
                             "type": "boolean",
                             "description": "Wait for the result (default true). Set false to run in the background and receive a task notification."
                         },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional model override for this subagent."
+                        },
+                        "cwd": {
+                            "type": "string",
+                            "description": "Optional working directory override for this subagent. Mutually exclusive with isolation: \"worktree\"."
+                        },
+                        "isolation": {
+                            "type": "string",
+                            "enum": ["worktree"],
+                            "description": "Isolation mode. \"worktree\" runs the subagent in a temporary git worktree."
+                        },
                         "output_schema": {
                             "type": "object",
                             "description": "Object-rooted JSON Schema the child's final message must parse into. The provider validates the schema and the result."
@@ -1269,6 +1778,46 @@ impl Tool for TaskTool {
             }
             let agent_type = preset.as_ref().map(|preset| preset.name.clone());
             let wait = input.get("wait").and_then(Value::as_bool).unwrap_or(true);
+            let model = input
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(ToString::to_string);
+            let cwd_override = input
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|cwd| !cwd.is_empty())
+                .map(PathBuf::from);
+            let isolation = match input.get("isolation") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(mode)) if mode == "worktree" => {
+                    Some(SubagentIsolation::Worktree)
+                }
+                Some(other) => {
+                    return Err(ToolError::new(format!(
+                        "unsupported isolation mode: {other}; expected \"worktree\""
+                    ))
+                    .with_code(ErrorCode::InvalidArguments));
+                }
+            };
+            if cwd_override.is_some() && isolation.is_some() {
+                return Err(ToolError::new(
+                    "cwd and isolation: \"worktree\" are mutually exclusive",
+                )
+                .with_code(ErrorCode::InvalidArguments));
+            }
+            let cwd = cwd_override.map_or_else(
+                || context.cwd.clone(),
+                |path| {
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        context.cwd.join(path)
+                    }
+                },
+            );
             let request = SubagentStartRequest {
                 prompt,
                 name,
@@ -1279,9 +1828,11 @@ impl Tool for TaskTool {
                     Delivery::Parent
                 },
                 cancel: context.cancel.clone(),
-                cwd: Some(context.cwd.clone()),
+                cwd: Some(cwd),
                 output_schema,
                 max_depth,
+                model,
+                isolation,
             };
             let run = provider
                 .start(request)
@@ -1313,7 +1864,7 @@ impl Tool for TaskTool {
                 } else if result.output.trim().is_empty() {
                     "(subagent returned no closing message)".to_string()
                 } else {
-                    result.output.clone()
+                    truncate(&result.output, MAX_RESULT_CHARS)
                 };
                 let mut tool_result = ToolResult::text(context.call_id, output, false);
                 tool_result.canonical = result.structured.clone();
@@ -1327,10 +1878,17 @@ impl Tool for TaskTool {
                     SubagentStopReason::Blocked(reason) => {
                         (ErrorCode::SubagentBlocked, reason.clone())
                     }
-                    SubagentStopReason::MaxTokens | SubagentStopReason::MaxTurns => (
-                        ErrorCode::SubagentLimit,
-                        "subagent stopped at a step or output limit".to_string(),
-                    ),
+                    SubagentStopReason::MaxTokens | SubagentStopReason::MaxTurns => {
+                        let partial = truncate(&result.output, MAX_RESULT_CHARS);
+                        let message = if partial.trim().is_empty() {
+                            "subagent stopped at a step or output limit".to_string()
+                        } else {
+                            format!(
+                                "subagent stopped at a step or output limit\n\nPartial output:\n{partial}"
+                            )
+                        };
+                        (ErrorCode::SubagentLimit, message)
+                    }
                     SubagentStopReason::Completed => unreachable!(),
                 };
                 ToolResult::error(context.call_id, code, message)
@@ -1383,6 +1941,7 @@ mod tests {
         let view = SubagentTaskView {
             id,
             name: "scout".to_string(),
+            run_seq: 1,
             prompt: "inspect".to_string(),
             status: SubagentTaskStatus::Completed,
             output: "done".to_string(),
@@ -1396,7 +1955,7 @@ mod tests {
         let message = recovery_notice(&view);
         assert_eq!(
             message.id,
-            MessageId::from_seed(format!("subagent-notice:{id}"))
+            MessageId::from_seed(format!("subagent-notice:{id}:1"))
         );
         assert!(message.text().contains(&id.to_string()));
     }
@@ -1421,6 +1980,8 @@ mod tests {
             cwd: None,
             output_schema: None,
             max_depth: None,
+            model: None,
+            isolation: None,
         };
         assert!(provider.start(request).await.is_err());
         let seen = factory
@@ -1429,5 +1990,33 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         assert_eq!(seen, vec!["E:/origin/sub".to_string()]);
+    }
+
+    #[test]
+    fn schema_prompt_fence_stripping_and_preview_behave_consistently() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"]
+        });
+        let injected = build_schema_prompt("Inspect repo", &schema);
+        assert!(
+            injected.contains("<output-schema-requirement>"),
+            "{injected}"
+        );
+        assert!(injected.contains("Output raw JSON only"), "{injected}");
+
+        let fenced = "```json\n{\"ok\": true}\n```";
+        assert_eq!(parse_structured_json(fenced).unwrap(), json!({"ok": true}));
+
+        let prose_plus_fence = "Here are the findings:\n```json\n{\"ok\": false}\n```";
+        assert_eq!(
+            parse_structured_json(prose_plus_fence).unwrap(),
+            json!({"ok": false})
+        );
+
+        let err = parse_structured_json("## Findings\nNot JSON").unwrap_err();
+        let preview = raw_output_preview("## Findings\nNot JSON");
+        assert!(preview.contains("## Findings"), "{err}");
     }
 }

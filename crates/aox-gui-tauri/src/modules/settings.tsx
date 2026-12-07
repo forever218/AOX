@@ -1,23 +1,29 @@
 import {
   Bot,
   Code2,
+  Cpu,
   Monitor,
   Palette,
   Plug,
   Puzzle,
   Settings2,
   ShieldCheck,
+  Sparkles,
+  SquareTerminal,
 } from 'lucide-react'
 import { registry } from '../core/modules'
-import { t } from '../i18n/en'
+import { t, tr } from '../i18n'
 import {
   AgentPage,
   AppearancePage,
+  CommandsPage,
   ConnectorsPage,
   DeveloperPage,
   GeneralPage,
+  SkillsPage,
   PermissionsPage,
   PluginsPage,
+  ProvidersPage,
   SystemPage,
 } from '../features/settings/pages'
 
@@ -28,7 +34,7 @@ export function registerSettingsModule() {
     settings: [
       {
         id: 'general',
-        group: 'Preferences',
+        group: tr("Preferences"),
         title: t.general,
         icon: Settings2,
         order: 10,
@@ -36,7 +42,7 @@ export function registerSettingsModule() {
       },
       {
         id: 'appearance',
-        group: 'Preferences',
+        group: tr("Preferences"),
         title: t.appearance,
         icon: Palette,
         order: 20,
@@ -44,15 +50,23 @@ export function registerSettingsModule() {
       },
       {
         id: 'agent',
-        group: 'Preferences',
+        group: tr("Preferences"),
         title: t.agent,
         icon: Bot,
         order: 30,
         Component: AgentPage,
       },
       {
+        id: 'providers',
+        group: tr("Preferences"),
+        title: tr("Providers"),
+        icon: Cpu,
+        order: 35,
+        Component: ProvidersPage,
+      },
+      {
         id: 'permissions',
-        group: 'Preferences',
+        group: tr("Preferences"),
         title: t.permissions,
         icon: ShieldCheck,
         order: 40,
@@ -60,7 +74,7 @@ export function registerSettingsModule() {
       },
       {
         id: 'system',
-        group: 'This computer',
+        group: tr("This computer"),
         title: t.system,
         icon: Monitor,
         order: 50,
@@ -68,15 +82,31 @@ export function registerSettingsModule() {
       },
       {
         id: 'developer',
-        group: 'This computer',
+        group: tr("This computer"),
         title: t.developer,
         icon: Code2,
         order: 60,
         Component: DeveloperPage,
       },
       {
+        id: 'skills',
+        group: tr("Customize"),
+        title: t.skills,
+        icon: Sparkles,
+        order: 65,
+        Component: SkillsPage,
+      },
+      {
+        id: 'commands',
+        group: tr("Customize"),
+        title: t.commands,
+        icon: SquareTerminal,
+        order: 68,
+        Component: CommandsPage,
+      },
+      {
         id: 'connectors',
-        group: 'Customize',
+        group: tr("Customize"),
         title: t.connectors,
         icon: Plug,
         order: 70,
@@ -84,7 +114,7 @@ export function registerSettingsModule() {
       },
       {
         id: 'plugins',
-        group: 'Customize',
+        group: tr("Customize"),
         title: t.plugins,
         icon: Puzzle,
         order: 80,

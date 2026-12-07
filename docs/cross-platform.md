@@ -9,7 +9,7 @@ compile/test target but have no confinement backend yet.
 
 | Concern | Seam | Windows | Unix |
 |---|---|---|---|
-| Shell | `aox_tools_builtin::ShellTool` + `SandboxProvider` | PowerShell through `aox-sandbox-win`; fail closed when the helper is missing | POSIX `sh -c`; the same `ShellPolicy` approval rules |
+| Shell | `aox_tools_builtin::ShellTool` + `SandboxProvider` | PowerShell through `aox-sandbox-win`; fail closed when the helper is missing or lives inside the workspace | POSIX `sh -c`; the same `ShellPolicy` approval rules |
 | Sandbox | `aox_sandbox::SandboxProvider` | restricted token + Job Object; write confinement only | `UnavailableSandbox`: every mode fails closed with `SandboxError::Unavailable` |
 | Process tree | sandbox helper / MCP `taskkill /T /F` | whole-tree kill | background jobs run in their own process group and are terminated by group signal; the fail-closed sandbox never spawns |
 | Paths | `PolicyEngine`/`PathPolicy` and `aox_memory`/`aox_plugin` helpers | drive letters, `\\?\` canonicalization, case-insensitive comparison, ADS/device-name rejection | case-sensitive comparison, symlink-target resolution, device-path rejection |

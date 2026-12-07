@@ -2,20 +2,24 @@ import { useEffect, useState } from 'react'
 import { Command } from 'cmdk'
 import {
   MessageSquarePlus,
+  Minimize2,
   PanelBottom,
   PanelRight,
   Settings2,
   TerminalSquare,
   X,
 } from 'lucide-react'
+import { backend } from '../../backend'
+import type { SessionSearchHit } from '../../backend/types'
 import { Modal } from '../../components/ui/Overlay'
 import { IconButton } from '../../components/ui/Button'
 import { cn } from '../../lib/cn'
-import { t } from '../../i18n/en'
+import { t, tr } from '../../i18n'
 import { sessionTitle, useSessionStore } from '../../stores/sessionStore'
 import { usePrefsStore } from '../../stores/prefsStore'
 import { useDockStore } from '../dock/dockStore'
 import { useUiStore } from '../../stores/uiStore'
+import { promptDialog } from '../../stores/dialogStore'
 
 function Item({
   children,
@@ -57,11 +61,17 @@ export function CommandPalette() {
   const searchOpen = useUiStore((state) => state.searchOpen)
   const setSearchOpen = useUiStore((state) => state.setSearchOpen)
   const projects = useSessionStore((state) => state.projects)
+  const activeProject = useSessionStore((state) => state.activeProject)
+  const activeSessionId = useSessionStore((state) => state.activeSessionId)
   const startNewSession = useSessionStore((state) => state.startNewSession)
   const openSession = useSessionStore((state) => state.openSession)
+  const compactSession = useSessionStore((state) => state.compactSession)
+  const goalCommand = useSessionStore((state) => state.goalCommand)
   const snapshots = useSessionStore((state) => state.snapshots)
+  const [hits, setHits] = useState<SessionSearchHit[]>([])
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen)
   const setSettingsSection = usePrefsStore((state) => state.setSettingsSection)
+  const archivedProjects = usePrefsStore((state) => state.archivedProjects)
   const togglePane = useDockStore((state) => state.toggle)
   const [query, setQuery] = useState('')
   const open = paletteOpen || searchOpen
@@ -71,14 +81,36 @@ export function CommandPalette() {
     if (!open) setQuery('')
   }, [open])
 
+  useEffect(() => {
+    const needle = query.trim()
+    if (!open || !searchOnly || needle.length < 2) {
+      setHits([])
+      return
+    }
+    let cancelled = false
+    backend
+      .searchSessions(activeProject, needle, 20)
+      .then((results) => {
+        if (!cancelled) setHits(results)
+      })
+      .catch(() => {
+        if (!cancelled) setHits([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, searchOnly, query, activeProject])
+
   const close = () => {
     setPaletteOpen(false)
     setSearchOpen(false)
   }
 
-  const sessions = projects.flatMap((project) =>
-    project.sessions.map((session) => ({ session, project: project.path })),
-  )
+  const sessions = projects
+    .filter((project) => !archivedProjects.includes(project.path))
+    .flatMap((project) =>
+      project.sessions.map((session) => ({ session, project: project.path })),
+    )
 
   const togglePaneAndClose = (pane: string) => {
     togglePane(pane)
@@ -118,7 +150,7 @@ export function CommandPalette() {
             {t.noMatches}
           </Command.Empty>
           {!searchOnly ? (
-            <Group title="Actions">
+            <Group title={tr("Actions")}>
               <Item
                 icon={<MessageSquarePlus size={15} />}
                 onSelect={() => {
@@ -138,27 +170,83 @@ export function CommandPalette() {
               >
                 {t.settings}
               </Item>
+              <Item
+                icon={<Minimize2 size={15} />}
+                onSelect={() => {
+                  if (activeSessionId) void compactSession()
+                  else useSessionStore.getState().notify('warning', tr("Open a session to compact it."))
+                  close()
+                }}
+              >
+                {tr("Compact now")}
+              </Item>
+              <Item
+                icon={<MessageSquarePlus size={15} />}
+                onSelect={() => {
+                  close()
+                  void promptDialog({
+                    title: tr("Set goal"),
+                    description: tr("The objective the agent should keep working toward."),
+                    placeholder: tr("Goal objective"),
+                    confirmLabel: tr("Create goal"),
+                  }).then((objective) => {
+                    if (!objective?.trim()) return
+                    if (!activeSessionId) {
+                      useSessionStore
+                        .getState()
+                        .notify('warning', tr("Open a session before setting a goal."))
+                      return
+                    }
+                    void goalCommand('create', objective.trim())
+                  })
+                }}
+              >
+                {tr("Set goal…")}
+              </Item>
               <Item icon={<TerminalSquare size={15} />} onSelect={() => togglePaneAndClose('terminal')}>
-                Toggle terminal
+                {tr("Toggle terminal")}
               </Item>
               <Item icon={<PanelCancel />} onSelect={() => togglePaneAndClose('diff')}>
-                Toggle diff
+                {tr("Toggle diff")}
               </Item>
               <Item icon={<PanelRight size={15} />} onSelect={() => togglePaneAndClose('files')}>
-                Toggle files
+                {tr("Toggle files")}
               </Item>
               <Item icon={<PanelBottom size={15} />} onSelect={() => togglePaneAndClose('browser')}>
-                Toggle browser
+                {tr("Toggle browser")}
               </Item>
             </Group>
           ) : null}
-          <Group title={searchOnly ? t.sessions : 'Sessions'}>
+          {searchOnly && hits.length > 0 ? (
+            <Group title={tr("Message matches")}>
+              {hits.map(({ summary, snippet }) => (
+                <Item
+                  key={`hit-${summary.id}`}
+                  value={`${summary.title ?? ''} ${snippet ?? ''} ${summary.id}`}
+                  onSelect={() => {
+                    void openSession(activeProject, summary.id)
+                    close()
+                  }}
+                >
+                  <span className="flex min-w-0 flex-col">
+                    <span className="truncate">
+                      {summary.title ?? summary.id}
+                    </span>
+                    {snippet ? (
+                      <span className="truncate text-xs-ui text-tertiary">{snippet}</span>
+                    ) : null}
+                  </span>
+                </Item>
+              ))}
+            </Group>
+          ) : null}
+          <Group title={searchOnly ? t.sessions : tr("Sessions")}>
             {sessions.map(({ session, project }) => {
               const title = sessionTitle(snapshots[session.id], session)
               return (
                 <Item
                   key={session.id}
-                  value={`session-${session.id}`}
+                  value={`${title} ${project} ${session.id}`}
                   onSelect={() => {
                     void openSession(project, session.id)
                     close()

@@ -203,6 +203,14 @@ pub enum SessionEventData {
         rule: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         signals: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<ToolCallId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<StepId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// Files declared by a successful `present` call. Client-only; never
     /// enters the model surface.

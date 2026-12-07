@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   DockviewReact,
   type DockviewApi,
@@ -25,17 +25,22 @@ import {
 import { registry } from '../../core/modules'
 import { IconButton } from '../../components/ui/Button'
 import { Menu, MenuItem, MenuSeparator } from '../../components/ui/Overlay'
+import {
+  ContextMenu,
+  ContextMenuItem,
+  ContextMenuSeparator,
+} from '../../components/ui/ContextMenu'
 import { resolvedMode, useThemeStore } from '../../core/theme'
-import { t } from '../../i18n/en'
+import { t, tr, uiLocale } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
 import { Composer } from '../composer/Composer'
 import { NewSession } from '../newSession/NewSession'
 import { Transcript } from '../transcript/Transcript'
 import { DOCK_STORAGE_KEY as STORAGE_KEY, useDockStore } from './dockStore'
 
-const PANE_ORDER = ['terminal', 'diff', 'browser', 'files']
+const PANE_ORDER = ['terminal', 'diff', 'browser', 'files', 'subagents']
 // Build the reference layout top row first, then split each column below.
-const ADD_ORDER = ['terminal', 'browser', 'diff', 'files']
+const ADD_ORDER = ['terminal', 'browser', 'diff', 'files', 'subagents']
 
 interface SavedDock {
   version: number
@@ -52,6 +57,27 @@ const DOCK_THEME: DockviewTheme = {
   dndPanelOverlay: 'content',
 }
 
+const ZH_DOCK_MESSAGES = {
+  panelOpened: (title: string) => `已打开 ${title}`,
+  panelClosed: (title: string) => `已关闭 ${title}`,
+  groupMaximized: (title: string) => `已最大化 ${title}`,
+  groupRestored: (title: string) => `已还原 ${title}`,
+  groupFloated: (title: string) => `已浮动 ${title}`,
+  groupDocked: (title: string) => `已停靠 ${title}`,
+  groupPoppedOut: (title: string) => `已弹出 ${title}`,
+  closeTab: (title: string) => `关闭 ${title}`,
+  closeTabPlain: () => '关闭标签页',
+  movePickTarget: (source: string, target: string, current: number, total: number) =>
+    `移动 ${source}：目标 ${target}（${current}/${total}），按 Enter 选择`,
+  movePickEdge: (position: string, target: string) =>
+    `移动目标 ${target}，位置 ${position}，按 Enter 确认`,
+  moveCommitted: (source: string, target: string, position: string) =>
+    `已将 ${source} 移到 ${target} 的 ${position}`,
+  moveCancelled: () => '已取消移动',
+  moveNotAllowed: () => '无法移动到此位置',
+  moveFloated: (source: string) => `已浮动 ${source}`,
+}
+
 function ChatPanel() {
   const active = useSessionStore((state) => state.activeSessionId)
   return (
@@ -63,13 +89,18 @@ function ChatPanel() {
 }
 
 function PaneHost({ id }: { id: string }) {
-  const project = useSessionStore((state) => state.activeProject)
+  const workspace = useSessionStore((state) => {
+    const snapshot = state.activeSessionId
+      ? state.snapshots[state.activeSessionId]
+      : undefined
+    return snapshot?.working_directory || state.activeProject
+  })
   const pane = registry.pane(id)
   if (!pane) return null
   const Component = pane.Component
   return (
     <div className="h-full min-h-0 w-full bg-pane" data-ui="pane">
-      <Component key={project} project={project} />
+      <Component key={workspace} project={workspace} />
     </div>
   )
 }
@@ -77,38 +108,120 @@ function PaneHost({ id }: { id: string }) {
 function PaneTab(props: IDockviewPanelHeaderProps) {
   const pane = registry.pane(props.api.id)
   const Icon = pane?.icon
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
+  const [floating, setFloating] = useState(
+    props.api.group.api.location.type === 'floating',
+  )
+  const [maximized, setMaximized] = useState(props.api.group.api.isMaximized())
+  const chatGroup = props.containerApi.getPanel('chat')?.group
+
+  useEffect(() => {
+    const location = props.api.onDidLocationChange(() => {
+      setFloating(props.api.group.api.location.type === 'floating')
+    })
+    const maximum = props.containerApi.onDidMaximizedGroupChange(() => {
+      setMaximized(props.api.group.api.isMaximized())
+    })
+    return () => {
+      location.dispose()
+      maximum.dispose()
+    }
+  }, [props.api, props.containerApi])
   const dockBack = () => {
-    const chatGroup = props.containerApi.getPanel('chat')?.group
     if (!chatGroup) return
     for (const panel of [...props.api.group.panels]) {
       panel.api.moveTo({ group: chatGroup, position: 'right' })
     }
   }
+  const moveTo = (position: 'left' | 'right' | 'top' | 'bottom') => {
+    if (!chatGroup) return
+    props.api.moveTo({ group: chatGroup, position })
+  }
+  const float = () => {
+    const box = props.api.group.api.boundingBox
+    props.containerApi.addFloatingGroup(props.api.group, {
+      width: Math.max(280, box?.width ?? 420),
+      height: Math.max(180, box?.height ?? 320),
+    })
+  }
   return (
-    <div
-      className="flex h-full min-w-0 items-center gap-[var(--gap-1)]"
-      onDoubleClick={() => {
-        if (props.api.group.api.location.type === 'floating') dockBack()
-      }}
-      onAuxClick={(event) => {
-        if (event.button === 1) {
+    <>
+      <div
+        className="flex h-full min-w-0 items-center gap-[var(--gap-1)]"
+        onContextMenu={(event) => {
           event.preventDefault()
-          props.api.close()
-        }
-      }}
-    >
-      {Icon ? <Icon size={14} className="shrink-0 text-tertiary" /> : null}
-      <span className="truncate">{props.api.title ?? pane?.title ?? props.api.id}</span>
-    </div>
+          setMenu({ x: event.clientX, y: event.clientY })
+        }}
+        onDoubleClick={() => {
+          if (floating) dockBack()
+        }}
+        onAuxClick={(event) => {
+          if (event.button === 1) {
+            event.preventDefault()
+            props.api.close()
+          }
+        }}
+      >
+        {Icon ? <Icon size={14} className="shrink-0 text-tertiary" /> : null}
+        <span className="truncate">{pane?.title ?? props.api.title ?? props.api.id}</span>
+      </div>
+      <ContextMenu point={menu} onClose={() => setMenu(null)}>
+        <ContextMenuItem icon={<ArrowLeft size={13} />} onSelect={() => moveTo('left')} disabled={floating}>
+          {tr("Move left of chat")}
+        </ContextMenuItem>
+        <ContextMenuItem icon={<ArrowRight size={13} />} onSelect={() => moveTo('right')} disabled={floating}>
+          {tr("Move right of chat")}
+        </ContextMenuItem>
+        <ContextMenuItem icon={<ArrowUp size={13} />} onSelect={() => moveTo('top')} disabled={floating}>
+          {tr("Move above chat")}
+        </ContextMenuItem>
+        <ContextMenuItem icon={<ArrowDown size={13} />} onSelect={() => moveTo('bottom')} disabled={floating}>
+          {tr("Move below chat")}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem onSelect={float} disabled={floating}>
+          {tr("Float tab group")}
+        </ContextMenuItem>
+        <ContextMenuItem onSelect={dockBack} disabled={!floating}>
+          {tr("Dock back")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          onSelect={() =>
+            maximized ? props.api.group.api.exitMaximized() : props.api.group.api.maximize()
+          }
+        >
+          {maximized ? tr("Restore pane") : tr("Maximize pane")}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem danger icon={<X size={13} />} onSelect={() => props.api.close()}>
+          {tr("Close pane")}
+        </ContextMenuItem>
+      </ContextMenu>
+    </>
   )
 }
 
 function PaneHeaderActions(props: IDockviewHeaderActionsProps) {
   const panel = props.activePanel ?? props.panels[0]
   const chatGroup = props.containerApi.getPanel('chat')?.group
-  const floating = props.group.api.location.type === 'floating'
-  const maximized = props.group.api.isMaximized()
+  const [floating, setFloating] = useState(
+    props.group.api.location.type === 'floating',
+  )
+  const [maximized, setMaximized] = useState(props.group.api.isMaximized())
   const single = props.panels.length === 1
+
+  useEffect(() => {
+    const location = props.group.api.onDidLocationChange(() => {
+      setFloating(props.group.api.location.type === 'floating')
+    })
+    const maximum = props.containerApi.onDidMaximizedGroupChange(() => {
+      setMaximized(props.group.api.isMaximized())
+    })
+    return () => {
+      location.dispose()
+      maximum.dispose()
+    }
+  }, [props.group, props.containerApi])
 
   const moveTo = (position: 'left' | 'right' | 'top' | 'bottom') => {
     if (!panel || !chatGroup || panel.group.id === chatGroup.id) return
@@ -133,7 +246,7 @@ function PaneHeaderActions(props: IDockviewHeaderActionsProps) {
   return (
     <div className="flex items-center gap-[calc(var(--space)*0.5)] pr-[var(--gap-1)]">
       {floating ? (
-        <IconButton label="Dock back" tooltip="Dock back" onClick={dockBack}>
+        <IconButton label={tr("Dock back")} tooltip={tr("Dock back")} onClick={dockBack}>
           <PanelTop size={15} />
         </IconButton>
       ) : null}
@@ -150,50 +263,50 @@ function PaneHeaderActions(props: IDockviewHeaderActionsProps) {
           onSelect={() => moveTo('left')}
           disabled={!panel || floating}
         >
-          Move left of chat
+          {tr("Move left of chat")}
         </MenuItem>
         <MenuItem
           icon={<ArrowRight size={14} />}
           onSelect={() => moveTo('right')}
           disabled={!panel || floating}
         >
-          Move right of chat
+          {tr("Move right of chat")}
         </MenuItem>
         <MenuItem
           icon={<ArrowUp size={14} />}
           onSelect={() => moveTo('top')}
           disabled={!panel || floating}
         >
-          Move above chat
+          {tr("Move above chat")}
         </MenuItem>
         <MenuItem
           icon={<ArrowDown size={14} />}
           onSelect={() => moveTo('bottom')}
           disabled={!panel || floating}
         >
-          Move below chat
+          {tr("Move below chat")}
         </MenuItem>
         <MenuSeparator />
         <MenuItem onSelect={float} disabled={floating || !single}>
-          Float pane
+          {tr("Float tab group")}
         </MenuItem>
-        {floating ? <MenuItem onSelect={dockBack}>Dock back</MenuItem> : null}
+        {floating ? <MenuItem onSelect={dockBack}>{tr("Dock back")}</MenuItem> : null}
         <MenuItem
           onSelect={() =>
             maximized ? props.group.api.exitMaximized() : props.group.api.maximize()
           }
         >
-          {maximized ? 'Restore pane' : 'Maximize pane'}
+          {maximized ? tr("Restore pane") : tr("Maximize pane")}
         </MenuItem>
         <MenuSeparator />
         <MenuItem
           icon={<RotateCcw size={14} />}
           onSelect={() => useDockStore.getState().requestReset()}
         >
-          Reset layout
+          {tr("Reset layout")}
         </MenuItem>
         <MenuItem onSelect={() => props.group.api.close()} danger>
-          Close pane
+          {tr("Close pane")}
         </MenuItem>
       </Menu>
       <IconButton
@@ -221,9 +334,9 @@ function addChat(api: DockviewApi) {
   const panel = api.addPanel({
     id: 'chat',
     component: 'chat',
-    title: 'Chat',
+    title: tr("Chat"),
     renderer: 'always',
-    minimumWidth: 420,
+    minimumWidth: useThemeStore.getState().config.chatMinWidth,
   })
   panel.group.api.locked = true
   panel.group.header.hidden = true
@@ -269,6 +382,22 @@ function addPane(
     minimumHeight: 120,
   }
 
+  if (id === 'subagents') {
+    const reference = has('files') ? 'files' : has('browser') ? 'browser' : 'chat'
+    if (reference === 'chat') {
+      api.addPanel({
+        ...common,
+        position: { referencePanel: 'chat', direction: 'right' },
+        initialWidth: 420,
+      })
+    } else {
+      api.addPanel({
+        ...common,
+        position: { referencePanel: reference, direction: 'within' },
+      })
+    }
+    return
+  }
   if (id === 'terminal') {
     api.addPanel({
       ...common,
@@ -384,6 +513,8 @@ export function DockHost() {
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const panes = useDockStore((state) => state.panes)
   const resetToken = useDockStore((state) => state.resetToken)
+  const focus = useDockStore((state) => state.focus)
+  const focusToken = useDockStore((state) => state.focusToken)
   const mode = useThemeStore((state) => state.config.mode)
   const theme = useMemo(
     () => ({ ...DOCK_THEME, colorScheme: resolvedMode(mode) }),
@@ -481,6 +612,13 @@ export function DockHost() {
       if (!api.getPanel(id)) addPane(api, id, lastGroup)
     }
   }, [panes])
+
+  useEffect(() => {
+    if (!focus) return
+    const api = apiRef.current
+    if (!api || !ready.current) return
+    api.getPanel(focus)?.api.setActive()
+  }, [focus, focusToken])
 
   useEffect(() => {
     if (resetToken === 0) return
@@ -600,6 +738,7 @@ export function DockHost() {
         onReady={onReady}
         floatingGroupBounds="boundedWithinViewport"
         disableFloatingGroups={false}
+        messages={uiLocale === 'zh-CN' ? ZH_DOCK_MESSAGES : undefined}
         closeEmptyGroups
       />
     </div>

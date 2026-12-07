@@ -1,6 +1,6 @@
 import type { DiffLine, DiffView } from '../backend/types'
 
-export function parseUnifiedDiff(text: string): DiffView {
+export function parseUnifiedDiff(text: string, truncated = false): DiffView {
   const lines: DiffLine[] = []
   let oldLine = 0
   let newLine = 0
@@ -38,5 +38,5 @@ export function parseUnifiedDiff(text: string): DiffView {
       newLine += 1
     }
   }
-  return { path: '', lines, truncated: false }
+  return { path: '', lines, truncated }
 }

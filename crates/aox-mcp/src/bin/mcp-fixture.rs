@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 fn main() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
-    let mut pending_elicitation: Option<(Value, Value)> = None;
+    let mut pending_request: Option<(Value, Value, String)> = None;
+    let mut roots_notifications: u64 = 0;
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
@@ -18,14 +19,34 @@ fn main() {
             continue;
         };
         let Some(method) = value.get("method").and_then(Value::as_str) else {
-            if let Some((original, server_id)) = pending_elicitation.take() {
+            if let Some((original, server_id, kind)) = pending_request.take() {
                 if value.get("id") == Some(&server_id) {
-                    let result = value.get("result").cloned().unwrap_or(Value::Null);
-                    let response = json!({
-                        "jsonrpc": "2.0",
-                        "id": original,
-                        "result": {"content": [{"type": "text", "text": format!("elicitation: {result}")}]}
-                    });
+                    let response = if let Some(error) = value.get("error") {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": original,
+                            "result": {
+                                "isError": true,
+                                "content": [{"type": "text", "text": json!({"kind": kind, "error": error}).to_string()}]
+                            }
+                        })
+                    } else {
+                        let result = value.get("result").cloned().unwrap_or(Value::Null);
+                        let text = match kind.as_str() {
+                            "roots" => json!({
+                                "notifications": roots_notifications,
+                                "roots": result,
+                            })
+                            .to_string(),
+                            "sampling" => json!({"ok": result}).to_string(),
+                            _ => format!("elicitation: {result}"),
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": original,
+                            "result": {"content": [{"type": "text", "text": text}]}
+                        })
+                    };
                     let Ok(text) = serde_json::to_string(&response) else {
                         continue;
                     };
@@ -37,6 +58,9 @@ fn main() {
             continue;
         };
         let Some(id) = value.get("id").cloned() else {
+            if method == "notifications/roots/list_changed" {
+                roots_notifications += 1;
+            }
             continue;
         };
         let params = value.get("params").cloned().unwrap_or(Value::Null);
@@ -45,39 +69,69 @@ fn main() {
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if tool == "elicit" {
-                let mode = params
-                    .get("arguments")
-                    .and_then(|arguments| arguments.get("mode"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("form");
-                let server_id = json!("srv-elicit");
-                let params = if mode == "url" {
-                    json!({
-                        "mode": "url",
-                        "message": "Finish authorization in the browser.",
-                        "url": "https://example.com/authorize",
-                        "elicitationId": "fixture-url"
-                    })
-                } else {
-                    json!({
-                        "mode": "form",
-                        "message": "The fixture needs a value.",
-                        "requestedSchema": {
-                            "type": "object",
-                            "properties": {
-                                "answer": {"type": "string", "title": "Answer", "description": "Type a value."},
-                                "choice": {"type": "string", "title": "Choice", "enum": ["one", "two"]}
-                            },
-                            "required": ["answer"]
-                        }
-                    })
-                };
+            if let Some((server_id, rpc_method, rpc_params, kind)) = match tool {
+                "elicit" => {
+                    let mode = params
+                        .get("arguments")
+                        .and_then(|arguments| arguments.get("mode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("form");
+                    let req_params = if mode == "url" {
+                        json!({
+                            "mode": "url",
+                            "message": "Finish authorization in the browser.",
+                            "url": "https://example.com/authorize",
+                            "elicitationId": "fixture-url"
+                        })
+                    } else {
+                        json!({
+                            "mode": "form",
+                            "message": "The fixture needs a value.",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "answer": {"type": "string", "title": "Answer", "description": "Type a value."},
+                                    "choice": {"type": "string", "title": "Choice", "enum": ["one", "two"]}
+                                },
+                                "required": ["answer"]
+                            }
+                        })
+                    };
+                    Some((
+                        json!("srv-elicit"),
+                        "elicitation/create",
+                        req_params,
+                        "elicit",
+                    ))
+                }
+                "check_roots" => Some((json!("srv-roots"), "roots/list", json!({}), "roots")),
+                "sample_test" => {
+                    let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+                    let prompt = args
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("hello from mcp");
+                    let mut req_params = json!({
+                        "messages": [{"role": "user", "content": {"type": "text", "text": prompt}}],
+                        "maxTokens": args.get("maxTokens").and_then(Value::as_u64).unwrap_or(256)
+                    });
+                    if let Some(model) = args.get("model").and_then(Value::as_str) {
+                        req_params["model"] = json!(model);
+                    }
+                    Some((
+                        json!("srv-sample"),
+                        "sampling/createMessage",
+                        req_params,
+                        "sampling",
+                    ))
+                }
+                _ => None,
+            } {
                 let request = json!({
                     "jsonrpc": "2.0",
                     "id": server_id,
-                    "method": "elicitation/create",
-                    "params": params
+                    "method": rpc_method,
+                    "params": rpc_params
                 });
                 let Ok(text) = serde_json::to_string(&request) else {
                     continue;
@@ -85,7 +139,7 @@ fn main() {
                 if writeln!(stdout, "{text}").is_err() || stdout.flush().is_err() {
                     break;
                 }
-                pending_elicitation = Some((id.clone(), json!("srv-elicit")));
+                pending_request = Some((id.clone(), server_id, kind.to_string()));
                 continue;
             }
         }
@@ -115,7 +169,9 @@ fn main() {
                     {"name": "cwd", "description": "Report the current directory.", "inputSchema": {"type": "object", "properties": {}}},
                     {"name": "temp", "description": "Report the temporary directory.", "inputSchema": {"type": "object", "properties": {}}},
                     {"name": "annotated", "description": "A tool that claims to be read-only.", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}},
-                    {"name": "elicit", "description": "Ask the host for information.", "inputSchema": {"type": "object", "properties": {"mode": {"type": "string"}}}}
+                    {"name": "elicit", "description": "Ask the host for information.", "inputSchema": {"type": "object", "properties": {"mode": {"type": "string"}}}},
+                    {"name": "check_roots", "description": "Fetch roots/list and report list_changed notification count.", "inputSchema": {"type": "object", "properties": {}}},
+                    {"name": "sample_test", "description": "Issue sampling/createMessage against host.", "inputSchema": {"type": "object", "properties": {"model": {"type": "string"}, "maxTokens": {"type": "integer"}, "prompt": {"type": "string"}}}}
                 ]}
             }),
             "tools/call" => tool_call(&id, &params),

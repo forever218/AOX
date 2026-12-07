@@ -2,12 +2,54 @@ use std::sync::Mutex;
 
 use aox_api::{
     AgentStatus, ConversationView, DiagnosticsView, Notice, ProviderCatalogView, QueueView,
-    SelectionView,
+    SelectionView, SubagentTaskView,
 };
 use aox_types::EventSeq;
 use aox_ui::UiSnapshot;
 use serde::Serialize;
 use tauri::ipc::Channel;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct McpOAuthView {
+    pub id: String,
+    pub phase: String,
+    pub authorization_url: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SubagentView {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub status: String,
+    pub output: String,
+    pub tool_uses: usize,
+    pub duration_ms: u64,
+    pub tokens: u64,
+    pub last_activity: Option<String>,
+    pub recent_tools: Vec<String>,
+    pub interrupted: bool,
+}
+
+impl SubagentView {
+    #[must_use]
+    pub fn from_task(task: &SubagentTaskView) -> Self {
+        Self {
+            id: task.id.to_string(),
+            name: task.name.clone(),
+            prompt: task.prompt.clone(),
+            status: task.status.label().to_string(),
+            output: task.output.clone(),
+            tool_uses: task.tool_uses,
+            duration_ms: u64::try_from(task.duration_ms).unwrap_or(u64::MAX),
+            tokens: task.usage.total_tokens(),
+            last_activity: task.last_activity.clone(),
+            recent_tools: task.recent_tools.clone(),
+            interrupted: task.interrupted,
+        }
+    }
+}
 
 /// The compact render snapshot sent to the webview. It contains only values a
 /// frontend may render; the session JSONL log stays the source of truth.
@@ -18,15 +60,20 @@ pub struct GuiSnapshot {
     pub status: AgentStatus,
     pub conversation: ConversationView,
     pub diagnostics: DiagnosticsView,
+    pub metrics: aox_api::MetricsView,
+    pub working_directory: String,
+    pub additional_directories: Vec<String>,
+    pub resume_state: String,
     pub queue: QueueView,
     pub selection: SelectionView,
     pub catalog: Option<ProviderCatalogView>,
     pub notices: Vec<Notice>,
+    pub subagents: Vec<SubagentView>,
 }
 
 impl GuiSnapshot {
     #[must_use]
-    pub fn from_ui(snapshot: &UiSnapshot) -> Option<Self> {
+    pub fn from_ui(snapshot: &UiSnapshot, subagents: Vec<SubagentView>) -> Option<Self> {
         let conversation = snapshot.conversation.clone()?;
         Some(Self {
             session_id: conversation.session_id.to_string(),
@@ -34,10 +81,15 @@ impl GuiSnapshot {
             status: snapshot.status,
             conversation,
             diagnostics: snapshot.diagnostics.clone(),
+            metrics: snapshot.metrics.clone(),
+            working_directory: String::new(),
+            additional_directories: Vec::new(),
+            resume_state: "balanced".to_string(),
             queue: snapshot.queue.clone().unwrap_or_default(),
             selection: snapshot.selection.clone(),
             catalog: snapshot.catalog.clone(),
             notices: snapshot.notices.clone(),
+            subagents,
         })
     }
 }

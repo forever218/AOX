@@ -155,3 +155,168 @@ fn invalid_positions_and_missing_files_are_errors() {
     assert!(error.to_string().contains("does not exist"));
     let _ = Duration::from_secs(1);
 }
+
+#[test]
+fn lsp_supports_all_nine_operations_and_recovers_after_timeout_or_crash() {
+    let (_temp, workspace) = workspace();
+    let mut many_lines = String::from("fn main() {\n    answer();\n}\n");
+    for index in 4..=105 {
+        many_lines.push_str(&format!("// line {index}\n"));
+    }
+    std::fs::write(workspace.join("src/main.rs"), many_lines).unwrap();
+
+    let mut cfg = config(&workspace);
+    cfg.request_timeout_ms = 1_000;
+    let manager = Arc::new(
+        LspManager::new(vec![cfg], workspace.clone())
+            .unwrap()
+            .with_cooldown(Duration::from_millis(50)),
+    );
+
+    let doc_sym = manager
+        .query(LspQuery {
+            operation: LspOperation::DocumentSymbol,
+            file: workspace.join("src/main.rs"),
+            line: 1,
+            character: 1,
+        })
+        .unwrap();
+    assert!(doc_sym.text.contains("main (Function)"));
+
+    let ws_sym = manager
+        .query(LspQuery {
+            operation: LspOperation::WorkspaceSymbol,
+            file: workspace.join("src/main.rs"),
+            line: 1,
+            character: 1,
+        })
+        .unwrap();
+    assert!(ws_sym.text.contains("answer (Function)"));
+
+    let prep = manager
+        .query(LspQuery {
+            operation: LspOperation::PrepareCallHierarchy,
+            file: workspace.join("src/main.rs"),
+            line: 2,
+            character: 5,
+        })
+        .unwrap();
+    assert!(prep.text.contains("answer (Function)"));
+
+    let incoming = manager
+        .query(LspQuery {
+            operation: LspOperation::IncomingCalls,
+            file: workspace.join("src/main.rs"),
+            line: 2,
+            character: 5,
+        })
+        .unwrap();
+    assert!(incoming.text.contains("main (Function)"));
+
+    let outgoing = manager
+        .query(LspQuery {
+            operation: LspOperation::OutgoingCalls,
+            file: workspace.join("src/main.rs"),
+            line: 2,
+            character: 5,
+        })
+        .unwrap();
+    assert!(outgoing.text.contains("compute (Function)"));
+
+    // Trigger a 2s slow response on line 100 (0-based 99) -> times out at 1000ms.
+    let timeout_err = manager
+        .query(LspQuery {
+            operation: LspOperation::Hover,
+            file: workspace.join("src/main.rs"),
+            line: 100,
+            character: 1,
+        })
+        .unwrap_err();
+    assert!(matches!(timeout_err, aox_lsp::LspError::Timeout(_)));
+
+    // Slot must NOT be permanently bricked after timeout.
+    let recovered = manager
+        .query(LspQuery {
+            operation: LspOperation::Hover,
+            file: workspace.join("src/main.rs"),
+            line: 2,
+            character: 5,
+        })
+        .unwrap();
+    assert_eq!(recovered.text, "Fixture hover.");
+
+    // Trigger a crash on line 99 (0-based 98) with stderr output, then recover after cooldown.
+    let crash_err = manager
+        .query(LspQuery {
+            operation: LspOperation::Hover,
+            file: workspace.join("src/main.rs"),
+            line: 99,
+            character: 1,
+        })
+        .unwrap_err();
+    assert!(matches!(crash_err, aox_lsp::LspError::Server(_)));
+    std::thread::sleep(Duration::from_millis(80));
+    let restarted = manager
+        .query(LspQuery {
+            operation: LspOperation::Hover,
+            file: workspace.join("src/main.rs"),
+            line: 2,
+            character: 5,
+        })
+        .unwrap();
+    assert_eq!(restarted.text, "Fixture hover.");
+
+    let deferred_tool = LspTool::new(manager).deferred();
+    assert!(deferred_tool.spec().deferred);
+}
+
+#[test]
+fn lsp_manager_allows_concurrent_queries_without_serializing_on_slot_mutex() {
+    let (_temp, workspace) = workspace();
+    let mut many_lines = String::from("fn main() {\n    answer();\n}\n");
+    for index in 4..=105 {
+        many_lines.push_str(&format!("// line {index}\n"));
+    }
+    std::fs::write(workspace.join("src/main.rs"), many_lines).unwrap();
+    let mut cfg = config(&workspace);
+    cfg.request_timeout_ms = 5_000;
+    let manager = Arc::new(LspManager::new(vec![cfg], workspace.clone()).unwrap());
+    // Warm up server before starting the slow request.
+    assert!(manager
+        .query(LspQuery {
+            operation: LspOperation::Hover,
+            file: workspace.join("src/main.rs"),
+            line: 2,
+            character: 5,
+        })
+        .is_ok());
+
+    let slow_manager = manager.clone();
+    let slow_file = workspace.join("src/main.rs");
+    let slow = std::thread::spawn(move || {
+        slow_manager.query(LspQuery {
+            operation: LspOperation::Hover,
+            file: slow_file,
+            line: 100,
+            character: 1,
+        })
+    });
+
+    std::thread::sleep(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let fast = manager
+        .query(LspQuery {
+            operation: LspOperation::GoToDefinition,
+            file: workspace.join("src/main.rs"),
+            line: 2,
+            character: 5,
+        })
+        .unwrap();
+    assert_eq!(fast.text, "src/main.rs:4:3");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_000),
+        "fast query waited behind slow query: {:?}",
+        started.elapsed()
+    );
+    assert!(slow.join().unwrap().is_ok());
+}

@@ -107,3 +107,28 @@ fn observed_error_events_accumulate_presentation_notices() {
     assert_eq!(ui.snapshot().notices.len(), 1);
     ui.shutdown();
 }
+
+#[test]
+fn cancel_turn_clears_queued_inbox() {
+    let mut ui = controller();
+    ui.apply_view(ViewAction::SetComposerText("queued".to_string()));
+    ui.dispatch(UiIntent::SubmitComposer).expect("submit");
+    ui.dispatch(UiIntent::CancelTurn).expect("cancel");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while ui
+        .core()
+        .and_then(|core| core.queue().ok())
+        .map_or(0, |queue| queue.len())
+        > 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        ui.core()
+            .and_then(|core| core.queue().ok())
+            .map_or(0, |queue| queue.len()),
+        0
+    );
+    ui.shutdown();
+}

@@ -5,7 +5,7 @@ import { IconButton } from '../../components/ui/Button'
 import { registry } from '../../core/modules'
 import { SettingsSectionContext, useSettingsSearchStore } from '../../core/settingsSearch'
 import { cn } from '../../lib/cn'
-import { t } from '../../i18n/en'
+import { t, tr } from '../../i18n'
 import { usePrefsStore } from '../../stores/prefsStore'
 import { useUiStore } from '../../stores/uiStore'
 
@@ -161,7 +161,7 @@ export function SettingsModal() {
           {needle ? (
             <div>
               <div className="text-xs-ui font-medium uppercase tracking-[0.04em] text-tertiary">
-                {hits.length} {hits.length === 1 ? 'result' : 'results'} for “{query.trim()}”
+                {tr("{count} results for “{query}”", { count: hits.length, query: query.trim() })}
               </div>
               {hits.length === 0 ? (
                 <p className="mt-[var(--gap-3)] text-sm-ui text-secondary">{t.noMatches}</p>

@@ -24,20 +24,35 @@ pub fn estimate_text(text: &str) -> u64 {
         .saturating_add(BLOCK_OVERHEAD)
 }
 
+const MAX_INLINE_FILE_ESTIMATE_BYTES: u64 = 64 * 1024;
+const MAX_DOCUMENT_ESTIMATE_TOKENS: u64 = 64_000;
+
 #[must_use]
 pub fn estimate_block(block: &ContentBlock) -> u64 {
     match block {
         ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => estimate_text(text),
-        ContentBlock::Image { .. }
-        | ContentBlock::ImageRef { .. }
-        | ContentBlock::File { .. }
-        | ContentBlock::FileRef { .. } => IMAGE_TOKENS,
+        ContentBlock::Image { .. } | ContentBlock::ImageRef { .. } => IMAGE_TOKENS,
+        ContentBlock::File { path, .. } => estimate_text(&format!("[file: {path}]")),
+        ContentBlock::FileRef { attachment } => {
+            if attachment.bytes <= MAX_INLINE_FILE_ESTIMATE_BYTES {
+                attachment.bytes.div_ceil(4).saturating_add(BLOCK_OVERHEAD)
+            } else {
+                estimate_text(&format!(
+                    "[file {} ({} bytes)]",
+                    attachment.name, attachment.bytes
+                ))
+            }
+        }
+        ContentBlock::Document { data, .. } => {
+            let decoded_bytes = (data.len() as u64).saturating_mul(3) / 4;
+            let scaled = decoded_bytes.div_ceil(32_768).saturating_mul(IMAGE_TOKENS);
+            scaled.clamp(IMAGE_TOKENS, MAX_DOCUMENT_ESTIMATE_TOKENS)
+        }
         ContentBlock::ToolCall {
             name, arguments, ..
         } => (name.chars().count() as u64)
             .div_ceil(4)
-            .saturating_add((arguments.chars().count() as u64).div_ceil(4))
-            .saturating_add(BLOCK_OVERHEAD),
+            .saturating_add(estimate_text(arguments)),
     }
 }
 

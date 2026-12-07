@@ -1,8 +1,9 @@
 # P8 MCP Security Model
 
-Scope: the local stdio MCP client in `crates/aox-mcp` and its integration with
-`aox-config`, `aox-api`, and the policy pipeline. This is the first P8 ecosystem
-slice; the general P8-05 model is in [p8-plugin-security.md](p8-plugin-security.md).
+Scope: the MCP client in `crates/aox-mcp` (stdio, Streamable HTTP/SSE, and
+WebSocket transports, plus OAuth, `sampling`, `roots`, and `elicitation`) and its
+integration with `aox-config`, `aox-api`, and the policy pipeline. The general
+P8-05 model is in [p8-plugin-security.md](p8-plugin-security.md).
 
 ## Trust boundary
 
@@ -55,8 +56,11 @@ slice; the general P8-05 model is in [p8-plugin-security.md](p8-plugin-security.
   closed with `MCP_SANDBOX_UNAVAILABLE`; there is no fallback.
 - A 16 MiB frame limit, a per-call default timeout of 60 seconds, request
   cancellation, pagination limits, and tool-result spill bound resource use.
-- Server-initiated requests are rejected with `-32601`; no sampling, roots, or
-  elicitation handler exists yet.
+- Server-initiated requests support capability-advertised `sampling/createMessage`
+  (explicit human consent via `CoreSamplingHandler`, model routing, and token
+  budgets), `roots/list` + `notifications/roots/list_changed` (workspace file
+  roots), and `elicitation/create` (`ApiElicitationHandler`). Unknown or
+  unsupported server-initiated methods are rejected with `-32601`.
 - The supervisor stops all servers on shutdown. On Windows it invokes
   `taskkill /T /F` for the child tree in addition to `kill_on_drop`.
 - Startup failure is isolated per server unless `fail_on_startup` is set; a
@@ -89,12 +93,17 @@ parsing. `aox-tui` covers config-to-core mapping and enabled-plugin loading.
   same-user child remain outside the boundary.
 - Tool output and server instructions can carry prompt injection. Framing and
   policy approval reduce impact but do not remove it.
-- HTTP/SSE, OAuth, reconnect, list-changed subscriptions, resource templates,
-  binary/image handling, and prompt UI are not implemented.
-- No real third-party MCP package smoke test has been run; the fixture is a
-  local process with deterministic responses.
-- There is no signed plugin distribution, marketplace, or per-server prompt in
-  the TUI. Workspace trust is the project-level consent.
+- Streamable HTTP/SSE and WebSocket transports, OAuth (with step-up scopes,
+  callback read timeouts, and token refresh), reconnect / 404 `SessionExpired`
+  recovery, `notifications/tools/list_changed` live refresh, `sampling`,
+  `roots`, `elicitation`, prompt commands, and deferred tool loading are
+  implemented; MCP server mode and legacy HTTP+SSE remain non-goals.
+- No real third-party MCP package smoke test is run by default in offline CI;
+  the fixture is a local process with deterministic responses (`third_party`
+  integration tests remain `#[ignore]` / Unix-gated).
+- Signed plugin distribution, marketplace index verification, and per-surface
+  plugin grant editing are implemented in `aox-plugin` and the TUI `/plugin` and
+  `/discover` panels; project-scoped plugin/MCP grants remain disallowed.
 - The general plugin host and the offline classifier evaluation are implemented
   in P8-05b and P8-06 respectively. Remote transport remains skipped (P8-04);
   the SDK/ACP adapters are implemented separately.

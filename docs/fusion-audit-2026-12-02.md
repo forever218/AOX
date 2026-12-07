@@ -1,5 +1,11 @@
 # AOX Fusion Audit — 2026-12-02
 
+> **Status & Supersession Note (2026-12-04):** This document records the point-in-time read-only snapshot at commit `84c71f4` / `231a43e`. Many findings below were subsequently **superseded** by Waves 2–4 (2026-12-02–2026-12-04) and the comprehensive post-audit remediation following [`docs/aox-full-audit-2026-12-04.md`](aox-full-audit-2026-12-04.md):
+> - **Context & Compaction:** Automatic compaction now sets `prefer_session_memory = true`, `ContentReplacementState` freezes dispatched tool-result replacements, `plan_compaction` preserves pre-prune byte-identical summary prefixes (`assemble_rows`), reactive media recovery (`MediaTooLarge` stripping) is wired, and Stop/SubagentStop hooks + `token_budget` continuations run at no-tool completions.
+> - **Plugins & MCP:** All 9 plugin manifest surfaces (tools, resources, instructions, commands, skills, agents, hooks, LSP, prompt sections) are wired in `crates/aox-api/src/plugin_contrib.rs` (user-level activation only); MCP supports Streamable HTTP/WebSocket, OAuth, `sampling`, `roots`, `elicitation`, and live tool refresh.
+> - **Trust, Policy & Observability:** `reject_project_widening` rejects `hooks`, `lsp`, `subagent.acp`, `permissions.bypass`/`auto`, `mcp.default_sandbox`/`sampling`, `plugins.*` security keys, `web.*`, `session.root`, `agent.system_prompt`, and `${credential:...}`; `PermissionRequest` hooks re-run policy and cannot override `AskProtected` or managed `Policy` ask rules; `OtlpTelemetry`, `SessionQuery`, `PolicyAuditProjection`, and `LlmTelemetryObserver` are implemented.
+> - **Remaining Historical/Intentional Divergences:** Cordis-style runtime composition (`SKIP-06`/`ADR-011`) and deterministic lexical `aox-memory` recall remain intentional architectural choices; see [`docs/aox-implementation/02-reference-divergences.md`](aox-implementation/02-reference-divergences.md).
+
 **Scope.** Read-only audit of AOX at `84c71f4` plus the V3/provider-management changes that
 were uncommitted during the audit (since committed as `231a43e`), against the
 `claude-code/` and `deepseek-harness/` checkouts. No source was
@@ -21,7 +27,10 @@ safety ordering, tools, session log, memory, subagents, goals, jobs, schedules, 
 are real and in places stricter than the references. On the DSH side, local observability
 is good but the telemetry/query system and the Cordis composition model are not fused.
 Plugin contributions are declared but six of nine surfaces are inert; practical plugins
-are out-of-process MCP tools/resources/instructions.
+are out-of-process MCP tools/resources/instructions. *(Superseded: Waves 2–4 and the
+2026-12-04 remediation wired all 9 plugin manifest surfaces, OTLP/adapter telemetry,
+`SessionQuery`, and strict project-trust widening guards; Cordis runtime composition
+remains intentionally omitted.)*
 
 The most serious concrete defect is the project-trust boundary: a trusted project config
 can add unsandboxed command hooks, LSP executables, and ACP subagent executables, grant
@@ -69,20 +78,20 @@ digest. (`crates/aox-prompt/src/{lib,context}.rs`, `crates/aox-compact/src/*`,
 `crates/aox-tools/src/spill.rs`, `crates/aox-session/src/event.rs:104-132`,
 `crates/aox-agent/src/lib.rs:1513-1570,3234-3560`.)
 
-**High-impact gaps.**
+**High-impact gaps.** *(Superseded by Waves 2–4: all three gaps below are resolved.)*
 - Automatic compaction never tries session memory first: `prefer_session_memory` is `true`
   only for manual `/compact`; automatic paths pass `false`
   (`crates/aox-agent/src/lib.rs:2324-2332,2520-2528,3210-3219`). CC tries session memory
-  before the LLM summary.
+  before the LLM summary. *(Resolved: automatic compaction passes `prefer_session_memory = true`.)*
 - Tool-result budget decisions are not frozen for content already sent: the
   `ContentReplacementState`/`is_frozen` type exists but has no callers
-  (`crates/aox-tools/src/spill.rs:269-297`).
+  (`crates/aox-tools/src/spill.rs:269-297`). *(Resolved: `ContentReplacementState` freezes dispatched results.)*
 - The summary prefix is not byte-identical to the conversation: `plan_compaction` prunes
   all but the newest tool results before the summary request
   (`crates/aox-compact/src/plan.rs:42,204-232`; `prompt.rs:26-41`), so only part of the
-  history is cache-compatible.
+  history is cache-compatible. *(Resolved: `pre_prune_rows` via `aox_session::assemble_rows` preserves byte-identical summary prefixes.)*
 
-**Medium gaps.** Attachment taxonomy is much narrower than CC's; prompt caching marks only
+**Medium gaps.** *(Partially superseded: message-level Anthropic `cache_control` breakpoints and `CachePolicy` `ttl_1h`/`global_scope` betas, live MCP instructions, media-size reactive recovery, post-compact job/plan/file restoration + `SessionStart(compact)` hooks, and mid-turn deferred-tool `ToolsChanged` refresh are now implemented; `aox-memory` remains intentionally lexical/deterministic.)* Attachment taxonomy is much narrower than CC's; prompt caching marks only
 the stable system/tools prefix, with no message-level breakpoint, section memoization, or
 multi-scope TTL, so long Anthropic sessions get much less cache benefit than CC's
 message-level marking; memory is
@@ -113,7 +122,7 @@ and redacted from diagnostics; tool hooks can deny or ask but never override a p
 deny, while the separate `PermissionRequest` hook can answer an ask (see below).
 (`SECURITY.md`, `docs/managed-policy.md`, `docs/p8-*-security.md`.)
 
-**High-impact gap: project trust is not capability-scoped.** A trusted
+**High-impact gap: project trust is not capability-scoped.** *(Superseded by Wave 1 + 2026-12-04 remediation: `reject_project_widening` now blocks `hooks`, `lsp`, `subagent.acp`, `plugins.market_index`, `permissions.bypass`, `permissions.auto`, `ui.approval_arming_ms`, `mcp.default_sandbox`/`sampling`, `plugins.*` security keys, `web.*`, `session.root`, `agent.system_prompt`/`sandbox_mode`, and `${credential:...}`; `apply_scoped` ignores `<workspace>/.aox/plugins/installed.json`; `PermissionRequest` hooks re-run policy and cannot override `AskProtected` or managed `Policy` ask rules.)* A trusted
 `.aox/config.toml` is rejected for providers, allow rules, relaxed modes, MCP servers,
 and profiles, but not for `[[hooks]]`, `[lsp]`, or `[subagent.acp]`. A trusted project can
 therefore add unsandboxed command hooks, LSP server executables, and ACP subagent
@@ -184,9 +193,9 @@ presets, output schemas, and an out-of-process ACP provider.
 - The team board is a durable sidecar, not an event-sourced replayable board; it has no
   assign-to-owner, mailbox wake, corruption recovery, or worktree/write-scope isolation,
   and a running child cannot be steered.
-- Stop hooks cannot extend/block a turn; there is no token-budget continuation.
+- Stop hooks cannot extend/block a turn; there is no token-budget continuation. *(Superseded: Stop/SubagentStop hooks and `[agent] token_budget` continuations are implemented.)*
 - No foreground-to-background conversion, no media reactive recovery, no staged context
-  collapse drain.
+  collapse drain. *(Superseded: media reactive recovery and context collapse are implemented; foreground `ShellTool` timeout kills and returns `ErrorCode::Timeout`.)*
 - Endurance is unproven: no completed 8h soak, benchmarks stop at 10k-event sessions, and
   jobs/schedule/team audit lives outside the session log.
 
@@ -247,7 +256,7 @@ that runtime (SKIP-06, ADR-011). Its replacement surface is layered:
   (`crates/aox-api/src/profiles.rs:60-94`); the product hardcodes the JSONL session store
   (`crates/aox-api/src/lib.rs:3408-3415`) and the TUI; `aox-api` is the composition root
   with 30+ provider dependencies and no published library-compatibility contract.
-- **Plugin content layer (declared but inert):** manifest v2 validates and grants
+- **Plugin content layer (declared but inert):** *(Superseded: all 9 manifest surfaces — tools, resources, instructions, commands, skills, agents, hooks, LSP, and prompt sections — are now consumed in `crates/aox-api/src/plugin_contrib.rs`.)* manifest v2 validates and grants
   commands, skills, agents, hooks, LSP, and prompt sections, but only MCP
   tools/resources/instructions are mounted. Six of nine plugin surfaces have no consumer.
   (`crates/aox-plugin/src/manifest.rs:113-160`; `docs/p8-plugin-host.md:157-161`.)
@@ -289,7 +298,7 @@ normal deny-first approval pipeline. Any language can be a plugin. MCP is the st
 extension surface but not complete: no sampling, roots, server mode, legacy SSE, or
 server-removal API, and prompts are model tools rather than slash commands.
 
-**Does not work today.** Contributed commands, skills, agents, hooks, LSP servers, and
+**Does not work today.** *(Partially superseded: all 9 plugin manifest surfaces, Ed25519 signature verification, bounded HTTPS/local marketplace index, per-surface TUI grant editor, and MCP `sampling`/`roots`/`elicitation`/HTTP/WebSocket/OAuth are now implemented; project-scoped enablement remains intentionally disallowed.)* Contributed commands, skills, agents, hooks, LSP servers, and
 prompt sections are validated, granted, counted, and displayed but never loaded; a plugin
 package cannot deliver those content surfaces. There is no in-process code loading, hot
 reload, UI panel, project-scoped enablement, signature/publisher identity, remote registry,

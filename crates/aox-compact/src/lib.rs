@@ -14,9 +14,9 @@ pub use estimate::{
     static_tokens, system_message_tokens,
 };
 pub use plan::{
-    plan_compaction, prune_candidates, prune_content, prune_tool_results, CompactionPlan,
-    PrunedToolResult, KEEP_RECENT_TOOL_RESULTS, PRUNE_HEAD_CHARS, PRUNE_MARKER, PRUNE_TAIL_CHARS,
-    PRUNE_THRESHOLD_CHARS,
+    group_by_api_round, plan_compaction, prune_candidates, prune_content, prune_tool_results,
+    CompactionPlan, PrunedToolResult, KEEP_RECENT_TOOL_RESULTS, PRUNE_HEAD_CHARS, PRUNE_MARKER,
+    PRUNE_TAIL_CHARS, PRUNE_THRESHOLD_CHARS,
 };
 pub use policy::{
     context_tokens, last_usage_anchor, CompactionPolicy, ContextEstimate, ContextEstimator,

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use aox_types::{
     ErrorCode, MessageId, ScheduleDeliveryReceipt, ScheduleDeliveryRecord, ScheduleError,
-    ScheduleStatus, ScheduleTarget, ScheduleTiming, ScheduleView, SCHEDULE_HISTORY_DAYS,
+    ScheduleStatus, ScheduleTarget, ScheduleTiming, ScheduleView, SessionId, SCHEDULE_HISTORY_DAYS,
     SCHEDULE_HISTORY_RECORDS,
 };
 use fs2::FileExt;
@@ -13,12 +13,28 @@ use crate::timing::format_instant;
 
 const STORE_VERSION: u32 = 1;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScheduleOpenMode {
+    #[default]
+    Exclusive,
+    TakeoverIfStale,
+    ReadOnly,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleOwner {
+    pub pid: u32,
+    pub started_at_ms: i64,
+}
+
 /// A delivery reserved before it is attempted, so a retry reuses the same
-/// message identity and the target inbox can deduplicate it.
+/// message identity and target session identity and the inbox can deduplicate it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PendingDelivery {
     pub occurrence_at_ms: i64,
     pub message_id: MessageId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<SessionId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,9 +123,95 @@ struct StoreFile {
     tasks: Vec<StoredTask>,
 }
 
+pub(crate) fn owner_path(path: &Path) -> PathBuf {
+    path.with_extension("owner.json")
+}
+
+pub(crate) fn read_owner(path: &Path) -> Option<ScheduleOwner> {
+    let bytes = std::fs::read(owner_path(path)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn remove_owner(path: &Path) {
+    let _ = std::fs::remove_file(owner_path(path));
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|out| {
+                if !out.status.success() {
+                    return true;
+                }
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                stdout.contains(&format!("\"{pid}\""))
+            })
+    }
+}
+
+fn open_lock_file(lock_path: &Path) -> Result<std::fs::File, ScheduleError> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|error| {
+            ScheduleError::new(
+                ErrorCode::ScheduleStore,
+                format!("cannot open {}: {error}", lock_path.display()),
+            )
+        })
+}
+
+fn owner_conflict(path: &Path, error: impl std::fmt::Display) -> ScheduleError {
+    let owner_detail = read_owner(path)
+        .map(|owner| {
+            format!(
+                " (owner pid {}, started_at_ms {})",
+                owner.pid, owner.started_at_ms
+            )
+        })
+        .unwrap_or_default();
+    ScheduleError::new(
+        ErrorCode::ScheduleStore,
+        format!(
+            "another process owns the schedule store {}{owner_detail}: {error}",
+            path.display()
+        ),
+    )
+}
+
 /// Takes the store's lifetime owner lock. A second process fails closed
 /// instead of loading and firing the same durable tasks twice.
-pub(crate) fn acquire_lock(path: &Path) -> Result<std::fs::File, ScheduleError> {
+pub(crate) fn acquire_lock(
+    path: &Path,
+    mode: ScheduleOpenMode,
+    started_at_ms: i64,
+) -> Result<std::fs::File, ScheduleError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             ScheduleError::new(
@@ -119,27 +221,41 @@ pub(crate) fn acquire_lock(path: &Path) -> Result<std::fs::File, ScheduleError> 
         })?;
     }
     let lock_path = path.with_extension("lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| {
-            ScheduleError::new(
-                ErrorCode::ScheduleStore,
-                format!("cannot open {}: {error}", lock_path.display()),
-            )
-        })?;
-    file.try_lock_exclusive().map_err(|error| {
-        ScheduleError::new(
-            ErrorCode::ScheduleStore,
-            format!(
-                "another process owns the schedule store {}: {error}",
-                path.display()
-            ),
-        )
-    })?;
+    let mut file = open_lock_file(&lock_path)?;
+    if let Err(error) = file.try_lock_exclusive() {
+        if mode != ScheduleOpenMode::TakeoverIfStale {
+            return Err(owner_conflict(path, error));
+        }
+        if let Some(owner) = read_owner(path) {
+            if is_pid_alive(owner.pid) {
+                return Err(owner_conflict(path, error));
+            }
+        }
+        drop(file);
+        let stale_path = lock_path.with_extension(format!("lock.stale.{}", std::process::id()));
+        if std::fs::rename(&lock_path, &stale_path).is_ok() {
+            let _ = std::fs::remove_file(&stale_path);
+        } else {
+            let _ = std::fs::remove_file(&lock_path);
+        }
+        file = open_lock_file(&lock_path)?;
+        if let Err(retry_error) = file.try_lock_exclusive() {
+            return Err(owner_conflict(path, retry_error));
+        }
+    }
+    if let Some(owner) = read_owner(path) {
+        if mode == ScheduleOpenMode::Exclusive && is_pid_alive(owner.pid) {
+            return Err(owner_conflict(path, "owner marker is still active"));
+        }
+        remove_owner(path);
+    }
+    let owner = ScheduleOwner {
+        pid: std::process::id(),
+        started_at_ms,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&owner) {
+        let _ = std::fs::write(owner_path(path), bytes);
+    }
     Ok(file)
 }
 

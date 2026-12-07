@@ -136,12 +136,16 @@ impl PluginGrant {
 #[derive(Clone, Debug)]
 pub struct PluginRegistry {
     root: PathBuf,
+    user_only: bool,
 }
 
 impl PluginRegistry {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            user_only: false,
+        }
     }
 
     #[must_use]
@@ -278,6 +282,12 @@ impl PluginRegistry {
 
     /// Enables an installed plugin with an explicit capability grant.
     pub fn enable(&self, id: &str, grant: PluginGrant) -> Result<TrustedPlugin, PluginError> {
+        if self.user_only {
+            return Err(PluginError::Registry(
+                "workspace-local plugin activation is disabled; install plugins in the user registry"
+                    .to_string(),
+            ));
+        }
         self.with_registry(|file| {
             let entry = file
                 .plugins
@@ -334,6 +344,12 @@ impl PluginRegistry {
     }
 
     pub fn load(&self, id: &str) -> Result<TrustedPlugin, PluginError> {
+        if self.user_only {
+            return Err(PluginError::Registry(
+                "workspace-local plugin activation is disabled; install plugins in the user registry"
+                    .to_string(),
+            ));
+        }
         let file = self.read_file()?;
         let entry = file
             .plugins
@@ -355,6 +371,9 @@ impl PluginRegistry {
     }
 
     pub fn load_enabled(&self) -> Result<Vec<TrustedPlugin>, PluginError> {
+        if self.user_only {
+            return Ok(Vec::new());
+        }
         let file = self.read_file()?;
         let mut plugins = Vec::new();
         for (id, entry) in &file.plugins {
@@ -508,16 +527,27 @@ impl PluginRegistry {
         let data = serde_json::to_vec_pretty(file)
             .map_err(|error| PluginError::Registry(error.to_string()))?;
         let path = self.path();
-        let temporary = self.root.join(format!("{REGISTRY_FILE}.tmp"));
-        fs::write(&temporary, &data)
-            .map_err(|error| PluginError::Registry(format!("failed to write registry: {error}")))?;
-        fs::rename(&temporary, &path).or_else(|_| {
-            fs::write(&path, &data).map_err(|error| {
-                PluginError::Registry(format!("failed to replace registry: {error}"))
+        let temporary = self
+            .root
+            .join(format!("{REGISTRY_FILE}.tmp-{}", std::process::id()));
+        {
+            let mut f = fs::File::create(&temporary).map_err(|error| {
+                PluginError::Registry(format!("failed to write registry: {error}"))
             })?;
+            std::io::Write::write_all(&mut f, &data).map_err(|error| {
+                PluginError::Registry(format!("failed to write registry: {error}"))
+            })?;
+            f.sync_all().map_err(|error| {
+                PluginError::Registry(format!("failed to sync registry: {error}"))
+            })?;
+        }
+        if let Err(error) = fs::rename(&temporary, &path) {
             let _ = fs::remove_file(&temporary);
-            Ok(())
-        })
+            return Err(PluginError::Registry(format!(
+                "failed to replace registry: {error}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -731,4 +761,15 @@ pub fn default_plugin_registry() -> Option<PluginRegistry> {
         ));
     }
     None
+}
+
+/// Returns the workspace-local plugin registry under `<workspace>/.aox/plugins`.
+/// Activation is disabled on workspace-local registries; plugins are only
+/// activated from the user registry.
+#[must_use]
+pub fn project_plugin_registry(workspace: &Path) -> PluginRegistry {
+    PluginRegistry {
+        root: workspace.join(".aox/plugins"),
+        user_only: true,
+    }
 }

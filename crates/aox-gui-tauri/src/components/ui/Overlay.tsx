@@ -129,6 +129,8 @@ export function Popover({
   side = 'top',
   sideOffset = 8,
   className,
+  ariaLabel,
+  onEscapeKeyDown,
 }: {
   trigger: ReactNode
   children: ReactNode
@@ -138,6 +140,8 @@ export function Popover({
   side?: 'top' | 'right' | 'bottom' | 'left'
   sideOffset?: number
   className?: string
+  ariaLabel?: string
+  onEscapeKeyDown?: (event: KeyboardEvent) => void
 }) {
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={onOpenChange} modal={false}>
@@ -145,6 +149,8 @@ export function Popover({
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content
           data-ui="popover"
+          aria-label={ariaLabel}
+          onEscapeKeyDown={onEscapeKeyDown}
           align={align}
           side={side}
           sideOffset={sideOffset}

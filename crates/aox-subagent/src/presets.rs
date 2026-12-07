@@ -15,11 +15,11 @@ pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 pub const MAX_PROMPT_BYTES: usize = 16_000;
 pub const MAX_TOOLS: usize = 32;
-pub const MAX_PRESET_STEPS: u32 = 32;
-pub const DEFAULT_CHILD_STEPS: u32 = 8;
+pub const MAX_PRESET_STEPS: u32 = 200;
+pub const DEFAULT_CHILD_STEPS: u32 = 50;
 
 /// A reusable child-agent configuration selected through the `task` tool.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AgentPreset {
     pub name: String,
     pub description: String,
@@ -29,12 +29,26 @@ pub struct AgentPreset {
     pub tools: Option<Vec<String>>,
     pub disallowed_tools: Vec<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub permission_mode: Option<PermissionMode>,
     pub max_steps: Option<u32>,
     /// Enables workspace write tools (still subject to `tools`).
     pub workspace_write: bool,
     /// Shell command prefixes the child may run; empty disables shell.
     pub shell_prefixes: Vec<String>,
+    /// Optional preset names this child may delegate to; `None` permits all
+    /// capability-compatible presets.
+    pub allowed_agent_presets: Option<Vec<String>>,
+    /// Optional skill names available to this child, intersected with the
+    /// parent's discovered skill registry.
+    pub skills: Option<Vec<String>>,
+    /// Optional MCP server names available to this child, intersected with the
+    /// parent's configured servers.
+    pub mcp_servers: Option<Vec<String>>,
+    /// Optional hook ids inherited from the parent hook configuration.
+    pub hooks: Option<Vec<String>>,
+    /// Optional plugin prompt section names inherited from the parent session.
+    pub prompt_sections: Option<Vec<String>>,
 }
 
 impl AgentPreset {
@@ -66,6 +80,18 @@ impl AgentCatalog {
     /// capabilities. A read-only child can only launch read-only presets.
     #[must_use]
     pub fn restrict_capabilities(&self, allow_write: bool, allow_shell: bool) -> Self {
+        self.restrict_delegation(allow_write, allow_shell, None)
+    }
+
+    /// Presets a child may delegate to, intersected with both effective
+    /// capabilities and an optional preset allowlist.
+    #[must_use]
+    pub fn restrict_delegation(
+        &self,
+        allow_write: bool,
+        allow_shell: bool,
+        allowed_presets: Option<&[String]>,
+    ) -> Self {
         Self {
             presets: self
                 .presets
@@ -73,6 +99,11 @@ impl AgentCatalog {
                 .filter(|preset| {
                     (!preset.workspace_write || allow_write)
                         && (preset.shell_prefixes.is_empty() || allow_shell)
+                        && allowed_presets.is_none_or(|allowed| {
+                            allowed
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(&preset.name))
+                        })
                 })
                 .cloned()
                 .collect(),
@@ -204,7 +235,13 @@ impl AgentCatalog {
 }
 
 fn builtin_names() -> &'static [&'static str] {
-    &["explore", "review", "plan", "coordinator"]
+    &[
+        "explore",
+        "review",
+        "plan",
+        "coordinator",
+        "general-purpose",
+    ]
 }
 
 fn builtin_presets() -> Vec<AgentPreset> {
@@ -228,6 +265,8 @@ fn builtin_presets() -> Vec<AgentPreset> {
             max_steps: None,
             workspace_write: false,
             shell_prefixes: Vec::new(),
+            allowed_agent_presets: None,
+            ..AgentPreset::default()
         },
         AgentPreset {
             name: "review".to_string(),
@@ -248,6 +287,8 @@ fn builtin_presets() -> Vec<AgentPreset> {
             max_steps: None,
             workspace_write: false,
             shell_prefixes: Vec::new(),
+            allowed_agent_presets: None,
+            ..AgentPreset::default()
         },
         AgentPreset {
             name: "plan".to_string(),
@@ -268,6 +309,8 @@ fn builtin_presets() -> Vec<AgentPreset> {
             max_steps: None,
             workspace_write: false,
             shell_prefixes: Vec::new(),
+            allowed_agent_presets: None,
+            ..AgentPreset::default()
         },
         AgentPreset {
             name: "coordinator".to_string(),
@@ -285,6 +328,28 @@ fn builtin_presets() -> Vec<AgentPreset> {
             max_steps: None,
             workspace_write: false,
             shell_prefixes: Vec::new(),
+            allowed_agent_presets: None,
+            ..AgentPreset::default()
+        },
+        AgentPreset {
+            name: "general-purpose".to_string(),
+            description:
+                "General-purpose agent for complex tasks, code edits, and command execution"
+                    .to_string(),
+            prompt: "You are a general-purpose subagent. Use the available read, search, edit, \
+                     write, and shell tools to complete the delegated task thoroughly, verify \
+                     your changes, and respond with a concise report of what was done and any \
+                     key findings."
+                .to_string(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: None,
+            permission_mode: None,
+            max_steps: Some(100),
+            workspace_write: true,
+            shell_prefixes: vec!["*".to_string()],
+            allowed_agent_presets: None,
+            ..AgentPreset::default()
         },
     ]
 }
@@ -347,6 +412,10 @@ fn parse_preset(path: &Path, text: &str) -> Option<AgentPreset> {
     let model = frontmatter_value(frontmatter, &["model"])
         .filter(|model| !model.is_empty())
         .map(ToString::to_string);
+    let effort = frontmatter_value(frontmatter, &["effort"])
+        .map(str::trim)
+        .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "max"))
+        .map(ToString::to_string);
     let permission_mode = match frontmatter_value(frontmatter, &["mode", "permission_mode"]) {
         Some(value) => Some(PermissionMode::parse(value)?),
         None => None,
@@ -374,6 +443,31 @@ fn parse_preset(path: &Path, text: &str) -> Option<AgentPreset> {
     {
         return None;
     }
+    let allowed_agent_presets = frontmatter_value(
+        frontmatter,
+        &["agents", "allowed_agent_presets", "allowed-agent-presets"],
+    )
+    .map(parse_list);
+    if allowed_agent_presets.as_ref().is_some_and(|list| {
+        list.len() > MAX_PRESETS
+            || list
+                .iter()
+                .any(|name| !valid_name(&name.to_ascii_lowercase()))
+    }) {
+        return None;
+    }
+    let skills = frontmatter_value(frontmatter, &["skills"]).map(parse_list);
+    let mcp_servers = frontmatter_value(
+        frontmatter,
+        &["mcp_servers", "mcp-servers", "mcpServers", "mcp"],
+    )
+    .map(parse_list);
+    let hooks = frontmatter_value(frontmatter, &["hooks"]).map(parse_list);
+    let prompt_sections = frontmatter_value(
+        frontmatter,
+        &["prompt_sections", "prompt-sections", "sections"],
+    )
+    .map(parse_list);
     Some(AgentPreset {
         name,
         description: description.chars().take(MAX_DESCRIPTION_CHARS).collect(),
@@ -381,10 +475,16 @@ fn parse_preset(path: &Path, text: &str) -> Option<AgentPreset> {
         tools,
         disallowed_tools,
         model,
+        effort,
         permission_mode,
         max_steps,
         workspace_write,
         shell_prefixes,
+        allowed_agent_presets,
+        skills,
+        mcp_servers,
+        hooks,
+        prompt_sections,
     })
 }
 
@@ -433,13 +533,30 @@ fn parse_list(value: &str) -> Vec<String> {
 }
 
 fn split_frontmatter(text: &str) -> (&str, &str) {
-    let Some(rest) = text.strip_prefix("---\n") else {
+    let rest = if let Some(rest) = text.strip_prefix("---\r\n") {
+        rest
+    } else if let Some(rest) = text.strip_prefix("---\n") {
+        rest
+    } else {
         return ("", text);
     };
-    let Some(end) = rest.find("\n---") else {
-        return ("", text);
+    let end = match (rest.find("\r\n---"), rest.find("\n---")) {
+        (Some(crlf), Some(lf)) => {
+            if crlf <= lf {
+                (crlf, 5)
+            } else {
+                (lf, 4)
+            }
+        }
+        (Some(crlf), None) => (crlf, 5),
+        (None, Some(lf)) => (lf, 4),
+        (None, None) => return ("", text),
     };
-    (&rest[..end], rest[end + 4..].trim_start_matches('\n'))
+    let after = &rest[end.0 + end.1..];
+    if !after.is_empty() && !after.starts_with('\n') && !after.starts_with("\r\n") {
+        return ("", text);
+    }
+    (&rest[..end.0], after.trim_start_matches(['\r', '\n']))
 }
 
 fn user_agents_root() -> Option<PathBuf> {
@@ -488,6 +605,15 @@ mod tests {
         assert!(catalog.get("review").is_some());
         assert!(catalog.get("plan").is_some());
         assert!(catalog.get("coordinator").is_some());
+        let gp = catalog
+            .get("general-purpose")
+            .expect("general-purpose builtin");
+        assert!(gp.workspace_write);
+        assert_eq!(gp.shell_prefixes, vec!["*".to_string()]);
+        assert!(gp.disallowed_tools.is_empty());
+        assert_eq!(gp.max_steps, Some(100));
+        assert_eq!(DEFAULT_CHILD_STEPS, 50);
+        assert_eq!(MAX_PRESET_STEPS, 200);
         let audit = catalog.get("audit").expect("project preset");
         assert_eq!(audit.description, "Audit \"the module\"");
         assert_eq!(audit.model.as_deref(), Some("claude-sonnet-5-5"));
@@ -579,6 +705,7 @@ mod tests {
             max_steps: None,
             workspace_write: false,
             shell_prefixes: Vec::new(),
+            ..AgentPreset::default()
         });
         assert_ne!(catalog.get("explore").unwrap().description, "Replacement");
         catalog.push(AgentPreset {
@@ -592,6 +719,7 @@ mod tests {
             max_steps: None,
             workspace_write: false,
             shell_prefixes: Vec::new(),
+            ..AgentPreset::default()
         });
         assert_eq!(catalog.get("plugin-agent").unwrap().prompt, "Work.");
         assert!(catalog

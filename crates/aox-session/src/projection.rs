@@ -290,6 +290,19 @@ impl Projection for UsageProjection {
                 self.last = Some(*usage);
                 self.attempts = self.attempts.saturating_add(1);
             }
+            SessionEventData::Custom { type_name, payload }
+                if type_name == "aox.mcp.sampling"
+                    && payload.get("status").and_then(Value::as_str) == Some("completed") =>
+            {
+                if let Some(usage) = payload
+                    .get("usage")
+                    .and_then(|value| serde_json::from_value::<TokenUsage>(value.clone()).ok())
+                {
+                    self.total.merge(usage);
+                    self.last = Some(usage);
+                    self.attempts = self.attempts.saturating_add(1);
+                }
+            }
             SessionEventData::TurnEnd { .. } => {
                 for (_, usage) in std::mem::take(&mut self.pending) {
                     self.total.merge(usage);
@@ -799,12 +812,37 @@ impl Projection for ModelSelectionProjection {
 
 /// Counts automatic policy decisions and keeps the latest one for the
 /// diagnostics surface.
+const MAX_POLICY_AUDIT_ENTRIES: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PolicyDecisionEntry {
+    pub seq: aox_types::EventSeq,
+    pub time: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<aox_types::TurnId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<aox_types::StepId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<aox_types::ToolCallId>,
+    pub tool: String,
+    pub outcome: crate::event::PolicyOutcome,
+    pub mode: aox_types::PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct PolicyAuditProjection {
     allows: u64,
     asks: u64,
     denies: u64,
     last: Option<Value>,
+    by_source: std::collections::BTreeMap<String, u64>,
+    entries: Vec<PolicyDecisionEntry>,
 }
 
 impl PolicyAuditProjection {
@@ -821,6 +859,16 @@ impl PolicyAuditProjection {
     #[must_use]
     pub fn denies(&self) -> u64 {
         self.denies
+    }
+
+    #[must_use]
+    pub fn by_source(&self) -> &std::collections::BTreeMap<String, u64> {
+        &self.by_source
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[PolicyDecisionEntry] {
+        &self.entries
     }
 }
 
@@ -844,6 +892,10 @@ impl Projection for PolicyAuditProjection {
             mode,
             rule,
             signals,
+            call_id,
+            turn,
+            step,
+            source,
         } = &event.data
         else {
             return;
@@ -853,12 +905,38 @@ impl Projection for PolicyAuditProjection {
             crate::event::PolicyOutcome::Ask => self.asks = self.asks.saturating_add(1),
             crate::event::PolicyOutcome::Deny => self.denies = self.denies.saturating_add(1),
         }
+        let source_key = source
+            .clone()
+            .unwrap_or_else(|| format!("mode:{}", mode.as_str()));
+        *self.by_source.entry(source_key).or_insert(0) += 1;
+        let entry = PolicyDecisionEntry {
+            seq: event.seq,
+            time: event.time,
+            turn: *turn,
+            step: *step,
+            call_id: call_id.clone(),
+            tool: tool.clone(),
+            outcome: *outcome,
+            mode: *mode,
+            source: source.clone(),
+            rule: rule.clone(),
+            signals: signals.clone(),
+        };
+        if self.entries.len() >= MAX_POLICY_AUDIT_ENTRIES {
+            let drain = self.entries.len() - MAX_POLICY_AUDIT_ENTRIES + 1;
+            self.entries.drain(..drain);
+        }
+        self.entries.push(entry);
         self.last = Some(json!({
             "tool": tool,
             "outcome": outcome,
             "mode": mode,
+            "source": source,
             "rule": rule,
             "signals": signals,
+            "call_id": call_id,
+            "turn": turn,
+            "step": step,
         }));
     }
 
@@ -867,6 +945,8 @@ impl Projection for PolicyAuditProjection {
             "allows": self.allows,
             "asks": self.asks,
             "denies": self.denies,
+            "by_source": self.by_source,
+            "entries": self.entries,
             "last": self.last,
         })
     }
@@ -911,5 +991,296 @@ impl Projection for WorkingDirectoryProjection {
 
     fn snapshot(&self) -> Value {
         json!({"cwd": self.cwd})
+    }
+}
+
+const MAX_LIFECYCLE_ENTRIES: usize = 128;
+
+/// Log-derived lifecycle timeline entry for jobs, teams, and schedules.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LifecycleEntry {
+    pub seq: EventSeq,
+    pub time: i64,
+    pub source: String,
+    pub action: String,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Folds `aox.job`, `aox.team`, and `aox.schedule` custom events from the
+/// authoritative session log so the timeline survives replay and resume.
+#[derive(Default)]
+pub struct LifecycleProjection {
+    entries: Vec<LifecycleEntry>,
+    total: u64,
+}
+
+impl LifecycleProjection {
+    #[must_use]
+    pub fn entries(&self) -> &[LifecycleEntry] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+}
+
+impl Projection for LifecycleProjection {
+    fn key(&self) -> &str {
+        "lifecycle"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn apply(&mut self, event: &SessionEvent) {
+        let SessionEventData::Custom { type_name, payload } = &event.data else {
+            return;
+        };
+        let Some(source) = (match type_name.as_str() {
+            "aox.job" => Some("job"),
+            "aox.team" => Some("team"),
+            "aox.schedule" => Some("schedule"),
+            _ => None,
+        }) else {
+            return;
+        };
+        let entry = lifecycle_entry(event.seq, event.time, source, payload);
+        self.total = self.total.saturating_add(1);
+        if self.entries.len() >= MAX_LIFECYCLE_ENTRIES {
+            let drain = self.entries.len() + 1 - MAX_LIFECYCLE_ENTRIES;
+            self.entries.drain(..drain);
+        }
+        self.entries.push(entry);
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({
+            "total": self.total,
+            "entries": self.entries,
+        })
+    }
+}
+
+fn lifecycle_entry(seq: EventSeq, time: i64, source: &str, payload: &Value) -> LifecycleEntry {
+    let action = payload
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("event")
+        .to_string();
+    let status = payload
+        .get("status")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let subject = match source {
+        "job" => payload
+            .get("label")
+            .or_else(|| payload.get("job_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("job")
+            .to_string(),
+        "schedule" => payload
+            .get("title")
+            .or_else(|| payload.get("schedule_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("schedule")
+            .to_string(),
+        "team" => payload
+            .get("task_id")
+            .or_else(|| payload.get("to"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| {
+                payload
+                    .get("request_id")
+                    .and_then(Value::as_u64)
+                    .map(|id| format!("request-{id}"))
+            })
+            .unwrap_or_else(|| "board".to_string()),
+        _ => source.to_string(),
+    };
+    let detail = match source {
+        "job" => {
+            let mut parts = Vec::new();
+            if let Some(kind) = payload.get("kind").and_then(Value::as_str) {
+                parts.push(kind.to_string());
+            }
+            if let Some(code) = payload.get("exit_code").and_then(Value::as_i64) {
+                parts.push(format!("exit={code}"));
+            }
+            if let Some(progress) = payload.get("progress").and_then(Value::as_str) {
+                parts.push(progress.to_string());
+            }
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        }
+        "team" => {
+            let mut parts = Vec::new();
+            if let (Some(from), Some(to)) = (
+                payload.get("from").and_then(Value::as_str),
+                payload.get("to").and_then(Value::as_str),
+            ) {
+                parts.push(format!("{from} -> {to}"));
+            }
+            if let Some(owner) = payload.get("owner").and_then(Value::as_str) {
+                parts.push(format!("owner={owner}"));
+            }
+            if let Some(version) = payload.get("version").and_then(Value::as_u64) {
+                parts.push(format!("v{version}"));
+            }
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        }
+        "schedule" => payload
+            .get("scheduled_at_ms")
+            .and_then(Value::as_i64)
+            .map(|at| format!("at={at}")),
+        _ => None,
+    };
+    LifecycleEntry {
+        seq,
+        time,
+        source: source.to_string(),
+        action,
+        subject,
+        status,
+        detail,
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::event::NewSessionEvent;
+
+    #[test]
+    fn lifecycle_projection_folds_job_team_and_schedule_events() {
+        let mut projection = LifecycleProjection::default();
+        let events = [
+            SessionEvent::materialize_at(
+                NewSessionEvent::new(SessionEventData::Custom {
+                    type_name: "aox.job".to_string(),
+                    payload: json!({
+                        "action": "started",
+                        "job_id": "j1",
+                        "kind": "shell",
+                        "label": "cargo test",
+                        "status": "running"
+                    }),
+                }),
+                EventSeq::new(1),
+                100,
+            ),
+            SessionEvent::materialize_at(
+                NewSessionEvent::new(SessionEventData::Custom {
+                    type_name: "aox.team".to_string(),
+                    payload: json!({
+                        "action": "task_claimed",
+                        "task_id": "t1",
+                        "owner": "worker",
+                        "version": 2
+                    }),
+                }),
+                EventSeq::new(2),
+                200,
+            ),
+            SessionEvent::materialize_at(
+                NewSessionEvent::new(SessionEventData::Custom {
+                    type_name: "aox.schedule".to_string(),
+                    payload: json!({
+                        "action": "created",
+                        "schedule_id": "s1",
+                        "title": "Check",
+                        "status": "active",
+                        "scheduled_at_ms": 500
+                    }),
+                }),
+                EventSeq::new(3),
+                300,
+            ),
+            SessionEvent::materialize_at(
+                NewSessionEvent::new(SessionEventData::Custom {
+                    type_name: "other.custom".to_string(),
+                    payload: json!({"action": "ignored"}),
+                }),
+                EventSeq::new(4),
+                400,
+            ),
+        ];
+        for event in &events {
+            projection.apply(event);
+        }
+        assert_eq!(projection.total(), 3);
+        assert_eq!(projection.entries().len(), 3);
+        assert_eq!(projection.entries()[0].source, "job");
+        assert_eq!(projection.entries()[0].subject, "cargo test");
+        assert_eq!(projection.entries()[1].source, "team");
+        assert_eq!(
+            projection.entries()[1].detail.as_deref(),
+            Some("owner=worker · v2")
+        );
+        assert_eq!(projection.entries()[2].source, "schedule");
+        assert_eq!(projection.entries()[2].subject, "Check");
+    }
+
+    #[test]
+    fn d6_policy_audit_projection_records_identity_and_source_breakdown() {
+        let mut projection = PolicyAuditProjection::default();
+        let ev1 = SessionEvent::materialize_at(
+            NewSessionEvent::new(SessionEventData::PolicyDecided {
+                tool: "shell".to_string(),
+                outcome: crate::event::PolicyOutcome::Ask,
+                mode: aox_types::PermissionMode::Auto,
+                rule: Some("shell(rm)".to_string()),
+                signals: vec!["rule.ask".to_string()],
+                call_id: Some(aox_types::ToolCallId::new("c1").unwrap()),
+                turn: Some(aox_types::TurnId::new(1)),
+                step: Some(aox_types::StepId::new(2)),
+                source: Some("rule:project".to_string()),
+            }),
+            EventSeq::new(1),
+            100,
+        );
+        let ev2 = SessionEvent::materialize_at(
+            NewSessionEvent::new(SessionEventData::PolicyDecided {
+                tool: "write_file".to_string(),
+                outcome: crate::event::PolicyOutcome::Deny,
+                mode: aox_types::PermissionMode::Plan,
+                rule: Some("plan mode blocks mutations".to_string()),
+                signals: vec!["mode:plan".to_string()],
+                call_id: Some(aox_types::ToolCallId::new("c2").unwrap()),
+                turn: Some(aox_types::TurnId::new(2)),
+                step: Some(aox_types::StepId::new(1)),
+                source: Some("plan".to_string()),
+            }),
+            EventSeq::new(2),
+            200,
+        );
+        projection.apply(&ev1);
+        projection.apply(&ev2);
+        assert_eq!(projection.asks(), 1);
+        assert_eq!(projection.denies(), 1);
+        assert_eq!(projection.by_source().get("rule:project"), Some(&1));
+        assert_eq!(projection.by_source().get("plan"), Some(&1));
+        assert_eq!(projection.entries().len(), 2);
+        assert_eq!(
+            projection.entries()[0]
+                .call_id
+                .as_ref()
+                .map(aox_types::ToolCallId::as_str),
+            Some("c1")
+        );
+        assert_eq!(
+            projection.entries()[1].turn,
+            Some(aox_types::TurnId::new(2))
+        );
     }
 }

@@ -135,15 +135,32 @@ impl ToolResultSpiller {
     }
 
     /// Plans aggregate-budget replacements, leaving results frozen by an
-    /// earlier request untouched. This keeps a replacement decision stable
-    /// once its text has been sent to the provider.
+    /// earlier request untouched and skipping excluded indices (such as
+    /// `read_file` whose own limit governs its output).
     #[must_use]
     pub fn plan_batch_with_state(
         &self,
         results: &[ToolResult],
         state: &ContentReplacementState,
     ) -> Vec<(usize, ToolResult)> {
-        let total: usize = results.iter().map(result_text_chars).sum();
+        self.plan_batch_filtered(results, state, &BTreeSet::new())
+    }
+
+    /// Plans aggregate-budget replacements within a single message group while
+    /// exempting `skip_indices` from both group budget summation and replacement.
+    #[must_use]
+    pub fn plan_batch_filtered(
+        &self,
+        results: &[ToolResult],
+        state: &ContentReplacementState,
+        skip_indices: &BTreeSet<usize>,
+    ) -> Vec<(usize, ToolResult)> {
+        let total: usize = results
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !skip_indices.contains(index))
+            .map(|(_, result)| result_text_chars(result))
+            .sum();
         if total <= self.policy.aggregate_chars {
             return Vec::new();
         }
@@ -158,7 +175,8 @@ impl ToolResultSpiller {
         rungs.dedup();
         let mut candidates = Vec::new();
         for (index, result) in results.iter().enumerate() {
-            if state.is_frozen(&result.call_id)
+            if skip_indices.contains(&index)
+                || state.is_frozen(&result.call_id)
                 || is_spilled(result)
                 || is_aggregate_replacement(result)
             {

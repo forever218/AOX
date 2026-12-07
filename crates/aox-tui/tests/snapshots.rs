@@ -1,8 +1,8 @@
 use aox_api::{
     AgentStatus, ApprovalId, ApprovalView, ContentBlock, ConversationView, CoreEvent,
-    DiagnosticsView, DiffKind, DiffLine, DiffView, ErrorCode, Message, Notice, PrunePreview,
-    RecoveryReport, SelectionView, SessionId, SessionSummary, StreamDelta, TokenUsage, ToolCallId,
-    ToolCardStatus, ToolCardView, TurnId,
+    DiagnosticsView, DiffKind, DiffLine, DiffView, ErrorCode, LifecycleEntry, Message, Notice,
+    PrunePreview, RecoveryReport, SelectionView, SessionId, SessionSummary, StreamDelta,
+    TokenUsage, ToolCallId, ToolCardStatus, ToolCardView, TurnId,
 };
 use aox_i18n::{I18n, Locale};
 use aox_tui::app::App;
@@ -216,6 +216,8 @@ fn snapshot_picker_and_prune() {
                 upstream_model: "claude-sonnet-5-5".to_string(),
                 reasoning_effort: Some("high".to_string()),
             }),
+            archived: false,
+            pinned: false,
         },
         SessionSummary {
             id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
@@ -231,6 +233,8 @@ fn snapshot_picker_and_prune() {
             delegation_depth: 0,
             interpretable: true,
             model: None,
+            archived: false,
+            pinned: false,
         },
     ];
     app.picker = Some(aox_tui::app::SessionPicker::default());
@@ -395,6 +399,7 @@ fn catalog() -> aox_api::ProviderCatalogView {
                 id: "work".to_string(),
                 display_name: "Work".to_string(),
                 kind: "anthropic".to_string(),
+                base_url: None,
                 auth: ProviderAuth::Credential,
                 status: ProviderStatus::Ready,
                 credential: CredentialInfo {
@@ -412,6 +417,7 @@ fn catalog() -> aox_api::ProviderCatalogView {
                 id: "local".to_string(),
                 display_name: "Local".to_string(),
                 kind: "openai-compatible".to_string(),
+                base_url: None,
                 auth: ProviderAuth::Credential,
                 status: ProviderStatus::CredentialMissing,
                 credential: CredentialInfo::default(),
@@ -483,6 +489,43 @@ fn snapshot_activity_jobs() {
         },
     }];
     insta::assert_snapshot!("activity_jobs", draw(&mut app, 100, 30));
+}
+
+#[test]
+fn snapshot_activity_timeline() {
+    let mut app = app();
+    app.open_activity(ActivityTab::Timeline);
+    app.timeline = vec![
+        LifecycleEntry {
+            seq: EventSeq::new(3),
+            time: 1_700_000_000_000,
+            source: "job".to_string(),
+            action: "started".to_string(),
+            subject: "cargo test --workspace".to_string(),
+            status: Some("running".to_string()),
+            detail: Some("shell".to_string()),
+        },
+        LifecycleEntry {
+            seq: EventSeq::new(4),
+            time: 1_700_000_001_000,
+            source: "team".to_string(),
+            action: "task_claimed".to_string(),
+            subject: "t1".to_string(),
+            status: None,
+            detail: Some("owner=worker · v2".to_string()),
+        },
+        LifecycleEntry {
+            seq: EventSeq::new(5),
+            time: 1_700_000_002_000,
+            source: "schedule".to_string(),
+            action: "created".to_string(),
+            subject: "nightly".to_string(),
+            status: Some("active".to_string()),
+            detail: Some("at=1700003600000".to_string()),
+        },
+    ];
+    app.timeline_selected = 2;
+    insta::assert_snapshot!("activity_timeline", draw(&mut app, 100, 30));
 }
 
 #[test]

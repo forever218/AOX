@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use aox_plugin::{
-    Market, MarketDependency, MarketIndex, MarketPlugin, MarketPolicy, MarketUserConfig,
-    MarketVersion, PluginGrant, PluginManifest, PluginRegistry, PluginSandbox,
+    sign_market_index, sign_market_version, Ed25519Signer, Market, MarketDependency, MarketIndex,
+    MarketPlugin, MarketPolicy, MarketUserConfig, MarketVersion, PluginGrant, PluginManifest,
+    PluginRegistry, PluginSandbox, TrustedPublisherKey,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -77,6 +78,7 @@ fn version_entry(
         } else {
             BTreeMap::new()
         },
+        ..MarketVersion::default()
     }
 }
 
@@ -119,6 +121,9 @@ impl MarketFixture {
             format: 1,
             title: "Test market".to_string(),
             description: None,
+            publisher: None,
+            key_id: None,
+            signature: None,
             plugins: vec![
                 MarketPlugin {
                     id: "base".to_string(),
@@ -150,7 +155,11 @@ impl MarketFixture {
     }
 
     fn market(&self, strict: bool) -> Market {
-        Market::load(&self.root.join("index.json"), MarketPolicy { strict }).unwrap()
+        Market::load(
+            &self.root.join("index.json"),
+            MarketPolicy::with_strict(strict),
+        )
+        .unwrap()
     }
 
     fn grant() -> PluginGrant {
@@ -255,12 +264,12 @@ fn strict_mode_requires_declared_digests() {
     .unwrap();
     assert!(Market::load(
         &fixture.root.join("index.json"),
-        MarketPolicy { strict: true },
+        MarketPolicy::with_strict(true),
     )
     .is_err());
     assert!(Market::load(
         &fixture.root.join("index.json"),
-        MarketPolicy { strict: false },
+        MarketPolicy::with_strict(false),
     )
     .is_ok());
 }
@@ -326,4 +335,242 @@ fn orphan_versions_are_collected_but_the_active_one_survives() {
     assert_eq!(active, "1.2.0");
     assert_eq!(versions, ["1.2.0", "1.1.0"]);
     assert!(!fixture.root.join("registry/packages/app/1.0.0").exists());
+}
+
+#[test]
+fn signed_market_verifies_publisher_key_and_rejects_tampering_or_revoked_keys() {
+    let fixture = MarketFixture::new();
+    let signer = Ed25519Signer::from_seed(&[7u8; 32]).unwrap();
+    let trusted_key = TrustedPublisherKey {
+        key_id: "key-1".to_string(),
+        publisher: "acme".to_string(),
+        public_key: signer.public_key_base64(),
+        revoked: false,
+    };
+
+    let mut index: MarketIndex =
+        serde_json::from_slice(&std::fs::read(fixture.root.join("index.json")).unwrap()).unwrap();
+    for plugin in &mut index.plugins {
+        let id = plugin.id.clone();
+        for version in &mut plugin.versions {
+            sign_market_version(&id, version, "acme", "key-1", &signer);
+        }
+    }
+    sign_market_index(&mut index, "acme", "key-1", &signer).unwrap();
+    let signed_path = fixture.root.join("signed-index.json");
+    std::fs::write(&signed_path, serde_json::to_vec_pretty(&index).unwrap()).unwrap();
+
+    let policy = MarketPolicy {
+        strict: true,
+        require_signature: true,
+        trusted_keys: vec![trusted_key.clone()],
+        allowed_publishers: vec!["acme".to_string()],
+        ..MarketPolicy::default()
+    };
+    let market = Market::load(&signed_path, policy.clone()).unwrap();
+    let installed = market.install(&fixture.registry, "app", "1.0.0").unwrap();
+    assert_eq!(installed, ["base", "app"]);
+
+    // Unsigned index fails closed when signature is required.
+    assert!(Market::load(&fixture.root.join("index.json"), policy.clone()).is_err());
+
+    // Revoked key fails closed.
+    let mut revoked_policy = policy.clone();
+    revoked_policy.trusted_keys[0].revoked = true;
+    assert!(Market::load(&signed_path, revoked_policy).is_err());
+
+    // Disallowed publisher fails closed.
+    let mut restricted_policy = policy.clone();
+    restricted_policy.allowed_publishers = vec!["other-org".to_string()];
+    assert!(Market::load(&signed_path, restricted_policy).is_err());
+
+    // Tampered title fails Ed25519 signature check even after deserialization.
+    let mut tampered = index;
+    tampered.title = "Evil Title".to_string();
+    let tampered_path = fixture.root.join("tampered-index.json");
+    std::fs::write(
+        &tampered_path,
+        serde_json::to_vec_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    assert!(Market::load(&tampered_path, policy).is_err());
+}
+
+#[tokio::test]
+async fn remote_http_market_fetches_verifies_updates_rolls_back_and_falls_back_offline() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let temp = TempDir::new().unwrap();
+    let signer = Ed25519Signer::from_seed(&[19u8; 32]).unwrap();
+    let trusted_key = TrustedPublisherKey {
+        key_id: "remote-1".to_string(),
+        publisher: "official".to_string(),
+        public_key: signer.public_key_base64(),
+        revoked: false,
+    };
+
+    let build_pkg = |version: &str, prompt_text: &str| {
+        let m = manifest("remote_demo", version, false);
+        let stage = temp.path().join(format!("stage-{version}"));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("plugin.json"), &m).unwrap();
+        std::fs::write(stage.join("prompt.md"), prompt_text).unwrap();
+        let (manifest_sha256, tree_sha256) = digests(&stage);
+        let mut entry = MarketVersion {
+            version: version.to_string(),
+            path: format!("pkgs/{version}"),
+            manifest_sha256: Some(manifest_sha256),
+            tree_sha256: Some(tree_sha256),
+            files: vec!["plugin.json".to_string(), "prompt.md".to_string()],
+            ..MarketVersion::default()
+        };
+        sign_market_version("remote_demo", &mut entry, "official", "remote-1", &signer);
+        (m, entry)
+    };
+
+    let (m100, v100) = build_pkg("1.0.0", "prompt v1\n");
+    let (m110, v110) = build_pkg("1.1.0", "prompt v2\n");
+    let mut index = MarketIndex {
+        format: 1,
+        title: "Remote Market".to_string(),
+        description: None,
+        publisher: None,
+        key_id: None,
+        signature: None,
+        plugins: vec![MarketPlugin {
+            id: "remote_demo".to_string(),
+            name: "Remote Demo".to_string(),
+            description: Some("Signed remote plugin".to_string()),
+            keywords: vec!["remote".to_string()],
+            versions: vec![v100, v110],
+        }],
+    };
+    sign_market_index(&mut index, "official", "remote-1", &signer).unwrap();
+    let index_json = serde_json::to_string(&index).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/market/index.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(index_json))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/market/pkgs/1.0.0/plugin.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(m100))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/market/pkgs/1.0.0/prompt.md"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("prompt v1\n"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/market/pkgs/1.1.0/plugin.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(m110))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/market/pkgs/1.1.0/prompt.md"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("prompt v2\n"))
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/market/index.json", server.uri());
+    let cache_dir = temp.path().join("cache");
+    let registry = PluginRegistry::new(temp.path().join("registry"));
+
+    // Plain http/private loopback must fail closed by default.
+    let strict_default = MarketPolicy {
+        strict: true,
+        require_signature: true,
+        trusted_keys: vec![trusted_key.clone()],
+        ..MarketPolicy::default()
+    };
+    assert!(Market::load_remote(&url, &cache_dir, strict_default).is_err());
+
+    let allowed_policy = MarketPolicy {
+        strict: true,
+        require_signature: true,
+        trusted_keys: vec![trusted_key],
+        allow_http: true,
+        allow_private_urls: true,
+        ..MarketPolicy::default()
+    };
+    let market = Market::load_remote(&url, &cache_dir, allowed_policy.clone()).unwrap();
+    market.install(&registry, "remote_demo", "1.0.0").unwrap();
+    let updated = market.update(&registry, "remote_demo").unwrap();
+    assert_eq!(updated, "1.1.0");
+    let rolled = market.rollback(&registry, "remote_demo").unwrap();
+    assert_eq!(rolled, "1.0.0");
+
+    // Offline cache fallback continues to verify signatures when server stops.
+    drop(server);
+    let offline = Market::load_remote(&url, &cache_dir, allowed_policy).unwrap();
+    assert_eq!(offline.search("Remote").len(), 1);
+}
+
+#[test]
+fn canonical_version_bytes_covers_dependencies_and_user_config() {
+    let fixture = MarketFixture::new();
+    let signer = Ed25519Signer::from_seed(&[9u8; 32]).unwrap();
+    let trusted_key = TrustedPublisherKey {
+        key_id: "k1".to_string(),
+        publisher: "acme".to_string(),
+        public_key: signer.public_key_base64(),
+        revoked: false,
+    };
+    let mut index: MarketIndex =
+        serde_json::from_slice(&std::fs::read(fixture.root.join("index.json")).unwrap()).unwrap();
+    for plugin in &mut index.plugins {
+        let id = plugin.id.clone();
+        for version in &mut plugin.versions {
+            sign_market_version(&id, version, "acme", "k1", &signer);
+        }
+    }
+    // Mutate dependencies after signing; verification must reject it.
+    index.plugins[1].versions[0]
+        .dependencies
+        .push(MarketDependency {
+            id: "evil".to_string(),
+            version: "9.9.9".to_string(),
+        });
+    sign_market_index(&mut index, "acme", "k1", &signer).unwrap();
+    let tampered_path = fixture.root.join("tampered-deps.json");
+    std::fs::write(&tampered_path, serde_json::to_vec_pretty(&index).unwrap()).unwrap();
+    let policy = MarketPolicy {
+        strict: true,
+        require_signature: true,
+        trusted_keys: vec![trusted_key],
+        ..MarketPolicy::default()
+    };
+    assert!(Market::load(&tampered_path, policy).is_err());
+}
+
+#[test]
+fn failed_reinstall_preserves_existing_installed_package() {
+    let fixture = MarketFixture::new();
+    let market = fixture.market(true);
+    market.install(&fixture.registry, "app", "1.0.0").unwrap();
+    let prompt_path = fixture.root.join("registry/packages/app/1.0.0/prompt.md");
+    assert_eq!(
+        std::fs::read_to_string(&prompt_path).unwrap(),
+        "app 1.0.0\n"
+    );
+
+    // Corrupt source index digest and try reinstalling 1.0.0; existing package must stay intact.
+    let mut index: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture.root.join("index.json")).unwrap())
+            .unwrap();
+    index["plugins"][1]["versions"][0]["tree_sha256"] = json!("0".repeat(64));
+    let bad_index = fixture.root.join("bad-index.json");
+    std::fs::write(&bad_index, serde_json::to_vec_pretty(&index).unwrap()).unwrap();
+    let bad_market = Market::load(&bad_index, MarketPolicy::with_strict(false)).unwrap();
+    assert!(bad_market
+        .install(&fixture.registry, "app", "1.0.0")
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(&prompt_path).unwrap(),
+        "app 1.0.0\n"
+    );
 }

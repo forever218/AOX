@@ -50,7 +50,8 @@ fn plan_keeps_the_retained_tail_and_system_head() {
     assert_eq!(plan.start, EventSeq::new(1));
     assert_eq!(plan.end, EventSeq::new(2));
     assert_eq!(plan.shadowed, vec![EventSeq::new(1), EventSeq::new(2)]);
-    assert_eq!(plan.prefix.len(), 2);
+    assert_eq!(plan.prefix.len(), 3);
+    assert_eq!(plan.prefix[0].role, MessageRole::System);
 }
 
 #[test]
@@ -209,4 +210,69 @@ fn non_ascii_text_is_estimated_at_one_token_per_character() {
     assert!(cjk > ascii * 3);
     let mixed = estimate_text(&format!("{}{}", "a".repeat(400), "中".repeat(100)));
     assert_eq!(mixed, 100 + 100 + 4);
+}
+
+#[test]
+fn small_context_windows_scale_trigger_and_blocking_tokens_proportionally() {
+    let policy = CompactionPolicy::default();
+    // 16_000 - 4_096 = 11_904 <= AUTO_COMPACT_BUFFER_TOKENS (13_000)
+    let effective = policy.effective_window(16_000, 4_096);
+    assert_eq!(effective, 11_904);
+    let trigger = policy.trigger_tokens(16_000, 4_096);
+    let blocking = policy.blocking_tokens(16_000, 4_096);
+    assert_eq!(trigger, effective * 80 / 100);
+    assert_eq!(blocking, effective * 95 / 100);
+    assert!(trigger >= 1);
+    assert!(trigger < blocking);
+    assert!(blocking < effective);
+
+    // Extreme small window (>= 2 effective) never saturates to 0.
+    assert_eq!(policy.trigger_tokens(2, 0), 1);
+    assert_eq!(policy.blocking_tokens(2, 0), 1);
+    assert_eq!(policy.trigger_tokens(0, 0), 0);
+    assert_eq!(policy.blocking_tokens(0, 0), 0);
+}
+
+#[test]
+fn plan_compaction_falls_back_when_single_giant_round_fills_history() {
+    let call_id = ToolCallId::new("call-giant").unwrap();
+    let mut a1 = Message::assistant("part 1", "mock", "mock-1");
+    let shared_id = a1.id;
+    a1.content.push(ContentBlock::ToolCall {
+        id: call_id.clone(),
+        name: "read_file".to_string(),
+        arguments: "{}".to_string(),
+    });
+    let tool = Message::new(
+        MessageRole::Tool,
+        aox_types::MessageSource::Tool { call_id },
+        vec![ContentBlock::text("x".repeat(40_000))],
+    );
+    let mut a2 = Message::assistant("part 2", "mock", "mock-1");
+    a2.id = shared_id;
+
+    let rows = vec![
+        row(0, MessageRole::System, vec![ContentBlock::text("system")]),
+        SurfaceRow {
+            seq: EventSeq::new(1),
+            message: a1,
+        },
+        SurfaceRow {
+            seq: EventSeq::new(2),
+            message: tool,
+        },
+        SurfaceRow {
+            seq: EventSeq::new(3),
+            message: a2,
+        },
+    ];
+    let plan = plan_compaction(&rows, 500).expect("single giant round should still plan");
+    assert_eq!(plan.start, EventSeq::new(1));
+    assert_eq!(plan.end, EventSeq::new(3));
+    assert_eq!(
+        plan.shadowed,
+        vec![EventSeq::new(1), EventSeq::new(2), EventSeq::new(3)]
+    );
+    assert!(plan.preserved_range.is_empty());
+    assert_eq!(plan.discovered_tools, vec!["read_file".to_string()]);
 }

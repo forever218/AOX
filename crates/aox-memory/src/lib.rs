@@ -10,9 +10,10 @@ mod session;
 pub use provider::{LocalMemory, MemoryProvider};
 
 pub use context::{
-    conditional_rule_messages, memory_index_messages, post_compact_messages,
-    project_instructions_body, recall_message, touched_paths, MEMORY_INDEX_SOURCE,
-    MEMORY_RECALL_SOURCE, RECENT_FILES_SOURCE, RULE_SOURCE_PREFIX,
+    conditional_rule_messages, memory_index_messages, memory_index_messages_for_trust,
+    post_compact_messages, post_compact_messages_for_trust, project_instructions_body,
+    recall_message, recall_message_excluding, surfaced_memories, touched_paths,
+    MEMORY_INDEX_SOURCE, MEMORY_RECALL_SOURCE, RECENT_FILES_SOURCE, RULE_SOURCE_PREFIX,
 };
 pub use instructions::{
     load_project_instructions, InstructionFile, Instructions, InstructionsError, MAX_INCLUDE_DEPTH,

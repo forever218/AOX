@@ -1,4 +1,5 @@
 //! Slash-command registry: typed prompt, local, and panel commands.
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -287,7 +288,10 @@ pub struct PromptInvocation {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ParsedCommand {
-    Builtin(Builtin),
+    Builtin {
+        builtin: Builtin,
+        args: String,
+    },
     Cd(String),
     AddDir(String),
     Plan(String),
@@ -557,18 +561,27 @@ impl CommandRegistry {
             .collect()
     }
 
-    /// Adds a command contributed by a plugin or MCP server. A name or alias
-    /// already present wins, so built-ins cannot be replaced.
-    pub fn push(&mut self, spec: CommandSpec) {
-        if self.commands.len() >= MAX_COMMANDS
-            || spec
-                .aliases
-                .iter()
-                .any(|alias| self.command(alias).is_some())
-            || self.command(&spec.name).is_some()
-        {
+    /// Adds a command contributed by a plugin or MCP server. A command whose
+    /// primary name collides with an existing entry is dropped; colliding
+    /// aliases are stripped while keeping the command.
+    pub fn push(&mut self, mut spec: CommandSpec) {
+        if self.commands.len() >= MAX_COMMANDS || self.command(&spec.name).is_some() {
             return;
         }
+        let mut seen = Vec::new();
+        let name = spec.name.clone();
+        spec.aliases.retain(|alias| {
+            if alias.eq_ignore_ascii_case(&name)
+                || self.command(alias).is_some()
+                || seen
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(alias))
+            {
+                return false;
+            }
+            seen.push(alias.clone());
+            true
+        });
         self.commands.push(spec);
     }
 
@@ -599,9 +612,10 @@ impl CommandRegistry {
             return ParsedCommand::Unknown(name.to_string());
         };
         match &command.action {
-            CommandAction::Local(LocalCommand::Builtin(builtin)) => {
-                ParsedCommand::Builtin(*builtin)
-            }
+            CommandAction::Local(LocalCommand::Builtin(builtin)) => ParsedCommand::Builtin {
+                builtin: *builtin,
+                args: args.to_string(),
+            },
             CommandAction::Prompt(prompt) => ParsedCommand::Prompt(PromptInvocation {
                 text: expand(&prompt.body, args),
                 allowed_tools: prompt.allowed_tools.clone(),
@@ -627,6 +641,20 @@ impl CommandRegistry {
                 let (_, body) = split_frontmatter(&text);
                 if body.trim().is_empty() {
                     return ParsedCommand::Unknown(command.name.clone());
+                }
+                if let Some(fresh) = aox_skills::Skill::from_markdown(path, &text) {
+                    if !fresh.user_invocable {
+                        return ParsedCommand::Unknown(command.name.clone());
+                    }
+                    return ParsedCommand::Skill {
+                        name: command.name.clone(),
+                        text: expand(truncate_utf8(body.trim(), MAX_BODY_BYTES).as_str(), args),
+                        allowed_tools: fresh.allowed_tools,
+                        model: fresh.model,
+                        effort: fresh.effort,
+                        fork: fresh.context == aox_skills::SkillContext::Fork,
+                        agent: fresh.agent,
+                    };
                 }
                 ParsedCommand::Skill {
                     name: command.name.clone(),
@@ -883,13 +911,42 @@ fn parse_list(value: &str) -> Vec<String> {
 }
 
 fn split_frontmatter(text: &str) -> (&str, &str) {
-    let Some(rest) = text.strip_prefix("---\n") else {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let rest = if let Some(rest) = text.strip_prefix("---\r\n") {
+        rest
+    } else if let Some(rest) = text.strip_prefix("---\n") {
+        rest
+    } else {
         return ("", text);
     };
-    let Some(end) = rest.find("\n---") else {
-        return ("", text);
-    };
-    (&rest[..end], rest[end + 4..].trim_start_matches('\n'))
+    if let Some(after) = strip_closing_fence(rest) {
+        return ("", after);
+    }
+    let mut offset = 0;
+    while let Some(pos) = rest[offset..].find("\n---") {
+        let fence_start = offset + pos + 1;
+        if let Some(after) = strip_closing_fence(&rest[fence_start..]) {
+            let fm = rest[..offset + pos].trim_end_matches('\r');
+            return (fm, after);
+        }
+        offset = fence_start + 3;
+    }
+    ("", text)
+}
+
+fn strip_closing_fence(rest: &str) -> Option<&str> {
+    let after_dashes = rest.strip_prefix("---")?;
+    let trimmed = after_dashes.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return Some("");
+    }
+    if let Some(body) = trimmed.strip_prefix("\r\n") {
+        return Some(body.trim_start_matches(['\r', '\n']));
+    }
+    if let Some(body) = trimmed.strip_prefix('\n') {
+        return Some(body.trim_start_matches(['\r', '\n']));
+    }
+    None
 }
 
 fn user_commands_root() -> Option<PathBuf> {
@@ -939,15 +996,45 @@ mod tests {
         let registry = CommandRegistry::builtins();
         assert_eq!(
             registry.parse("/compact"),
-            ParsedCommand::Builtin(Builtin::Compact)
+            ParsedCommand::Builtin {
+                builtin: Builtin::Compact,
+                args: String::new(),
+            }
+        );
+        assert_eq!(
+            registry.parse("/compact focus on tests"),
+            ParsedCommand::Builtin {
+                builtin: Builtin::Compact,
+                args: "focus on tests".to_string(),
+            }
         );
         assert_eq!(
             registry.parse("/rewind"),
-            ParsedCommand::Builtin(Builtin::Rewind)
+            ParsedCommand::Builtin {
+                builtin: Builtin::Rewind,
+                args: String::new(),
+            }
         );
         assert_eq!(
             registry.parse("  /model claude-opus-5-5"),
-            ParsedCommand::Builtin(Builtin::Model)
+            ParsedCommand::Builtin {
+                builtin: Builtin::Model,
+                args: "claude-opus-5-5".to_string(),
+            }
+        );
+        assert_eq!(
+            registry.parse("/permissions auto"),
+            ParsedCommand::Builtin {
+                builtin: Builtin::Permissions,
+                args: "auto".to_string(),
+            }
+        );
+        assert_eq!(
+            registry.parse("/mode plan"),
+            ParsedCommand::Builtin {
+                builtin: Builtin::Permissions,
+                args: "plan".to_string(),
+            }
         );
         assert_eq!(
             registry.parse("/nope"),
@@ -975,7 +1062,10 @@ mod tests {
         let registry = CommandRegistry::builtins();
         assert_eq!(
             registry.parse("/clear"),
-            ParsedCommand::Builtin(Builtin::New)
+            ParsedCommand::Builtin {
+                builtin: Builtin::New,
+                args: String::new(),
+            }
         );
         assert_eq!(
             registry.parse("/usage"),
@@ -1320,5 +1410,57 @@ mod selection_tests {
             .map(|command| command.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["beta", "alpha"]);
+    }
+
+    #[test]
+    fn crlf_frontmatter_skill_reload_and_alias_collision_work() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cmd_dir = temp.path().join(".aox/commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(
+            cmd_dir.join("win-cmd.md"),
+            "---\r\ndescription: Windows CRLF command\r\naliases: clear, win-alias\r\n---\r\nRun $ARGUMENTS.\r\n",
+        )
+        .unwrap();
+
+        let skill_dir = temp.path().join(".aox/skills/live");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_path,
+            "---\r\nname: live-skill\r\ndescription: Live\r\nmodel: model-a\r\n---\r\nOld body.\r\n",
+        )
+        .unwrap();
+
+        let registry = CommandRegistry::discover(temp.path(), true);
+        // Command kept even though `clear` alias collided with builtin `new`.
+        assert!(registry.command("win-cmd").is_some());
+        assert!(registry.command("win-alias").is_some());
+        assert_eq!(
+            registry.parse("/clear"),
+            ParsedCommand::Builtin {
+                builtin: Builtin::New,
+                args: String::new(),
+            }
+        );
+
+        // Edit SKILL.md on disk after discovery; parse() must reflect updated metadata.
+        std::fs::write(
+            &skill_path,
+            "---\r\nname: live-skill\r\ndescription: Live\r\nmodel: model-b\r\neffort: high\r\ncontext: fork\r\nagent: explorer\r\nallowed-tools: read_file\r\n---\r\nNew body $ARGUMENTS.\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            registry.parse("/live-skill target"),
+            ParsedCommand::Skill {
+                name: "live-skill".to_string(),
+                text: "New body target.".to_string(),
+                allowed_tools: vec!["read_file".to_string()],
+                model: Some("model-b".to_string()),
+                effort: Some("high".to_string()),
+                fork: true,
+                agent: Some("explorer".to_string()),
+            }
+        );
     }
 }

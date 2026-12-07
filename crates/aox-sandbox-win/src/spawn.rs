@@ -1,10 +1,10 @@
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
 };
@@ -34,7 +34,12 @@ use crate::win::Handle;
 const INFINITE: u32 = u32::MAX;
 const SW_HIDE: u16 = 0;
 
-pub fn run(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
+pub fn run(
+    token: HANDLE,
+    desktop_override: Option<&str>,
+    argv: &[String],
+    cwd: &Path,
+) -> Result<i32> {
     if argv.is_empty() {
         return Err(anyhow!("empty command"));
     }
@@ -42,10 +47,15 @@ pub fn run(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    if !requested.eq_ignore_ascii_case("powershell.exe") {
-        return Err(anyhow!("sandbox runner supports powershell.exe only"));
-    }
-    let application = powershell_application()?;
+    let application = if requested.eq_ignore_ascii_case("powershell.exe") {
+        powershell_application()?
+    } else if requested.eq_ignore_ascii_case("pwsh.exe") {
+        pwsh_application(Path::new(&argv[0]))?
+    } else {
+        return Err(anyhow!(
+            "sandbox runner supports pwsh.exe or powershell.exe only"
+        ));
+    };
     let application_wide: Vec<u16> = application
         .as_os_str()
         .encode_wide()
@@ -72,8 +82,16 @@ pub fn run(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
     let job = create_job()?;
     let mut pipes = Pipes::new()?;
 
+    let mut desktop_wide = desktop_override.map(|desk| {
+        desk.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    });
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: desktop_wide
+            .as_mut()
+            .map_or(PWSTR::null(), |buf| PWSTR(buf.as_mut_ptr())),
         dwFlags: STARTF_USESTDHANDLES,
         wShowWindow: SW_HIDE,
         hStdInput: pipes.stdin_read,
@@ -89,7 +107,7 @@ pub fn run(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
         CreateProcessAsUserW(
             Some(token),
             PCWSTR(application_wide.as_ptr()),
-            Some(windows::core::PWSTR(command_wide.as_mut_ptr())),
+            Some(PWSTR(command_wide.as_mut_ptr())),
             None,
             None,
             true,
@@ -116,6 +134,7 @@ pub fn run(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
     let thread_handle = match Handle::new(process.hThread) {
         Ok(handle) => handle,
         Err(error) => {
+            terminate(&process_handle, job.raw());
             pipes.close();
             return Err(error);
         }
@@ -135,8 +154,8 @@ pub fn run(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
     let stderr = pipes.take_stderr();
     let stdout = SendHandle(stdout);
     let stderr = SendHandle(stderr);
-    let stdout_reader = std::thread::spawn(move || read_all(stdout));
-    let stderr_reader = std::thread::spawn(move || read_all(stderr));
+    let stdout_reader = std::thread::spawn(move || forward_pipe(stdout, std::io::stdout()));
+    let stderr_reader = std::thread::spawn(move || forward_pipe(stderr, std::io::stderr()));
 
     // SAFETY: the process handle is valid and WaitForSingleObject accepts it.
     let wait = unsafe { WaitForSingleObject(process_handle.raw(), INFINITE) };
@@ -153,19 +172,18 @@ pub fn run(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
     // Closing the kill-on-close job terminates any descendant that inherited
     // stdio, so the reader threads reach EOF instead of waiting on it forever.
     drop(job);
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
-    let mut out = std::io::stdout();
-    let _ = out.write_all(&stdout);
-    let _ = out.flush();
-    let mut err = std::io::stderr();
-    let _ = err.write_all(&stderr);
-    let _ = err.flush();
+    let _ = stdout_reader.join();
+    let _ = stderr_reader.join();
     drop(process_handle);
     Ok(code as i32)
 }
 
-pub fn run_stdio(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
+pub fn run_stdio(
+    token: HANDLE,
+    desktop_override: Option<&str>,
+    argv: &[String],
+    cwd: &Path,
+) -> Result<i32> {
     if argv.is_empty() {
         return Err(anyhow!("empty stdio command"));
     }
@@ -206,8 +224,16 @@ pub fn run_stdio(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
     let mut handles = stdio_handles()?;
     let mut attributes = ProcThreadAttrs::new(1)?;
     attributes.set_handle_list(&mut handles)?;
+    let mut desktop_wide = desktop_override.map(|desk| {
+        desk.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    });
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    if let Some(buf) = desktop_wide.as_mut() {
+        startup.StartupInfo.lpDesktop = PWSTR(buf.as_mut_ptr());
+    }
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.wShowWindow = SW_HIDE;
     startup.StartupInfo.hStdInput = handles[0];
@@ -226,7 +252,7 @@ pub fn run_stdio(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
         CreateProcessAsUserW(
             Some(token),
             PCWSTR(application_wide.as_ptr()),
-            Some(windows::core::PWSTR(command_wide.as_mut_ptr())),
+            Some(PWSTR(command_wide.as_mut_ptr())),
             None,
             None,
             true,
@@ -247,7 +273,13 @@ pub fn run_stdio(token: HANDLE, argv: &[String], cwd: &Path) -> Result<i32> {
             return Err(error);
         }
     };
-    let thread_handle = Handle::new(process.hThread)?;
+    let thread_handle = match Handle::new(process.hThread) {
+        Ok(handle) => handle,
+        Err(error) => {
+            terminate(&process_handle, job.raw());
+            return Err(error);
+        }
+    };
     if let Err(error) = unsafe { AssignProcessToJobObject(job.raw(), process_handle.raw()) } {
         terminate(&process_handle, job.raw());
         return Err(anyhow!("AssignProcessToJobObject failed: {error}"));
@@ -297,7 +329,7 @@ fn stdio_handles() -> Result<[HANDLE; 3]> {
 }
 
 struct ProcThreadAttrs {
-    storage: Vec<u8>,
+    storage: Vec<u64>,
 }
 
 impl ProcThreadAttrs {
@@ -312,8 +344,9 @@ impl ProcThreadAttrs {
                 "InitializeProcThreadAttributeList returned no size"
             ));
         }
-        let mut storage = vec![0u8; size];
-        // SAFETY: storage is sized from the preceding query.
+        let words = size.div_ceil(std::mem::size_of::<u64>());
+        let mut storage = vec![0u64; words];
+        // SAFETY: storage is 8-byte aligned and sized from the preceding query.
         unsafe {
             InitializeProcThreadAttributeList(
                 Some(LPPROC_THREAD_ATTRIBUTE_LIST(
@@ -357,6 +390,62 @@ impl Drop for ProcThreadAttrs {
             DeleteProcThreadAttributeList(self.list());
         }
     }
+}
+
+pub(crate) fn pwsh_application(requested: &Path) -> Result<PathBuf> {
+    pwsh_application_from(
+        requested,
+        std::env::var_os("ProgramFiles").as_deref(),
+        std::env::var_os("ProgramW6432").as_deref(),
+        std::env::var_os("ProgramFiles(x86)").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+pub(crate) fn pwsh_application_from(
+    requested: &Path,
+    program_files: Option<&OsStr>,
+    program_w6432: Option<&OsStr>,
+    program_files_x86: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+) -> Result<PathBuf> {
+    if requested.is_absolute() && is_spawnable_file(requested) {
+        return Ok(requested.to_path_buf());
+    }
+    let mut candidates = Vec::new();
+    for base in [program_files, program_w6432, program_files_x86]
+        .into_iter()
+        .flatten()
+    {
+        if !base.is_empty() {
+            candidates.push(
+                PathBuf::from(base)
+                    .join("PowerShell")
+                    .join("7")
+                    .join("pwsh.exe"),
+            );
+        }
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+    if let Some(path_env) = path_env {
+        for entry in std::env::split_paths(path_env) {
+            let trimmed = entry.to_string_lossy();
+            let cleaned = trimmed.trim().trim_matches('"');
+            if cleaned.is_empty() {
+                continue;
+            }
+            candidates.push(PathBuf::from(cleaned).join("pwsh.exe"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| is_spawnable_file(candidate))
+        .ok_or_else(|| anyhow!("pwsh.exe not found in Program Files or PATH"))
+}
+
+fn is_spawnable_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() || metadata.file_type().is_symlink())
 }
 
 pub(crate) fn powershell_application() -> Result<std::path::PathBuf> {
@@ -533,20 +622,23 @@ struct SendHandle(HANDLE);
 // SAFETY: a pipe HANDLE is owned by the reader thread and only used there.
 unsafe impl Send for SendHandle {}
 
-fn read_all(handle: SendHandle) -> Vec<u8> {
+fn forward_pipe<W: Write>(handle: SendHandle, mut dest: W) {
     let handle = handle.0;
-    let mut result = Vec::new();
-    let mut buffer = vec![0u8; 8192];
+    let mut buffer = [0u8; 8192];
     loop {
         let mut read = 0u32;
         // SAFETY: the buffer is valid for its length and the handle is a pipe read end.
         match unsafe { ReadFile(handle, Some(&mut buffer), Some(&mut read), None) } {
-            Ok(()) if read > 0 => result.extend_from_slice(&buffer[..read as usize]),
+            Ok(()) if read > 0 => {
+                if dest.write_all(&buffer[..read as usize]).is_err() {
+                    break;
+                }
+                let _ = dest.flush();
+            }
             _ => break,
         }
     }
     close_handle(handle);
-    result
 }
 
 fn terminate(process: &Handle, job: HANDLE) {

@@ -8,7 +8,7 @@ use windows::Win32::Security::{
     CreateWellKnownSid, PSID, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE,
 };
 
-use crate::win;
+use crate::win::OwnedSid;
 
 pub fn write_sid(path: &Path) -> String {
     let digest = Sha256::digest(path.to_string_lossy().as_bytes());
@@ -27,19 +27,16 @@ pub fn temp_sid(path: &Path) -> String {
     format!("S-1-4-{first}-{second}-1")
 }
 
-pub fn from_string(value: &str) -> Result<PSID> {
+pub fn from_string(value: &str) -> Result<OwnedSid> {
     let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sid = PSID(std::ptr::null_mut());
     // SAFETY: the string is NUL-terminated and the output is a LocalAlloc SID.
     unsafe { ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut sid) }
         .map_err(|error| anyhow!("ConvertStringSidToSidW({value}) failed: {error}"))?;
-    if sid.0.is_null() {
-        return Err(anyhow!("ConvertStringSidToSidW({value}) returned null"));
-    }
-    Ok(sid)
+    OwnedSid::from_raw(sid).map_err(|_| anyhow!("ConvertStringSidToSidW({value}) returned null"))
 }
 
-pub fn well_known(kind: WELL_KNOWN_SID_TYPE) -> Result<PSID> {
+pub fn well_known(kind: WELL_KNOWN_SID_TYPE) -> Result<OwnedSid> {
     let mut size = SECURITY_MAX_SID_SIZE;
     // SAFETY: LocalAlloc returns zeroed storage of the requested size.
     let storage = unsafe {
@@ -49,13 +46,9 @@ pub fn well_known(kind: WELL_KNOWN_SID_TYPE) -> Result<PSID> {
         )
     }
     .map_err(|error| anyhow!("LocalAlloc for well-known SID failed: {error}"))?;
-    let sid = PSID(storage.0);
+    let owned = OwnedSid::from_raw(PSID(storage.0))?;
     // SAFETY: storage is SECURITY_MAX_SID_SIZE zeroed bytes and suitably aligned.
-    unsafe { CreateWellKnownSid(kind, None, Some(sid), &mut size) }
+    unsafe { CreateWellKnownSid(kind, None, Some(owned.as_psid()), &mut size) }
         .map_err(|error| anyhow!("CreateWellKnownSid({}) failed: {error}", kind.0))?;
-    Ok(sid)
-}
-
-pub fn free(sid: PSID) {
-    win::free_sid(sid);
+    Ok(owned)
 }

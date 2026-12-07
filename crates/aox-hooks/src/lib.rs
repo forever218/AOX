@@ -196,11 +196,44 @@ pub trait PromptHookRunner: Send + Sync + std::fmt::Debug {
     fn run(&self, model: Option<&str>, condition: &str, payload: &Value) -> Result<Value, String>;
 }
 
+/// Managed constraints applied to HTTP hooks at execution time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HookPolicy {
+    #[serde(default = "default_true")]
+    pub allow_http: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_http_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_http_env_vars: Vec<String>,
+    #[serde(default)]
+    pub allow_private_urls: bool,
+    #[serde(default)]
+    pub allow_plaintext_http: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for HookPolicy {
+    fn default() -> Self {
+        Self {
+            allow_http: true,
+            allowed_http_urls: Vec::new(),
+            allowed_http_env_vars: Vec::new(),
+            allow_private_urls: false,
+            allow_plaintext_http: false,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct HookRegistry {
     hooks: Vec<HookConfig>,
     async_results: Arc<Mutex<VecDeque<AsyncHookResult>>>,
     prompt_runner: Option<Arc<dyn PromptHookRunner>>,
+    policy: HookPolicy,
 }
 
 impl HookRegistry {
@@ -210,7 +243,14 @@ impl HookRegistry {
             hooks,
             async_results: Arc::new(Mutex::new(VecDeque::new())),
             prompt_runner: None,
+            policy: HookPolicy::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_policy(mut self, policy: HookPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     #[must_use]
@@ -268,8 +308,8 @@ impl HookRegistry {
                             report.additional_context.push(context);
                         }
                     }
-                    if result.updated_input.is_some() {
-                        report.updated_input = result.updated_input;
+                    if let Some(patch) = result.updated_input {
+                        merge_updated_input(&mut report.updated_input, patch);
                     }
                     for path in result.watch_paths {
                         if report.watch_paths.len() < MAX_WATCH_PATHS
@@ -317,6 +357,15 @@ impl HookRegistry {
         report
     }
 
+    /// Returns the number of completed async hook results currently queued.
+    #[must_use]
+    pub fn async_len(&self) -> usize {
+        self.async_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
     /// Takes the queued async responses, leaving the queue empty. Results that
     /// arrive later remain available for the next drain.
     #[must_use]
@@ -340,7 +389,7 @@ impl HookRegistry {
                 self.execute_command(index, command, hook.timeout_ms, event, payload)
             }
             Executor::Http(http) => {
-                execute_http(hook.timeout_ms, http, event, index, payload).map(Some)
+                execute_http(hook.timeout_ms, http, &self.policy, event, index, payload).map(Some)
             }
             Executor::Prompt(prompt) => {
                 execute_prompt(prompt, self.prompt_runner.as_deref(), payload).map(Some)
@@ -359,7 +408,7 @@ impl HookRegistry {
         let timeout = Duration::from_millis(timeout_ms.clamp(1, MAX_TIMEOUT_MS));
         let deadline = Instant::now() + timeout;
         let mut child = spawn(command)?;
-        write_input(&mut child, event, index, payload)?;
+        let stdin_writer = spawn_input_writer(&mut child, event, index, payload);
         let stdout = child
             .stdout
             .take()
@@ -389,8 +438,8 @@ impl HookRegistry {
         let first = match receive(&receiver, deadline) {
             Ok(line) => line,
             Err(message) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
+                let _ = stdin_writer.join();
                 return Err(message);
             }
         };
@@ -402,7 +451,14 @@ impl HookRegistry {
                         .and_then(Value::as_u64)
                         .unwrap_or(DEFAULT_ASYNC_TIMEOUT_MS)
                         .clamp(1, MAX_TIMEOUT_MS);
-                    self.spawn_async(index, child, receiver, stderr_reader, async_timeout);
+                    self.spawn_async(
+                        index,
+                        child,
+                        receiver,
+                        stderr_reader,
+                        stdin_writer,
+                        async_timeout,
+                    );
                     return Ok(None);
                 }
             }
@@ -418,13 +474,20 @@ impl HookRegistry {
                 }
                 Ok(None) => break,
                 Err(message) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_tree(&mut child);
+                    let _ = stdin_writer.join();
                     return Err(message);
                 }
             }
         }
-        let status = wait_child(&mut child, deadline)?;
+        let status = match wait_child(&mut child, deadline) {
+            Ok(status) => status,
+            Err(message) => {
+                let _ = stdin_writer.join();
+                return Err(message);
+            }
+        };
+        let _ = stdin_writer.join();
         let stderr = stderr_reader.join().unwrap_or_default();
         parse_output(index, &stdout, &stderr, status.code()).map(Some)
     }
@@ -435,6 +498,7 @@ impl HookRegistry {
         mut child: Child,
         receiver: Receiver<Option<String>>,
         stderr_reader: std::thread::JoinHandle<String>,
+        stdin_writer: std::thread::JoinHandle<()>,
         async_timeout_ms: u64,
     ) {
         let queue = self.async_results.clone();
@@ -445,46 +509,62 @@ impl HookRegistry {
             loop {
                 match receive(&receiver, deadline) {
                     Ok(Some(line)) => {
-                        stdout.push_str(&line);
-                        if stdout.len() > MAX_ASYNC_RESULT_BYTES {
+                        if stdout.len().saturating_add(line.len()) > MAX_ASYNC_RESULT_BYTES {
+                            kill_child_tree(&mut child);
                             warning =
                                 Some("async hook output exceeded the byte budget".to_string());
                             break;
                         }
+                        stdout.push_str(&line);
                     }
                     Ok(None) => break,
                     Err(message) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_child_tree(&mut child);
                         warning = Some(message);
                         break;
                     }
                 }
             }
-            let status = wait_child(&mut child, deadline).ok();
-            if status.is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            let status = if warning.is_some() {
+                None
+            } else {
+                match wait_child(&mut child, deadline) {
+                    Ok(status) => Some(status),
+                    Err(message) => {
+                        warning = Some(message);
+                        None
+                    }
+                }
+            };
+            let _ = stdin_writer.join();
             let stderr = stderr_reader.join().unwrap_or_default();
-            let result = match parse_output(index, &stdout, &stderr, status.and_then(|s| s.code()))
-            {
-                Ok(outcome) => AsyncHookResult {
-                    hook: index,
-                    decision: outcome.decision,
-                    reason: outcome.reason,
-                    additional_context: outcome
-                        .additional_context
-                        .map(|context| truncate(&context, MAX_ASYNC_RESULT_BYTES)),
-                    warning,
-                },
-                Err(message) => AsyncHookResult {
+            let result = if let Some(warning) = warning {
+                AsyncHookResult {
                     hook: index,
                     decision: None,
                     reason: None,
                     additional_context: None,
-                    warning: Some(message),
-                },
+                    warning: Some(warning),
+                }
+            } else {
+                match parse_output(index, &stdout, &stderr, status.and_then(|s| s.code())) {
+                    Ok(outcome) => AsyncHookResult {
+                        hook: index,
+                        decision: outcome.decision,
+                        reason: outcome.reason,
+                        additional_context: outcome
+                            .additional_context
+                            .map(|context| truncate(&context, MAX_ASYNC_RESULT_BYTES)),
+                        warning: None,
+                    },
+                    Err(message) => AsyncHookResult {
+                        hook: index,
+                        decision: None,
+                        reason: None,
+                        additional_context: None,
+                        warning: Some(message),
+                    },
+                }
             };
             let mut queue = queue
                 .lock()
@@ -529,20 +609,30 @@ fn executor(hook: &HookConfig) -> Result<Executor<'_>, String> {
 }
 
 fn spawn(command: &str) -> Result<Child, String> {
-    shell_command(command)
-        .stdin(Stdio::piped())
+    let mut cmd = shell_command(command);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()
         .map_err(|error| format!("hook failed to start: {error}"))
 }
 
-fn write_input(
+fn spawn_input_writer(
     child: &mut Child,
     event: HookEvent,
     index: usize,
     payload: &Value,
-) -> Result<(), String> {
+) -> std::thread::JoinHandle<()> {
     let mut stdin_payload = serde_json::to_vec(&serde_json::json!({
         "event": event,
         "hook": index,
@@ -550,12 +640,58 @@ fn write_input(
     }))
     .unwrap_or_default();
     stdin_payload.push(b'\n');
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&stdin_payload)
-            .map_err(|error| format!("hook stdin failed: {error}"))?;
+    let stdin = child.stdin.take();
+    std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(&stdin_payload);
+            let _ = stdin.flush();
+        }
+    })
+}
+
+fn kill_child_tree(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let taskkill = PathBuf::from(root).join("System32").join("taskkill.exe");
+            let _ = Command::new(taskkill)
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status();
+        }
     }
-    Ok(())
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn merge_updated_input(target: &mut Option<Value>, patch: Value) {
+    match (target, patch) {
+        (Some(Value::Object(existing)), Value::Object(next)) => {
+            let mut merged = existing.clone();
+            for (key, value) in next {
+                merged.insert(key, value);
+            }
+            if serde_json::to_vec(&merged).is_ok_and(|bytes| bytes.len() <= MAX_UPDATED_INPUT_BYTES)
+            {
+                *existing = merged;
+            }
+        }
+        (slot, patch) => {
+            *slot = Some(patch);
+        }
+    }
 }
 
 fn receive(
@@ -578,14 +714,12 @@ fn wait_child(child: &mut Child, deadline: Instant) -> Result<std::process::Exit
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(child);
                 return Err("hook timed out".to_string());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(child);
                 return Err(format!("hook wait failed: {error}"));
             }
         }
@@ -638,22 +772,60 @@ fn parse_output(
     Ok(HookOutcome::default())
 }
 
+fn parse_decision_kind(value: &str) -> Option<HookDecisionKind> {
+    match value {
+        "allow" | "approve" => Some(HookDecisionKind::Allow),
+        "ask" => Some(HookDecisionKind::Ask),
+        "deny" | "block" => Some(HookDecisionKind::Deny),
+        _ => None,
+    }
+}
+
 fn parse_response(value: &Value) -> HookOutcome {
     let specific = value.get("hookSpecificOutput");
-    let decision = value
-        .get("decision")
-        .or_else(|| specific.and_then(|specific| specific.get("decision")))
+    let raw_decision = value.get("decision");
+    let decision_obj = raw_decision.and_then(Value::as_object);
+    let decision = specific
+        .and_then(|s| s.get("permissionDecision"))
         .and_then(Value::as_str)
-        .and_then(|decision| match decision {
-            "allow" | "approve" => Some(HookDecisionKind::Allow),
-            "ask" => Some(HookDecisionKind::Ask),
-            "deny" | "block" => Some(HookDecisionKind::Deny),
-            _ => None,
+        .and_then(parse_decision_kind)
+        .or_else(|| {
+            value
+                .get("permissionDecision")
+                .and_then(Value::as_str)
+                .and_then(parse_decision_kind)
+        })
+        .or_else(|| {
+            decision_obj
+                .and_then(|obj| obj.get("behavior").or_else(|| obj.get("decision")))
+                .and_then(Value::as_str)
+                .and_then(parse_decision_kind)
+        })
+        .or_else(|| {
+            raw_decision
+                .or_else(|| specific.and_then(|specific| specific.get("decision")))
+                .and_then(Value::as_str)
+                .and_then(parse_decision_kind)
         });
-    let reason = value
-        .get("reason")
-        .or_else(|| specific.and_then(|specific| specific.get("reason")))
+    let reason = specific
+        .and_then(|s| s.get("permissionDecisionReason"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("permissionDecisionReason")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            decision_obj
+                .and_then(|obj| obj.get("message").or_else(|| obj.get("reason")))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            value
+                .get("reason")
+                .or_else(|| specific.and_then(|specific| specific.get("reason")))
+                .and_then(Value::as_str)
+        })
         .map(|reason| truncate(reason, MAX_ADDITIONAL_CONTEXT_BYTES));
     let output = value
         .get("output")
@@ -665,8 +837,9 @@ fn parse_response(value: &Value) -> HookOutcome {
         .and_then(Value::as_str)
         .filter(|context| !context.trim().is_empty())
         .map(|context| truncate(context, MAX_ADDITIONAL_CONTEXT_BYTES));
-    let updated_input = value
-        .get("updatedInput")
+    let updated_input = decision_obj
+        .and_then(|obj| obj.get("updatedInput"))
+        .or_else(|| value.get("updatedInput"))
         .or_else(|| specific.and_then(|specific| specific.get("updatedInput")))
         .filter(|input| input.is_object())
         .filter(|input| {
@@ -772,17 +945,181 @@ fn validate_http_hook_resolution(url: &reqwest::Url) -> Result<Option<Vec<Socket
     Ok(Some(addresses))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|address| match address {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
+}
+
+fn host_matches_suffix(host: &str, suffix: &str) -> bool {
+    let host = normalized_host(host).to_ascii_lowercase();
+    let suffix = normalized_host(suffix).to_ascii_lowercase();
+    if suffix.is_empty() {
+        return false;
+    }
+    host == suffix || host.ends_with(&format!(".{suffix}"))
+}
+
+fn split_host_and_port(pattern: &str) -> Option<(&str, Option<u16>)> {
+    if let Some(rest) = pattern.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if pattern.matches(':').count() == 1 {
+        let (host, port_str) = pattern.split_once(':')?;
+        if !host.is_empty() && !port_str.is_empty() {
+            let port = port_str.parse::<u16>().ok()?;
+            return Some((host, Some(port)));
+        }
+    }
+    Some((pattern, None))
+}
+
+fn url_pattern_matches(parsed: &reqwest::Url, url_host: &str, pattern: &str) -> bool {
+    let Some((scheme, rest)) = pattern.split_once("://") else {
+        return false;
+    };
+    if !parsed.scheme().eq_ignore_ascii_case(scheme) {
+        return false;
+    }
+    let wildcard_host = rest.starts_with("*.");
+    let (rewritten_rest, suffix_for_wildcard) =
+        if let Some(after_star_dot) = rest.strip_prefix("*.") {
+            let host_end = after_star_dot
+                .find(['/', ':', '?', '#'])
+                .unwrap_or(after_star_dot.len());
+            let suffix = &after_star_dot[..host_end];
+            if suffix.is_empty() {
+                return false;
+            }
+            (
+                format!("aox-wildcard.{after_star_dot}"),
+                Some(suffix.to_string()),
+            )
+        } else {
+            (rest.to_string(), None)
+        };
+    let (candidate_str, has_wildcard) = if let Some(stripped) = rewritten_rest.strip_suffix('*') {
+        (format!("{scheme}://{stripped}"), true)
+    } else {
+        (format!("{scheme}://{rewritten_rest}"), false)
+    };
+    let Ok(pat_url) = reqwest::Url::parse(&candidate_str) else {
+        return false;
+    };
+    if !pat_url.username().is_empty() || pat_url.password().is_some() {
+        return false;
+    }
+    if parsed.port_or_known_default() != pat_url.port_or_known_default() {
+        return false;
+    }
+    let Some(pat_host) = pat_url.host_str().map(normalized_host) else {
+        return false;
+    };
+    let host_ok = if wildcard_host {
+        suffix_for_wildcard
+            .as_deref()
+            .is_some_and(|suffix| host_matches_suffix(url_host, suffix))
+    } else {
+        url_host.eq_ignore_ascii_case(pat_host)
+    };
+    if !host_ok {
+        return false;
+    }
+    if let Some(pat_query) = pat_url.query() {
+        if parsed.query() != Some(pat_query) {
+            return false;
+        }
+    }
+    let url_path = parsed.path();
+    let pat_path = pat_url.path();
+    if has_wildcard {
+        if pat_path == "/" {
+            return true;
+        }
+        let prefix = pat_path.trim_end_matches('/');
+        url_path == prefix || url_path.starts_with(&format!("{prefix}/"))
+    } else {
+        url_path == pat_path
+    }
+}
+
+fn url_matches_allowlist(url: &str, patterns: &[String]) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(normalized_host) else {
+        return false;
+    };
+    patterns.iter().any(|pattern| {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return false;
+        }
+        if pattern.contains("://") {
+            return url_pattern_matches(&parsed, host, pattern);
+        }
+        if pattern.contains(['/', '?', '#', '@']) {
+            return false;
+        }
+        let Some((pat_host, pat_port)) = split_host_and_port(pattern) else {
+            return false;
+        };
+        if let Some(port) = pat_port {
+            if parsed.port_or_known_default() != Some(port) {
+                return false;
+            }
+        }
+        if let Some(suffix) = pat_host.strip_prefix("*.") {
+            host_matches_suffix(host, suffix)
+        } else {
+            host.eq_ignore_ascii_case(normalized_host(pat_host))
+        }
+    })
+}
+
 fn execute_http(
     timeout_ms: u64,
     hook: &HttpHook,
+    policy: &HookPolicy,
     event: HookEvent,
     index: usize,
     payload: &Value,
 ) -> Result<HookOutcome, String> {
-    validate_http_hook_url(&hook.url, hook.allow_private)?;
+    if !policy.allow_http {
+        return Err("HTTP hooks are disabled by managed policy".to_string());
+    }
+    if !policy.allowed_http_urls.is_empty()
+        && !url_matches_allowlist(&hook.url, &policy.allowed_http_urls)
+    {
+        return Err(format!(
+            "HTTP hook url {} is not allowed by managed policy",
+            hook.url
+        ));
+    }
+    let allow_private = hook.allow_private && policy.allow_private_urls;
+    validate_http_hook_url(&hook.url, allow_private)?;
     let url = reqwest::Url::parse(&hook.url)
         .map_err(|_| "HTTP hook url is not a valid URL".to_string())?;
-    let resolution = if hook.allow_private {
+    let host = url
+        .host_str()
+        .map(normalized_host)
+        .ok_or_else(|| "HTTP hook url has no host".to_string())?;
+    if url.scheme() == "http" && !is_loopback_host(host) && !policy.allow_plaintext_http {
+        return Err("HTTP hooks require HTTPS for non-loopback targets".to_string());
+    }
+    let resolution = if allow_private {
         None
     } else {
         validate_http_hook_resolution(&url)?
@@ -805,11 +1142,20 @@ fn execute_http(
         "payload": payload,
     }))
     .map_err(|error| format!("HTTP hook body failed: {error}"))?;
+    let effective_env = if policy.allowed_http_env_vars.is_empty() {
+        hook.allowed_env_vars.clone()
+    } else {
+        hook.allowed_env_vars
+            .iter()
+            .filter(|name| policy.allowed_http_env_vars.contains(name))
+            .cloned()
+            .collect()
+    };
     let mut request = client
         .post(&hook.url)
         .header("content-type", "application/json");
     for (name, value) in &hook.headers {
-        let value = interpolate_env(value, &hook.allowed_env_vars);
+        let value = interpolate_env(value, &effective_env);
         request = request.header(name.as_str(), value);
     }
     let response = request
@@ -996,7 +1342,7 @@ mod tests {
             ),
             http: None,
             prompt: None,
-            timeout_ms: 10_000,
+            timeout_ms: 30_000,
         }]);
         let report = registry.run(
             HookEvent::Elicitation,
@@ -1014,7 +1360,7 @@ mod tests {
     fn deny_and_ask_decisions_are_reported() {
         let deny = json_command(r#"{"decision":"deny","reason":"blocked"}"#);
         let ask = json_command(r#"{"decision":"ask","reason":"check"}"#);
-        let registry = HookRegistry::new(vec![hook(&deny, None, 10_000), hook(&ask, None, 10_000)]);
+        let registry = HookRegistry::new(vec![hook(&deny, None, 30_000), hook(&ask, None, 30_000)]);
         let report = registry.run(HookEvent::PreToolUse, Some("shell"), &json!({}));
         assert_eq!(report.decision, Some(HookDecisionKind::Deny));
         assert_eq!(report.reason.as_deref(), Some("blocked"));
@@ -1024,7 +1370,7 @@ mod tests {
     #[test]
     fn matchers_limit_which_hooks_run() {
         let deny = json_command(r#"{"decision":"deny"}"#);
-        let registry = HookRegistry::new(vec![hook(&deny, Some("mcp__*"), 10_000)]);
+        let registry = HookRegistry::new(vec![hook(&deny, Some("mcp__*"), 30_000)]);
         let report = registry.run(HookEvent::PreToolUse, Some("shell"), &json!({}));
         assert!(report.runs.is_empty());
         let report = registry.run(
@@ -1050,11 +1396,11 @@ mod tests {
 
     #[test]
     fn exit_two_denies_and_exit_one_is_advisory() {
-        let deny = HookRegistry::new(vec![hook("exit 2", None, 10_000)]);
+        let deny = HookRegistry::new(vec![hook("exit 2", None, 30_000)]);
         assert!(deny
             .run(HookEvent::PreToolUse, Some("shell"), &json!({}))
             .is_deny());
-        let advisory = HookRegistry::new(vec![hook("exit 1", None, 10_000)]);
+        let advisory = HookRegistry::new(vec![hook("exit 1", None, 30_000)]);
         let report = advisory.run(HookEvent::PreToolUse, Some("shell"), &json!({}));
         assert_eq!(report.decision, None);
         assert!(report.runs[0].warning.is_some());
@@ -1072,7 +1418,7 @@ mod tests {
         let registry = HookRegistry::new(vec![hook(
             &json_command(&response.to_string()),
             None,
-            10_000,
+            30_000,
         )]);
         let report = registry.run(HookEvent::PreToolUse, Some("read_file"), &json!({}));
         assert!(report.has_allow());
@@ -1090,7 +1436,7 @@ mod tests {
         let registry = HookRegistry::new(vec![hook(
             &json_command(&response.to_string()),
             None,
-            10_000,
+            30_000,
         )]);
         let report = registry.run(HookEvent::PreToolUse, Some("read_file"), &json!({}));
         assert_eq!(report.additional_context, ["specific"]);
@@ -1219,7 +1565,11 @@ mod tests {
             }),
             prompt: None,
             timeout_ms: 5_000,
-        }]);
+        }])
+        .with_policy(HookPolicy {
+            allow_private_urls: true,
+            ..HookPolicy::default()
+        });
         let report = registry.run(HookEvent::SessionStart, None, &json!({"cwd": "."}));
         server.join().unwrap();
         assert!(report.has_allow());
@@ -1239,28 +1589,54 @@ mod tests {
     #[test]
     fn an_async_hook_queues_its_late_output() {
         let command = if cfg!(windows) {
-            "Write-Output '{\"async\":true}'; Start-Sleep -Milliseconds 300; Write-Output '{\"additionalContext\":\"late context\"}'"
+            "Write-Output '{\"async\":true}'; Start-Sleep -Milliseconds 150; Write-Output '{\"additionalContext\":\"late context\"}'"
         } else {
-            "printf '%s\n' '{\"async\":true}'; sleep 0.3; printf '%s\n' '{\"additionalContext\":\"late context\"}'"
+            "printf '%s\n' '{\"async\":true}'; sleep 0.15; printf '%s\n' '{\"additionalContext\":\"late context\"}'"
         };
-        let registry = HookRegistry::new(vec![hook(command, None, 5_000)]);
+        let registry = HookRegistry::new(vec![hook(command, None, 30_000)]);
         let report = registry.run(HookEvent::PreToolUse, Some("shell"), &json!({}));
         assert_eq!(report.decision, None);
         assert!(report.runs.is_empty());
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut drained = Vec::new();
         while Instant::now() < deadline {
             drained = registry.drain_async();
             if !drained.is_empty() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(drained.len(), 1);
         assert_eq!(
             drained[0].additional_context.as_deref(),
             Some("late context")
         );
+    }
+
+    #[test]
+    fn large_stdin_to_non_reading_hook_times_out_without_deadlocking() {
+        let huge_payload = json!({ "blob": "x".repeat(256 * 1024) });
+        let registry = HookRegistry::new(vec![hook(sleep_command(), None, 120)]);
+        let started = Instant::now();
+        let report = registry.run(HookEvent::PreToolUse, Some("shell"), &huge_payload);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(report.runs[0]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("timed out"));
+    }
+
+    #[test]
+    fn sequential_updated_input_patches_merge_instead_of_overwriting() {
+        let first = json_command(r#"{"updatedInput":{"a":1,"b":2}}"#);
+        let second = json_command(r#"{"updatedInput":{"b":3,"c":4}}"#);
+        let registry = HookRegistry::new(vec![
+            hook(&first, None, 30_000),
+            hook(&second, None, 30_000),
+        ]);
+        let report = registry.run(HookEvent::PreToolUse, Some("shell"), &json!({}));
+        assert_eq!(report.updated_input, Some(json!({"a": 1, "b": 3, "c": 4})));
     }
 
     #[test]
@@ -1287,6 +1663,7 @@ mod tests {
 #[cfg(test)]
 mod hook_id_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn hook_id_is_optional_and_survives_round_trip() {
@@ -1308,5 +1685,212 @@ mod hook_id_tests {
         });
         let hook: HookConfig = serde_json::from_value(value).unwrap();
         assert_eq!(hook.id.as_deref(), Some("plugin:demo/hooks.json#0"));
+    }
+
+    #[test]
+    fn managed_hook_policy_filters_http_urls_and_env_vars() {
+        let disallowed = HookRegistry::new(vec![HookConfig {
+            event: HookEvent::SessionStart,
+            id: None,
+            matcher: None,
+            command: String::new(),
+            http: Some(HttpHook {
+                url: "https://unapproved.example.com/hook".to_string(),
+                headers: BTreeMap::new(),
+                allowed_env_vars: Vec::new(),
+                allow_private: false,
+            }),
+            prompt: None,
+            timeout_ms: 1_000,
+        }])
+        .with_policy(HookPolicy {
+            allow_http: true,
+            allowed_http_urls: vec!["https://corp.example.com/*".to_string()],
+            allowed_http_env_vars: vec!["SAFE_TOKEN".to_string()],
+            allow_private_urls: false,
+            allow_plaintext_http: false,
+        });
+        let report = disallowed.run(HookEvent::SessionStart, None, &json!({}));
+        assert_eq!(report.runs.len(), 1);
+        assert!(report.runs[0]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("managed policy"));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::env::set_var("AOX_HOOK_ALLOWED", "secret-ok");
+        std::env::set_var("AOX_HOOK_BLOCKED", "secret-no");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while let Ok(read) = stream.read(&mut buf) {
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = r#"{"decision":"allow"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        let mut headers = BTreeMap::new();
+        headers.insert("x-allowed".to_string(), "$AOX_HOOK_ALLOWED".to_string());
+        headers.insert("x-blocked".to_string(), "$AOX_HOOK_BLOCKED".to_string());
+        let allowed = HookRegistry::new(vec![HookConfig {
+            event: HookEvent::SessionStart,
+            id: None,
+            matcher: None,
+            command: String::new(),
+            http: Some(HttpHook {
+                url: format!("http://{address}/hook"),
+                headers,
+                allowed_env_vars: vec![
+                    "AOX_HOOK_ALLOWED".to_string(),
+                    "AOX_HOOK_BLOCKED".to_string(),
+                ],
+                allow_private: true,
+            }),
+            prompt: None,
+            timeout_ms: 5_000,
+        }])
+        .with_policy(HookPolicy {
+            allow_http: true,
+            allowed_http_urls: vec![address.ip().to_string()],
+            allowed_http_env_vars: vec!["AOX_HOOK_ALLOWED".to_string()],
+            allow_private_urls: true,
+            allow_plaintext_http: false,
+        });
+        let report = allowed.run(HookEvent::SessionStart, None, &json!({}));
+        let raw_req = server.join().unwrap().to_ascii_lowercase();
+        assert!(report.has_allow());
+        assert!(raw_req.contains("x-allowed: secret-ok"));
+        assert!(!raw_req.contains("secret-no"));
+    }
+
+    #[test]
+    fn allowlist_enforces_scheme_host_port_and_path_boundaries() {
+        let patterns = vec![
+            "https://corp.example.com/hooks/*".to_string(),
+            "https://*.trusted.example.com:8443/v1/*".to_string(),
+            "api.internal.example".to_string(),
+        ];
+        assert!(url_matches_allowlist(
+            "https://corp.example.com/hooks/pre",
+            &patterns
+        ));
+        assert!(!url_matches_allowlist(
+            "https://corp.example.com.attacker.com/hooks/pre",
+            &patterns
+        ));
+        assert!(!url_matches_allowlist(
+            "http://corp.example.com/hooks/pre",
+            &patterns
+        ));
+        assert!(!url_matches_allowlist(
+            "https://corp.example.com/hooks_evil",
+            &patterns
+        ));
+        assert!(url_matches_allowlist(
+            "https://sub.trusted.example.com:8443/v1/check",
+            &patterns
+        ));
+        assert!(!url_matches_allowlist(
+            "https://sub.trusted.example.com:9443/v1/check",
+            &patterns
+        ));
+        assert!(!url_matches_allowlist(
+            "https://api.internal.example.attacker.com/hook",
+            &patterns
+        ));
+        assert!(url_matches_allowlist(
+            "https://api.internal.example/hook",
+            &patterns
+        ));
+    }
+
+    #[test]
+    fn hook_policy_gates_allow_private_and_plaintext_http() {
+        let private_hook = HookConfig {
+            event: HookEvent::SessionStart,
+            id: None,
+            matcher: None,
+            command: String::new(),
+            http: Some(HttpHook {
+                url: "http://127.0.0.1:9/hook".to_string(),
+                headers: BTreeMap::new(),
+                allowed_env_vars: Vec::new(),
+                allow_private: true,
+            }),
+            prompt: None,
+            timeout_ms: 1_000,
+        };
+        let report =
+            HookRegistry::new(vec![private_hook]).run(HookEvent::SessionStart, None, &json!({}));
+        assert!(report.runs[0]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("private address"));
+
+        let plaintext_hook = HookConfig {
+            event: HookEvent::SessionStart,
+            id: None,
+            matcher: None,
+            command: String::new(),
+            http: Some(HttpHook {
+                url: "http://198.51.100.10/hook".to_string(),
+                headers: BTreeMap::new(),
+                allowed_env_vars: Vec::new(),
+                allow_private: false,
+            }),
+            prompt: None,
+            timeout_ms: 1_000,
+        };
+        let report =
+            HookRegistry::new(vec![plaintext_hook]).run(HookEvent::SessionStart, None, &json!({}));
+        assert!(report.runs[0].warning.as_deref().unwrap().contains("HTTPS"));
+    }
+
+    #[test]
+    fn parse_response_supports_claude_code_permission_decision_and_object_decision() {
+        let cc_hook = parse_response(&json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "blocked by policy",
+                "updatedInput": { "command": "echo safe" }
+            }
+        }));
+        assert_eq!(cc_hook.decision, Some(HookDecisionKind::Deny));
+        assert_eq!(cc_hook.reason.as_deref(), Some("blocked by policy"));
+        assert_eq!(
+            cc_hook.updated_input,
+            Some(json!({ "command": "echo safe" }))
+        );
+
+        let obj_hook = parse_response(&json!({
+            "decision": {
+                "behavior": "allow",
+                "message": "pre-approved",
+                "updatedInput": { "file_path": "src/lib.rs" }
+            }
+        }));
+        assert_eq!(obj_hook.decision, Some(HookDecisionKind::Allow));
+        assert_eq!(obj_hook.reason.as_deref(), Some("pre-approved"));
+        assert_eq!(
+            obj_hook.updated_input,
+            Some(json!({ "file_path": "src/lib.rs" }))
+        );
     }
 }

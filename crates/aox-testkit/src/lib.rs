@@ -1,6 +1,9 @@
 //! Deterministic test doubles and fixtures.
 #![forbid(unsafe_code)]
 
+mod rpc_harness;
+mod sse_server;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -9,6 +12,8 @@ use aox_types::{ApprovalOutcome, ApprovalRequest};
 
 pub use aox_agent::MemorySession;
 pub use aox_llm::{MockAdapter, MockResponse};
+pub use rpc_harness::{JsonRpcStdioClient, RpcHarnessError};
+pub use sse_server::{RecordedHttpRequest, SseFaultServer, SseFrameSpec, SseScriptedResponse};
 
 #[derive(Clone, Debug)]
 pub struct ScriptedAnswerer {

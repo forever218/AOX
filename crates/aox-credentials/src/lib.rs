@@ -11,7 +11,8 @@ mod platform;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 pub use local::{default_home, default_path, LocalCredentialStore};
 
@@ -166,6 +167,19 @@ impl SecretString {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        let cap = self.0.capacity();
+        if cap > 0 {
+            self.0.clear();
+            let zeros = "\0".repeat(cap);
+            self.0.push_str(&zeros);
+            std::hint::black_box(self.0.as_bytes());
+            self.0.clear();
+        }
     }
 }
 
@@ -332,6 +346,67 @@ impl fmt::Debug for CredentialRecord {
     }
 }
 
+/// Structured OAuth bearer grant persisted inside a [`RecordKind::Grant`] record.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OAuthTokenGrant {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// Expiration timestamp in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+}
+
+impl OAuthTokenGrant {
+    #[must_use]
+    pub fn is_expiring(&self, now_ms: u64, skew_ms: u64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|expires_at| expires_at <= now_ms.saturating_add(skew_ms))
+    }
+
+    pub fn from_record(record: &CredentialRecord) -> Result<Self, CredentialError> {
+        let payload = record.payload.as_ref().ok_or_else(|| {
+            CredentialError::InvalidRecord("oauth grant record is missing payload".to_string())
+        })?;
+        serde_json::from_value(payload.clone()).map_err(|error| {
+            CredentialError::InvalidRecord(format!("invalid oauth grant: {error}"))
+        })
+    }
+
+    pub fn to_record(&self) -> Result<CredentialRecord, CredentialError> {
+        let payload = serde_json::to_value(self).map_err(|error| {
+            CredentialError::InvalidRecord(format!("failed to encode oauth grant: {error}"))
+        })?;
+        Ok(CredentialRecord::grant(payload))
+    }
+}
+
+impl fmt::Debug for OAuthTokenGrant {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OAuthTokenGrant")
+            .field("access_token", &REDACTED)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| REDACTED),
+            )
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .field("scopes", &self.scopes)
+            .field("token_type", &self.token_type)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CredentialRecordInfo {
     pub configured: bool,
@@ -371,18 +446,17 @@ pub trait CredentialProvider: Send + Sync + fmt::Debug {
         mutate: &mut RecordMutation<'_>,
     ) -> Result<Option<CredentialRecord>, CredentialError>;
     fn delete_record(&self, key: &CredentialKey) -> Result<(), CredentialError>;
+    /// Refreshes or clears the workspace `.env` fallback layer after trust
+    /// checks or working-directory changes.
+    fn refresh_project_env(&self, _workspace: Option<&Path>) {}
 }
 
 pub type SharedCredentials = Arc<dyn CredentialProvider>;
 
-/// The process-wide local store. The first caller fixes the store file and
-/// the `.env` layers; the environment layer is read live on each resolution.
+/// Returns a fresh local credential store handle without caching project `.env`.
 #[must_use]
 pub fn default_provider() -> SharedCredentials {
-    static DEFAULT: OnceLock<SharedCredentials> = OnceLock::new();
-    DEFAULT
-        .get_or_init(|| Arc::new(LocalCredentialStore::default_local()))
-        .clone()
+    Arc::new(LocalCredentialStore::default_local())
 }
 
 /// Expands every `${credential:NAME}` placeholder. A missing or empty

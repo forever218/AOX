@@ -159,3 +159,61 @@ async fn the_manager_disables_enables_restarts_and_probes() {
     assert!(status.connected);
     manager.shutdown();
 }
+
+#[tokio::test]
+async fn set_roots_notifies_connected_servers_and_updates_roots_list() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    let extra = temp.path().join("extra-root");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    let config = ServerConfig::new("fixture", env!("CARGO_BIN_EXE_aox-mcp-fixture"));
+    let manager =
+        McpManager::start_with_sandbox(&[config], &workspace, Arc::new(LocalSandbox)).unwrap();
+    let check_roots = manager
+        .tools()
+        .into_iter()
+        .find(|tool| tool.spec().schema.name.ends_with("__check_roots"))
+        .expect("check_roots tool");
+    let context = ToolContext::new(ToolCallId::new("call-roots-1").unwrap(), &workspace);
+    let initial: Value = serde_json::from_str(
+        &check_roots
+            .execute(json!({}), context.clone())
+            .await
+            .unwrap()
+            .text_content(),
+    )
+    .unwrap();
+    assert_eq!(initial["notifications"], 0);
+    assert_eq!(initial["roots"]["roots"].as_array().unwrap().len(), 1);
+
+    manager.set_roots(&[workspace.clone(), extra.clone()]);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut updated = Value::Null;
+    while tokio::time::Instant::now() < deadline {
+        let value: Value = serde_json::from_str(
+            &check_roots
+                .execute(json!({}), context.clone())
+                .await
+                .unwrap()
+                .text_content(),
+        )
+        .unwrap();
+        if value["notifications"].as_u64().unwrap_or(0) >= 1
+            && value["roots"]["roots"].as_array().map_or(0, Vec::len) == 2
+        {
+            updated = value;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        updated["notifications"].as_u64().unwrap_or(0) >= 1,
+        "{updated:?}"
+    );
+    let roots = updated["roots"]["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 2);
+    assert_eq!(roots[0]["name"], "workspace");
+    assert_eq!(roots[1]["name"], "extra-root");
+    manager.shutdown();
+}

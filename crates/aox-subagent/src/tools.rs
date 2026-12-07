@@ -9,7 +9,8 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 
 use crate::{
-    Delivery, SubagentContinueRequest, SubagentProvider, SubagentTaskStatus, SubagentTaskView,
+    truncate, Delivery, SubagentContinueRequest, SubagentProvider, SubagentStopReason,
+    SubagentTaskStatus, SubagentTaskView, MAX_RESULT_CHARS,
 };
 
 const MAX_LIST: usize = 64;
@@ -127,38 +128,64 @@ impl Tool for WaitAgentTool {
                 .min(MAX_WAIT_MS);
             let initial = resolve(self.provider.as_ref(), &target)?;
             let id = initial.id;
+            let mut updates = self.provider.subscribe_updates();
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout);
             loop {
+                if let Some(rx) = updates.as_mut() {
+                    let _ = rx.borrow_and_update();
+                }
                 if let Some(task) = self.provider.tasks().into_iter().find(|task| task.id == id) {
                     if task.status != SubagentTaskStatus::Running {
                         return Ok(agent_result(context.call_id, &task));
                     }
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    let task = self.provider.tasks().into_iter().find(|task| task.id == id);
-                    let mut result = ToolResult::text(
-                        context.call_id,
-                        format!(
-                            "Subagent {target} is still running in the background; its report will arrive as a notice."
-                        ),
-                        false,
-                    );
-                    if let Some(task) = task {
-                        result.meta = Some(json!({
-                            "subagent": {
-                                "id": task.id,
-                                "name": task.name,
-                                "status": task.status.label(),
-                                "usage": task.usage,
-                                "tool_uses": task.tool_uses,
-                                "duration_ms": task.duration_ms
-                            },
-                            "backgrounded": true
-                        }));
+                tokio::select! {
+                    biased;
+                    _ = context.cancel.cancelled() => {
+                        return Ok(ToolResult::error(
+                            context.call_id,
+                            ErrorCode::Aborted,
+                            "wait_agent cancelled".to_string(),
+                        ));
                     }
-                    return Ok(result);
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let task = self.provider.tasks().into_iter().find(|task| task.id == id);
+                        let mut result = ToolResult::text(
+                            context.call_id,
+                            format!(
+                                "Subagent {target} is still running in the background; its report will arrive as a notice."
+                            ),
+                            false,
+                        );
+                        if let Some(task) = task {
+                            result.meta = Some(json!({
+                                "subagent": {
+                                    "id": task.id,
+                                    "name": task.name,
+                                    "status": task.status.label(),
+                                    "usage": task.usage,
+                                    "tool_uses": task.tool_uses,
+                                    "duration_ms": task.duration_ms
+                                },
+                                "backgrounded": true
+                            }));
+                        }
+                        return Ok(result);
+                    }
+                    changed = async {
+                        match updates.as_mut() {
+                            Some(rx) => rx.changed().await.is_ok(),
+                            None => {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                true
+                            }
+                        }
+                    } => {
+                        if !changed {
+                            updates = None;
+                        }
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
     }
@@ -248,7 +275,7 @@ impl Tool for SendMessageTool {
         ToolSpec::new(
             ToolSchema::new(
                 "send_message",
-                "Send a follow-up message to an idle subagent, resuming its session, or fork it into a new session first.",
+                "Send a message to a running subagent's inbox, resume an idle subagent, or fork it into a new session first.",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -291,13 +318,7 @@ impl Tool for SendMessageTool {
             let fork = input.get("fork").and_then(Value::as_bool).unwrap_or(false);
             let wait = input.get("wait").and_then(Value::as_bool).unwrap_or(true);
             let task = resolve(self.provider.as_ref(), &target)?;
-            if !fork && task.status == SubagentTaskStatus::Running {
-                return Ok(ToolResult::error(
-                    context.call_id,
-                    ErrorCode::InvalidInput,
-                    format!("subagent {target} is running; wait or interrupt it first"),
-                ));
-            }
+            let steered = !fork && task.status == SubagentTaskStatus::Running;
             let run = self
                 .provider
                 .continue_session(SubagentContinueRequest {
@@ -313,6 +334,25 @@ impl Tool for SendMessageTool {
                 })
                 .await
                 .map_err(|error| ToolError::new(error.to_string()).with_code(error.code()))?;
+            if steered {
+                let mut tool_result = ToolResult::text(
+                    context.call_id,
+                    format!(
+                        "Delivered message to running subagent \"{}\" (session {}).",
+                        run.name, run.child_id
+                    ),
+                    false,
+                );
+                tool_result.meta = Some(json!({
+                    "subagent": {
+                        "id": run.child_id,
+                        "name": run.name,
+                        "status": "running",
+                        "steered": true
+                    }
+                }));
+                return Ok(tool_result);
+            }
             if !wait {
                 return Ok(ToolResult::text(
                     context.call_id,
@@ -327,12 +367,25 @@ impl Tool for SendMessageTool {
                 ToolError::new("subagent result channel closed")
                     .with_code(ErrorCode::SubagentFailed)
             })?;
-            let mut result_text = result.output.clone();
+            let mut result_text = truncate(&result.output, MAX_RESULT_CHARS);
             if result_text.trim().is_empty() {
                 result_text = "(subagent returned no closing message)".to_string();
             }
             let mut tool_result = if result.stop_reason.is_completed() {
                 ToolResult::text(context.call_id, result_text, false)
+            } else if matches!(
+                result.stop_reason,
+                SubagentStopReason::MaxTokens | SubagentStopReason::MaxTurns
+            ) {
+                let message = if result.output.trim().is_empty() {
+                    result.stop_reason.label().to_string()
+                } else {
+                    format!(
+                        "subagent stopped at a step or output limit\n\nPartial output:\n{}",
+                        truncate(&result.output, MAX_RESULT_CHARS)
+                    )
+                };
+                ToolResult::error(context.call_id, ErrorCode::SubagentLimit, message)
             } else {
                 ToolResult::error(
                     context.call_id,

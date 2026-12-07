@@ -28,6 +28,7 @@ const MAX_RESOURCE_PAGES: usize = 100;
 const MAX_RESOURCES: usize = 1_000;
 const MAX_PROMPT_PAGES: usize = 100;
 const MAX_PROMPTS: usize = 1_000;
+const MAX_CONCURRENT_SERVER_REQUESTS: usize = 16;
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 #[derive(Clone, Debug)]
@@ -44,6 +45,17 @@ struct ClientInner {
     task: Mutex<Option<JoinHandle<()>>>,
     list_changed: broadcast::Sender<()>,
     resource_updated: broadcast::Sender<String>,
+}
+
+impl Drop for ClientInner {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Ok(mut guard) = self.task.lock() {
+            if let Some(task) = guard.take() {
+                task.abort();
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -286,56 +298,67 @@ impl McpClient {
             resource_updated,
         });
         let client = Self { inner };
-        let startup_deadline = tokio::time::Instant::now() + config.startup_timeout;
-        let init_value = client
-            .request(
-                "initialize",
-                Some(json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {
-                        "elicitation": {},
-                        "sampling": {},
-                        "roots": {"listChanged": false}
-                    },
-                    "clientInfo": {
-                        "name": "aox",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                })),
-                config.startup_timeout,
-                shutdown.clone(),
-            )
-            .await?;
-        let init: InitializeResult =
-            serde_json::from_value(init_value).map_err(|error| McpError::Protocol {
-                server: server.clone(),
-                message: error.to_string(),
-            })?;
-        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&init.protocol_version.as_str()) {
-            return Err(McpError::Protocol {
-                server: server.clone(),
-                message: format!(
-                    "unsupported MCP protocolVersion {:?}; expected one of {}",
-                    init.protocol_version,
-                    SUPPORTED_PROTOCOL_VERSIONS.join(", ")
-                ),
-            });
-        }
-        client
-            .notify(notification("notifications/initialized", None))
-            .await?;
-        let tools = if supports_tools(&init) {
-            let remaining = startup_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(McpError::Timeout {
+        let handshake: Result<(InitializeResult, Vec<ToolDef>), McpError> = async {
+            let startup_deadline = tokio::time::Instant::now() + config.startup_timeout;
+            let init_value = client
+                .request(
+                    "initialize",
+                    Some(json!({
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "capabilities": {
+                            "elicitation": {},
+                            "sampling": {},
+                            "roots": {"listChanged": true}
+                        },
+                        "clientInfo": {
+                            "name": "aox",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    })),
+                    config.startup_timeout,
+                    shutdown.clone(),
+                )
+                .await?;
+            let init: InitializeResult =
+                serde_json::from_value(init_value).map_err(|error| McpError::Protocol {
                     server: server.clone(),
+                    message: error.to_string(),
+                })?;
+            if !SUPPORTED_PROTOCOL_VERSIONS.contains(&init.protocol_version.as_str()) {
+                return Err(McpError::Protocol {
+                    server: server.clone(),
+                    message: format!(
+                        "unsupported MCP protocolVersion {:?}; expected one of {}",
+                        init.protocol_version,
+                        SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+                    ),
                 });
             }
-            client.list_tools(remaining, shutdown.clone()).await?
-        } else {
-            Vec::new()
-        };
-        Ok((client, init, tools))
+            client
+                .notify(notification("notifications/initialized", None))
+                .await?;
+            let tools = if supports_tools(&init) {
+                let remaining =
+                    startup_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(McpError::Timeout {
+                        server: server.clone(),
+                    });
+                }
+                client.list_tools(remaining, shutdown.clone()).await?
+            } else {
+                Vec::new()
+            };
+            Ok((init, tools))
+        }
+        .await;
+        match handshake {
+            Ok((init, tools)) => Ok((client, init, tools)),
+            Err(error) => {
+                client.close().await;
+                Err(error)
+            }
+        }
     }
 
     #[must_use]
@@ -415,6 +438,11 @@ impl McpClient {
                 Err(McpError::Cancelled { server: self.inner.server.clone() })
             }
         }
+    }
+
+    pub(crate) async fn notify_roots_list_changed(&self) -> Result<(), McpError> {
+        self.notify(notification("notifications/roots/list_changed", None))
+            .await
     }
 
     async fn notify(&self, value: Value) -> Result<(), McpError> {
@@ -734,6 +762,7 @@ async fn run_connection(
     roots: RootsSlot,
 ) {
     let mut pending: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>> = HashMap::new();
+    let server_request_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SERVER_REQUESTS));
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -779,14 +808,33 @@ async fn run_connection(
                             .clone();
                         if method == "elicitation/create" {
                             if let Some(handler) = handler {
-                                let sender = command_tx.clone();
-                                let server = server.clone();
-                                let cancel = shutdown.clone();
-                                tokio::spawn(async move {
-                                    let result = handler.elicit(&server, params, cancel).await;
-                                    let _ = sender.send(Command::Send(result.response(&id))).await;
-                                });
-                                continue;
+                                match server_request_sem.clone().try_acquire_owned() {
+                                    Ok(permit) => {
+                                        let sender = command_tx.clone();
+                                        let server = server.clone();
+                                        let cancel = shutdown.clone();
+                                        tokio::spawn(async move {
+                                            let _permit = permit;
+                                            let result =
+                                                handler.elicit(&server, params, cancel).await;
+                                            let _ = sender
+                                                .send(Command::Send(result.response(&id)))
+                                                .await;
+                                        });
+                                        continue;
+                                    }
+                                    Err(_) => {
+                                        let response = error_response(
+                                            &id,
+                                            -32000,
+                                            "too many concurrent server requests",
+                                        );
+                                        if transport.send(&response).await.is_err() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                }
                             }
                             let response = serde_json::json!({
                                 "jsonrpc": "2.0",
@@ -802,22 +850,42 @@ async fn run_connection(
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                                 .clone();
                             if let Some(handler) = handler {
-                                let sender = command_tx.clone();
-                                let server = server.clone();
-                                let cancel = shutdown.clone();
-                                tokio::spawn(async move {
-                                    let response = match handler.sample(&server, params, cancel).await
-                                    {
-                                        Ok(result) => serde_json::json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "result": result
-                                        }),
-                                        Err(message) => error_response(&id, -32603, &message),
-                                    };
-                                    let _ = sender.send(Command::Send(response)).await;
-                                });
-                                continue;
+                                match server_request_sem.clone().try_acquire_owned() {
+                                    Ok(permit) => {
+                                        let sender = command_tx.clone();
+                                        let server = server.clone();
+                                        let cancel = shutdown.clone();
+                                        tokio::spawn(async move {
+                                            let _permit = permit;
+                                            let response = match handler
+                                                .sample(&server, params, cancel)
+                                                .await
+                                            {
+                                                Ok(result) => serde_json::json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "result": result
+                                                }),
+                                                Err(message) => {
+                                                    error_response(&id, -32603, &message)
+                                                }
+                                            };
+                                            let _ = sender.send(Command::Send(response)).await;
+                                        });
+                                        continue;
+                                    }
+                                    Err(_) => {
+                                        let response = error_response(
+                                            &id,
+                                            -32000,
+                                            "too many concurrent server requests",
+                                        );
+                                        if transport.send(&response).await.is_err() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                }
                             }
                             let response = error_response(
                                 &id,

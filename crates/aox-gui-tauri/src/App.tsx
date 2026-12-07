@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { AlertTriangle, Info, X } from 'lucide-react'
-import { devFixture } from './backend'
+import { devFixture, isTauri } from './backend'
 import { BrandMark } from './components/ui/BrandMark'
 import { Button, TooltipProvider } from './components/ui/Button'
 import { SlotHost } from './core/modules'
@@ -11,7 +11,9 @@ import { useDockStore } from './features/dock/dockStore'
 import { SettingsModal } from './features/settings/SettingsModal'
 import { CommandPalette } from './features/palette/CommandPalette'
 import { RoutinesModal } from './features/routines/RoutinesModal'
-import { t } from './i18n/en'
+import { GlobalDialogs } from './components/ui/GlobalDialogs'
+import { confirmDialog } from './stores/dialogStore'
+import { t, tr } from './i18n'
 import { cn } from './lib/cn'
 import { activeSnapshot, useSessionStore } from './stores/sessionStore'
 import { usePrefsStore } from './stores/prefsStore'
@@ -62,15 +64,15 @@ function Splash({ error }: { error?: string }) {
       {error ? (
         <>
           <div className="flex items-center gap-[var(--gap-2)] text-sm-ui text-[var(--diff-del)]">
-            <AlertTriangle size={16} /> Failed to start AOX
+            <AlertTriangle size={16} /> {tr("Failed to start AOX")}
           </div>
           <pre className="max-w-[calc(var(--space)*170)] overflow-auto rounded-[var(--r-md)] border border-subtle bg-pane p-[var(--gap-3)] text-left text-code text-secondary">
             {error}
           </pre>
-          <Button onClick={() => window.location.reload()}>Retry</Button>
+          <Button onClick={() => window.location.reload()}>{tr("Retry")}</Button>
         </>
       ) : (
-        <div className="text-sm-ui text-secondary">Starting AOX…</div>
+        <div className="text-sm-ui text-secondary">{tr("Starting AOX…")}</div>
       )}
     </div>
   )
@@ -80,6 +82,7 @@ export default function App() {
   const status = useSessionStore((state) => state.status)
   const bootError = useSessionStore((state) => state.bootError)
   const boot = useSessionStore((state) => state.boot)
+  const activeSessionId = useSessionStore((state) => state.activeSessionId)
   const snapshot = useSessionStore((state) =>
     state.activeSessionId ? state.snapshots[state.activeSessionId] : undefined,
   )
@@ -147,13 +150,77 @@ export default function App() {
     if (ui.routinesOpen) ui.setRoutinesOpen(false)
   }, [approvalPending, questionPending])
 
+  const subagentWatch = useRef({
+    session: null as string | null,
+    known: new Set<string>(),
+    ready: false,
+  })
+  useEffect(() => {
+    const session = activeSessionId ?? null
+    const ids = new Set((snapshot?.subagents ?? []).map((subagent) => subagent.id))
+    const watch = subagentWatch.current
+    if (watch.session !== session) {
+      subagentWatch.current = { session, known: new Set(ids), ready: Boolean(snapshot) }
+      return
+    }
+    if (!watch.ready) {
+      watch.known = ids
+      watch.ready = Boolean(snapshot)
+      return
+    }
+    const fresh = [...ids].some((id) => !watch.known.has(id))
+    watch.known = ids
+    if (fresh) useDockStore.getState().open('subagents')
+  }, [activeSessionId, snapshot])
+
+  useEffect(() => {
+    if (!isTauri) return
+    let unlisten: (() => void) | undefined
+    void import('@tauri-apps/api/window').then(({ getCurrentWindow }) => {
+      const current = getCurrentWindow()
+      void current
+        .onCloseRequested((event) => {
+          event.preventDefault()
+          const state = useSessionStore.getState()
+          const busy = Object.values(state.snapshots).some(
+            (snapshot) =>
+              snapshot.status === 'running' ||
+              snapshot.conversation.pending_approval ||
+              snapshot.conversation.pending_question,
+          )
+          const close = () => {
+            void current.destroy().catch((cause) => {
+              useSessionStore.getState().notify('error', String(cause))
+            })
+          }
+          if (!busy) {
+            close()
+            return
+          }
+          void confirmDialog({
+            title: tr("AOX is still working"),
+            description:
+              tr("A turn is running or a request is waiting for your answer. Close the window anyway?"),
+            confirmLabel: tr("Close anyway"),
+            danger: true,
+          }).then((confirmed) => {
+            if (confirmed) close()
+          })
+        })
+        .then((fn) => {
+          unlisten = fn
+        })
+    })
+    return () => unlisten?.()
+  }, [])
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const ui = useUiStore.getState()
       const prefs = usePrefsStore.getState()
       const session = useSessionStore.getState()
       const radixOpen = document.querySelector(
-        '[data-radix-popper-content-wrapper], [role="dialog"]',
+        '[data-radix-popper-content-wrapper], [role="dialog"], [data-ui="context-menu"]',
       )
       if (event.key === 'Escape' && !radixOpen) {
         const active = activeSnapshot(session)
@@ -207,7 +274,11 @@ export default function App() {
   }, [])
 
   if (status !== 'ready') {
-    return <Splash error={status === 'error' ? bootError ?? 'unknown error' : undefined} />
+    return (
+      <Splash
+        error={status === 'error' ? bootError ?? tr('unknown error') : undefined}
+      />
+    )
   }
 
   return (
@@ -225,6 +296,7 @@ export default function App() {
         <SettingsModal />
         <CommandPalette />
         <RoutinesModal />
+        <GlobalDialogs />
         <ToastViewport />
       </div>
     </TooltipProvider>

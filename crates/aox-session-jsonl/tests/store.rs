@@ -545,6 +545,84 @@ fn fork_copies_the_surface_and_sets_parent() {
 }
 
 #[test]
+fn fork_at_a_message_drops_later_history() {
+    let (_temp, store) = setup();
+    let first = Message::user("first");
+    let first_id = first.id;
+    let source = {
+        let mut handle = store.create(SessionHeader::new("E:/work")).unwrap();
+        handle
+            .append(&[
+                NewSessionEvent::new(turn_start(1)),
+                NewSessionEvent::visible(SessionEventData::UserMessage { message: first }),
+                NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    message: Message::assistant("answer one", "mock", "mock-1"),
+                    usage: None,
+                    interrupted: false,
+                }),
+                NewSessionEvent::new(SessionEventData::TurnEnd {
+                    turn: TurnId::new(1),
+                    reason: TurnEndReason::Completed,
+                }),
+                NewSessionEvent::new(turn_start(2)),
+                NewSessionEvent::visible(SessionEventData::UserMessage {
+                    message: Message::user("second"),
+                }),
+                NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                    turn: TurnId::new(2),
+                    step: StepId::new(1),
+                    message: Message::assistant("answer two", "mock", "mock-2"),
+                    usage: None,
+                    interrupted: false,
+                }),
+                NewSessionEvent::new(SessionEventData::TurnEnd {
+                    turn: TurnId::new(2),
+                    reason: TurnEndReason::Completed,
+                }),
+            ])
+            .unwrap();
+        handle.flush().unwrap();
+        handle.header().id
+    };
+    let mut fork = store.fork_at(source, first_id).unwrap();
+    assert_eq!(fork.header().parent, Some(source));
+    let events = fork.read_all().unwrap();
+    let messages = try_derive_messages(&events).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text(), "first");
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::SessionEndSeed { inherited: true }
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::UserMessage { message } if message.text() == "second"
+    )));
+}
+
+#[test]
+fn fork_at_rejects_a_message_outside_the_surface() {
+    let (_temp, store) = setup();
+    let source = {
+        let mut handle = store.create(SessionHeader::new("E:/work")).unwrap();
+        handle
+            .append(&[NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: Message::user("hello"),
+            })])
+            .unwrap();
+        handle.flush().unwrap();
+        handle.header().id
+    };
+    let missing = aox_types::MessageId::new();
+    assert!(matches!(
+        store.fork_at(source, missing),
+        Err(StoreError::Format(_))
+    ));
+}
+
+#[test]
 fn fork_copies_an_open_tail_and_closes_it() {
     let (_temp, store) = setup();
     let source = {
@@ -1934,4 +2012,203 @@ fn index_entries_are_refreshed_when_the_log_changes() {
     let refreshed = store.list().unwrap();
     assert_eq!(refreshed.len(), 1);
     assert!(!refreshed[0].interpretable);
+}
+
+#[test]
+fn duplicate_step_start_entries_recover_and_list_cleanly() {
+    let (_temp, store) = setup();
+    let header = SessionHeader::new("E:/work");
+    let id = header.id;
+    let turn = TurnId::new(1);
+    let step = StepId::new(1);
+    {
+        let mut handle = store.create(header).unwrap();
+        handle
+            .append(&[
+                NewSessionEvent::new(SessionEventData::TurnStart { turn }),
+                NewSessionEvent::visible(SessionEventData::UserMessage {
+                    message: Message::user("go"),
+                }),
+                NewSessionEvent::new(SessionEventData::StepStart { turn, step }),
+                NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                    turn,
+                    step,
+                    message: Message::assistant("partial", "mock", "mock-1"),
+                    usage: None,
+                    interrupted: false,
+                }),
+                NewSessionEvent::new(SessionEventData::StepStart { turn, step }),
+            ])
+            .unwrap();
+        handle.close().unwrap();
+    }
+    let listed = store.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].interpretable);
+
+    let mut reopened = store.open(id, Access::Write).unwrap();
+    assert!(reopened.recovery().interrupted_turn);
+    let events = reopened.read_all().unwrap();
+    assert!(matches!(
+        events[events.len() - 2].data,
+        SessionEventData::StepEnd { turn: t, step: s } if t == turn && s == step
+    ));
+    assert!(matches!(
+        events[events.len() - 1].data,
+        SessionEventData::TurnEnd {
+            turn: t,
+            reason: TurnEndReason::Interrupted
+        } if t == turn
+    ));
+}
+
+#[test]
+fn query_uses_index_hints_to_filter_tools_and_errors_without_rereading_excluded_logs() {
+    let (_temp, store) = setup();
+    let mut h1 = store.create(SessionHeader::new("E:/work/a")).unwrap();
+    let id1 = h1.header().id;
+    h1.append(&[
+        NewSessionEvent::visible(SessionEventData::UserMessage {
+            message: Message::user("alpha"),
+        }),
+        NewSessionEvent::new(SessionEventData::ToolCall {
+            turn: TurnId::new(1),
+            step: StepId::new(1),
+            call_id: ToolCallId::new("c1").unwrap(),
+            name: "read_file".to_string(),
+            arguments: "{}".to_string(),
+        }),
+    ])
+    .unwrap();
+    h1.close().unwrap();
+
+    let mut h2 = store.create(SessionHeader::new("E:/work/b")).unwrap();
+    let id2 = h2.header().id;
+    h2.append(&[
+        NewSessionEvent::visible(SessionEventData::UserMessage {
+            message: Message::user("beta"),
+        }),
+        NewSessionEvent::new(SessionEventData::TurnEnd {
+            turn: TurnId::new(1),
+            reason: TurnEndReason::Error {
+                code: "err".to_string(),
+                message: "boom".to_string(),
+            },
+        }),
+    ])
+    .unwrap();
+    h2.close().unwrap();
+
+    // Populate the index.
+    let listed = store.list().unwrap();
+    assert_eq!(listed.len(), 2);
+
+    let tool_hits = store
+        .query(&aox_session_jsonl::SessionQuery {
+            tool: Some("READ_FILE".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(tool_hits.len(), 1);
+    assert_eq!(tool_hits[0].summary.id, id1);
+
+    let error_hits = store
+        .query(&aox_session_jsonl::SessionQuery {
+            errors_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(error_hits.len(), 1);
+    assert_eq!(error_hits[0].summary.id, id2);
+}
+
+#[test]
+fn fork_at_preserves_delegation_depth_and_closes_prefix_only() {
+    let (_temp, store) = setup();
+    let mut header = SessionHeader::new("E:/work");
+    header.origin = aox_session::SessionOrigin::Subagent;
+    header.delegation_depth = 2;
+    let mut handle = store.create(header).unwrap();
+    let id = handle.header().id;
+
+    let first_user = Message::user("turn one");
+    let first_id = first_user.id;
+    let call_id = aox_types::ToolCallId::new("c1").unwrap();
+    let mut assistant = Message::assistant("calling", "mock", "mock-1");
+    assistant.content.push(ContentBlock::ToolCall {
+        id: call_id.clone(),
+        name: "read_file".to_string(),
+        arguments: "{}".to_string(),
+    });
+    handle
+        .append(&[
+            NewSessionEvent::new(turn_start(1)),
+            NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: first_user,
+            }),
+            NewSessionEvent::visible(SessionEventData::AssistantMessage {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                message: assistant,
+                usage: None,
+                interrupted: false,
+            }),
+            NewSessionEvent::visible(SessionEventData::ToolResult {
+                turn: TurnId::new(1),
+                step: StepId::new(1),
+                result: aox_types::ToolResult::text(call_id, "ok", false),
+            }),
+            NewSessionEvent::new(SessionEventData::TurnEnd {
+                turn: TurnId::new(1),
+                reason: TurnEndReason::Completed,
+            }),
+        ])
+        .unwrap();
+    handle.flush().unwrap();
+    handle.close().unwrap();
+
+    let mut forked = store.fork_at(id, first_id).unwrap();
+    assert_eq!(forked.header().delegation_depth, 2);
+    let events = forked.read_all().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        SessionEventData::TurnEnd {
+            reason: TurnEndReason::Forked,
+            ..
+        }
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(&event.data, SessionEventData::ToolResult { .. })));
+    forked.close().unwrap();
+}
+
+#[test]
+fn read_only_check_succeeds_while_session_is_locked() {
+    let (_temp, store) = setup();
+    let active = store.create(SessionHeader::new("E:/active")).unwrap();
+    let id = active.header().id;
+    assert!(store.check_session(id).is_err());
+    assert!(store.check_session_read_only(id).is_ok());
+    drop(active);
+}
+
+#[test]
+fn query_default_zero_limit_returns_up_to_twenty_hits() {
+    let (_temp, store) = setup();
+    for i in 0..3 {
+        let mut handle = store
+            .create(SessionHeader::new(format!("E:/work/{i}")))
+            .unwrap();
+        handle
+            .append(&[NewSessionEvent::visible(SessionEventData::UserMessage {
+                message: Message::user(format!("msg {i}")),
+            })])
+            .unwrap();
+        handle.close().unwrap();
+    }
+    let hits = store
+        .query(&aox_session_jsonl::SessionQuery::default())
+        .unwrap();
+    assert_eq!(hits.len(), 3);
 }

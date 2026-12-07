@@ -7,7 +7,9 @@ license.workspace = true
 description = "Deterministic test doubles and fixtures"
 
 [dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 aox-agent.workspace = true
 aox-llm.workspace = true
 aox-policy.workspace = true

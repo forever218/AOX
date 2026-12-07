@@ -160,7 +160,11 @@ pub(crate) fn server_config(
         .iter()
         .map(|(key, value)| Ok((key.clone(), expand(value)?)))
         .collect::<Result<BTreeMap<_, _>, PluginError>>()?;
-    env.extend(user_config.clone());
+    for (key, value) in user_config {
+        if !is_protected_env_key(key) {
+            env.insert(key.clone(), value.clone());
+        }
+    }
     let args = manifest
         .args
         .iter()
@@ -192,4 +196,13 @@ pub(crate) fn server_config(
         config = config.with_sandbox(mode);
     }
     Ok(config)
+}
+
+fn is_protected_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH" | "NODE_OPTIONS" | "LD_PRELOAD" | "LD_LIBRARY_PATH" | "COMSPEC" | "PATHEXT"
+    ) || upper.starts_with("DYLD_")
+        || upper.starts_with("AOX_")
 }

@@ -6,6 +6,7 @@ import {
   demoSnapshot,
   emptySnapshot,
   filePreviews,
+  fontFamilies,
   fsEntries,
   gitDiff,
   gitSummary,
@@ -17,21 +18,49 @@ import {
 import type {
   AgentBackend,
   Bootstrap,
+  DevServerView,
   FilePreview,
+  FontFamilyView,
   FsEntry,
+  GitFileDiff,
   GitSummary,
+  GoalView,
   GuiEvent,
   GuiSnapshot,
+  JobView,
+  MarketPluginView,
+  McpOAuthView,
+  McpServerView,
   Message,
   ModelSelection,
   ModelSelectionRecord,
+  ModelUpdateInput,
   OpenSessionResult,
+  PendingMcpView,
   PermissionMode,
+  PermissionRuleView,
+  PluginView,
   ProjectInfo,
+  ProviderAddInput,
+  ProviderCatalogView,
+  ProviderSaveInput,
+  ProviderTestView,
+  PrunePreview,
+  ScannedModelView,
+  ScheduleView,
+  SessionSearchHit,
   SessionSummary,
   SettingsView,
   SettingValue,
+  TeamBoardView,
+  UpdateInfoView,
+  SkillView,
+  CommandView,
+  AgentDefaultsView,
+  AgentDefaultsInput,
+  McpConfigView,
   UserAnswer,
+  WorktreeView,
 } from './types'
 
 export function fixtureName(): string | null {
@@ -93,7 +122,11 @@ export class MockBackend implements AgentBackend {
     return this.projects.find((entry) => entry.path === project)?.sessions ?? []
   }
 
-  async openSession(project: string, sessionId: string | null): Promise<OpenSessionResult> {
+  async openSession(
+    project: string,
+    sessionId: string | null,
+    _readOnly = false,
+  ): Promise<OpenSessionResult> {
     const fixture = fixtureName()
     let id = sessionId
     if (!id) {
@@ -178,6 +211,102 @@ export class MockBackend implements AgentBackend {
   async closeSession(sessionId: string): Promise<void> {
     this.clearTimers()
     this.snapshots.delete(sessionId)
+  }
+
+  private sessionsOf(project: string): SessionSummary[] {
+    return this.projects.find((entry) => entry.path === project)?.sessions ?? []
+  }
+
+  private setSessions(project: string, sessions: SessionSummary[]): SessionSummary[] {
+    const target = this.projects.find((entry) => entry.path === project)
+    if (target) target.sessions = sessions
+    return sessions
+  }
+
+  async deleteSession(project: string, sessionId: string): Promise<SessionSummary[]> {
+    this.snapshots.delete(sessionId)
+    return this.setSessions(
+      project,
+      this.sessionsOf(project).filter((session) => session.id !== sessionId),
+    )
+  }
+
+  async renameSession(
+    project: string,
+    sessionId: string,
+    title: string | null,
+  ): Promise<SessionSummary[]> {
+    return this.setSessions(
+      project,
+      this.sessionsOf(project).map((session) =>
+        session.id === sessionId
+          ? { ...session, title: title?.trim() ? title : undefined }
+          : session,
+      ),
+    )
+  }
+
+  async archiveSession(
+    project: string,
+    sessionId: string,
+    archived: boolean,
+  ): Promise<SessionSummary[]> {
+    return this.setSessions(
+      project,
+      this.sessionsOf(project).map((session) =>
+        session.id === sessionId ? { ...session, archived } : session,
+      ),
+    )
+  }
+
+  async pinSession(
+    project: string,
+    sessionId: string,
+    pinned: boolean,
+  ): Promise<SessionSummary[]> {
+    return this.setSessions(
+      project,
+      this.sessionsOf(project).map((session) =>
+        session.id === sessionId ? { ...session, pinned } : session,
+      ),
+    )
+  }
+
+  async pruneSessions(
+    project: string,
+    keep: string | null,
+    _retentionDays: number,
+    dryRun: boolean,
+  ): Promise<PrunePreview> {
+    const candidates = this.sessionsOf(project).filter(
+      (session) => session.id !== keep && session.origin === 'user' && session.interpretable,
+    )
+    const preview: PrunePreview = {
+      sessions: candidates,
+      total_bytes: candidates.reduce((sum, session) => sum + session.bytes, 0),
+    }
+    if (!dryRun) {
+      this.setSessions(
+        project,
+        this.sessionsOf(project).filter(
+          (session) => !candidates.some((candidate) => candidate.id === session.id),
+        ),
+      )
+    }
+    return preview
+  }
+
+  async searchSessions(
+    project: string,
+    query: string,
+    limit = 20,
+  ): Promise<SessionSearchHit[]> {
+    const needle = query.trim().toLowerCase()
+    if (!needle) return []
+    return this.sessionsOf(project)
+      .filter((session) => (session.title ?? '').toLowerCase().includes(needle))
+      .slice(0, limit)
+      .map((summary) => ({ summary, snippet: summary.title }))
   }
 
   async forkSession(project: string, sessionId: string): Promise<SessionSummary> {
@@ -292,7 +421,11 @@ export class MockBackend implements AgentBackend {
     this.publish(snapshot)
   }
 
-  async selectModel(sessionId: string, value: ModelSelection): Promise<void> {
+  async selectModel(
+    sessionId: string,
+    value: ModelSelection,
+    _scope: 'session' | 'default' = 'session',
+  ): Promise<void> {
     const snapshot = this.store(sessionId)
     const provider = catalog.providers.find((entry) => entry.id === value.provider)
     const model = provider?.models.find((entry) => entry.key === value.model)
@@ -309,10 +442,85 @@ export class MockBackend implements AgentBackend {
     this.publish(snapshot)
   }
 
-  async setPermissionMode(sessionId: string, mode: PermissionMode): Promise<void> {
+  async rewindLastTurn(_sessionId: string): Promise<number> {
+    return 0
+  }
+
+  async compactSession(_sessionId: string): Promise<void> {}
+
+  async editQueued(_sessionId: string, _messageId: string, _text: string): Promise<void> {}
+
+  async removeQueued(_sessionId: string, _messageId: string): Promise<void> {}
+
+  async stopTask(_sessionId: string, _taskId: string): Promise<boolean> {
+    return false
+  }
+
+  async setWorkingDirectory(sessionId: string, path: string): Promise<string> {
+    const snapshot = this.store(sessionId)
+    snapshot.diagnostics.workspace = path
+    return path
+  }
+
+  async continueInterrupted(_sessionId: string): Promise<string | null> {
+    return null
+  }
+
+  async exportDiagnostics(_sessionId: string): Promise<string> {
+    return '{"mock": true}'
+  }
+
+  async setAdditionalDirectories(_sessionId: string, roots: string[]): Promise<string[]> {
+    return roots
+  }
+
+  async setProviderCredential(
+    _sessionId: string,
+    _provider: string,
+    _secret: string,
+  ): Promise<void> {}
+
+  async clearProviderCredential(_sessionId: string, _provider: string): Promise<void> {}
+
+  async testProvider(_sessionId: string, provider: string): Promise<ProviderTestView> {
+    return { provider, reachable: true, message: 'mock provider is reachable' }
+  }
+
+  async reloadCatalog(_sessionId: string): Promise<ProviderCatalogView | null> {
+    return catalog
+  }
+
+  async addProvider(_sessionId: string, _input: ProviderAddInput): Promise<void> {}
+
+  async removeProvider(_sessionId: string, _provider: string): Promise<void> {}
+
+  async updateModel(_sessionId: string, _input: ModelUpdateInput): Promise<void> {}
+
+  async leavePlanMode(sessionId: string): Promise<PermissionMode> {
+    const snapshot = this.store(sessionId)
+    snapshot.diagnostics.permission_mode = 'default'
+    return 'default'
+  }
+
+  async setPermissionMode(
+    sessionId: string,
+    mode: PermissionMode,
+    _acknowledged?: boolean,
+  ): Promise<SettingsView> {
     const snapshot = this.store(sessionId)
     snapshot.diagnostics.permission_mode = mode
+    const row = this.settings.settings.find((setting) => setting.key === 'permissions.mode')
+    if (row) row.value = { kind: 'enum', value: mode }
     this.publish(snapshot)
+    return structuredClone(this.settings)
+  }
+
+  async forkSessionAt(
+    project: string,
+    sessionId: string,
+    _messageId: string,
+  ): Promise<SessionSummary> {
+    return this.forkSession(project, sessionId)
   }
 
   async getSnapshot(sessionId: string): Promise<GuiSnapshot> {
@@ -332,6 +540,10 @@ export class MockBackend implements AgentBackend {
     if (row) row.value = value
     return structuredClone(this.settings)
   }
+
+  async saveAgentDefaults(_sessionId: string): Promise<void> {}
+
+  async setUiLocale(_locale: string): Promise<void> {}
 
   async subscribe(handler: (event: GuiEvent) => void): Promise<() => void> {
     this.handlers.add(handler)
@@ -366,11 +578,446 @@ export class MockBackend implements AgentBackend {
     return structuredClone(gitSummary)
   }
 
-  async gitFileDiff(_project: string, _path: string): Promise<string> {
-    return gitDiff
+  async gitFileDiff(_project: string, _path: string): Promise<GitFileDiff> {
+    return { text: gitDiff, truncated: false }
   }
 
-  async ptyOpen(_project: string, _cols: number, _rows: number): Promise<number> {
+  async listWorktrees(_project: string): Promise<WorktreeView[]> {
+    return []
+  }
+
+  async createWorktree(
+    project: string,
+    name: string,
+    base: string | null,
+  ): Promise<WorktreeView> {
+    return {
+      path: `${project}\\.aox\\worktrees\\${name}`,
+      branch: `worktree-${name}`,
+      base: base ?? 'HEAD',
+      dirty: false,
+      main: false,
+    }
+  }
+
+  async removeWorktree(_project: string, _path: string, _force: boolean): Promise<void> {}
+
+  async detectDevServers(): Promise<DevServerView[]> {
+    return []
+  }
+
+  async listSystemFonts(_refresh = false): Promise<FontFamilyView[]> {
+    return structuredClone(fontFamilies)
+  }
+
+  async openExternal(_url: string): Promise<void> {}
+
+  async checkUpdate(_endpoint: string, _pubkey: string): Promise<UpdateInfoView | null> {
+    return null
+  }
+
+  async installUpdate(_endpoint: string, _pubkey: string): Promise<void> {}
+
+  async skillsList(_project: string, _trusted: boolean): Promise<SkillView[]> {
+    return []
+  }
+
+  async commandsList(_project: string, _trusted: boolean): Promise<CommandView[]> {
+    return []
+  }
+
+  async globalProviders(): Promise<ProviderCatalogView> {
+    return structuredClone(catalog)
+  }
+
+  async globalProviderScanModels(_input: {
+    protocol: 'anthropic' | 'openai'
+    baseUrl?: string
+    apiKey?: string
+    providerId?: string
+  }): Promise<ScannedModelView[]> {
+    return [
+      {
+        id: 'claude-sonnet-4-6',
+        display_name: 'Claude Sonnet 4.6',
+        context_window: 200_000,
+        max_output_tokens: 16_384,
+        image_input: true,
+        reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      },
+      {
+        id: 'deepseek-v4-flash',
+        display_name: 'DeepSeek V4 Flash',
+        context_window: 1_000_000,
+        max_output_tokens: 131_072,
+        image_input: true,
+        reasoning_efforts: ['low', 'high', 'max'],
+      },
+    ]
+  }
+
+  async globalProviderSave(_input: ProviderSaveInput): Promise<ProviderCatalogView> {
+    return structuredClone(catalog)
+  }
+
+  async globalProviderAdd(_input: ProviderAddInput): Promise<ProviderCatalogView> {
+    return structuredClone(catalog)
+  }
+
+  async globalProviderRemove(_provider: string): Promise<ProviderCatalogView> {
+    return structuredClone(catalog)
+  }
+
+  async globalUpdateModel(_input: ModelUpdateInput): Promise<ProviderCatalogView> {
+    return structuredClone(catalog)
+  }
+
+  async globalRemoveModel(_provider: string, _key: string): Promise<ProviderCatalogView> {
+    return structuredClone(catalog)
+  }
+
+  async globalSetProviderCredential(
+    _provider: string,
+    _secret: string,
+  ): Promise<ProviderCatalogView> {
+    return structuredClone(catalog)
+  }
+
+  async globalClearProviderCredential(_provider: string): Promise<ProviderCatalogView> {
+    return structuredClone(catalog)
+  }
+
+  async globalSetDefaultModel(
+    _provider: string,
+    _model: string,
+    _reasoningEffort: string | null,
+  ): Promise<void> {}
+
+  async globalSetPermissionMode(_mode: PermissionMode): Promise<void> {}
+
+  async globalAgentDefaults(): Promise<AgentDefaultsView> {
+    return {
+      max_steps: 100,
+      max_retries: 3,
+      idle_timeout_ms: 90_000,
+      system_prompt: null,
+      compaction_enabled: true,
+      compaction_trigger_tokens: null,
+      compaction_retain_percent: 16,
+      compaction_max_summary_tokens: 20_000,
+    }
+  }
+
+  async globalSaveAgentDefaults(patch: AgentDefaultsInput): Promise<AgentDefaultsView> {
+    return patch
+  }
+
+  async globalMcpServers(): Promise<McpConfigView[]> {
+    return []
+  }
+
+  async globalMcpUpsert(
+    _name: string,
+    _enabled: boolean,
+    _command: string,
+    _url: string | null,
+    _args: string[],
+  ): Promise<McpConfigView[]> {
+    return []
+  }
+
+  async globalMcpSetEnabled(_name: string, _enabled: boolean): Promise<McpConfigView[]> {
+    return []
+  }
+
+  async globalMcpRemove(_name: string): Promise<McpConfigView[]> {
+    return []
+  }
+
+  async teamBoard(_project: string, _sessionId: string): Promise<TeamBoardView> {
+    return { version: 0, tasks: [], messages: [], unread: {}, write_scope_warnings: {} }
+  }
+
+  async teamTaskAdd(
+    _project: string,
+    _sessionId: string,
+    id: string,
+    subject: string,
+    description: string,
+    dependencies: string[],
+    writeScopes: string[],
+  ): Promise<TeamBoardView> {
+    return {
+      version: 1,
+      tasks: [
+        {
+          id,
+          subject,
+          description,
+          status: 'pending',
+          owner: null,
+          dependencies,
+          write_scopes: writeScopes,
+          version: 1,
+        },
+      ],
+      messages: [],
+      unread: {},
+      write_scope_warnings: {},
+    }
+  }
+
+  async teamTaskClaim(
+    _project: string,
+    _sessionId: string,
+    _id: string,
+    _owner: string,
+    _expectedVersion: number,
+  ): Promise<TeamBoardView> {
+    return this.teamBoard('', '')
+  }
+
+  async teamTaskComplete(
+    _project: string,
+    _sessionId: string,
+    _id: string,
+    _expectedVersion: number,
+  ): Promise<TeamBoardView> {
+    return this.teamBoard('', '')
+  }
+
+  async teamTaskReopen(
+    _project: string,
+    _sessionId: string,
+    _id: string,
+    _expectedVersion: number,
+  ): Promise<TeamBoardView> {
+    return this.teamBoard('', '')
+  }
+
+  async teamTaskReassign(
+    _project: string,
+    _sessionId: string,
+    _id: string,
+    _owner: string | null,
+    _expectedVersion: number,
+  ): Promise<TeamBoardView> {
+    return this.teamBoard('', '')
+  }
+
+  async teamTaskEdit(
+    _project: string,
+    _sessionId: string,
+    _id: string,
+    _subject: string | null,
+    _description: string | null,
+    _writeScopes: string[] | null,
+    _expectedVersion: number,
+  ): Promise<TeamBoardView> {
+    return this.teamBoard('', '')
+  }
+
+  async teamSend(
+    _project: string,
+    _sessionId: string,
+    _from: string,
+    _to: string,
+    _body: string,
+  ): Promise<TeamBoardView> {
+    return this.teamBoard('', '')
+  }
+
+  async teamMarkRead(
+    _project: string,
+    _sessionId: string,
+    _owner: string,
+    _messageId: number,
+  ): Promise<TeamBoardView> {
+    return this.teamBoard('', '')
+  }
+
+  async jobsList(_sessionId: string): Promise<JobView[]> {
+    return []
+  }
+
+  async jobKill(_sessionId: string, _jobId: string): Promise<void> {}
+
+  async schedulesList(_sessionId: string): Promise<ScheduleView[]> {
+    return []
+  }
+
+  async scheduleSetActive(
+    _sessionId: string,
+    scheduleId: string,
+    active: boolean,
+  ): Promise<ScheduleView> {
+    return this.scheduleView(scheduleId, active ? 'active' : 'paused')
+  }
+
+  async scheduleRunNow(_sessionId: string, scheduleId: string): Promise<ScheduleView> {
+    return this.scheduleView(scheduleId, 'active')
+  }
+
+  async scheduleDelete(_sessionId: string, _scheduleId: string): Promise<void> {}
+
+  async scheduleCreate(
+    _sessionId: string,
+    title: string,
+    prompt: string,
+    afterSeconds: number | null,
+    _everySeconds: number | null,
+  ): Promise<ScheduleView> {
+    return {
+      ...this.scheduleView(`mock-schedule-${Date.now()}`, 'active'),
+      title,
+      prompt,
+      timing: { kind: 'after', after_seconds: afterSeconds ?? 60 },
+    }
+  }
+
+  async mcpList(sessionId: string): Promise<McpServerView[]> {
+    return this.store(sessionId).diagnostics.mcp_servers
+  }
+
+  async mcpSetEnabled(_sessionId: string, _name: string, _enabled: boolean): Promise<void> {}
+
+  async mcpRestart(_sessionId: string, _name: string): Promise<void> {}
+
+  async mcpBeginOAuth(_sessionId: string, _name: string): Promise<McpOAuthView> {
+    return { id: 'mock-oauth', phase: 'waiting-browser', authorization_url: null }
+  }
+
+  async mcpCancelOAuth(_sessionId: string, _name: string): Promise<void> {}
+
+  async mcpApprove(_project: string, _pending: PendingMcpView): Promise<void> {}
+
+  async permissionRules(_sessionId: string): Promise<PermissionRuleView[]> {
+    return []
+  }
+
+  async addPermissionRule(
+    _sessionId: string,
+    _behavior: 'allow' | 'ask' | 'deny',
+    _text: string,
+  ): Promise<void> {}
+
+  async removePermissionRule(_sessionId: string, _text: string): Promise<boolean> {
+    return false
+  }
+
+  async mcpRevoke(_project: string, _name: string): Promise<void> {}
+
+  async trustProject(_project: string, _trusted: boolean): Promise<void> {}
+
+  async pluginsList(): Promise<PluginView[]> {
+    return []
+  }
+
+  async pluginEnable(_id: string): Promise<PluginView[]> {
+    return []
+  }
+
+  async pluginDisable(_id: string): Promise<PluginView[]> {
+    return []
+  }
+
+  async pluginUninstall(_id: string): Promise<PluginView[]> {
+    return []
+  }
+
+  async pluginInstall(_manifest: string): Promise<PluginView[]> {
+    return []
+  }
+
+  async pluginConfigure(
+    _sessionId: string,
+    _id: string,
+    _values: Record<string, string>,
+  ): Promise<void> {}
+
+  async pluginMarketSearch(
+    _sessionId: string,
+    _query: string,
+  ): Promise<MarketPluginView[]> {
+    return []
+  }
+
+  async pluginMarketInstall(
+    _sessionId: string,
+    _id: string,
+    _version: string,
+  ): Promise<PluginView[]> {
+    return []
+  }
+
+  async pluginMarketRollback(
+    _sessionId: string,
+    _id: string,
+  ): Promise<PluginView> {
+    return {
+      id: _id,
+      name: _id,
+      version: '0.0.0',
+      enabled: false,
+      digest_ok: true,
+      executable: false,
+      declared: {
+        tools: false,
+        resources: false,
+        instructions: false,
+        commands: false,
+        skills: false,
+        agents: false,
+        hooks: false,
+        lsp: false,
+        prompt_sections: false,
+        sandbox: 'none',
+      },
+      contributions: {
+        commands: 0,
+        skills: 0,
+        agents: 0,
+        hooks: 0,
+        lsp: 0,
+        prompt_sections: 0,
+      },
+    }
+  }
+
+  async goalCommand(
+    _sessionId: string,
+    _action: 'show' | 'create' | 'edit' | 'pause' | 'resume' | 'clear',
+    _objective?: string | null,
+    _maxGoalRounds?: number | null,
+  ): Promise<GoalView | null> {
+    return null
+  }
+
+  async setGoalRoundDriver(_sessionId: string, _enabled: boolean): Promise<void> {}
+
+  private scheduleView(id: string, status: ScheduleView['status']): ScheduleView {
+    const now = Date.now()
+    return {
+      id,
+      title: 'Mock schedule',
+      prompt: 'Run the mock task',
+      timing: { kind: 'after', after_seconds: 60 },
+      target: { kind: 'new', cwd: null },
+      status,
+      scheduled_at_ms: now,
+      scheduled_at: new Date(now).toISOString(),
+      created_at_ms: now,
+      updated_at_ms: now,
+      delivery_count: 0,
+    }
+  }
+
+  async ptyOpen(
+    _project: string,
+    _cols: number,
+    _rows: number,
+    _shell?: string,
+  ): Promise<number> {
     const id = this.ptySeq++
     const banner = [
       'Windows PowerShell 5.1',

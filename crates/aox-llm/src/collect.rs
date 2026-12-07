@@ -113,7 +113,14 @@ pub fn finalize_collected(
     saw_finish: bool,
 ) -> Result<Collected, CollectionFailure> {
     let output = assembler.finish();
-    if output.finish == crate::FinishReason::Stop && output.content.is_empty() {
+    let has_content = output.content.iter().any(|block| match block {
+        aox_types::ContentBlock::Text { text } => !text.trim().is_empty(),
+        aox_types::ContentBlock::Reasoning { text, signature } => {
+            !text.trim().is_empty() || signature.as_ref().is_some_and(|sig| !sig.is_empty())
+        }
+        _ => true,
+    });
+    if output.finish == crate::FinishReason::Stop && !has_content {
         return Err(CollectionFailure {
             error: LlmError::retryable("model returned an empty response")
                 .with_code(ErrorCode::EmptyResponse),

@@ -1,9 +1,16 @@
 import { useEffect, useState } from 'react'
-import { Check } from 'lucide-react'
-import type { ToolCardView, UserAnswer, UserQuestion } from '../../backend/types'
+import { Check, ExternalLink } from 'lucide-react'
+import { backend } from '../../backend'
+import type {
+  QuestionIntent,
+  ToolCardView,
+  UserAnswer,
+  UserQuestion,
+} from '../../backend/types'
 import { Button } from '../../components/ui/Button'
 import { cn } from '../../lib/cn'
-import { t } from '../../i18n/en'
+import { t, tr } from '../../i18n'
+import { Markdown } from './Markdown'
 
 function AnsweredQuestion({
   questions,
@@ -36,6 +43,7 @@ function AnsweredQuestion({
 export function QuestionCard({
   questions,
   detail,
+  intent,
   card,
   answer,
   pending,
@@ -44,6 +52,7 @@ export function QuestionCard({
 }: {
   questions: UserQuestion[]
   detail?: string
+  intent?: QuestionIntent
   card?: ToolCardView
   answer?: string | null
   pending?: boolean
@@ -55,12 +64,15 @@ export function QuestionCard({
   >(() =>
     Object.fromEntries(questions.map((question) => [question.id, { selected: [], custom: '' }])),
   )
+  const questionSignature = questions.map((question) => question.id).join('|')
 
   useEffect(() => {
     setAnswers(
       Object.fromEntries(questions.map((question) => [question.id, { selected: [], custom: '' }])),
     )
-  }, [questions])
+    // Reset only when the question set changes, not on every streaming snapshot.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [questionSignature])
 
   if (!pending) {
     return <AnsweredQuestion questions={questions} answer={answer ?? null} />
@@ -99,6 +111,30 @@ export function QuestionCard({
     }))
   }
 
+  useEffect(() => {
+    if (!pending) return
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      const index = Number(event.key)
+      const question = questions[0]
+      if (!question || !Number.isInteger(index) || index < 1 || index > 9) return
+      const option = question.options[index - 1]
+      if (!option) return
+      event.preventDefault()
+      toggle(question, option.label)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
   const submit = () => {
     const payload: UserAnswer[] = questions.map((question) => {
       const entry = answers[question.id] ?? { selected: [], custom: '' }
@@ -113,9 +149,19 @@ export function QuestionCard({
 
   return (
     <div className="rounded-[var(--r-lg)] border border-[var(--border-default)] bg-pane px-[var(--gap-5)] py-[var(--gap-4)]">
-      {detail ? <div className="prose-aox mb-[var(--gap-3)] text-secondary">{detail}</div> : null}
+      {detail ? (
+        <div className="mb-[var(--gap-3)] max-h-[min(48vh,420px)] overflow-y-auto rounded-[var(--r-sm)] border border-subtle bg-canvas p-[var(--gap-3)]">
+          {intent === 'plan_review' ? (
+            <Markdown text={detail} />
+          ) : (
+            <div className="prose-aox text-secondary">{detail}</div>
+          )}
+        </div>
+      ) : null}
       <div className="mb-[var(--gap-3)] flex items-center justify-between">
-        <span className="text-sm-ui font-medium text-primary">{t.questionTitle}</span>
+        <span className="text-sm-ui font-medium text-primary">
+          {intent === 'plan_review' ? tr("Plan review") : t.questionTitle}
+        </span>
         {card ? <span className="text-xs-ui text-tertiary">{card.name}</span> : null}
       </div>
       <div className="flex flex-col gap-[var(--gap-4)]">
@@ -128,8 +174,21 @@ export function QuestionCard({
                   {question.header}
                 </div>
               ) : null}
-              <div className="mb-[var(--gap-2)] text-sm-ui font-medium text-primary">
-                {question.question}
+              <div className="mb-[var(--gap-2)] flex flex-wrap items-center gap-[var(--gap-2)] text-sm-ui font-medium text-primary">
+                <span>{question.question}</span>
+                {(() => {
+                  const match = question.question.match(/https?:\/\/[^\s]+/)
+                  if (!match) return null
+                  return (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => void backend.openExternal(match[0])}
+                    >
+                      <ExternalLink size={13} /> {tr("Open link")}
+                    </Button>
+                  )
+                })()}
               </div>
               {question.multiSelect ? (
                 <div className="mb-[var(--gap-1)] text-xs-ui text-tertiary">{t.multipleChoice}</div>

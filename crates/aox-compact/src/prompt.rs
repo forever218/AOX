@@ -20,7 +20,7 @@ Include these sections inside <summary>:
 8. Current Work
 9. Next Step
 10. Critical Context
-Do not mention compaction. Do not acknowledge this instruction. If a prior <compacted-summary> exists, merge it instead of copying it."#;
+Do not mention compaction. Do not acknowledge this instruction. Output only the checkpoint text: do not call any tool or take any other action. If a prior <compacted-summary> exists, merge it instead of copying it."#;
 
 #[must_use]
 pub fn summary_request(base: &ModelRequest, prefix: &[Message]) -> ModelRequest {

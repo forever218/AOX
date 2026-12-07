@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use aox_api::{
-    AbortReason, AgentStatus, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent, CoreHandle,
-    DeliverableView, DiagnosticsView, GoalView, MarketPluginView, McpServerView, Message,
-    MessageRole, Notice, PluginView, ProjectionSnapshot, PrunePreview, QuestionOutcome,
-    QuestionView, QueueEntry, QueueView, RecoveryReport, SessionId, SessionSummary, StreamDelta,
-    SubagentTaskStatus, SubagentTaskView, TokenUsage, ToolCardView, TurnEndReason, UserAnswer,
+    AbortReason, AgentStatus, ApprovalId, ApprovalOutcome, ApprovalView, ContentBlock, CoreEvent,
+    CoreHandle, DeliverableView, DiagnosticsView, GoalView, LifecycleEntry, MarketPluginView,
+    McpServerView, Message, MessageRole, ModelSelection, Notice, PermissionMode, PluginView,
+    ProjectionSnapshot, PrunePreview, QuestionOutcome, QuestionView, QueueEntry, QueueView,
+    RecoveryReport, SelectionScope, SessionId, SessionSummary, StreamDelta, SubagentTaskStatus,
+    SubagentTaskView, TokenUsage, ToolCallId, ToolCardView, TurnEndReason, UserAnswer,
     UserAnswerBatch, WorkspaceChangesSummary,
 };
 use aox_i18n::I18n;
@@ -44,7 +45,16 @@ pub struct TranscriptView {
 pub(crate) struct TranscriptCache {
     pub width: u16,
     pub lines: Vec<Line<'static>>,
+    pub tool_card_lines: Vec<(usize, ToolCallId)>,
 }
+
+struct MentionFileCache {
+    root: String,
+    files: Vec<String>,
+    refreshed_at: std::time::Instant,
+}
+
+const MENTION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ProviderEditKind {
@@ -205,6 +215,7 @@ pub struct App {
     pub recovery: RecoveryReport,
     pub recovery_banner: bool,
     pub pending_approval: Option<ApprovalView>,
+    last_approval_id: Option<ApprovalId>,
     pub approval_choice: usize,
     approval_arm_ms: u64,
     approval_armed_at: u64,
@@ -262,6 +273,9 @@ pub struct App {
     last_message_count: usize,
     pub selection: Selection,
     pub mention: Option<MentionState>,
+    mention_cache: Option<MentionFileCache>,
+    mention_scan_rx: Option<std::sync::mpsc::Receiver<(String, Vec<String>)>>,
+    mention_scan_root: Option<String>,
     pub pasted: Pasted,
     pub queue: QueueView,
     pub queue_selected: usize,
@@ -290,6 +304,12 @@ pub struct App {
     notifications_primed: bool,
     pub tasks: Vec<SubagentTaskView>,
     pub task_selected: usize,
+    pub task_scroll: usize,
+    pub task_inspect: bool,
+    pub task_steer_edit: Option<String>,
+    pub task_notice: Option<String>,
+    pub timeline: Vec<LifecycleEntry>,
+    pub timeline_selected: usize,
     pub activity_tab: ActivityTab,
     pub extension_tab: ExtensionTab,
     pub notices: NoticeCenter,
@@ -304,6 +324,7 @@ pub struct App {
     pub diagnostics_notice: Option<String>,
     pub theme: Theme,
     pub diff_expanded: bool,
+    pub expanded_tool_cards: BTreeSet<ToolCallId>,
     pub catalog: Option<aox_api::ProviderCatalogView>,
     pub model_selection: aox_api::SelectionView,
     pub model_picker: Option<ModelPicker>,
@@ -353,6 +374,7 @@ impl App {
             recovery: RecoveryReport::default(),
             recovery_banner: false,
             pending_approval: None,
+            last_approval_id: None,
             approval_choice: 0,
             approval_arm_ms: 0,
             approval_armed_at: 0,
@@ -410,6 +432,9 @@ impl App {
             last_message_count: 0,
             selection: Selection::default(),
             mention: None,
+            mention_cache: None,
+            mention_scan_rx: None,
+            mention_scan_root: None,
             pasted: Pasted::default(),
             queue: QueueView::default(),
             queue_selected: 0,
@@ -438,6 +463,12 @@ impl App {
             notifications_primed: false,
             tasks: Vec::new(),
             task_selected: 0,
+            task_scroll: 0,
+            task_inspect: false,
+            task_steer_edit: None,
+            task_notice: None,
+            timeline: Vec::new(),
+            timeline_selected: 0,
             activity_tab: ActivityTab::Tasks,
             extension_tab: ExtensionTab::Mcp,
             notices: NoticeCenter::default(),
@@ -452,6 +483,7 @@ impl App {
             diagnostics_notice: None,
             theme: Theme::from_env(),
             diff_expanded: false,
+            expanded_tool_cards: BTreeSet::new(),
             catalog: None,
             model_selection: aox_api::SelectionView::default(),
             model_picker: None,
@@ -678,6 +710,12 @@ impl App {
         self.sync_projections(&snapshot);
         self.projections = Some(snapshot);
         self.queued_inputs = core.queue().map_or(0, |queue| queue.len());
+        let mention_root = if self.working_directory.is_empty() {
+            self.diagnostics.workspace.clone()
+        } else {
+            self.working_directory.clone()
+        };
+        self.request_mention_scan(&mention_root);
         let (ui, initial) = UiController::attach(core, aox_api::SelectionSource::Tui);
         self.catalog = initial.catalog;
         self.model_selection = initial.selection;
@@ -925,8 +963,8 @@ impl App {
             | Action::QuestionSkip
             | Action::QuestionCancel
             | Action::QuestionScroll(_)
-            | Action::TabNext
-            | Action::TabPrev => {}
+            | Action::TabNext => {}
+            Action::TabPrev => self.cycle_permission_mode(),
             Action::OpenModelPicker => self.open_model_picker(),
             Action::OpenNotifications => self.open_notifications(),
             Action::OpenSessions => {
@@ -950,8 +988,10 @@ impl App {
             Action::TasksOpen => self.open_activity(ActivityTab::Tasks),
             Action::JobsOpen => self.open_activity(ActivityTab::Jobs),
             Action::ScheduleOpen => self.open_activity(ActivityTab::Schedules),
+            Action::TimelineOpen => self.open_activity(ActivityTab::Timeline),
             Action::ErrorDetails => {
                 if self.error.is_some() {
+                    self.close_surface(Surface::Help);
                     self.open_surface(Surface::ErrorDetails);
                 } else {
                     self.close_surface(Surface::ErrorDetails);
@@ -959,21 +999,10 @@ impl App {
             }
             Action::ToggleDiff => {
                 self.diff_expanded = !self.diff_expanded;
+                self.expanded_tool_cards.clear();
                 self.transcript_dirty = true;
             }
-            Action::CompactSession => {
-                self.close_surface(Surface::Help);
-                match self.ui.as_ref().and_then(UiController::core) {
-                    Some(core) => {
-                        if let Err(error) = core.compact() {
-                            self.error = Some(error.notice());
-                        }
-                    }
-                    None => {
-                        self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
-                    }
-                }
-            }
+            Action::CompactSession => self.compact_command(""),
             Action::Escape => {
                 self.close_surface(Surface::Help);
             }
@@ -1094,7 +1123,7 @@ impl App {
             self.handle_mention_key(key);
             return;
         }
-        let composer = self.composer_active();
+        let composer = self.composer_active() && top != Some(Surface::Help);
         if composer
             && self.vim_enabled
             && self.vim_mode == VimMode::Insert
@@ -1170,6 +1199,7 @@ impl App {
     }
 
     pub fn mouse_down(&mut self, column: u16, row: u16) {
+        self.sync_surfaces();
         self.press = Some((column, row));
         self.pressed_version = None;
         if let Some(action) = self.hit_at(column, row) {
@@ -1177,24 +1207,29 @@ impl App {
             self.pressed_version = Some(self.hits.version());
             return;
         }
-        if self.model_picker.is_none() && !self.surface_open(Surface::Providers) {
+        if self.active_surface().is_none() {
             self.selection.start(column, row);
         }
     }
 
     pub fn mouse_drag(&mut self, column: u16, row: u16) {
+        self.sync_surfaces();
         if self.pending_click.is_some() {
             if let Some((x, y)) = self.press {
                 if x != column || y != row {
                     self.pending_click = None;
                     self.pressed_version = None;
-                    self.selection.start(x, y);
-                    self.selection.drag(column, row);
+                    if self.active_surface().is_none() {
+                        self.selection.start(x, y);
+                        self.selection.drag(column, row);
+                    }
                 }
             }
             return;
         }
-        self.selection.drag(column, row);
+        if self.active_surface().is_none() {
+            self.selection.drag(column, row);
+        }
     }
 
     pub fn mouse_up(&mut self, column: u16, row: u16) -> Option<String> {
@@ -1235,6 +1270,37 @@ impl App {
                 } else if let Some(picker) = &mut self.picker {
                     picker.selected = index;
                 }
+            }
+            HitAction::PickTask(index) => {
+                if index < self.tasks.len() {
+                    if self.task_selected == index {
+                        self.task_inspect = true;
+                        self.task_scroll = 0;
+                    } else {
+                        self.task_selected = index;
+                        self.task_scroll = 0;
+                    }
+                    self.dirty = true;
+                }
+            }
+            HitAction::ChooseApproval(index) => {
+                self.approval_choice = index.min(2);
+                let outcome = match self.approval_choice {
+                    1 => ApprovalOutcome::AllowedOnce,
+                    2 => ApprovalOutcome::AllowedAlways,
+                    _ => ApprovalOutcome::Rejected,
+                };
+                self.respond_approval(outcome);
+            }
+            HitAction::SelectQuestionOption(index) => {
+                self.handle_question_action(Action::QuestionSelect(index));
+            }
+            HitAction::ToggleToolCard(call_id) => {
+                if !self.expanded_tool_cards.remove(&call_id) {
+                    self.expanded_tool_cards.insert(call_id);
+                }
+                self.transcript_dirty = true;
+                self.dirty = true;
             }
             HitAction::Send => {
                 if !self.input.trim().is_empty() {
@@ -1463,7 +1529,10 @@ impl App {
     fn handle_providers_action(&mut self, action: Action) {
         if self.provider_edit.is_some() {
             match action {
-                Action::Escape => self.provider_edit = None,
+                Action::Escape => {
+                    self.provider_edit = None;
+                    self.provider_edit_kind = ProviderEditKind::Credential;
+                }
                 Action::Backspace => {
                     if let Some(input) = &mut self.provider_edit {
                         input.pop();
@@ -1481,10 +1550,14 @@ impl App {
             return;
         }
         match action {
-            Action::Escape | Action::CloseHelp => self.close_surface(Surface::Providers),
+            Action::Escape | Action::CloseHelp => {
+                self.provider_edit_kind = ProviderEditKind::Credential;
+                self.close_surface(Surface::Providers);
+            }
             Action::Up => {
                 self.provider_selected = self.provider_selected.saturating_sub(1);
                 self.provider_edit = None;
+                self.provider_edit_kind = ProviderEditKind::Credential;
             }
             Action::Down => {
                 let count = self
@@ -1496,10 +1569,12 @@ impl App {
                         (self.provider_selected + 1).min(count.saturating_sub(1));
                 }
                 self.provider_edit = None;
+                self.provider_edit_kind = ProviderEditKind::Credential;
             }
             Action::Submit => {
                 if self.selected_provider_id().is_some() {
                     self.provider_edit = Some(String::new());
+                    self.provider_edit_kind = ProviderEditKind::Credential;
                     self.provider_notice = None;
                 }
             }
@@ -1588,6 +1663,7 @@ impl App {
             display_name: None,
             context_window: Some(aox_types::model_context_window(upstream)),
             max_output_tokens: Some(aox_types::model_max_output_tokens(upstream)),
+            ..Default::default()
         };
         let unavailable = self.i18n.text("error-core-unavailable");
         let result = self.ui.as_ref().and_then(UiController::core).map_or_else(
@@ -1624,6 +1700,7 @@ impl App {
             display_name: None,
             context_window: Some(aox_types::model_context_window(model)),
             max_output_tokens: Some(aox_types::model_max_output_tokens(model)),
+            ..Default::default()
         };
         let unavailable = self.i18n.text("error-core-unavailable");
         let result = self.ui.as_ref().and_then(UiController::core).map_or_else(
@@ -1650,12 +1727,12 @@ impl App {
             return;
         };
         if secret.trim().is_empty() {
-            self.provider_notice = Some("the credential is empty".to_string());
+            self.provider_notice = Some(self.i18n.text("providers-credential-empty"));
             return;
         }
         let result = {
             let Some(ui) = &mut self.ui else {
-                self.provider_notice = Some("the core is unavailable".to_string());
+                self.provider_notice = Some(self.i18n.text("error-core-unavailable"));
                 return;
             };
             ui.dispatch(UiIntent::SetCredential {
@@ -1668,7 +1745,10 @@ impl App {
             Ok((catalog, selection)) => {
                 self.catalog = catalog;
                 self.model_selection = selection;
-                self.provider_notice = Some(format!("{provider}: credential stored"));
+                self.provider_notice = Some(
+                    self.i18n
+                        .text_args("providers-credential-stored", &[("provider", &provider)]),
+                );
             }
             Err(error) => {
                 self.provider_notice = Some(format!("{provider}: {error}"));
@@ -1683,7 +1763,7 @@ impl App {
         };
         let result = {
             let Some(ui) = &mut self.ui else {
-                self.provider_notice = Some("the core is unavailable".to_string());
+                self.provider_notice = Some(self.i18n.text("error-core-unavailable"));
                 return;
             };
             ui.dispatch(UiIntent::ClearCredential {
@@ -1695,7 +1775,10 @@ impl App {
             Ok((catalog, selection)) => {
                 self.catalog = catalog;
                 self.model_selection = selection;
-                self.provider_notice = Some(format!("{provider}: credential cleared"));
+                self.provider_notice = Some(
+                    self.i18n
+                        .text_args("providers-credential-cleared", &[("provider", &provider)]),
+                );
             }
             Err(error) => {
                 self.provider_notice = Some(format!("{provider}: {error}"));
@@ -1714,7 +1797,7 @@ impl App {
         match result {
             Ok(catalog) => {
                 self.catalog = catalog;
-                self.provider_notice = Some("catalog reloaded".to_string());
+                self.provider_notice = Some(self.i18n.text("providers-catalog-reloaded"));
             }
             Err(error) => {
                 self.provider_notice = Some(error.to_string());
@@ -1728,11 +1811,11 @@ impl App {
             return;
         };
         let Some(core) = self.ui.as_ref().and_then(|ui| ui.core().cloned()) else {
-            self.provider_notice = Some("the core is unavailable".to_string());
+            self.provider_notice = Some(self.i18n.text("error-core-unavailable"));
             return;
         };
         if self.provider_test_rx.is_some() {
-            self.provider_notice = Some("a provider test is already running".to_string());
+            self.provider_notice = Some(self.i18n.text("providers-test-running"));
             return;
         }
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -1742,7 +1825,10 @@ impl App {
             let _ = sender.send((target, result));
         });
         self.provider_test_rx = Some(receiver);
-        self.provider_notice = Some(format!("{provider}: testing"));
+        self.provider_notice = Some(
+            self.i18n
+                .text_args("providers-testing", &[("provider", &provider)]),
+        );
         self.dirty = true;
     }
 
@@ -1756,12 +1842,13 @@ impl App {
     pub fn composer_active(&self) -> bool {
         self.pending_approval.is_none()
             && self.pending_question.is_none()
+            && self.confirm.is_none()
             && self.directory_picker.is_none()
             && self.picker.is_none()
             && self.model_picker.is_none()
             && self.palette.is_none()
             && self.info_panel.is_none()
-            && self.overlays.is_empty()
+            && !self.overlays.top_blocks_input()
     }
 
     pub fn start_search(&mut self) {
@@ -1865,7 +1952,49 @@ impl App {
         self.scroll_top = line.saturating_sub(2);
     }
 
+    fn request_mention_scan(&mut self, root: &str) {
+        if root.is_empty() {
+            return;
+        }
+        if self.mention_scan_root.as_deref() == Some(root) {
+            return;
+        }
+        let target = root.to_string();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.mention_scan_root = Some(target.clone());
+        self.mention_scan_rx = Some(receiver);
+        std::thread::spawn(move || {
+            let files = input::collect_workspace_files(Path::new(&target));
+            let _ = sender.send((target, files));
+        });
+    }
+
+    fn poll_mention_scan(&mut self) -> bool {
+        let Some(receiver) = &self.mention_scan_rx else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok((root, files)) => {
+                self.mention_cache = Some(MentionFileCache {
+                    root,
+                    files,
+                    refreshed_at: std::time::Instant::now(),
+                });
+                self.mention_scan_rx = None;
+                self.mention_scan_root = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.mention_scan_rx = None;
+                self.mention_scan_root = None;
+                false
+            }
+        }
+    }
+
     fn refresh_mention(&mut self) {
+        self.poll_mention_scan();
         let Some((start, query)) = input::mention_query(&self.input, self.cursor) else {
             self.mention = None;
             return;
@@ -1875,7 +2004,29 @@ impl App {
         } else {
             self.working_directory.clone()
         };
-        let candidates = input::mention_candidates(Path::new(&root), &query);
+        let candidates = match &self.mention_cache {
+            Some(cache) if cache.root == root => {
+                let ranked = input::rank_mention_candidates(&cache.files, &query);
+                if cache.refreshed_at.elapsed() >= MENTION_CACHE_TTL {
+                    self.request_mention_scan(&root);
+                }
+                ranked
+            }
+            _ if self.has_core() => {
+                self.request_mention_scan(&root);
+                Vec::new()
+            }
+            _ => {
+                let files = input::collect_workspace_files(Path::new(&root));
+                let ranked = input::rank_mention_candidates(&files, &query);
+                self.mention_cache = Some(MentionFileCache {
+                    root,
+                    files,
+                    refreshed_at: std::time::Instant::now(),
+                });
+                ranked
+            }
+        };
         if candidates.is_empty() {
             self.mention = None;
             return;
@@ -2072,10 +2223,10 @@ impl App {
         self.goal_notice = None;
         let mut message_text = input.clone();
         match self.commands.parse(&input) {
-            ParsedCommand::Builtin(builtin) => {
+            ParsedCommand::Builtin { builtin, args } => {
                 self.remember_input(&input);
                 self.clear_composer();
-                self.run_builtin(builtin);
+                self.run_builtin(builtin, &args);
                 return;
             }
             ParsedCommand::Cd(path) => {
@@ -2105,6 +2256,9 @@ impl App {
                     return;
                 }
                 self.plan_command("");
+                if self.error.is_some() {
+                    return;
+                }
                 if args.is_empty() {
                     self.remember_input(&input);
                     self.clear_composer();
@@ -2113,25 +2267,21 @@ impl App {
                 message_text = args;
             }
             ParsedCommand::Prompt(prompt) => {
-                if !prompt.allowed_tools.is_empty() {
-                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
-                        if let Err(error) = core.grant_tools(&prompt.allowed_tools) {
-                            self.error = Some(error.notice());
-                            return;
-                        }
+                let command_name = input
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("command")
+                    .to_string();
+                let was_fork = prompt.fork;
+                let Some(text) = self.invoke_prompt(&command_name, prompt) else {
+                    if was_fork && self.error.is_none() {
+                        self.remember_input(&input);
+                        self.clear_composer();
                     }
-                }
-                if prompt.model.is_some() || prompt.effort.is_some() {
-                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
-                        if let Err(error) =
-                            core.set_model_override(prompt.model.clone(), prompt.effort.clone())
-                        {
-                            self.error = Some(error.notice());
-                            return;
-                        }
-                    }
-                }
-                message_text = prompt.text;
+                    return;
+                };
+                message_text = text;
             }
             ParsedCommand::Panel { panel, args } => {
                 self.remember_input(&input);
@@ -2385,6 +2535,12 @@ impl App {
                 .min(self.notices.items().len().saturating_sub(1));
             self.dirty = true;
         }
+        if self.poll_mention_scan() {
+            if self.mention.is_some() || input::mention_query(&self.input, self.cursor).is_some() {
+                self.refresh_mention();
+            }
+            self.dirty = true;
+        }
         if self.surface_open(Surface::Extensions)
             && self.mcp_refresh_at.elapsed() >= std::time::Duration::from_millis(750)
         {
@@ -2464,11 +2620,57 @@ impl App {
         had_events
     }
 
+    /// Applies one pending-question transition. Returns whether a question was
+    /// already pending, for the caller's notification decision.
+    fn apply_pending_question(&mut self, question: Option<QuestionView>) -> bool {
+        let had_question = self.pending_question.is_some();
+        let previous_question = self
+            .pending_question
+            .as_ref()
+            .map(|question| question.call_id.clone());
+        self.pending_question = question;
+        let fresh_question = self
+            .pending_question
+            .as_ref()
+            .is_some_and(|question| previous_question.as_ref() != Some(&question.call_id));
+        if fresh_question {
+            self.push_notice_text(
+                NoticeLevel::Warning,
+                self.i18n.text("notice-question-waiting"),
+            );
+        }
+        match &self.pending_question {
+            Some(question) if fresh_question => {
+                self.question_index = 0;
+                self.question_selected =
+                    question.questions.iter().map(|_| BTreeSet::new()).collect();
+                self.question_answers = question.questions.iter().map(|_| None).collect();
+                self.question_custom = question.questions.iter().map(|_| String::new()).collect();
+                self.question_scroll = 0;
+                self.question_scroll_max = 0;
+                self.close_surface(Surface::ErrorDetails);
+            }
+            Some(_) => {}
+            None => {
+                self.question_index = 0;
+                self.question_selected.clear();
+                self.question_answers.clear();
+                self.question_custom.clear();
+                self.question_scroll = 0;
+                self.question_scroll_max = 0;
+            }
+        }
+        had_question
+    }
+
     pub fn apply_event(&mut self, event: CoreEvent) {
         self.dirty = true;
         match event {
             CoreEvent::Conversation(view) => {
                 let had_approval = self.pending_approval.is_some();
+                let next_approval_id = view.pending_approval.as_ref().map(|approval| approval.id);
+                let approval_changed =
+                    next_approval_id.is_some() && next_approval_id != self.last_approval_id;
                 self.messages = view.messages;
                 self.note_message_count();
                 self.status = view.status;
@@ -2489,8 +2691,9 @@ impl App {
                 self.usage = view.usage;
                 self.tool_cards = view.tool_cards;
                 self.pending_approval = view.pending_approval;
+                self.last_approval_id = next_approval_id;
                 self.goal = view.goal.clone();
-                if !had_approval && self.pending_approval.is_some() {
+                if approval_changed {
                     self.approval_choice = 0;
                     self.approval_armed_at = now_ms().saturating_add(self.approval_arm_ms);
                     self.close_surface(Surface::ErrorDetails);
@@ -2499,45 +2702,8 @@ impl App {
                         self.i18n.text("notice-approval-required"),
                     );
                 }
-                let had_question = self.pending_question.is_some();
-                let previous_question = self
-                    .pending_question
-                    .as_ref()
-                    .map(|question| question.call_id.clone());
-                self.pending_question = view.pending_question;
-                let fresh_question = self
-                    .pending_question
-                    .as_ref()
-                    .is_some_and(|question| previous_question.as_ref() != Some(&question.call_id));
-                if fresh_question {
-                    self.push_notice_text(
-                        NoticeLevel::Warning,
-                        self.i18n.text("notice-question-waiting"),
-                    );
-                }
-                match &self.pending_question {
-                    Some(question) if fresh_question => {
-                        self.question_index = 0;
-                        self.question_selected =
-                            question.questions.iter().map(|_| BTreeSet::new()).collect();
-                        self.question_answers = question.questions.iter().map(|_| None).collect();
-                        self.question_custom =
-                            question.questions.iter().map(|_| String::new()).collect();
-                        self.question_scroll = 0;
-                        self.question_scroll_max = 0;
-                        self.close_surface(Surface::ErrorDetails);
-                    }
-                    Some(_) => {}
-                    None => {
-                        self.question_index = 0;
-                        self.question_selected.clear();
-                        self.question_answers.clear();
-                        self.question_custom.clear();
-                        self.question_scroll = 0;
-                        self.question_scroll_max = 0;
-                    }
-                }
-                self.observe_notifications(had_approval, had_question);
+                let had_question = self.apply_pending_question(view.pending_question);
+                self.observe_notifications(had_approval && !approval_changed, had_question);
                 self.stream_text.clear();
                 self.stream_reasoning.clear();
                 self.tool_activity = pending_tool(&self.messages);
@@ -2546,6 +2712,11 @@ impl App {
             CoreEvent::Projections(snapshot) => {
                 self.sync_projections(&snapshot);
                 self.projections = Some(snapshot);
+            }
+            CoreEvent::Question(question) => {
+                let had_question = self.apply_pending_question(question);
+                self.observe_notifications(false, had_question);
+                self.transcript_dirty = true;
             }
             CoreEvent::Session(_) => {}
             CoreEvent::Status(status) => {
@@ -2575,6 +2746,18 @@ impl App {
                     self.tool_activity = Some(format!("{tool}: {message}"));
                 }
             },
+            CoreEvent::Subagent(subagent) => {
+                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
+                    self.tasks = core.tasks();
+                    self.task_selected = self.task_selected.min(self.tasks.len().saturating_sub(1));
+                }
+                if subagent.action == "started" || subagent.action == "progress" {
+                    self.tool_activity = Some(format!(
+                        "{}: {} ({})",
+                        subagent.name, subagent.status, subagent.tool_uses
+                    ));
+                }
+            }
         }
     }
 
@@ -2596,6 +2779,17 @@ impl App {
             .and_then(|value| value.get("turns"))
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
+        self.timeline = snapshot
+            .values
+            .get("lifecycle")
+            .and_then(|value| value.get("entries"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        if self.timeline.is_empty() {
+            self.timeline_selected = 0;
+        } else {
+            self.timeline_selected = self.timeline_selected.min(self.timeline.len() - 1);
+        }
         if let Some(mode) = snapshot
             .values
             .get("permission")
@@ -2660,31 +2854,20 @@ impl App {
 
     fn run_command(&mut self, name: &str) {
         match self.commands.parse(&format!("/{name}")) {
-            ParsedCommand::Builtin(builtin) => self.run_builtin(builtin),
+            ParsedCommand::Builtin { builtin, args } => self.run_builtin(builtin, &args),
             ParsedCommand::Cd(path) => self.change_directory(&path),
             ParsedCommand::AddDir(args) => self.add_directory(&args),
             ParsedCommand::Plan(args) => self.plan_command(&args),
             ParsedCommand::Goal(args) => self.run_goal_command(&args),
             ParsedCommand::Prompt(prompt) => {
-                if !prompt.allowed_tools.is_empty() {
-                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
-                        if let Err(error) = core.grant_tools(&prompt.allowed_tools) {
-                            self.error = Some(error.notice());
-                            return;
-                        }
-                    }
+                let command_name = name
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("command");
+                if let Some(text) = self.invoke_prompt(command_name, prompt) {
+                    self.submit_message_text(&format!("/{name}"), &text, QueuePriority::Next);
                 }
-                if prompt.model.is_some() || prompt.effort.is_some() {
-                    if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
-                        if let Err(error) =
-                            core.set_model_override(prompt.model.clone(), prompt.effort.clone())
-                        {
-                            self.error = Some(error.notice());
-                            return;
-                        }
-                    }
-                }
-                self.submit_message_text(&format!("/{name}"), &prompt.text, QueuePriority::Next);
             }
             ParsedCommand::Panel { panel, args } => self.run_panel(panel, &args),
             ParsedCommand::Skill {
@@ -2730,6 +2913,47 @@ impl App {
         }
     }
 
+    fn invoke_prompt(
+        &mut self,
+        name: &str,
+        prompt: aox_commands::PromptInvocation,
+    ) -> Option<String> {
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return None;
+        };
+        if prompt.fork {
+            match core.fork_skill_with_options(
+                name,
+                &prompt.text,
+                None,
+                prompt.model,
+                prompt.effort,
+                &prompt.allowed_tools,
+            ) {
+                Ok(()) => self.push_notice_text(
+                    NoticeLevel::Info,
+                    self.i18n.text_args("skill-forked", &[("name", name)]),
+                ),
+                Err(error) => self.error = Some(error.notice()),
+            }
+            return None;
+        }
+        if !prompt.allowed_tools.is_empty() {
+            if let Err(error) = core.grant_skill_turn_tools(prompt.allowed_tools) {
+                self.error = Some(error.notice());
+                return None;
+            }
+        }
+        if prompt.model.is_some() || prompt.effort.is_some() {
+            if let Err(error) = core.set_model_override(prompt.model, prompt.effort) {
+                self.error = Some(error.notice());
+                return None;
+            }
+        }
+        Some(prompt.text)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke_skill(
         &mut self,
@@ -2746,7 +2970,7 @@ impl App {
             return true;
         };
         if fork {
-            match core.fork_skill(name, text, agent) {
+            match core.fork_skill_with_options(name, text, agent, model, effort, allowed_tools) {
                 Ok(()) => self.push_notice_text(
                     NoticeLevel::Info,
                     self.i18n.text_args("skill-forked", &[("name", name)]),
@@ -2755,9 +2979,11 @@ impl App {
             }
             return true;
         }
-        if let Err(error) = core.grant_tools(allowed_tools) {
-            self.error = Some(error.notice());
-            return true;
+        if !allowed_tools.is_empty() {
+            if let Err(error) = core.grant_skill_turn_tools(allowed_tools.to_vec()) {
+                self.error = Some(error.notice());
+                return true;
+            }
         }
         if model.is_some() || effort.is_some() {
             if let Err(error) = core.set_model_override(model, effort) {
@@ -3065,31 +3291,20 @@ impl App {
         }
     }
 
-    fn run_builtin(&mut self, builtin: Builtin) {
+    fn run_builtin(&mut self, builtin: Builtin, args: &str) {
         match builtin {
             Builtin::New => self.switch_to = Some(None),
-            Builtin::Cd => self.change_directory(""),
-            Builtin::AddDir => self.open_directory_picker(DirectoryPurpose::AdditionalRoot, false),
+            Builtin::Cd => self.change_directory(args),
+            Builtin::AddDir => self.add_directory(args),
             Builtin::Sessions => {
                 self.close_surface(Surface::Help);
                 self.open_sessions();
             }
-            Builtin::Model => self.open_model_picker(),
+            Builtin::Model => self.model_command(args),
             Builtin::Settings => self.open_settings(),
-            Builtin::Permissions => {
-                self.open_settings();
-                if let Some(view) = &self.settings_view {
-                    if let Some(index) = view
-                        .settings
-                        .iter()
-                        .position(|setting| setting.key == "permissions.mode")
-                    {
-                        self.settings_selected = index + 2;
-                    }
-                }
-            }
-            Builtin::Plan => self.plan_command(""),
-            Builtin::Goal => self.run_goal_command(""),
+            Builtin::Permissions => self.permissions_command(args),
+            Builtin::Plan => self.plan_command(args),
+            Builtin::Goal => self.run_goal_command(args),
             Builtin::Diagnostics => {
                 self.close_surface(Surface::Help);
                 self.open_surface(Surface::Diagnostics);
@@ -3099,11 +3314,198 @@ impl App {
             Builtin::Plugin => self.open_extensions(ExtensionTab::Plugins),
             Builtin::Mcp => self.open_extensions(ExtensionTab::Mcp),
             Builtin::Discover => self.open_extensions(ExtensionTab::Market),
-            Builtin::Compact => self.handle_action(Action::CompactSession),
+            Builtin::Compact => self.compact_command(args),
             Builtin::Rewind => self.rewind_files(),
             Builtin::Help => self.toggle_surface(Surface::Help),
             Builtin::Cancel => self.cancel_turn(),
             Builtin::Quit => self.should_quit = true,
+        }
+    }
+
+    fn model_command(&mut self, args: &str) {
+        let args = args.trim();
+        if args.is_empty() {
+            self.open_model_picker();
+            return;
+        }
+        let Some(ui) = &mut self.ui else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        let Some(core) = ui.core() else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        self.catalog = core.provider_catalog();
+        let tokens = args.split_whitespace().collect::<Vec<_>>();
+        let selection = self.catalog.as_ref().and_then(|catalog| {
+            let active_provider = self
+                .model_selection
+                .selected
+                .as_ref()
+                .map(|record| record.provider_id.as_str());
+            resolve_model_tokens(catalog, active_provider, &tokens)
+        });
+        let selection = match selection {
+            Some(selection) => selection,
+            None if self.catalog.is_some() => {
+                self.error = Some(Notice::new(
+                    aox_api::ErrorCode::InvalidInput,
+                    format!("unknown model: {args}"),
+                ));
+                return;
+            }
+            None => ModelSelection {
+                provider: String::new(),
+                model: tokens[0].to_string(),
+                reasoning_effort: tokens.get(1).map(|effort| (*effort).to_string()),
+            },
+        };
+        match ui.dispatch(UiIntent::SelectModel {
+            selection,
+            scope: SelectionScope::Session,
+        }) {
+            Ok(outcome) => {
+                if let Some(view) = outcome.selection {
+                    self.model_selection = view;
+                }
+                if !self.model_selection.pending {
+                    self.error = None;
+                }
+            }
+            Err(error) => self.error = Some(error.notice()),
+        }
+    }
+
+    fn permissions_command(&mut self, args: &str) {
+        let args = args.trim();
+        if args.is_empty() {
+            self.open_settings();
+            if let Some(view) = &self.settings_view {
+                if let Some(index) = view
+                    .settings
+                    .iter()
+                    .position(|setting| setting.key == "permissions.mode")
+                {
+                    self.settings_selected = index + 2;
+                }
+            }
+            return;
+        }
+        let Some(mode) = PermissionMode::parse(args) else {
+            self.error = Some(Notice::new(
+                aox_api::ErrorCode::InvalidInput,
+                format!("unknown permission mode: {args}"),
+            ));
+            return;
+        };
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        let result = if mode == PermissionMode::BypassPermissions && !core.bypass_acknowledged() {
+            if self.pending_bypass.as_deref() != Some("bypass_permissions") {
+                self.pending_bypass = Some("bypass_permissions".to_string());
+                self.push_notice_text(
+                    NoticeLevel::Warning,
+                    self.i18n.text("settings-bypass-confirm"),
+                );
+                return;
+            }
+            self.pending_bypass = None;
+            core.try_set_permission_mode_acknowledged(mode, true)
+        } else {
+            self.pending_bypass = None;
+            core.try_set_permission_mode(mode)
+        };
+        match result {
+            Ok(()) => {
+                self.diagnostics.permission_mode = mode.as_str().to_string();
+                self.refresh_settings();
+                self.push_notice_text(
+                    NoticeLevel::Success,
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("settings-permission"),
+                        mode.as_str()
+                    ),
+                );
+            }
+            Err(error) => {
+                let notice = error.notice();
+                self.push_notice(NoticeLevel::Error, &notice);
+                self.error = Some(notice);
+            }
+        }
+    }
+
+    fn cycle_permission_mode(&mut self) {
+        const ORDER: &[PermissionMode] = &[
+            PermissionMode::Auto,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::DontAsk,
+            PermissionMode::BypassPermissions,
+        ];
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        let current = core.permission_mode();
+        let start = ORDER.iter().position(|mode| *mode == current).unwrap_or(0);
+        let next = (1..=ORDER.len())
+            .map(|offset| ORDER[(start + offset) % ORDER.len()])
+            .find(|candidate| {
+                *candidate != current
+                    && core.mode_allowed(*candidate)
+                    && (*candidate != PermissionMode::BypassPermissions
+                        || core.bypass_acknowledged())
+            });
+        let Some(next_mode) = next else {
+            return;
+        };
+        match core.try_set_permission_mode(next_mode) {
+            Ok(()) => {
+                self.diagnostics.permission_mode = next_mode.as_str().to_string();
+                self.refresh_settings();
+                self.push_notice_text(
+                    NoticeLevel::Info,
+                    format!(
+                        "{}: {}",
+                        self.i18n.text("settings-permission"),
+                        next_mode.as_str()
+                    ),
+                );
+            }
+            Err(error) => {
+                let notice = error.notice();
+                self.push_notice(NoticeLevel::Error, &notice);
+                self.error = Some(notice);
+            }
+        }
+    }
+
+    fn compact_command(&mut self, args: &str) {
+        self.close_surface(Surface::Help);
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        match core.compact() {
+            Ok(()) => {
+                let focus = args.trim();
+                let message = if focus.is_empty() {
+                    self.i18n.text("compact-requested")
+                } else {
+                    self.i18n
+                        .text_args("compact-requested-focus", &[("focus", focus)])
+                };
+                self.push_notice_text(NoticeLevel::Info, message);
+            }
+            Err(error) => {
+                self.error = Some(error.notice());
+            }
         }
     }
 
@@ -3137,8 +3539,17 @@ impl App {
             self.diagnostics.permission_mode = mode.as_str().to_string();
             return;
         }
-        core.set_permission_mode(aox_api::PermissionMode::Plan);
-        self.diagnostics.permission_mode = aox_api::PermissionMode::Plan.as_str().to_string();
+        match core.try_set_permission_mode(PermissionMode::Plan) {
+            Ok(()) => {
+                self.diagnostics.permission_mode = PermissionMode::Plan.as_str().to_string();
+                self.refresh_settings();
+            }
+            Err(error) => {
+                let notice = error.notice();
+                self.push_notice(NoticeLevel::Error, &notice);
+                self.error = Some(notice);
+            }
+        }
     }
 
     fn run_goal_command(&mut self, args: &str) {
@@ -3209,7 +3620,9 @@ impl App {
         };
         match result {
             Ok(cwd) => {
-                self.working_directory = cwd;
+                self.working_directory = cwd.clone();
+                self.mention_cache = None;
+                self.request_mention_scan(&cwd);
                 self.error = None;
             }
             Err(error) => self.error = Some(error.notice()),
@@ -3302,7 +3715,9 @@ impl App {
                 };
                 match result {
                     Ok(cwd) => {
-                        self.working_directory = cwd;
+                        self.working_directory = cwd.clone();
+                        self.mention_cache = None;
+                        self.request_mention_scan(&cwd);
                         self.error = None;
                     }
                     Err(error) => self.error = Some(error.notice()),
@@ -3481,11 +3896,19 @@ impl App {
                         if let Some(choice) = setting.choices.get(next).cloned() {
                             if setting.key == "permissions.mode"
                                 && choice.eq_ignore_ascii_case("bypass_permissions")
-                                && self.pending_bypass.as_deref() != Some(choice.as_str())
                             {
-                                self.pending_bypass = Some(choice);
-                                self.settings_notice =
-                                    Some(self.i18n.text("settings-bypass-confirm"));
+                                if self.pending_bypass.as_deref() != Some(choice.as_str()) {
+                                    self.pending_bypass = Some(choice);
+                                    self.settings_notice =
+                                        Some(self.i18n.text("settings-bypass-confirm"));
+                                    return;
+                                }
+                                self.pending_bypass = None;
+                                self.apply_setting_with_bypass_ack(
+                                    &setting.key,
+                                    aox_api::SettingValue::Enum(choice),
+                                    true,
+                                );
                                 return;
                             }
                             self.pending_bypass = None;
@@ -3508,10 +3931,9 @@ impl App {
         let Some(setting) = self.settings_option(self.settings_selected).cloned() else {
             return;
         };
-        if setting.key == "permissions.mode"
-            && input.trim().eq_ignore_ascii_case("bypass_permissions")
-            && self.pending_bypass.as_deref() != Some(input.trim())
-        {
+        let bypass_confirmed = setting.key == "permissions.mode"
+            && input.trim().eq_ignore_ascii_case("bypass_permissions");
+        if bypass_confirmed && self.pending_bypass.as_deref() != Some(input.trim()) {
             self.pending_bypass = Some(input.trim().to_string());
             self.settings_notice = Some(self.i18n.text("settings-bypass-confirm"));
             self.settings_edit = Some(input);
@@ -3547,18 +3969,43 @@ impl App {
             aox_config::options::SettingKind::Text => aox_api::SettingValue::Text(input),
         };
         self.settings_edit = None;
-        self.apply_setting(&setting.key, value);
+        self.apply_setting_with_bypass_ack(&setting.key, value, bypass_confirmed);
     }
 
     fn apply_setting(&mut self, key: &str, value: aox_api::SettingValue) {
+        self.apply_setting_with_bypass_ack(key, value, false);
+    }
+
+    fn apply_setting_with_bypass_ack(
+        &mut self,
+        key: &str,
+        value: aox_api::SettingValue,
+        bypass_acknowledged: bool,
+    ) {
         let result = self.ui.as_ref().map_or_else(
             || Err(aox_api::SettingsError::Closed),
-            |ui| ui.update_setting(key, value),
+            |ui| ui.update_setting_with_bypass_ack(key, value, bypass_acknowledged),
         );
         match result {
             Ok(view) => {
+                let is_live = view
+                    .settings
+                    .iter()
+                    .find(|setting| setting.key == key)
+                    .is_some_and(|setting| setting.hot == aox_config::options::SettingHot::Live);
                 self.settings_view = Some(view);
-                self.settings_notice = Some(self.i18n.text("settings-saved"));
+                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
+                    self.diagnostics.permission_mode = core.permission_mode().as_str().to_string();
+                }
+                let notice_key =
+                    if key == "permissions.mode" || key == "permissions.bypass.acknowledged" {
+                        "settings-saved-persisted"
+                    } else if is_live {
+                        "settings-saved-live"
+                    } else {
+                        "settings-saved"
+                    };
+                self.settings_notice = Some(self.i18n.text(notice_key));
                 self.settings_edit = None;
             }
             Err(error) => {
@@ -3710,7 +4157,8 @@ impl App {
     }
 
     fn handle_activity_action(&mut self, action: Action) {
-        if self.queue_edit.is_none() {
+        let editing = self.queue_edit.is_some() || self.task_steer_edit.is_some();
+        if !editing {
             match &action {
                 Action::TabNext => {
                     self.open_activity(self.activity_tab.next());
@@ -3720,7 +4168,7 @@ impl App {
                     self.open_activity(self.activity_tab.prev());
                     return;
                 }
-                Action::Char(character @ '1'..='4') => {
+                Action::Char(character @ '1'..='5') => {
                     if let Some(tab) = ActivityTab::from_index(*character as usize - '1' as usize) {
                         self.open_activity(tab);
                         return;
@@ -3729,7 +4177,10 @@ impl App {
                 _ => {}
             }
         }
-        if matches!(action, Action::Escape | Action::CloseHelp) && self.queue_edit.is_none() {
+        if matches!(action, Action::Escape | Action::CloseHelp)
+            && !editing
+            && !(self.activity_tab == ActivityTab::Tasks && self.task_inspect)
+        {
             self.close_surface(Surface::Activity);
             return;
         }
@@ -3738,6 +4189,7 @@ impl App {
             ActivityTab::Jobs => self.handle_jobs_action(action),
             ActivityTab::Schedules => self.handle_schedule_action(action),
             ActivityTab::Queue => self.handle_queue_action(action),
+            ActivityTab::Timeline => self.handle_timeline_action(action),
         }
     }
 
@@ -4014,35 +4466,143 @@ impl App {
     }
 
     fn handle_tasks_action(&mut self, action: Action) {
+        if let Some(input) = &mut self.task_steer_edit {
+            match action {
+                Action::Char(character) => input.push(character),
+                Action::Paste(text) => input.push_str(&sanitize_filter(&text)),
+                Action::Backspace => {
+                    input.pop();
+                }
+                Action::Submit => self.submit_task_steer(),
+                Action::Escape | Action::CloseHelp => {
+                    self.task_steer_edit = None;
+                }
+                Action::Cancel => {
+                    self.task_steer_edit = None;
+                    self.cancel_turn();
+                }
+                Action::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return;
+        }
+        if self.task_inspect {
+            match action {
+                Action::Escape | Action::CloseHelp | Action::Submit | Action::Backspace => {
+                    self.task_inspect = false;
+                    self.task_scroll = 0;
+                }
+                Action::TasksOpen => self.close_surface(Surface::Activity),
+                Action::Up => {
+                    self.task_scroll = self.task_scroll.saturating_sub(1);
+                }
+                Action::Down => {
+                    self.task_scroll = self.task_scroll.saturating_add(1);
+                }
+                Action::Char('m') | Action::Char('M') => {
+                    if self.tasks.get(self.task_selected).is_some() {
+                        self.task_steer_edit = Some(String::new());
+                        self.task_notice = None;
+                    }
+                }
+                Action::Char('s') => self.stop_selected_task(),
+                Action::Quit => self.should_quit = true,
+                Action::Cancel => {
+                    self.cancel_turn();
+                    self.close_surface(Surface::Activity);
+                }
+                _ => {}
+            }
+            return;
+        }
         match action {
             Action::Escape | Action::CloseHelp | Action::TasksOpen => {
                 self.close_surface(Surface::Activity);
             }
             Action::Up => {
                 self.task_selected = self.task_selected.saturating_sub(1);
+                self.task_scroll = 0;
             }
             Action::Down => {
                 if !self.tasks.is_empty() {
                     self.task_selected = (self.task_selected + 1).min(self.tasks.len() - 1);
+                    self.task_scroll = 0;
                 }
             }
-            Action::Char('s') => {
-                if let (Some(core), Some(task)) = (
-                    self.ui.as_ref().and_then(UiController::core),
-                    self.tasks.get(self.task_selected),
-                ) {
-                    if task.status == SubagentTaskStatus::Running {
-                        core.stop_task(task.id);
-                        self.tasks = core.tasks();
-                    }
+            Action::Submit => {
+                if self.tasks.get(self.task_selected).is_some() {
+                    self.task_inspect = true;
+                    self.task_scroll = 0;
                 }
             }
+            Action::Char('[') => {
+                self.task_scroll = self.task_scroll.saturating_sub(1);
+            }
+            Action::Char(']') => {
+                self.task_scroll = self.task_scroll.saturating_add(1);
+            }
+            Action::Char('m') | Action::Char('M') => {
+                if self.tasks.get(self.task_selected).is_some() {
+                    self.task_steer_edit = Some(String::new());
+                    self.task_notice = None;
+                }
+            }
+            Action::Char('s') => self.stop_selected_task(),
             Action::Quit => self.should_quit = true,
             Action::Cancel => {
                 self.cancel_turn();
                 self.close_surface(Surface::Activity);
             }
             _ => {}
+        }
+    }
+
+    fn stop_selected_task(&mut self) {
+        if let (Some(core), Some(task)) = (
+            self.ui.as_ref().and_then(UiController::core),
+            self.tasks.get(self.task_selected),
+        ) {
+            if task.status == SubagentTaskStatus::Running {
+                core.stop_task(task.id);
+                self.tasks = core.tasks();
+            }
+        }
+    }
+
+    fn submit_task_steer(&mut self) {
+        let Some(message) = self.task_steer_edit.take() else {
+            return;
+        };
+        let message = message.trim();
+        if message.is_empty() {
+            return;
+        }
+        let Some(task) = self.tasks.get(self.task_selected).cloned() else {
+            return;
+        };
+        let Some(core) = self.ui.as_ref().and_then(UiController::core) else {
+            self.error = Some(Notice::plain(aox_api::ErrorCode::CoreUnavailable));
+            return;
+        };
+        let instruction = format!(
+            "Send a message to subagent {} ({}) via send_message: {}",
+            task.name, task.id, message
+        );
+        let result = if self.status == AgentStatus::Running {
+            core.steer(instruction)
+        } else {
+            core.submit(instruction)
+        };
+        match result {
+            Ok(()) => {
+                self.task_notice = Some(
+                    self.i18n
+                        .text_args("tasks-steered", &[("name", &task.name)]),
+                );
+            }
+            Err(error) => {
+                self.error = Some(error.notice());
+            }
         }
     }
 
@@ -4347,6 +4907,7 @@ impl App {
     }
 
     fn refresh_plugins(&mut self) {
+        self.refresh_mcp();
         match aox_api::plugin_views() {
             Ok(plugins) => {
                 self.plugins = plugins;
@@ -4433,6 +4994,10 @@ impl App {
         match tab {
             ActivityTab::Tasks => {
                 self.task_selected = 0;
+                self.task_scroll = 0;
+                self.task_inspect = false;
+                self.task_steer_edit = None;
+                self.task_notice = None;
                 self.tasks = self
                     .ui
                     .as_ref()
@@ -4455,6 +5020,35 @@ impl App {
                 self.queue_notice = None;
                 self.refresh_queue();
             }
+            ActivityTab::Timeline => {
+                if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
+                    self.timeline = core.lifecycle_timeline();
+                }
+                self.timeline_selected = self.timeline.len().saturating_sub(1);
+            }
+        }
+    }
+
+    fn handle_timeline_action(&mut self, action: Action) {
+        match action {
+            Action::Escape | Action::CloseHelp | Action::TimelineOpen => {
+                self.close_surface(Surface::Activity);
+            }
+            Action::Up => {
+                self.timeline_selected = self.timeline_selected.saturating_sub(1);
+            }
+            Action::Down => {
+                if !self.timeline.is_empty() {
+                    self.timeline_selected =
+                        (self.timeline_selected + 1).min(self.timeline.len() - 1);
+                }
+            }
+            Action::Quit => self.should_quit = true,
+            Action::Cancel => {
+                self.cancel_turn();
+                self.close_surface(Surface::Activity);
+            }
+            _ => {}
         }
     }
 
@@ -4720,6 +5314,8 @@ impl App {
     }
 
     fn cancel_turn(&mut self) {
+        self.later_queue.clear();
+        self.later_count = 0;
         if let Some(core) = self.ui.as_ref().and_then(UiController::core) {
             let _ = core.cancel(AbortReason::UserCancel, false);
         }
@@ -4985,7 +5581,9 @@ impl App {
                 };
                 let multi = question.multi_select;
                 let label = option.label.clone();
-                let selected = &mut self.question_selected[self.question_index];
+                let Some(selected) = self.question_selected.get_mut(self.question_index) else {
+                    return;
+                };
                 if multi {
                     if !selected.remove(&label) {
                         selected.insert(label);
@@ -5118,6 +5716,7 @@ impl App {
         match core.respond_permission(approval.id, outcome) {
             Ok(()) => {
                 self.pending_approval = None;
+                self.last_approval_id = None;
                 self.approval_choice = 0;
             }
             Err(error) => {
@@ -5209,6 +5808,65 @@ impl App {
         };
         Some(text)
     }
+}
+
+fn resolve_model_tokens(
+    catalog: &aox_api::ProviderCatalogView,
+    active_provider: Option<&str>,
+    tokens: &[&str],
+) -> Option<ModelSelection> {
+    let first = *tokens.first()?;
+    let match_model = |provider: &aox_api::ProviderView, query: &str, effort_arg: Option<&str>| {
+        let model = provider.models.iter().find(|model| {
+            model.key.eq_ignore_ascii_case(query)
+                || model.model.eq_ignore_ascii_case(query)
+                || model.display_name.eq_ignore_ascii_case(query)
+        })?;
+        let reasoning_effort = effort_arg
+            .and_then(|wanted| {
+                model
+                    .reasoning_efforts
+                    .iter()
+                    .find(|effort| effort.eq_ignore_ascii_case(wanted))
+                    .cloned()
+                    .or_else(|| Some(wanted.to_string()))
+            })
+            .or_else(|| model.default_reasoning.clone());
+        Some(ModelSelection {
+            provider: provider.id.clone(),
+            model: model.key.clone(),
+            reasoning_effort,
+        })
+    };
+    if let Some((provider_query, model_query)) = first.split_once('/') {
+        let provider = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id.eq_ignore_ascii_case(provider_query))?;
+        return match_model(provider, model_query, tokens.get(1).copied());
+    }
+    if tokens.len() >= 2 {
+        if let Some(provider) = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id.eq_ignore_ascii_case(first))
+        {
+            if let Some(selection) = match_model(provider, tokens[1], tokens.get(2).copied()) {
+                return Some(selection);
+            }
+        }
+    }
+    if let Some(active) = active_provider {
+        if let Some(provider) = catalog.providers.iter().find(|p| p.id == active) {
+            if let Some(selection) = match_model(provider, first, tokens.get(1).copied()) {
+                return Some(selection);
+            }
+        }
+    }
+    catalog
+        .providers
+        .iter()
+        .find_map(|provider| match_model(provider, first, tokens.get(1).copied()))
 }
 
 fn parse_directory_args(args: &str) -> (bool, &str) {

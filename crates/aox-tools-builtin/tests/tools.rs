@@ -10,7 +10,8 @@ use aox_tools::CancellationToken;
 use aox_tools::{Tool, ToolContext, ToolPipeline, ToolRegistry};
 use aox_tools_builtin::{
     register_builtins, register_read_only_builtins, EditFileTool, GlobTool, GrepTool, ListDirTool,
-    MemoryRecallTool, MemoryWriteTool, ReadFileTool, ShellTool, TodoWriteTool, WriteFileTool,
+    MemoryDeleteTool, MemoryRecallTool, MemoryWriteTool, ReadFileTool, ShellTool, TodoWriteTool,
+    WriteFileTool,
 };
 use aox_types::SessionId;
 use aox_types::{ErrorCode, ToolCallId};
@@ -168,6 +169,50 @@ fn read_file_rejects_nul_bytes_and_utf16() {
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::FileNotUtf8);
     assert!(error.message.contains("UTF-16LE"));
+}
+
+#[test]
+fn b2_read_file_skips_unchanged_window_and_invalidates_after_write_or_compaction() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, "line1\nline2\n").unwrap();
+    let ctx = context(&dir);
+
+    let first = run(
+        &ReadFileTool,
+        json!({"file_path": "notes.txt"}),
+        ctx.clone(),
+    )
+    .unwrap();
+    assert!(first.text.contains("     1→line1"));
+    assert!(first.meta.is_none());
+
+    let second = run(
+        &ReadFileTool,
+        json!({"file_path": "notes.txt"}),
+        ctx.clone(),
+    )
+    .unwrap();
+    assert!(second.text.contains("unchanged since it was last read"));
+    assert_eq!(second.meta.unwrap()["unchanged"], true);
+
+    ctx.file_state.lock().unwrap().invalidate_surfaced_reads();
+    let after_compact = run(
+        &ReadFileTool,
+        json!({"file_path": "notes.txt"}),
+        ctx.clone(),
+    )
+    .unwrap();
+    assert!(after_compact.text.contains("     1→line1"));
+
+    run(
+        &WriteFileTool,
+        json!({"file_path": "notes.txt", "content": "line1\nupdated\n"}),
+        ctx.clone(),
+    )
+    .unwrap();
+    let after_write = run(&ReadFileTool, json!({"file_path": "notes.txt"}), ctx).unwrap();
+    assert!(after_write.text.contains("     2→updated"));
 }
 
 #[cfg(windows)]
@@ -755,6 +800,9 @@ fn builtins_register_read_search_todo_and_ask_user() {
     let mut read_only = ToolRegistry::new();
     register_read_only_builtins(&mut read_only);
     assert!(read_only.get("read_file").is_some());
+    assert!(read_only.get("web_fetch").is_some());
+    assert!(read_only.get("web_search").is_some());
+    assert!(read_only.get("ask_user").is_some());
     assert!(read_only.get("exit_plan_mode").is_some());
     assert!(read_only.get("write_file").is_none());
     assert!(read_only.get("shell").is_none());
@@ -786,4 +834,311 @@ fn invalid_utf8_and_bad_arguments_have_stable_codes() {
 
     let error = run(&GlobTool, json!({"pattern": "../*.rs"}), context(&temp)).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArguments);
+}
+
+#[test]
+fn write_file_rejects_overwrite_after_partial_read_while_edit_file_allows_it() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("multi.txt");
+    std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
+    let ctx = context(&dir);
+
+    run(
+        &ReadFileTool,
+        json!({"file_path": "multi.txt", "offset": 1, "limit": 1}),
+        ctx.clone(),
+    )
+    .unwrap();
+
+    let err = run(
+        &WriteFileTool,
+        json!({"file_path": "multi.txt", "content": "wiped"}),
+        ctx.clone(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::FileNotRead);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "line1\nline2\nline3\n"
+    );
+
+    let edited = run(
+        &EditFileTool,
+        json!({"file_path": "multi.txt", "old_string": "line1", "new_string": "LINE1"}),
+        ctx,
+    )
+    .unwrap();
+    assert!(!edited.is_error);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "LINE1\nline2\nline3\n"
+    );
+}
+
+#[test]
+fn read_file_supports_images_with_and_without_attachment_sink() {
+    use aox_tools::{AttachmentSink, Tool};
+    use aox_types::{
+        AttachmentError, AttachmentId, ContentBlock, FileAttachmentRef, ImageAttachmentRef,
+    };
+
+    #[derive(Debug)]
+    struct StubSink;
+    impl AttachmentSink for StubSink {
+        fn save_image(
+            &self,
+            data: &[u8],
+            media_type: Option<&str>,
+            name: Option<&str>,
+        ) -> Result<ImageAttachmentRef, AttachmentError> {
+            Ok(ImageAttachmentRef {
+                attachment_id: AttachmentId::from_digest_hex(&"c".repeat(64)),
+                media_type: media_type.unwrap_or("image/png").to_string(),
+                bytes: data.len() as u64,
+                width: 10,
+                height: 10,
+                name: name.map(str::to_string),
+                original_dimensions: None,
+            })
+        }
+
+        fn save_file(&self, data: &[u8], name: &str) -> Result<FileAttachmentRef, AttachmentError> {
+            Ok(FileAttachmentRef {
+                attachment_id: AttachmentId::from_digest_hex(&"d".repeat(64)),
+                name: name.to_string(),
+                bytes: data.len() as u64,
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    // Minimal valid 1x1 PNG header + bytes.
+    let png_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("pixel.png"), &png_bytes).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let inline = runtime
+        .block_on(ReadFileTool.execute(json!({"file_path": "pixel.png"}), context(&dir)))
+        .unwrap();
+    assert!(inline.content.iter().any(|block| matches!(
+        block,
+        ContentBlock::Image { media_type, .. } if media_type == "image/png"
+    )));
+
+    let via_sink = runtime
+        .block_on(ReadFileTool.execute(
+            json!({"file_path": "pixel.png"}),
+            context(&dir).with_attachment_sink(Arc::new(StubSink)),
+        ))
+        .unwrap();
+    assert!(via_sink
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ImageRef { .. })));
+    assert!(
+        via_sink
+            .text_content()
+            .contains(&format!("{} bytes", png_bytes.len())),
+        "expected disk byte size {} in summary: {}",
+        png_bytes.len(),
+        via_sink.text_content()
+    );
+}
+
+#[test]
+fn glob_respects_gitignore_and_sorts_by_mtime_before_truncating() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "ignored_dir/\n*.tmp\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+    std::fs::write(dir.path().join("ignored_dir/secret.txt"), "skip").unwrap();
+    std::fs::write(dir.path().join("skip.tmp"), "skip").unwrap();
+
+    for index in 0..105 {
+        let name = format!("f-{index:03}.txt");
+        std::fs::write(dir.path().join(name), "old").unwrap();
+    }
+    // Sleep briefly and write the alphabetically-last file last so it has the newest mtime.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::fs::write(dir.path().join("zzz_newest.txt"), "new").unwrap();
+
+    let result = run(&GlobTool, json!({"pattern": "*.txt"}), context(&dir)).unwrap();
+    assert!(!result.text.contains("secret.txt"), "{}", result.text);
+    assert!(!result.text.contains("skip.tmp"), "{}", result.text);
+    assert!(
+        result.text.contains("zzz_newest.txt"),
+        "newest file must survive truncation: {}",
+        result.text
+    );
+    assert!(
+        result.text.contains("showing 100 of 106 files"),
+        "{}",
+        result.text
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_shell_preserves_cmdlet_failure_native_exit_and_unclosed_comment() {
+    let dir = TempDir::new().unwrap();
+    let tool = ShellTool::new(Arc::new(LocalSandbox));
+    let ctx = context(&dir).with_sandbox_mode(SandboxMode::DangerFullAccess);
+
+    let cmdlet_fail = run(
+        &tool,
+        json!({"command": r"cmd /c exit 0; Get-Item C:\definitely_missing_aox_path_xyz -ErrorAction SilentlyContinue"}),
+        ctx.clone(),
+    )
+    .unwrap();
+    assert!(cmdlet_fail.is_error, "{}", cmdlet_fail.text);
+    assert!(
+        cmdlet_fail.text.contains("Exit code 1"),
+        "{}",
+        cmdlet_fail.text
+    );
+
+    let native_7 = run(&tool, json!({"command": "cmd /c exit 7"}), ctx.clone()).unwrap();
+    assert!(native_7.is_error, "{}", native_7.text);
+    assert!(native_7.text.contains("Exit code 7"), "{}", native_7.text);
+
+    let unclosed = run(
+        &tool,
+        json!({"command": "Write-Output ok <# unclosed"}),
+        ctx,
+    )
+    .unwrap();
+    assert!(unclosed.is_error, "{}", unclosed.text);
+}
+
+#[test]
+fn glob_supports_absolute_patterns_and_backslashes() {
+    let dir = TempDir::new().unwrap();
+    let sub = dir.path().join("notes").join("host-test");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("one.md"), "1").unwrap();
+    std::fs::write(sub.join("two.md"), "2").unwrap();
+    std::fs::write(sub.join("skip.txt"), "3").unwrap();
+
+    let abs_pattern = format!("{}\\*.md", sub.display());
+    let abs = run(&GlobTool, json!({"pattern": abs_pattern}), context(&dir)).unwrap();
+    assert!(abs.text.contains("one.md"), "{}", abs.text);
+    assert!(abs.text.contains("two.md"), "{}", abs.text);
+    assert!(!abs.text.contains("skip.txt"), "{}", abs.text);
+
+    let backslash_rel = run(
+        &GlobTool,
+        json!({"pattern": r"notes\host-test\*.md"}),
+        context(&dir),
+    )
+    .unwrap();
+    assert!(
+        backslash_rel.text.contains("one.md"),
+        "{}",
+        backslash_rel.text
+    );
+
+    let missing_abs = format!("{}\\missing\\*.md", dir.path().display());
+    let missing = run(&GlobTool, json!({"pattern": missing_abs}), context(&dir)).unwrap();
+    assert_eq!(missing.text, "No files found");
+}
+
+#[test]
+fn memory_delete_removes_file_and_index_entry() {
+    let dir = TempDir::new().unwrap();
+    let ctx = context(&dir);
+    run(
+        &MemoryWriteTool,
+        json!({
+            "name": "keep_me",
+            "description": "Keep fact",
+            "type": "project",
+            "content": "keep this"
+        }),
+        ctx.clone(),
+    )
+    .unwrap();
+    run(
+        &MemoryWriteTool,
+        json!({
+            "name": "temp_probe",
+            "description": "Temporary test marker",
+            "type": "project",
+            "content": "transient marker"
+        }),
+        ctx.clone(),
+    )
+    .unwrap();
+
+    let deleted = run(
+        &MemoryDeleteTool,
+        json!({"name": "temp_probe.md"}),
+        ctx.clone(),
+    )
+    .unwrap();
+    assert!(deleted.text.contains("Deleted memory"), "{}", deleted.text);
+    assert!(!dir.path().join(".aox/memory/temp_probe.md").exists());
+    let index = std::fs::read_to_string(dir.path().join(".aox/memory/MEMORY.md")).unwrap();
+    assert!(!index.contains("temp_probe.md"), "{index}");
+    assert!(index.contains("keep_me.md"), "{index}");
+
+    let missing_err = run(
+        &MemoryDeleteTool,
+        json!({"name": "temp_probe"}),
+        ctx.clone(),
+    )
+    .unwrap_err();
+    assert!(missing_err.to_string().contains("not found"));
+
+    let reserved_err = run(&MemoryDeleteTool, json!({"name": "MEMORY"}), ctx).unwrap_err();
+    assert_eq!(reserved_err.code, ErrorCode::InvalidArguments);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_shell_captures_select_object_tables_ignores_write_progress_and_avoids_secondary_parse() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    std::fs::write(dir.path().join("beta.txt"), "b").unwrap();
+    let tool = ShellTool::new(Arc::new(LocalSandbox));
+    let ctx = context(&dir).with_sandbox_mode(SandboxMode::DangerFullAccess);
+
+    let table = run(
+        &tool,
+        json!({"command": "Get-ChildItem -File | Select-Object Name"}),
+        ctx.clone(),
+    )
+    .unwrap();
+    assert!(!table.is_error, "{}", table.text);
+    assert!(table.text.contains("alpha.txt"), "{}", table.text);
+    assert!(table.text.contains("beta.txt"), "{}", table.text);
+
+    let progress = run(
+        &tool,
+        json!({"command": "Write-Progress -Activity x -Status y -PercentComplete 50; 'progress-ok'"}),
+        ctx.clone(),
+    )
+    .unwrap();
+    assert!(!progress.is_error, "{}", progress.text);
+    assert!(progress.text.contains("progress-ok"), "{}", progress.text);
+    assert!(!progress.text.contains("0x5"), "{}", progress.text);
+
+    let quotes = run(
+        &tool,
+        json!({"command": r#"Write-Output 'single "double"'; Write-Output "double 'single'""#}),
+        ctx,
+    )
+    .unwrap();
+    assert!(!quotes.is_error, "{}", quotes.text);
+    assert!(
+        quotes.text.contains(r#"single "double""#),
+        "{}",
+        quotes.text
+    );
+    assert!(quotes.text.contains("double 'single'"), "{}", quotes.text);
 }

@@ -1,6 +1,6 @@
 # Managed Policy
 
-Date: 2026-11-28. Status: implemented for Windows v1.
+Date: 2026-12-04. Status: implemented (Windows & Unix policy paths).
 
 A managed policy is a read-only deny/ask layer whose rules outrank every user,
 project, local, session, and launch rule. It is intended for an organization
@@ -11,8 +11,8 @@ configuration.
 
 Resolution order:
 
-1. `AOX_POLICY_FILE`, when set.
-2. `%PROGRAMDATA%\AOX\policy.toml` on Windows.
+1. `AOX_POLICY_FILE`, when set and non-empty.
+2. `%PROGRAMDATA%\AOX\policy.toml` on Windows, or `/etc/aox/policy.toml` on Unix.
 
 When neither resolves, or the file does not exist, the policy is empty. AOX
 never creates or edits this file.
@@ -29,17 +29,37 @@ allow_bypass = false
 allow_auto = false
 ```
 
-Rules use the same parser as every other permission source. `deny` produces a
-deny decision even when a user or project rule allows the same tool. A managed
-`ask` requires approval in every mode, including `bypassPermissions`; bypass
-still skips ordinary user ask rules. A malformed rule is a configuration
-error, never an ignored rule.
+Rules use the same parser as every other permission source. `PermissionMode`
+values in configuration and RPC payloads accept canonical `snake_case`
+(`"auto"`, `"default"`, `"accept_edits"`, `"plan"`, `"bypass_permissions"`,
+`"dont_ask"`) as well as `camelCase` and `kebab-case` spellings (`"acceptEdits"`,
+`"accept-edits"`, `"bypassPermissions"`, `"bypass-permissions"`, `"dontAsk"`,
+`"dont-ask"`, `"manual"`, `"ask"`).
+
+`deny` produces a deny decision even when a user or project rule allows the same
+tool. A managed `ask` rule (whether tool-level or content-scoped) and write-only
+`SafetyVerdict::AskProtected` (writes touching protected paths) require approval
+in every mode, including `bypass_permissions` (`bypassPermissions`); bypass
+still skips ordinary user `ask` rules (both tool-level and content-scoped) and
+read-only `AskProtected`. A `PermissionRequest` hook cannot override a managed
+`Policy` `ask` rule or a `SafetyVerdict::AskProtected` prompt on either the
+original or hook-rewritten `updatedInput` path. A malformed rule is a
+configuration error, never an ignored rule.
 
 `[modes]` locks are optional and default to `true`. When `allow_auto` or
 `allow_bypass` is false, configuration, resume, reload, the settings panel,
-the SDK, and ACP clamp the requested mode to `default` and cannot enter the
-locked mode. The diagnostics panel reports which mode is locked and names the
-policy source.
+the SDK, and ACP clamp the requested mode to `default` (emitting an explicit
+diagnostic/error notice) and cannot enter the locked mode. The diagnostics panel
+reports which mode is locked and names the policy source.
+
+Separately, `bypass_permissions` requires explicit acknowledgement via
+`[permissions.bypass] acknowledged = true` in user config, `AOX_ALLOW_BYPASS=1`
+(or `true`/`yes`/`on`), or interactive confirmation (`try_set_permission_mode_acknowledged` /
+`update_setting_with_bypass_ack`, which persists `permissions.mode` and
+`permissions.bypass.acknowledged` to user config). Unacknowledged bypass mode at
+startup or session resume is clamped to `default` with an explicit notice
+rather than downgraded silently, and project `.aox/config.toml` cannot set
+`permissions.bypass` or `permissions.auto`.
 
 The JSON Schema artifact is [schemas/managed-policy.schema.json](schemas/managed-policy.schema.json).
 
@@ -66,5 +86,3 @@ fails closed if a policy file exists but cannot be parsed.
 - The policy layer can deny or require approval; it cannot grant tools.
 - There is no signature or authenticity check and no automatic filesystem
   watcher; reload is explicit.
-- On a future Unix backend the default path is not implemented; set
-  `AOX_POLICY_FILE` explicitly until the platform contract is extended.

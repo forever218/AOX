@@ -129,8 +129,14 @@ fn run_report() -> Value {
     let context_estimate = measure(rounds, || {
         context_estimate_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
     });
-    let tool = measure(rounds, || {
-        tool_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
+    let tool_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok();
+    let tool = tool_runtime.as_ref().and_then(|runtime| {
+        measure(rounds, || {
+            tool_once(&workspace, runtime).map(|duration| duration.as_secs_f64() * 1_000.0)
+        })
     });
     let request_assembly = measure(rounds, || {
         request_assembly_once(&workspace).map(|duration| duration.as_secs_f64() * 1_000.0)
@@ -538,11 +544,7 @@ impl Tool for EchoTool {
     }
 }
 
-fn tool_once(workspace: &Path) -> Option<Duration> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
+fn tool_once(workspace: &Path, runtime: &tokio::runtime::Runtime) -> Option<Duration> {
     let scheduler = ToolScheduler::new(2);
     let invocation = ToolInvocation::new(
         Arc::new(EchoTool),
@@ -701,5 +703,18 @@ mod tests {
         assert_eq!(percentile(&values, 50.0), 3.0);
         assert_eq!(percentile(&values, 95.0), 5.0);
         assert_eq!(percentile(&values, 99.0), 5.0);
+    }
+
+    #[test]
+    fn tool_once_reuses_single_runtime_across_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let measurement = measure(5, || {
+            tool_once(dir.path(), &runtime).map(|duration| duration.as_secs_f64() * 1_000.0)
+        });
+        assert!(measurement.is_some());
     }
 }

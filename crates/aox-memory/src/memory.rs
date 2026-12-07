@@ -83,6 +83,7 @@ pub struct MemoryStore {
     root: PathBuf,
     user_root: Option<PathBuf>,
     managed_root: Option<PathBuf>,
+    project_trusted: bool,
 }
 
 impl MemoryStore {
@@ -95,6 +96,7 @@ impl MemoryStore {
             root,
             user_root: default_user_memory_root(),
             managed_root: default_managed_memory_root(),
+            project_trusted: true,
         }
     }
 
@@ -112,7 +114,17 @@ impl MemoryStore {
             root,
             user_root: user_root.filter(|path| path.is_dir()),
             managed_root: managed_root.filter(|path| path.is_dir()),
+            project_trusted: true,
         }
+    }
+
+    /// Controls whether project-level `.aox/memory` entries may load. Managed
+    /// and user memory remain available even when an opened repository is
+    /// untrusted.
+    #[must_use]
+    pub fn with_project_trust(mut self, trusted: bool) -> Self {
+        self.project_trusted = trusted;
+        self
     }
 
     #[must_use]
@@ -123,12 +135,16 @@ impl MemoryStore {
     fn roots(&self) -> Vec<(MemoryLevel, &Path)> {
         let mut roots = Vec::new();
         if let Some(root) = self.managed_root.as_deref() {
-            roots.push((MemoryLevel::Managed, root));
+            if is_safe_root(root) {
+                roots.push((MemoryLevel::Managed, root));
+            }
         }
         if let Some(root) = self.user_root.as_deref() {
-            roots.push((MemoryLevel::User, root));
+            if is_safe_root(root) {
+                roots.push((MemoryLevel::User, root));
+            }
         }
-        if self.is_safe() {
+        if self.project_trusted && self.is_safe() {
             roots.push((MemoryLevel::Project, &self.root));
         }
         roots
@@ -168,8 +184,11 @@ impl MemoryStore {
     pub fn scan(&self) -> Vec<MemoryHeader> {
         let mut headers = Vec::new();
         for (level, root) in self.roots() {
+            let Ok(canonical_root) = root.canonicalize() else {
+                continue;
+            };
             let mut files = Vec::new();
-            collect_markdown(root, &mut files, 0);
+            collect_markdown(&canonical_root, &canonical_root, &mut files, 0);
             files.sort();
             headers.extend(
                 files
@@ -188,18 +207,61 @@ impl MemoryStore {
 
     #[must_use]
     pub fn recall(&self, query: &str) -> Vec<MemoryMatch> {
+        self.recall_excluding(query, &std::collections::BTreeSet::new())
+    }
+
+    #[must_use]
+    pub fn recall_excluding(
+        &self,
+        query: &str,
+        already_surfaced: &std::collections::BTreeSet<String>,
+    ) -> Vec<MemoryMatch> {
         let terms = query_terms(query);
         if terms.is_empty() {
             return Vec::new();
         }
-        let mut scored = Vec::new();
-        for header in self.scan() {
-            let Ok(body) = fs::read_to_string(&header.path) else {
+        let lower_query = query.trim().to_lowercase();
+        let candidates = self
+            .scan()
+            .into_iter()
+            .filter(|header| !is_already_surfaced(header, already_surfaced))
+            .collect::<Vec<_>>();
+        let mut corpus = Vec::new();
+        let mut doc_freq = vec![0usize; terms.len()];
+        for header in candidates {
+            let Ok(raw) = fs::read_to_string(&header.path) else {
                 continue;
             };
-            let (_, body) = split_frontmatter(&body);
-            let score = score_memory(&header, &body, &terms).saturating_add(header.level.bonus());
-            if score > 0 {
+            let (_, body) = split_frontmatter(&raw);
+            let combined = format!(
+                "{}\n{}\n{}",
+                header.name,
+                header.description.as_deref().unwrap_or_default(),
+                body
+            )
+            .to_lowercase();
+            for (idx, term) in terms.iter().enumerate() {
+                if combined.contains(term.as_str()) {
+                    doc_freq[idx] += 1;
+                }
+            }
+            corpus.push((header, body));
+        }
+        let doc_count = corpus.len().max(1);
+        let now = SystemTime::now();
+        let mut scored = Vec::new();
+        for (header, body) in corpus {
+            let relevance = score_memory(
+                &header,
+                &body,
+                &lower_query,
+                &terms,
+                &doc_freq,
+                doc_count,
+                now,
+            );
+            if relevance > 0 {
+                let score = relevance.saturating_add(header.level.bonus() * 10);
                 let content = crate::truncate_utf8(body.trim(), MAX_RECALL_FILE_BYTES);
                 scored.push((score, header, content));
             }
@@ -208,6 +270,7 @@ impl MemoryStore {
             right
                 .0
                 .cmp(&left.0)
+                .then_with(|| left.1.level.cmp(&right.1.level))
                 .then_with(|| left.1.path.cmp(&right.1.path))
         });
         let mut total = 0usize;
@@ -311,7 +374,31 @@ fn index_age_days(root: &Path) -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs() / 86_400)
 }
 
-fn collect_markdown(dir: &Path, files: &mut Vec<PathBuf>, depth: usize) {
+fn is_safe_root(root: &Path) -> bool {
+    fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+}
+
+fn is_already_surfaced(
+    header: &MemoryHeader,
+    already_surfaced: &std::collections::BTreeSet<String>,
+) -> bool {
+    if already_surfaced.is_empty() {
+        return false;
+    }
+    let path_str = header.path.to_string_lossy().replace('\\', "/");
+    if already_surfaced.contains(&path_str) {
+        return true;
+    }
+    if let Some(file_name) = header.path.file_name().and_then(|name| name.to_str()) {
+        let scoped = format!("{}:{}", header.level.label(), file_name);
+        if already_surfaced.contains(&scoped) || already_surfaced.contains(file_name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_markdown(root: &Path, dir: &Path, files: &mut Vec<PathBuf>, depth: usize) {
     if depth > 4 {
         return;
     }
@@ -322,14 +409,20 @@ fn collect_markdown(dir: &Path, files: &mut Vec<PathBuf>, depth: usize) {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         if file_type.is_dir() {
-            collect_markdown(&path, files, depth + 1);
+            collect_markdown(root, &path, files, depth + 1);
         } else if file_type.is_file()
             && path
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
             && path.file_name().is_none_or(|name| name != MEMORY_INDEX)
+            && path
+                .canonicalize()
+                .is_ok_and(|canonical| canonical.starts_with(root))
         {
             files.push(path);
         }
@@ -417,7 +510,15 @@ fn is_stop_word(word: &str) -> bool {
     )
 }
 
-fn score_memory(header: &MemoryHeader, body: &str, terms: &[String]) -> usize {
+fn score_memory(
+    header: &MemoryHeader,
+    body: &str,
+    lower_query: &str,
+    terms: &[String],
+    doc_freq: &[usize],
+    doc_count: usize,
+    now: SystemTime,
+) -> usize {
     let name = header.name.to_lowercase();
     let description = header
         .description
@@ -433,17 +534,42 @@ fn score_memory(header: &MemoryHeader, body: &str, terms: &[String]) -> usize {
     };
     let body = body.to_lowercase();
     let mut score = 0usize;
-    for term in terms {
-        if name.contains(term) {
-            score += 8;
+    for (idx, term) in terms.iter().enumerate() {
+        let df = doc_freq.get(idx).copied().unwrap_or(1).max(1);
+        let idf = ((doc_count * 100) / df).clamp(100, 500) / 25;
+        let mut field_hits = 0usize;
+        if name.contains(term.as_str()) {
+            field_hits += 10;
         }
-        if description.contains(term) {
-            score += 4;
+        if description.contains(term.as_str()) {
+            field_hits += 6;
         }
-        if kind.contains(term) {
-            score += 2;
+        if kind.contains(term.as_str()) {
+            field_hits += 3;
         }
-        score += body.matches(term.as_str()).count().min(8);
+        let tf = body.matches(term.as_str()).count();
+        let tf_sat = (tf * 10) / (tf + 2).max(1);
+        let contribution = (field_hits + tf_sat).saturating_mul(idf);
+        score = score.saturating_add(contribution);
+    }
+    if score == 0 {
+        return 0;
+    }
+    if lower_query.len() >= 6 && (description.contains(lower_query) || body.contains(lower_query)) {
+        score = score.saturating_add(40);
+    }
+    if matches!(header.kind, Some(MemoryType::Feedback | MemoryType::User)) {
+        score = score.saturating_add(15);
+    }
+    if let Some(modified) = header.modified {
+        if let Ok(age) = now.duration_since(modified) {
+            let days = age.as_secs() / 86_400;
+            if days <= 7 {
+                score = score.saturating_add(12);
+            } else if days <= 30 {
+                score = score.saturating_add(4);
+            }
+        }
     }
     score
 }
@@ -496,5 +622,54 @@ mod tests {
         );
         let recall = store.recall("deployment policy");
         assert_eq!(recall[0].header.level, MemoryLevel::Managed);
+    }
+
+    #[test]
+    fn b6_untrusted_project_gate_keeps_managed_and_user_while_blocking_project() {
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        let project = workspace.join(MEMORY_DIR);
+        let user = temp.path().join("user");
+        let managed = temp.path().join("managed");
+        write_memory(&project, "secret_project");
+        write_memory(&user, "trusted_user");
+        write_memory(&managed, "trusted_managed");
+        let untrusted = MemoryStore::with_roots(&workspace, Some(user), Some(managed))
+            .with_project_trust(false);
+        let index = untrusted.index().unwrap();
+        assert!(index.contains("managed"));
+        assert!(index.contains("user"));
+        assert!(!index.contains("secret_project"));
+        assert!(untrusted
+            .recall("secret_project deployment policy")
+            .iter()
+            .all(|m| m.header.level != MemoryLevel::Project));
+    }
+
+    #[test]
+    fn b6_recall_excluding_filters_already_surfaced_and_prefers_specific_terms() {
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        let project = workspace.join(MEMORY_DIR);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("common.md"),
+            "---\nname: common\ndescription: database guide\n---\ndatabase database database\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("rare.md"),
+            "---\nname: rare\ndescription: deadlock triage\n---\ndatabase deadlock triage steps\n",
+        )
+        .unwrap();
+        let store = MemoryStore::with_roots(&workspace, None, None);
+        let first = store.recall("database deadlock");
+        assert_eq!(first[0].header.name, "rare");
+
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert("project:rare.md".to_string());
+        let second = store.recall_excluding("database deadlock", &seen);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].header.name, "common");
     }
 }

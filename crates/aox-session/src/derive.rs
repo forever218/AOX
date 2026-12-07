@@ -32,8 +32,10 @@ pub enum DeriveError {
 pub struct SurfaceCache {
     rows: Vec<SurfaceRow>,
     seen: usize,
+    last_seq: Option<EventSeq>,
     replace_generation: u64,
     content_generation: u64,
+    rebuild_generation: u64,
 }
 
 impl SurfaceCache {
@@ -53,6 +55,7 @@ impl SurfaceCache {
     pub fn apply(&mut self, event: &SessionEvent) -> Result<(), DeriveError> {
         self.apply_untracked(event)?;
         self.seen = self.seen.saturating_add(1);
+        self.last_seq = Some(event.seq);
         Ok(())
     }
 
@@ -66,16 +69,28 @@ impl SurfaceCache {
     }
 
     /// Applies events appended to the same log prefix since the last sync.
-    /// A shorter slice is treated as a new log and rebuilt from it. Events
+    /// A shorter slice or sequence-watermark mismatch (such as an interleaved
+    /// out-of-band log append) resets and rebuilds from the full slice. Events
     /// applied before an error stay applied, so the failed event is the next
     /// one retried.
     pub fn sync(&mut self, events: &[SessionEvent]) -> Result<(), DeriveError> {
-        if events.len() < self.seen {
-            *self = Self::new();
+        let prefix_matches = events.len() >= self.seen
+            && (self.seen == 0
+                || self
+                    .last_seq
+                    .is_some_and(|seq| events[self.seen - 1].seq == seq));
+        if !prefix_matches {
+            let next_rebuild = self.rebuild_generation.saturating_add(1);
+            *self = Self {
+                rebuild_generation: next_rebuild,
+                ..Self::default()
+            };
         }
         while self.seen < events.len() {
-            self.apply_untracked(&events[self.seen])?;
+            let event = &events[self.seen];
+            self.apply_untracked(event)?;
             self.seen = self.seen.saturating_add(1);
+            self.last_seq = Some(event.seq);
         }
         Ok(())
     }
@@ -84,8 +99,10 @@ impl SurfaceCache {
         let Some(intent) = &event.surface else {
             return Ok(());
         };
-        let Some(message) = message_for_event(event) else {
-            return Err(DeriveError::NonMessageSurface(event.seq));
+        let message = match message_for_event(event) {
+            EventMessage::Some(message) => message,
+            EventMessage::Skip => return Ok(()),
+            EventMessage::NonMessage => return Err(DeriveError::NonMessageSurface(event.seq)),
         };
         match &intent.op {
             SurfaceOp::Append => self.rows.push(SurfaceRow {
@@ -151,6 +168,12 @@ impl SurfaceCache {
         self.content_generation
     }
 
+    /// Monotonic count of cache resets triggered by prefix/watermark mismatches.
+    #[must_use]
+    pub fn rebuild_generation(&self) -> u64 {
+        self.rebuild_generation
+    }
+
     pub(crate) fn into_rows(self) -> Vec<SurfaceRow> {
         self.rows
     }
@@ -172,11 +195,17 @@ pub fn derive_messages(events: &[SessionEvent]) -> Vec<Message> {
     try_derive_messages(events).unwrap_or_default()
 }
 
-fn message_for_event(event: &SessionEvent) -> Option<Message> {
+enum EventMessage {
+    Some(Message),
+    Skip,
+    NonMessage,
+}
+
+fn message_for_event(event: &SessionEvent) -> EventMessage {
     match &event.data {
         SessionEventData::UserMessage { message }
         | SessionEventData::DeveloperMessage { message, .. }
-        | SessionEventData::SystemMessage { message, .. } => Some(message.clone()),
+        | SessionEventData::SystemMessage { message, .. } => EventMessage::Some(message.clone()),
         SessionEventData::AssistantMessage {
             message,
             interrupted,
@@ -187,9 +216,11 @@ fn message_for_event(event: &SessionEvent) -> Option<Message> {
                 message
                     .content
                     .retain(|block| !matches!(block, ContentBlock::ToolCall { .. }));
-                Some(message)
+                EventMessage::Some(message)
+            } else if message.is_empty() {
+                EventMessage::Skip
             } else {
-                (!message.is_empty()).then_some(message.clone())
+                EventMessage::Some(message.clone())
             }
         }
         SessionEventData::ToolResult { result, .. }
@@ -198,16 +229,16 @@ fn message_for_event(event: &SessionEvent) -> Option<Message> {
             let mut message = Message::tool_result(result.clone());
             message.id = MessageId::from_seed(format!("tool-result:{}", event.seq));
             message.created_at = event.time;
-            Some(message)
+            EventMessage::Some(message)
         }
-        SessionEventData::ContextSnapshot { message, .. } => Some(message.clone()),
+        SessionEventData::ContextSnapshot { message, .. } => EventMessage::Some(message.clone()),
         SessionEventData::CompactionSummary { summary, .. } => {
             let mut message = compaction_message(summary);
             message.id = MessageId::from_seed(format!("compaction-summary:{}", event.seq));
             message.created_at = event.time;
-            Some(message)
+            EventMessage::Some(message)
         }
-        _ => None,
+        _ => EventMessage::NonMessage,
     }
 }
 

@@ -81,8 +81,10 @@
 
 :root {
   --font-ui: 'Inter Variable', 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI',
-    'PingFang SC', 'Noto Sans SC', system-ui, sans-serif;
-  --font-prose: 'Source Serif 4 Variable', 'Noto Serif SC', Georgia, 'Songti SC', SimSun, serif;
+    'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif;
+  --font-prose: 'Source Serif 4 Variable', Georgia, 'Times New Roman', 'Inter Variable',
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', 'Noto Serif SC',
+    'Songti SC', SimSun, serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', Consolas, 'Microsoft YaHei UI',
     monospace;
 

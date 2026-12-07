@@ -11,6 +11,9 @@ use aox_types::{ContentBlock, Message, MessageRole, MessageSource};
 use crate::{publish_appended, CoreIO, WorkingDirectoryError};
 
 pub(crate) fn notice(previous: &str, cwd: &str) -> Message {
+    // This message is model-visible; never show Windows' verbatim prefix.
+    let previous = aox_types::display_path(Path::new(previous));
+    let cwd = aox_types::display_path(Path::new(cwd));
     let quote =
         |value: &str| serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""));
     Message::new(
@@ -18,8 +21,8 @@ pub(crate) fn notice(previous: &str, cwd: &str) -> Message {
         MessageSource::WorkingDirectory,
         vec![ContentBlock::text(format!(
             "The working directory changed from {} to {}.",
-            quote(previous),
-            quote(cwd)
+            quote(&previous),
+            quote(&cwd)
         ))],
     )
 }
@@ -109,8 +112,26 @@ pub(crate) fn apply(
         return Err(WorkingDirectoryError::Untrusted);
     }
     let cwd = canonical.to_string_lossy().to_string();
+    let new_trusted = if canonical.starts_with(&origin) {
+        io.project_trusted
+            .load(std::sync::atomic::Ordering::Acquire)
+    } else {
+        allow_outside
+    };
+    let refresh_env = || {
+        if let Some(credentials) = io
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .credentials
+            .clone()
+        {
+            credentials.refresh_project_env(new_trusted.then_some(canonical.as_path()));
+        }
+    };
     let previous = session.working_directory();
     if previous == cwd {
+        refresh_env();
         let mut state = io
             .state
             .lock()
@@ -129,8 +150,9 @@ pub(crate) fn apply(
         .flush()
         .map_err(|error| WorkingDirectoryError::Invalid(error.to_string()))?;
     agent.set_working_directory(&canonical);
+    refresh_env();
     if let Some(provider) = io.subagents {
-        provider.set_working_directory(&cwd);
+        provider.set_working_directory(cwd.clone());
     }
     io.state
         .lock()

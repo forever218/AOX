@@ -324,3 +324,43 @@ async fn a_goal_round_needs_three_rounds_and_may_complete() {
         .text_content()
         .contains("Write the closing message"));
 }
+
+#[derive(Debug)]
+struct FailingGoalSink {
+    service: Arc<GoalService>,
+}
+
+impl aox_tools::GoalChangeSink for FailingGoalSink {
+    fn persist(&self, _change: &GoalChange) -> Result<(), aox_types::GoalError> {
+        Err(aox_types::GoalError::new(
+            aox_types::ErrorCode::SessionWrite,
+            "simulated disk full",
+        ))
+    }
+
+    fn rollback(&self) {
+        self.service.resync(&[]);
+    }
+}
+
+#[tokio::test]
+async fn goal_change_sink_failure_rolls_back_service_state() {
+    let service = Arc::new(GoalService::empty());
+    let sink = Arc::new(FailingGoalSink {
+        service: service.clone(),
+    });
+    let ctx = context(&service, GoalAuthority::DirectHuman, None).with_goal_change_sink(sink);
+    let result = CreateGoalTool
+        .execute(json!({"objective": "should rollback"}), ctx)
+        .await
+        .unwrap();
+    assert!(result.is_error);
+    assert_eq!(
+        result.error.as_ref().and_then(|e| e.error_code()),
+        Some(aox_types::ErrorCode::SessionWrite)
+    );
+    assert!(
+        service.view().is_none(),
+        "failed persist must roll back GoalService"
+    );
+}

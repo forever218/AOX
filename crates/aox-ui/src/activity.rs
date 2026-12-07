@@ -10,10 +10,17 @@ pub enum ActivityTab {
     Jobs,
     Schedules,
     Queue,
+    Timeline,
 }
 
 impl ActivityTab {
-    pub const ALL: [Self; 4] = [Self::Tasks, Self::Jobs, Self::Schedules, Self::Queue];
+    pub const ALL: [Self; 5] = [
+        Self::Tasks,
+        Self::Jobs,
+        Self::Schedules,
+        Self::Queue,
+        Self::Timeline,
+    ];
 
     #[must_use]
     pub fn id(self) -> &'static str {
@@ -22,6 +29,7 @@ impl ActivityTab {
             Self::Jobs => "jobs",
             Self::Schedules => "schedules",
             Self::Queue => "queue",
+            Self::Timeline => "timeline",
         }
     }
 
@@ -32,6 +40,7 @@ impl ActivityTab {
             Self::Jobs => "activity-tab-jobs",
             Self::Schedules => "activity-tab-schedules",
             Self::Queue => "activity-tab-queue",
+            Self::Timeline => "activity-tab-timeline",
         }
     }
 
@@ -134,7 +143,8 @@ mod tests {
             assert_eq!(tab.next().prev(), tab);
             assert!(!tab.label_key().is_empty());
         }
-        assert_eq!(ActivityTab::Queue.next(), ActivityTab::Tasks);
+        assert_eq!(ActivityTab::Queue.next(), ActivityTab::Timeline);
+        assert_eq!(ActivityTab::Timeline.next(), ActivityTab::Tasks);
         for tab in ExtensionTab::ALL {
             assert_eq!(ExtensionTab::from_id(tab.id()), Some(tab));
             assert_eq!(tab.next().prev(), tab);

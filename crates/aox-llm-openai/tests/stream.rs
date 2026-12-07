@@ -310,7 +310,7 @@ async fn rejects_a_stream_without_a_terminal_event() {
     let stream = adapter.stream(&request, cancel.clone());
     let failure = collect_stream(stream, &cancel).await.unwrap_err();
     assert_eq!(failure.error.code, ErrorCode::StreamClosed);
-    assert_eq!(failure.error.class, ApiErrorClass::Fatal);
+    assert_eq!(failure.error.class, ApiErrorClass::Retryable);
     assert!(failure.collected.chunks.iter().any(|chunk| matches!(
         chunk,
         aox_llm::StreamChunk::TextDelta { text, .. } if text == "cut"
@@ -604,4 +604,308 @@ async fn array_tool_arguments_are_not_closed_early() {
         .chunks
         .iter()
         .any(|chunk| matches!(chunk, StreamChunk::BlockEnd { .. })));
+}
+
+#[tokio::test]
+async fn truncated_sse_json_and_transient_finish_reasons_are_retryable() {
+    for body in [
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"insufficient_system_resource\"}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"network_error\"}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"\"}]}\n\n",
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(body))
+            .mount(&server)
+            .await;
+
+        let cancel = CancellationToken::new();
+        let adapter = adapter(&server);
+        let request = request();
+        let failure = collect_stream(adapter.stream(&request, cancel.clone()), &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error.class, ApiErrorClass::Retryable);
+        assert_eq!(failure.error.code, ErrorCode::MalformedResponse);
+    }
+}
+
+#[tokio::test]
+async fn maps_pause_turn_and_http_529_overloaded() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"step\"},\"finish_reason\":\"pause_turn\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )))
+        .mount(&server)
+        .await;
+    let cancel = CancellationToken::new();
+    let adapter_ok = adapter(&server);
+    let req = request();
+    let collected = collect_stream(adapter_ok.stream(&req, cancel.clone()), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(collected.output.finish, FinishReason::PauseTurn);
+
+    let err_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(529).set_body_string("overloaded"))
+        .mount(&err_server)
+        .await;
+    let adapter_err = adapter(&err_server);
+    let failure = collect_stream(adapter_err.stream(&req, cancel.clone()), &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.error.class, ApiErrorClass::Retryable);
+    assert_eq!(failure.error.code, ErrorCode::Overloaded);
+}
+
+#[tokio::test]
+async fn serializes_reasoning_content_and_zero_arg_tool_calls() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-empty\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )))
+        .mount(&server)
+        .await;
+
+    let mut assistant = Message::assistant("done", "openai", "deepseek-reasoner");
+    assistant.content.insert(
+        0,
+        ContentBlock::Reasoning {
+            text: "step-by-step".to_string(),
+            signature: None,
+        },
+    );
+    let mut req = request();
+    req.model = "deepseek-reasoner".to_string();
+    req.messages = vec![Message::user("go"), assistant, Message::user("next")].into();
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+    let collected = collect_stream(adapter.stream(&req, cancel.clone()), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(collected.output.tool_calls()[0].arguments, "{}");
+
+    let received = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["messages"][2]["reasoning_content"], "step-by-step");
+}
+
+#[tokio::test]
+async fn length_finish_suppresses_block_end_and_gating_handles_o_series() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\",\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )))
+        .mount(&server)
+        .await;
+
+    let mut req = request();
+    req.model = "gpt-5".to_string();
+    let cancel = CancellationToken::new();
+    let adapter = OpenAiAdapter::new(
+        OpenAiConfig::new("test-key")
+            .with_base_url(format!("{}/v1", server.uri()))
+            .with_include_usage(false),
+    )
+    .unwrap();
+    let collected = collect_stream(adapter.stream(&req, cancel.clone()), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(collected.output.finish, FinishReason::Length);
+    assert!(!collected
+        .chunks
+        .iter()
+        .any(|chunk| matches!(chunk, StreamChunk::BlockEnd { .. })));
+
+    let received = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert!(body.get("max_tokens").is_none());
+    assert_eq!(body["max_completion_tokens"], 128);
+    assert!(body.get("stream_options").is_none());
+}
+
+#[tokio::test]
+async fn sse_comments_emit_heartbeat_and_telemetry_observer_receives_events() {
+    use aox_llm::{AdapterTelemetryEvent, LlmTelemetryObserver};
+    use std::sync::{Arc, Mutex};
+
+    struct Observer(Mutex<Vec<AdapterTelemetryEvent>>);
+    impl LlmTelemetryObserver for Observer {
+        fn on_event(&self, event: AdapterTelemetryEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(concat!(
+            ": keep-alive\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+        )))
+        .mount(&server)
+        .await;
+
+    let observer = Arc::new(Observer(Mutex::new(Vec::new())));
+    let adapter = OpenAiAdapter::new(
+        OpenAiConfig::new("test-key").with_base_url(format!("{}/v1", server.uri())),
+    )
+    .unwrap()
+    .with_telemetry_observer(observer.clone());
+    let req = request();
+    let cancel = CancellationToken::new();
+    let failure = collect_stream(adapter.stream(&req, cancel.clone()), &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.error.code, ErrorCode::StreamClosed);
+    assert!(failure
+        .collected
+        .chunks
+        .iter()
+        .any(|chunk| matches!(chunk, StreamChunk::Heartbeat)));
+
+    let events = observer.0.lock().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterTelemetryEvent::HttpResponse { status: 200, .. }
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterTelemetryEvent::StreamRecovery {
+            code: ErrorCode::StreamClosed,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn per_chunk_timeout_allows_slow_total_stream_with_active_chunks() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        socket.write_all(header.as_bytes()).await.unwrap();
+        for part in [
+            ": keep-alive\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ] {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let chunk = format!("{:x}\r\n{part}\r\n", part.len());
+            socket.write_all(chunk.as_bytes()).await.unwrap();
+        }
+        socket.write_all(b"0\r\n\r\n").await.unwrap();
+    });
+
+    let adapter = OpenAiAdapter::new(
+        OpenAiConfig::new("test-key")
+            .with_base_url(format!("http://{addr}/v1"))
+            .with_request_timeout(Duration::from_millis(90)),
+    )
+    .unwrap();
+    let req = request();
+    let cancel = CancellationToken::new();
+    let collected = collect_stream(adapter.stream(&req, cancel.clone()), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(collected.output.text(), "ab");
+    assert!(collected
+        .chunks
+        .iter()
+        .any(|chunk| matches!(chunk, StreamChunk::Heartbeat)));
+}
+
+#[tokio::test]
+async fn per_chunk_timeout_fires_retryable_timeout_on_stalled_chunk() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        socket.write_all(header.as_bytes()).await.unwrap();
+        let first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\n\n";
+        let chunk = format!("{:x}\r\n{first}\r\n", first.len());
+        socket.write_all(chunk.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    });
+
+    let adapter = OpenAiAdapter::new(
+        OpenAiConfig::new("test-key")
+            .with_base_url(format!("http://{addr}/v1"))
+            .with_request_timeout(Duration::from_millis(60)),
+    )
+    .unwrap();
+    let req = request();
+    let cancel = CancellationToken::new();
+    let failure = collect_stream(adapter.stream(&req, cancel.clone()), &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.error.class, ApiErrorClass::Retryable);
+    assert_eq!(failure.error.code, ErrorCode::Timeout);
+}
+
+#[tokio::test]
+async fn o1_mini_and_o3_gate_max_tokens_and_include_usage_defaults() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )))
+        .mount(&server)
+        .await;
+
+    let cancel = CancellationToken::new();
+    let adapter = adapter(&server);
+
+    let mut req_o1 = request();
+    req_o1.model = "o1-mini".to_string();
+    collect_stream(adapter.stream(&req_o1, cancel.clone()), &cancel)
+        .await
+        .unwrap();
+
+    let mut req_o3 = request();
+    req_o3.model = "o3-mini".to_string();
+    collect_stream(adapter.stream(&req_o3, cancel.clone()), &cancel)
+        .await
+        .unwrap();
+
+    let received = server.received_requests().await.unwrap();
+    let body_o1: Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert!(body_o1.get("max_tokens").is_none());
+    assert_eq!(body_o1["max_completion_tokens"], 128);
+    assert!(body_o1.get("stream_options").is_none());
+
+    let body_o3: Value = serde_json::from_slice(&received[1].body).unwrap();
+    assert!(body_o3.get("max_tokens").is_none());
+    assert_eq!(body_o3["max_completion_tokens"], 128);
+    assert_eq!(body_o3["stream_options"]["include_usage"], true);
 }

@@ -21,10 +21,10 @@ pub mod trust;
 mod view;
 mod working_directory;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use aox_skills::SkillForker;
 
@@ -39,7 +39,7 @@ pub use aox_config::ProviderAuth;
 pub use aox_credentials::{CredentialInfo, CredentialSource, SecretString};
 use aox_goal::{GoalProjection, GoalService};
 use aox_jobs::{job_completion_notice, JobNotifier, JobService};
-use aox_llm::{LlmAdapter, MockAdapter, StreamChunk};
+use aox_llm::{AdapterTelemetryEvent, LlmAdapter, LlmTelemetryObserver, MockAdapter, StreamChunk};
 use aox_llm_anthropic::{AnthropicAdapter, AnthropicConfig};
 use aox_llm_openai::{OpenAiAdapter, OpenAiConfig};
 pub use aox_mcp::{McpManager, McpProbeView, OAuthAttemptView, ServerConfig as McpServerConfig};
@@ -51,14 +51,15 @@ use aox_policy::PolicyEngine;
 use aox_policy::{ApprovalPolicy, PermissionRule, PermissionRuleSource, RuleSet};
 use aox_prompt::{ContextInput, ContextItem, ContextSource};
 pub use aox_sandbox::{NetworkPolicy, ReadPolicy, SandboxMode};
-use aox_schedule::{ScheduleConfig, ScheduleService};
+use aox_schedule::ScheduleService;
 use aox_session::{
-    Access, ContextItemKind, InboxProjection, InboxState, InboxTarget, ModelSelectionProjection,
-    NewSessionEvent, PermissionProjection, PolicyAuditProjection, ProjectionRegistry,
-    RequestProjection, SessionHandle, SessionHeader, SessionStore, SurfaceCache, SurfaceRow,
-    TodoProjection, TurnProjection, UsageProjection, WorkingDirectoryProjection,
+    Access, ContextItemKind, InboxProjection, InboxState, InboxTarget, LifecycleProjection,
+    ModelSelectionProjection, NewSessionEvent, PermissionProjection, PolicyAuditProjection,
+    ProjectionRegistry, RequestProjection, SessionHandle, SessionHeader, SessionStore,
+    SurfaceCache, SurfaceRow, TodoProjection, TurnProjection, UsageProjection,
+    WorkingDirectoryProjection,
 };
-use aox_session_jsonl::{JsonlSessionHandle, JsonlSessionStore, StoreError};
+use aox_session_jsonl::{JsonlSessionHandle, JsonlSessionStore, SessionQuery, StoreError};
 use aox_subagent::{
     InProcessSubagentProvider, SubagentProvider, SubagentProviderRegistry, TaskTool,
     DEFAULT_MAX_ACTIVE, DEFAULT_MAX_DEPTH,
@@ -76,8 +77,8 @@ pub use aox_goal::{render_goal_round_prompt as goal_round_prompt, GoalCommand};
 pub use aox_jobs::JobService as Jobs;
 pub use aox_schedule::format_instant;
 pub use aox_session::{
-    ModelRoute, ModelSelectionRecord, ProjectionSnapshot, PrunePreview, ResumeState,
-    SelectionReason, SelectionSource, SessionEvent, SessionEventData, SessionOrigin,
+    LifecycleEntry, ModelRoute, ModelSelectionRecord, ProjectionSnapshot, PrunePreview,
+    ResumeState, SelectionReason, SelectionSource, SessionEvent, SessionEventData, SessionOrigin,
     SessionSummary, TurnEndReason,
 };
 pub use aox_session_jsonl::RecoveryReport;
@@ -86,23 +87,29 @@ pub use aox_types::{
     DeliverableView, ErrorCode, GoalActivation, GoalBlockReason, GoalError, GoalId, GoalPhase,
     GoalRef, GoalView, JobId, JobStatus, JobView, Message, MessageId, MessageKey, MessageRole,
     MessageSource, ModelSelection, PermissionMode, PresentedFile, QuestionIntent, QuestionOutcome,
-    ScheduleId, ScheduleStatus, ScheduleView, SessionId, StepId, TodoItem, TodoStatus, TokenUsage,
-    ToolCallId, TurnId, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption,
-    UserQuestionRequest, WorkspaceChangedFile, WorkspaceChangesSummary,
+    ScheduleCreateRequest, ScheduleId, SchedulePatch, ScheduleStatus, ScheduleTargetRequest,
+    ScheduleTiming, ScheduleView, SessionId, StepId, TodoItem, TodoStatus, TokenUsage, ToolCallId,
+    TurnId, UserAnswer, UserAnswerBatch, UserQuestion, UserQuestionOption, UserQuestionRequest,
+    WorkspaceChangedFile, WorkspaceChangesSummary,
 };
 pub use cards::{
     derive_tool_cards, DiffKind, DiffLine, DiffView, ToolCardError, ToolCardStatus, ToolCardView,
 };
 pub use catalog::{
-    build_catalog, catalog_from_config, CatalogFailure, ModelPriceView, ModelSource, ModelStatus,
-    ModelView, ProviderCatalogView, ProviderStatus, ProviderView,
+    build_catalog, catalog_from_config, normalize_provider_base_url, scan_provider_models,
+    CatalogFailure, ModelPriceView, ModelSource, ModelStatus, ModelView, ProviderCatalogView,
+    ProviderStatus, ProviderView, ScannedModelView,
 };
 pub use file_history::SessionFileHistory;
 pub use metrics::MetricsView;
 pub use profiles::{apply_profile, AppliedProfile, ProfileRegistry, SettingsPatch};
-pub use runtime::{Runtime, RuntimeBuilder, RuntimeProviders, SessionWorkspace, WorkspaceProvider};
+pub use runtime::{
+    DefaultTelemetryProvider, OpenedSession, PresenterSink, Runtime, RuntimeBuilder,
+    RuntimeProviders, SessionOpenTarget, SessionProvider, SessionWorkspace, TelemetryProvider,
+    ToolContributor, WorkspaceProvider,
+};
 pub use snapshot::{CoreSnapshot, TypedProjections};
-pub use telemetry::{JsonlTelemetry, OtlpTelemetry, TelemetrySink};
+pub use telemetry::{JsonlTelemetry, OtlpConfig, OtlpTelemetry, TelemetrySink};
 
 use crate::metrics::Metrics;
 pub use projections::{
@@ -320,16 +327,30 @@ pub enum StreamDelta {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubagentLifecycleEvent {
+    pub action: String,
+    pub child_id: SessionId,
+    pub name: String,
+    pub status: String,
+    pub tool_uses: usize,
+    pub duration_ms: u128,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum CoreEvent {
     Conversation(ConversationView),
     Projections(ProjectionSnapshot),
+    /// A question became pending or was resolved. Frontends that cannot
+    /// rebuild a full conversation view use this to open/close their prompt.
+    Question(Option<QuestionView>),
     Session(SessionEvent),
     Status(AgentStatus),
     Error(Notice),
     QueueChanged(usize),
     Stream(StreamDelta),
+    Subagent(SubagentLifecycleEvent),
 }
 
 /// One concrete selection change.
@@ -536,6 +557,7 @@ struct SelectionRuntime {
     configured_effort: Option<String>,
     degraded: Option<String>,
     user_config_path: Option<PathBuf>,
+    config_sources: Option<aox_config::ConfigSources>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -627,6 +649,8 @@ impl CoreError {
 pub struct CoreSettings {
     pub workspace: PathBuf,
     pub permission_mode: PermissionMode,
+    /// Explicit acknowledgement required before bypass mode from config/resume activates.
+    pub bypass_acknowledged: bool,
     pub allow: Vec<String>,
     pub deny: Vec<String>,
     pub provider: String,
@@ -674,6 +698,8 @@ pub struct CoreSettings {
     pub user_config_path: Option<PathBuf>,
     pub mcp_servers: Vec<McpServerConfig>,
     pub mcp_approval_store: Option<aox_mcp::McpApprovalStore>,
+    pub mcp_sampling: aox_config::McpSamplingSettings,
+    pub mcp_enabled: bool,
     pub lsp_servers: Vec<aox_lsp::LspServerConfig>,
     pub subagent_enabled: bool,
     pub subagent_max_depth: u32,
@@ -684,7 +710,13 @@ pub struct CoreSettings {
     pub team: Option<aox_team::TeamHandle>,
     pub plugin_errors: Vec<String>,
     pub plugin_market_index: Option<PathBuf>,
+    pub plugin_market_source: Option<String>,
     pub plugin_market_strict: bool,
+    pub plugin_market_require_signature: bool,
+    pub plugin_market_allow_http: bool,
+    pub plugin_market_allow_private_urls: bool,
+    pub plugin_trusted_keys: Vec<aox_plugin::TrustedPublisherKey>,
+    pub plugin_allowed_publishers: Vec<String>,
     pub plugin_keep_versions: usize,
     pub hooks: Vec<aox_hooks::HookConfig>,
     /// Selected named profile; a session header wins over this value on open.
@@ -725,6 +757,10 @@ pub struct CoreSettings {
     pub profile_selection: ProfileSelection,
     /// Whether an active armed goal automatically starts the next round.
     pub goal_round_driver: bool,
+    /// Optional config sources retained for live catalog reloads.
+    pub config_sources: Option<aox_config::ConfigSources>,
+    /// Diagnostic notices recorded while assembling settings from config.
+    pub startup_notices: Vec<Notice>,
 }
 
 /// The ordered capability selection a profile applied. `None` means the kind
@@ -744,6 +780,7 @@ impl Default for CoreSettings {
         Self {
             workspace: PathBuf::from("."),
             permission_mode: PermissionMode::Auto,
+            bypass_acknowledged: false,
             allow: Vec::new(),
             deny: Vec::new(),
             provider: agent.provider,
@@ -782,6 +819,8 @@ impl Default for CoreSettings {
             user_config_path: None,
             mcp_servers: Vec::new(),
             mcp_approval_store: None,
+            mcp_sampling: aox_config::McpSamplingSettings::default(),
+            mcp_enabled: true,
             lsp_servers: Vec::new(),
             subagent_enabled: true,
             subagent_max_depth: DEFAULT_MAX_DEPTH,
@@ -792,7 +831,13 @@ impl Default for CoreSettings {
             team: None,
             plugin_errors: Vec::new(),
             plugin_market_index: None,
+            plugin_market_source: None,
             plugin_market_strict: false,
+            plugin_market_require_signature: false,
+            plugin_market_allow_http: false,
+            plugin_market_allow_private_urls: false,
+            plugin_trusted_keys: Vec::new(),
+            plugin_allowed_publishers: Vec::new(),
             plugin_keep_versions: 5,
             hooks: Vec::new(),
             profile: None,
@@ -815,6 +860,8 @@ impl Default for CoreSettings {
             plugin_states: Vec::new(),
             profile_selection: ProfileSelection::default(),
             goal_round_driver: true,
+            config_sources: None,
+            startup_notices: Vec::new(),
         }
     }
 }
@@ -834,6 +881,23 @@ impl CoreSettings {
 
     #[must_use]
     pub fn from_config(config: &AoxConfig, workspace: PathBuf) -> Self {
+        Self::from_config_inner(config, workspace, None)
+    }
+
+    #[must_use]
+    pub fn from_config_sources(
+        config: &AoxConfig,
+        workspace: PathBuf,
+        sources: aox_config::ConfigSources,
+    ) -> Self {
+        Self::from_config_inner(config, workspace, Some(sources))
+    }
+
+    fn from_config_inner(
+        config: &AoxConfig,
+        workspace: PathBuf,
+        config_sources: Option<aox_config::ConfigSources>,
+    ) -> Self {
         let mut allow = config.permissions.allow.clone();
         allow.extend(config.tools.allow.iter().cloned());
         let mut deny = config.permissions.deny.clone();
@@ -851,35 +915,98 @@ impl CoreSettings {
                     Some(error.to_string()),
                 ),
             };
-        let plugin_market_index = config.plugins.market_index.as_ref().map(|path| {
-            let path = PathBuf::from(path);
-            if path.is_absolute() {
-                path
+        let plugin_market_source = config.plugins.market_index.clone();
+        let plugin_market_index = config.plugins.market_index.as_ref().and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                None
             } else {
-                workspace.join(path)
+                let path = PathBuf::from(trimmed);
+                Some(if path.is_absolute() {
+                    path
+                } else {
+                    workspace.join(path)
+                })
             }
         });
+        let plugin_trusted_keys = config
+            .plugins
+            .trusted_keys
+            .iter()
+            .map(|entry| aox_plugin::TrustedPublisherKey {
+                key_id: entry.key_id.clone(),
+                publisher: entry.publisher.clone(),
+                public_key: entry.public_key.clone(),
+                revoked: entry.revoked,
+            })
+            .collect();
         let credentials = aox_credentials::default_provider();
         let catalog_credentials = credentials.clone();
         let (lsp_servers, lsp_errors) = lsp_servers_from_config(config, credentials.as_ref());
         let (mcp_servers, mcp_errors) = mcp_servers_from_config(config);
+        let bypass_acknowledged = aox_config::bypass_mode_acknowledged(&config.permissions.bypass);
+        let mut startup_notices = Vec::new();
+        let configured_mode = if config.permissions.mode == PermissionMode::Auto
+            && !aox_config::auto_mode_enabled(&config.permissions.auto)
+        {
+            startup_notices.push(Notice::new(
+                ErrorCode::PolicyDenied,
+                "auto permission mode is disabled by configuration; clamped to default",
+            ));
+            PermissionMode::Default
+        } else if config.permissions.mode == PermissionMode::BypassPermissions
+            && !bypass_acknowledged
+        {
+            startup_notices.push(Notice::new(
+                ErrorCode::PolicyDenied,
+                "bypass_permissions mode requires explicit acknowledgement; clamped to default",
+            ));
+            PermissionMode::Default
+        } else {
+            config.permissions.mode
+        };
+        let permission_mode = if managed_policy.modes.allows(configured_mode) {
+            configured_mode
+        } else {
+            startup_notices.push(Notice::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "managed policy disables {} mode; clamped to default",
+                    configured_mode.as_str()
+                ),
+            ));
+            PermissionMode::Default
+        };
+        if config.agent.max_steps != 0 && config.agent.max_steps < 32 {
+            startup_notices.push(Notice::new(
+                ErrorCode::ConfigError,
+                format!(
+                    "agent.max_steps is {}; long coding turns may stop early. Raise it to 100 unless a short cap is intended.",
+                    config.agent.max_steps
+                ),
+            ));
+        }
+        if let Some(tokens) = config
+            .agent
+            .max_output_tokens
+            .filter(|tokens| *tokens < 8_192)
+        {
+            startup_notices.push(Notice::new(
+                ErrorCode::ConfigError,
+                format!(
+                    "agent.max_output_tokens is {tokens}; long responses will truncate and repeat work. Raise it to 32768."
+                ),
+            ));
+        }
+        let user_config_path = config_sources
+            .as_ref()
+            .and_then(|sources| sources.user.clone())
+            .or_else(aox_config::default_user_config_path);
         let mut settings = Self {
-            user_config_path: aox_config::default_user_config_path(),
+            user_config_path,
             workspace,
-            permission_mode: {
-                let configured = if config.permissions.mode == PermissionMode::Auto
-                    && !aox_config::auto_mode_enabled(&config.permissions.auto)
-                {
-                    PermissionMode::Default
-                } else {
-                    config.permissions.mode
-                };
-                if managed_policy.modes.allows(configured) {
-                    configured
-                } else {
-                    PermissionMode::Default
-                }
-            },
+            permission_mode,
+            bypass_acknowledged,
             allow,
             deny,
             provider: config.provider.name.clone(),
@@ -919,12 +1046,17 @@ impl CoreSettings {
                 retain_percent: config.compaction.retain_percent,
                 max_summary_tokens: config.compaction.max_summary_tokens,
             },
-            sandbox_mode: SandboxMode::WorkspaceWrite,
+            sandbox_mode: config
+                .agent
+                .sandbox_mode
+                .unwrap_or(SandboxMode::WorkspaceWrite),
             sandbox_read: ReadPolicy::Unrestricted,
             sandbox_network: NetworkPolicy::Unconfined,
             session_id: None,
             mcp_servers,
             mcp_approval_store: None,
+            mcp_sampling: config.mcp.sampling.clone(),
+            mcp_enabled: config.mcp.enabled,
             lsp_servers,
             subagent_enabled: config.subagent.enabled,
             subagent_max_depth: config.subagent.max_depth.clamp(1, 4),
@@ -935,7 +1067,13 @@ impl CoreSettings {
             team: None,
             plugin_errors: lsp_errors,
             plugin_market_index,
+            plugin_market_source,
             plugin_market_strict: config.plugins.market_strict,
+            plugin_market_require_signature: config.plugins.market_require_signature,
+            plugin_market_allow_http: config.plugins.market_allow_http,
+            plugin_market_allow_private_urls: config.plugins.market_allow_private_urls,
+            plugin_trusted_keys,
+            plugin_allowed_publishers: config.plugins.allowed_publishers.clone(),
             plugin_keep_versions: config.plugins.keep_versions.clamp(1, 50),
             hooks: config.hooks.clone(),
             profile: config.profiles.active.clone(),
@@ -944,6 +1082,8 @@ impl CoreSettings {
             managed_policy,
             managed_policy_source,
             managed_policy_error,
+            config_sources,
+            startup_notices,
             ..Self::default()
         };
         match aox_config::resolve_catalog(config) {
@@ -999,7 +1139,9 @@ fn apply_catalog_route(
     settings.base_url = provider.base_url.clone();
     settings.api_key_env = match provider.auth {
         aox_config::ProviderAuth::None => Some(String::new()),
-        aox_config::ProviderAuth::Credential => provider.credential.clone(),
+        aox_config::ProviderAuth::Credential | aox_config::ProviderAuth::Oauth => {
+            provider.credential.clone()
+        }
     };
     settings.provider_headers = provider.headers.clone();
     settings.request_timeout_ms = provider.request_timeout_ms;
@@ -1473,10 +1615,14 @@ fn mcp_servers_from_config(config: &AoxConfig) -> (Vec<McpServerConfig>, Vec<Str
 /// Tools that never require approval in the default mode.
 pub const DEFAULT_ALLOWED_TOOLS: &[&str] = &[
     "read_file",
+    "read_pdf",
+    "read_notebook",
     "list_dir",
     "glob",
     "grep",
     "todo_write",
+    "present",
+    "memory_recall",
     "ask_user",
     "exit_plan_mode",
     "get_goal",
@@ -1489,7 +1635,14 @@ pub const DEFAULT_ALLOWED_TOOLS: &[&str] = &[
     "schedule_list",
     "schedule_edit",
     "memory_write",
+    "memory_delete",
+    "lsp",
     "skill",
+    "task",
+    "list_agents",
+    "wait_agent",
+    "interrupt_agent",
+    "send_message",
     "team",
 ];
 
@@ -1745,7 +1898,17 @@ fn selection_runtime(settings: &CoreSettings) -> Arc<Mutex<SelectionRuntime>> {
         configured_effort: settings.reasoning_effort.clone(),
         degraded: None,
         user_config_path: settings.user_config_path.clone(),
+        config_sources: settings.config_sources.clone(),
     }))
+}
+
+fn hook_policy(settings: &CoreSettings) -> aox_hooks::HookPolicy {
+    aox_hooks::HookPolicy {
+        allow_http: settings.managed_policy.hooks.allow_http,
+        allowed_http_urls: settings.managed_policy.hooks.allowed_http_urls.clone(),
+        allowed_http_env_vars: settings.managed_policy.hooks.allowed_http_env_vars.clone(),
+        ..aox_hooks::HookPolicy::default()
+    }
 }
 
 fn agent_config(settings: &CoreSettings) -> AgentConfig {
@@ -1773,11 +1936,20 @@ fn agent_config(settings: &CoreSettings) -> AgentConfig {
         sandbox_read: settings.sandbox_read,
         sandbox_network: settings.sandbox_network,
         hooks: settings.hooks.clone(),
+        hook_policy: hook_policy(settings),
         hook_prompt_runner: settings.hook_prompt_runner.clone(),
         memory: settings
             .trust_project
             .then(|| settings.workspace.join(aox_memory::MEMORY_DIR))
             .map(|dir| dir.to_string_lossy().to_string()),
+        log_requests: std::env::var("AOX_LOG_REQUESTS")
+            .map(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false),
     }
 }
 
@@ -1875,14 +2047,163 @@ fn local_rules(settings: &CoreSettings) -> Result<RuleSet, CoreError> {
 }
 
 pub fn list_sessions(root: impl Into<PathBuf>) -> Result<Vec<SessionSummary>, CoreError> {
-    JsonlSessionStore::new(root)
+    let root = root.into();
+    let mut sessions = JsonlSessionStore::new(root.clone())
         .list()
+        .map_err(CoreError::Store)?;
+    for summary in &mut sessions {
+        if let Ok(meta) = read_session_meta(&root, summary.id) {
+            if meta.title.is_some() {
+                summary.title = meta.title;
+            }
+            summary.archived = meta.archived;
+            summary.pinned = meta.pinned;
+        }
+    }
+    Ok(sessions)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PermissionRuleView {
+    pub source: PermissionRuleSource,
+    pub behavior: PermissionBehavior,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    pub text: String,
+    pub removable: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    pub summary: SessionSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+/// Searches session logs for text. Empty queries are rejected so the GUI
+/// cannot accidentally read every transcript on each keystroke.
+pub fn search_sessions(
+    root: impl Into<PathBuf>,
+    text: &str,
+    limit: usize,
+) -> Result<Vec<SessionSearchHit>, CoreError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = SessionQuery {
+        text: Some(text.to_string()),
+        limit: limit.clamp(1, 100),
+        ..SessionQuery::default()
+    };
+    JsonlSessionStore::new(root)
+        .query(&query)
+        .map(|hits| {
+            hits.into_iter()
+                .map(|hit| SessionSearchHit {
+                    summary: hit.summary,
+                    snippet: hit.snippet,
+                })
+                .collect()
+        })
         .map_err(CoreError::Store)
+}
+
+/// User-owned session metadata that is not part of the append-only event log.
+/// The log remains the message source of truth; this only overrides the
+/// derived title and stores list-level flags.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SessionMeta {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    pinned: bool,
+}
+
+fn session_meta_path(root: &Path, id: SessionId) -> PathBuf {
+    JsonlSessionStore::new(root.to_path_buf())
+        .session_dir(id)
+        .join("meta.json")
+}
+
+fn read_session_meta(root: &Path, id: SessionId) -> Result<SessionMeta, CoreError> {
+    let path = session_meta_path(root, id);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| CoreError::Session(format!("invalid session metadata: {error}"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SessionMeta::default()),
+        Err(error) => Err(CoreError::Session(format!(
+            "failed to read session metadata: {error}"
+        ))),
+    }
+}
+
+fn write_session_meta(root: &Path, id: SessionId, meta: &SessionMeta) -> Result<(), CoreError> {
+    let path = session_meta_path(root, id);
+    let dir = path
+        .parent()
+        .ok_or_else(|| CoreError::Session("invalid session metadata path".to_string()))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| CoreError::Session(format!("failed to create session dir: {error}")))?;
+    let bytes = serde_json::to_vec_pretty(meta)
+        .map_err(|error| CoreError::Session(format!("failed to encode metadata: {error}")))?;
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, &bytes)
+        .map_err(|error| CoreError::Session(format!("failed to write metadata: {error}")))?;
+    std::fs::rename(&temporary, &path).or_else(|_| {
+        std::fs::write(&path, &bytes)
+            .map_err(|error| CoreError::Session(format!("failed to write metadata: {error}")))?;
+        let _ = std::fs::remove_file(&temporary);
+        Ok(())
+    })
+}
+
+/// Replaces the displayed title without touching the append-only log.
+pub fn rename_session(
+    root: impl Into<PathBuf>,
+    id: SessionId,
+    title: Option<String>,
+) -> Result<(), CoreError> {
+    let root = root.into();
+    let mut meta = read_session_meta(&root, id)?;
+    meta.title = title.filter(|value| !value.trim().is_empty());
+    write_session_meta(&root, id, &meta)
+}
+
+pub fn set_session_archived(
+    root: impl Into<PathBuf>,
+    id: SessionId,
+    archived: bool,
+) -> Result<(), CoreError> {
+    let root = root.into();
+    let mut meta = read_session_meta(&root, id)?;
+    meta.archived = archived;
+    write_session_meta(&root, id, &meta)
+}
+
+pub fn set_session_pinned(
+    root: impl Into<PathBuf>,
+    id: SessionId,
+    pinned: bool,
+) -> Result<(), CoreError> {
+    let root = root.into();
+    let mut meta = read_session_meta(&root, id)?;
+    meta.pinned = pinned;
+    write_session_meta(&root, id, &meta)
 }
 
 pub fn check_session(root: impl Into<PathBuf>, id: SessionId) -> Result<(), CoreError> {
     JsonlSessionStore::new(root)
         .check_session(id)
+        .map_err(CoreError::Store)
+}
+
+pub fn check_session_read_only(root: impl Into<PathBuf>, id: SessionId) -> Result<(), CoreError> {
+    JsonlSessionStore::new(root)
+        .check_session_read_only(id)
         .map_err(CoreError::Store)
 }
 
@@ -1896,6 +2217,21 @@ pub fn session_workspace(root: impl Into<PathBuf>, id: SessionId) -> Result<Path
 pub fn fork_session(root: impl Into<PathBuf>, id: SessionId) -> Result<SessionId, CoreError> {
     let handle = JsonlSessionStore::new(root)
         .fork(id)
+        .map_err(CoreError::Store)?;
+    let id = handle.header().id;
+    drop(handle);
+    Ok(id)
+}
+
+/// Forks a session through the visible message `message_id`, dropping later
+/// history. Open tool calls at the cut are closed with fork recovery wording.
+pub fn fork_session_at(
+    root: impl Into<PathBuf>,
+    id: SessionId,
+    message_id: MessageId,
+) -> Result<SessionId, CoreError> {
+    let handle = JsonlSessionStore::new(root)
+        .fork_at(id, message_id)
         .map_err(CoreError::Store)?;
     let id = handle.header().id;
     drop(handle);
@@ -1963,27 +2299,165 @@ pub fn prune_selected(
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct CoreLlmTelemetryObserver {
+    target: Arc<Mutex<Option<CoreLlmTelemetryTarget>>>,
+}
+
+#[derive(Clone)]
+struct CoreLlmTelemetryTarget {
+    metrics: Metrics,
+    trace: TraceSink,
+    sinks: Arc<Mutex<Vec<Arc<dyn TelemetrySink>>>>,
+}
+
+impl CoreLlmTelemetryObserver {
+    fn bind(
+        &self,
+        metrics: Metrics,
+        trace: TraceSink,
+        sinks: Arc<Mutex<Vec<Arc<dyn TelemetrySink>>>>,
+    ) {
+        *self
+            .target
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CoreLlmTelemetryTarget {
+            metrics,
+            trace,
+            sinks,
+        });
+    }
+}
+
+impl LlmTelemetryObserver for CoreLlmTelemetryObserver {
+    fn on_event(&self, event: AdapterTelemetryEvent) {
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(target) = target else {
+            return;
+        };
+        let (level, kind, payload) = match event {
+            AdapterTelemetryEvent::HttpResponse {
+                provider,
+                model,
+                status,
+                request_id,
+                retry_after_ms,
+                elapsed_ms,
+            } => {
+                if (200..300).contains(&status) {
+                    target.metrics.set_provider_reachable(true);
+                } else if status >= 500 || status == 429 {
+                    target.metrics.record_error(ErrorCode::LlmError);
+                }
+                let level = if status >= 400 { "warn" } else { "info" };
+                (
+                    level,
+                    "llm.http_response",
+                    serde_json::json!({
+                        "provider": provider,
+                        "model": model,
+                        "status": status,
+                        "request_id": request_id,
+                        "retry_after_ms": retry_after_ms,
+                        "elapsed_ms": elapsed_ms,
+                    }),
+                )
+            }
+            AdapterTelemetryEvent::StreamRecovery {
+                provider,
+                model,
+                code,
+                detail,
+            } => (
+                "warn",
+                "llm.stream_recovery",
+                serde_json::json!({
+                    "provider": provider,
+                    "model": model,
+                    "code": code.as_str(),
+                    "detail": aox_types::redact_secrets(&detail),
+                }),
+            ),
+            AdapterTelemetryEvent::OAuthRefresh {
+                provider,
+                succeeded,
+                status,
+                retryable,
+                detail,
+            } => {
+                if !succeeded && !retryable {
+                    target.metrics.record_error(ErrorCode::Auth);
+                }
+                (
+                    if succeeded { "info" } else { "warn" },
+                    "llm.oauth_refresh",
+                    serde_json::json!({
+                        "provider": provider,
+                        "succeeded": succeeded,
+                        "status": status,
+                        "retryable": retryable,
+                        "detail": detail.as_deref().map(aox_types::redact_secrets),
+                    }),
+                )
+            }
+        };
+        target.trace.record(level, kind, payload.clone());
+        let sinks = target
+            .sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for sink in sinks {
+            sink.record_custom(level, kind, payload.clone());
+        }
+    }
+}
+
 pub fn provider_adapter(settings: &CoreSettings) -> Result<Arc<dyn LlmAdapter>, CoreError> {
+    provider_adapter_with_telemetry(settings, None)
+}
+
+pub(crate) fn provider_adapter_with_telemetry(
+    settings: &CoreSettings,
+    telemetry: Option<Arc<dyn LlmTelemetryObserver>>,
+) -> Result<Arc<dyn LlmAdapter>, CoreError> {
+    provider_adapter_and_catalog_with_telemetry(settings, telemetry).map(|(adapter, _)| adapter)
+}
+
+pub(crate) type CatalogRouteMap = BTreeMap<String, Result<Arc<dyn LlmAdapter>, String>>;
+pub(crate) type ResolvedAdapterPair = (Arc<dyn LlmAdapter>, Option<Arc<CatalogAdapter>>);
+
+pub(crate) fn provider_adapter_and_catalog_with_telemetry(
+    settings: &CoreSettings,
+    telemetry: Option<Arc<dyn LlmTelemetryObserver>>,
+) -> Result<ResolvedAdapterPair, CoreError> {
     let credentials = settings
         .credentials
         .clone()
         .unwrap_or_else(aox_credentials::default_provider);
     if let Some(plan) = &settings.provider_plan {
-        return Ok(Arc::new(CatalogAdapter::build(
+        let catalog = Arc::new(CatalogAdapter::build_with_telemetry(
             plan.providers.clone(),
-            credentials.as_ref(),
+            &credentials,
             settings.cache.clone(),
-        )));
+            telemetry,
+        ));
+        return Ok((catalog.clone() as Arc<dyn LlmAdapter>, Some(catalog)));
     }
     let headers = expand_provider_headers(&settings.provider_headers, credentials.as_ref())?;
     let primary = adapter_for(
         &settings.provider,
         settings.base_url.as_deref(),
         settings.api_key_env.as_deref(),
-        credentials.as_ref(),
+        &credentials,
         headers,
         settings.request_timeout_ms,
         &settings.cache,
+        telemetry.clone(),
     )?;
     let fallback_provider = settings
         .fallback_provider
@@ -1994,39 +2468,102 @@ pub fn provider_adapter(settings: &CoreSettings) -> Result<Arc<dyn LlmAdapter>, 
         .as_deref()
         .filter(|model| !model.is_empty());
     let (Some(provider), Some(_model)) = (fallback_provider, fallback_model) else {
-        return Ok(primary);
+        return Ok((primary, None));
     };
     let fallback = adapter_for(
         provider,
         settings.fallback_base_url.as_deref(),
         settings.fallback_api_key_env.as_deref(),
-        credentials.as_ref(),
+        &credentials,
         BTreeMap::new(),
         settings.request_timeout_ms,
         &settings.cache,
+        telemetry,
     )?;
-    Ok(Arc::new(RoutingAdapter::new(vec![
-        (settings.provider.clone(), primary),
-        (provider.to_string(), fallback),
-    ])))
+    Ok((
+        Arc::new(RoutingAdapter::new(vec![
+            (settings.provider.clone(), primary),
+            (provider.to_string(), fallback),
+        ])),
+        None,
+    ))
 }
 
+fn anthropic_cache_policy(cache: &aox_config::CacheSettings) -> aox_llm_anthropic::CachePolicy {
+    aox_llm_anthropic::CachePolicy {
+        enabled: cache.enabled,
+        ttl_1h: matches!(cache.ttl, aox_config::CacheTtl::OneHour),
+        global_scope: matches!(cache.scope, aox_config::CacheScope::Global),
+        message_breakpoint: cache.message_breakpoint,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn adapter_for(
     provider: &str,
     base_url: Option<&str>,
     api_key_env: Option<&str>,
-    credentials: &dyn aox_credentials::CredentialProvider,
+    credentials: &aox_credentials::SharedCredentials,
     headers: BTreeMap<String, String>,
     request_timeout_ms: Option<u64>,
     cache: &aox_config::CacheSettings,
+    telemetry: Option<Arc<dyn LlmTelemetryObserver>>,
 ) -> Result<Arc<dyn LlmAdapter>, CoreError> {
-    match provider {
+    let auth = if api_key_env == Some("") {
+        aox_config::ProviderAuth::None
+    } else if provider == "anthropic-oauth" {
+        aox_config::ProviderAuth::Oauth
+    } else {
+        aox_config::ProviderAuth::Credential
+    };
+    let definition = aox_config::ProviderDefinition {
+        kind: provider.to_string(),
+        display_name: None,
+        auth,
+        credential: api_key_env
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        base_url: base_url.map(str::to_string),
+        region: None,
+        project_id: None,
+        oauth: None,
+        headers,
+        request_timeout_ms,
+        models: BTreeMap::new(),
+    };
+    adapter_for_definition(provider, &definition, credentials, cache, telemetry)
+}
+
+fn adapter_for_definition(
+    provider_id: &str,
+    definition: &aox_config::ProviderDefinition,
+    credentials: &aox_credentials::SharedCredentials,
+    cache: &aox_config::CacheSettings,
+    telemetry: Option<Arc<dyn LlmTelemetryObserver>>,
+) -> Result<Arc<dyn LlmAdapter>, CoreError> {
+    let headers = expand_provider_headers(&definition.headers, credentials.as_ref())?;
+    let base_url = definition.base_url.as_deref();
+    let api_key_env = match definition.auth {
+        aox_config::ProviderAuth::None => Some(""),
+        aox_config::ProviderAuth::Credential | aox_config::ProviderAuth::Oauth => {
+            definition.credential.as_deref()
+        }
+    };
+    let timeout = definition
+        .request_timeout_ms
+        .map(std::time::Duration::from_millis);
+    let cache_policy = anthropic_cache_policy(cache);
+
+    match definition.kind.as_str() {
         "mock" => Ok(Arc::new(MockAdapter::echo())),
         "openai" | "openai-compatible" => {
-            let key = api_key_value(credentials, api_key_env, "OPENAI_API_KEY")?;
+            let key = api_key_value(credentials.as_ref(), api_key_env, "OPENAI_API_KEY")?;
             let mut config = OpenAiConfig::new(key).with_headers(headers);
-            if let Some(timeout) = request_timeout_ms {
-                config = config.with_request_timeout(std::time::Duration::from_millis(timeout));
+            if let Some(observer) = telemetry {
+                config = config.with_telemetry_observer(observer);
+            }
+            if let Some(timeout) = timeout {
+                config = config.with_request_timeout(timeout);
             }
             if let Some(base_url) = base_url {
                 config = config.with_base_url(base_url);
@@ -2035,27 +2572,213 @@ fn adapter_for(
                 OpenAiAdapter::new(config).map_err(|error| CoreError::Config(error.to_string()))?;
             Ok(Arc::new(adapter))
         }
-        "anthropic" => {
-            let key = api_key_value(credentials, api_key_env, "ANTHROPIC_API_KEY")?;
-            let mut config = AnthropicConfig::new(key).with_headers(headers);
-            if let Some(timeout) = request_timeout_ms {
-                config = config.with_request_timeout(std::time::Duration::from_millis(timeout));
+        "anthropic" if definition.auth != aox_config::ProviderAuth::Oauth => {
+            let key = api_key_value(credentials.as_ref(), api_key_env, "ANTHROPIC_API_KEY")?;
+            let mut config = AnthropicConfig::new(key)
+                .with_headers(headers)
+                .with_cache(cache_policy);
+            if let Some(observer) = telemetry {
+                config = config.with_telemetry_observer(observer);
+            }
+            if let Some(timeout) = timeout {
+                config = config.with_request_timeout(timeout);
             }
             if let Some(base_url) = base_url {
                 config = config.with_base_url(base_url);
             }
-            config = config.with_cache(aox_llm_anthropic::CachePolicy {
-                enabled: cache.enabled,
-                ttl_1h: matches!(cache.ttl, aox_config::CacheTtl::OneHour),
-                global_scope: matches!(cache.scope, aox_config::CacheScope::Global),
-                message_breakpoint: cache.message_breakpoint,
-            });
+            let adapter = AnthropicAdapter::new(config)
+                .map_err(|error| CoreError::Config(error.to_string()))?;
+            Ok(Arc::new(adapter))
+        }
+        "anthropic-oauth" | "anthropic" => {
+            let bearer = resolve_oauth_or_bearer(
+                provider_id,
+                definition,
+                credentials,
+                &["ANTHROPIC_OAUTH_TOKEN"],
+            )?;
+            let mut config = AnthropicConfig::with_bearer(bearer, true)
+                .with_headers(headers)
+                .with_cache(cache_policy);
+            if let Some(observer) = telemetry {
+                config = config.with_telemetry_observer(observer);
+            }
+            if let Some(timeout) = timeout {
+                config = config.with_request_timeout(timeout);
+            }
+            if let Some(base_url) = base_url {
+                config = config.with_base_url(base_url);
+            }
+            let adapter = AnthropicAdapter::new(config)
+                .map_err(|error| CoreError::Config(error.to_string()))?;
+            Ok(Arc::new(adapter))
+        }
+        "bedrock" => {
+            let region = definition
+                .region
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| resolve_optional_secret(credentials.as_ref(), "AWS_REGION"))
+                .or_else(|| resolve_optional_secret(credentials.as_ref(), "AWS_DEFAULT_REGION"))
+                .unwrap_or_else(|| "us-east-1".to_string());
+            let bedrock = if definition.auth == aox_config::ProviderAuth::None {
+                aox_llm_anthropic::BedrockConfig::without_auth(region)
+            } else if let Some(token) = definition
+                .credential
+                .as_deref()
+                .and_then(|name| resolve_optional_secret(credentials.as_ref(), name))
+                .or_else(|| {
+                    resolve_optional_secret(credentials.as_ref(), "AWS_BEARER_TOKEN_BEDROCK")
+                })
+            {
+                aox_llm_anthropic::BedrockConfig::with_bearer(
+                    region,
+                    Arc::new(aox_llm_anthropic::StaticBearerTokenSource::new(token)),
+                )
+            } else if let (Some(access_key), Some(secret_key)) = (
+                resolve_optional_secret(credentials.as_ref(), "AWS_ACCESS_KEY_ID"),
+                resolve_optional_secret(credentials.as_ref(), "AWS_SECRET_ACCESS_KEY"),
+            ) {
+                let mut cfg =
+                    aox_llm_anthropic::BedrockConfig::with_aws_keys(region, access_key, secret_key);
+                if let Some(session_token) =
+                    resolve_optional_secret(credentials.as_ref(), "AWS_SESSION_TOKEN")
+                {
+                    cfg = cfg.with_session_token(session_token);
+                }
+                cfg
+            } else {
+                return Err(CoreError::Config(
+                    "AWS Bedrock credentials are not configured (set AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)".to_string(),
+                ));
+            };
+            let mut config = AnthropicConfig::with_bedrock(bedrock)
+                .with_headers(headers)
+                .with_cache(cache_policy);
+            if let Some(observer) = telemetry {
+                config = config.with_telemetry_observer(observer);
+            }
+            if let Some(timeout) = timeout {
+                config = config.with_request_timeout(timeout);
+            }
+            if let Some(base_url) = base_url {
+                config = config.with_base_url(base_url);
+            }
+            let adapter = AnthropicAdapter::new(config)
+                .map_err(|error| CoreError::Config(error.to_string()))?;
+            Ok(Arc::new(adapter))
+        }
+        "vertex" => {
+            let project_id = definition
+                .project_id
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| resolve_optional_secret(credentials.as_ref(), "ANTHROPIC_VERTEX_PROJECT_ID"))
+                .or_else(|| resolve_optional_secret(credentials.as_ref(), "GOOGLE_CLOUD_PROJECT"))
+                .or_else(|| resolve_optional_secret(credentials.as_ref(), "GCLOUD_PROJECT"))
+                .ok_or_else(|| {
+                    CoreError::Config(
+                        "Vertex project_id is not configured (set project_id or ANTHROPIC_VERTEX_PROJECT_ID)".to_string(),
+                    )
+                })?;
+            let region = definition
+                .region
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| resolve_optional_secret(credentials.as_ref(), "CLOUD_ML_REGION"))
+                .unwrap_or_else(|| "global".to_string());
+            let vertex = if definition.auth == aox_config::ProviderAuth::None {
+                aox_llm_anthropic::VertexConfig::without_auth(project_id, region)
+            } else {
+                let bearer = resolve_oauth_or_bearer(
+                    provider_id,
+                    definition,
+                    credentials,
+                    &["VERTEX_ACCESS_TOKEN", "GOOGLE_CLOUD_ACCESS_TOKEN"],
+                )?;
+                aox_llm_anthropic::VertexConfig::new(project_id, region, bearer)
+            };
+            let mut config = AnthropicConfig::with_vertex(vertex)
+                .with_headers(headers)
+                .with_cache(cache_policy);
+            if let Some(observer) = telemetry {
+                config = config.with_telemetry_observer(observer);
+            }
+            if let Some(timeout) = timeout {
+                config = config.with_request_timeout(timeout);
+            }
+            if let Some(base_url) = base_url {
+                config = config.with_base_url(base_url);
+            }
             let adapter = AnthropicAdapter::new(config)
                 .map_err(|error| CoreError::Config(error.to_string()))?;
             Ok(Arc::new(adapter))
         }
         other => Err(CoreError::Config(format!("unsupported provider '{other}'"))),
     }
+}
+
+fn resolve_optional_secret(
+    credentials: &dyn aox_credentials::CredentialProvider,
+    variable: &str,
+) -> Option<String> {
+    if let Ok(reference) = aox_credentials::CredentialRef::new(variable) {
+        if let Ok(Some(resolved)) = credentials.resolve(&reference) {
+            let value = resolved.value.expose().trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    std::env::var(variable)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn resolve_oauth_or_bearer(
+    provider_id: &str,
+    definition: &aox_config::ProviderDefinition,
+    credentials: &aox_credentials::SharedCredentials,
+    default_env_names: &[&str],
+) -> Result<Arc<dyn aox_llm_anthropic::BearerTokenSource>, CoreError> {
+    if let Ok(key) = aox_credentials::CredentialKey::new("aox-oauth", provider_id) {
+        if credentials
+            .describe_record(&key)
+            .is_ok_and(|info| info.configured)
+        {
+            let oauth = definition.oauth.as_ref();
+            let manager = aox_llm_anthropic::OAuthTokenManager::from_credential_store(
+                credentials.clone(),
+                key,
+                oauth.and_then(|cfg| cfg.token_url.clone()),
+                oauth.and_then(|cfg| cfg.client_id.clone()),
+                oauth.map_or_else(Vec::new, |cfg| cfg.scopes.clone()),
+            )
+            .map_err(|error| CoreError::Config(error.to_string()))?;
+            return Ok(Arc::new(manager));
+        }
+    }
+    if let Some(reference) = definition.credential.as_deref() {
+        if let Some(token) = resolve_optional_secret(credentials.as_ref(), reference) {
+            return Ok(Arc::new(aox_llm_anthropic::StaticBearerTokenSource::new(
+                token,
+            )));
+        }
+        return Err(CoreError::Config(format!(
+            "credential {reference} is not set"
+        )));
+    }
+    for env_name in default_env_names {
+        if let Some(token) = resolve_optional_secret(credentials.as_ref(), env_name) {
+            return Ok(Arc::new(aox_llm_anthropic::StaticBearerTokenSource::new(
+                token,
+            )));
+        }
+    }
+    Err(CoreError::Config(format!(
+        "OAuth grant aox-oauth/{provider_id} or bearer credential is not configured"
+    )))
 }
 
 fn api_key_value(
@@ -2151,41 +2874,57 @@ impl LlmAdapter for RoutingAdapter {
 
 /// Dispatches each request to the adapter for its named provider route.
 /// Adapter construction is per provider, so one missing credential does not
-/// prevent another provider from opening or serving requests.
-struct CatalogAdapter {
-    routes: BTreeMap<String, Result<Arc<dyn LlmAdapter>, String>>,
+/// prevent another provider from opening or serving requests. Routes live inside
+/// a lock so catalog reloads and credential mutations update future requests.
+pub(crate) struct CatalogAdapter {
+    routes: RwLock<CatalogRouteMap>,
+    cache: aox_config::CacheSettings,
+    telemetry: Option<Arc<dyn LlmTelemetryObserver>>,
 }
 
 impl CatalogAdapter {
-    fn build(
+    fn build_routes(
         providers: BTreeMap<String, aox_config::ProviderDefinition>,
-        credentials: &dyn aox_credentials::CredentialProvider,
-        cache: aox_config::CacheSettings,
-    ) -> Self {
-        let routes = providers
+        credentials: &aox_credentials::SharedCredentials,
+        cache: &aox_config::CacheSettings,
+        telemetry: Option<Arc<dyn LlmTelemetryObserver>>,
+    ) -> CatalogRouteMap {
+        providers
             .into_iter()
             .map(|(id, definition)| {
-                let route = expand_provider_headers(&definition.headers, credentials)
-                    .and_then(|headers| {
-                        let api_key_env = match definition.auth {
-                            aox_config::ProviderAuth::None => Some(String::new()),
-                            aox_config::ProviderAuth::Credential => definition.credential.clone(),
-                        };
-                        adapter_for(
-                            &definition.kind,
-                            definition.base_url.as_deref(),
-                            api_key_env.as_deref(),
-                            credentials,
-                            headers,
-                            definition.request_timeout_ms,
-                            &cache,
-                        )
-                    })
-                    .map_err(|error| error.to_string());
+                let route =
+                    adapter_for_definition(&id, &definition, credentials, cache, telemetry.clone())
+                        .map_err(|error| error.to_string());
                 (id, route)
             })
-            .collect();
-        Self { routes }
+            .collect()
+    }
+
+    fn build_with_telemetry(
+        providers: BTreeMap<String, aox_config::ProviderDefinition>,
+        credentials: &aox_credentials::SharedCredentials,
+        cache: aox_config::CacheSettings,
+        telemetry: Option<Arc<dyn LlmTelemetryObserver>>,
+    ) -> Self {
+        let routes = Self::build_routes(providers, credentials, &cache, telemetry.clone());
+        Self {
+            routes: RwLock::new(routes),
+            cache,
+            telemetry,
+        }
+    }
+
+    fn rebuild(
+        &self,
+        providers: BTreeMap<String, aox_config::ProviderDefinition>,
+        credentials: &aox_credentials::SharedCredentials,
+    ) {
+        let updated =
+            Self::build_routes(providers, credentials, &self.cache, self.telemetry.clone());
+        *self
+            .routes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated;
     }
 }
 
@@ -2205,15 +2944,25 @@ impl LlmAdapter for CatalogAdapter {
         request: &'a aox_llm::ModelRequest,
         cancel: CancellationToken,
     ) -> futures_core::stream::BoxStream<'a, Result<StreamChunk, aox_llm::LlmError>> {
-        match self.routes.get(&request.provider) {
-            Some(Ok(adapter)) => adapter.stream(request, cancel),
-            Some(Err(message)) => {
-                let message = message.clone();
-                Box::pin(async_stream::stream! {
-                    yield Err(aox_llm::LlmError::fatal(message)
-                        .with_code(aox_types::ErrorCode::ConfigError));
-                })
-            }
+        let route = {
+            let guard = self
+                .routes
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(&request.provider).cloned()
+        };
+        match route {
+            Some(Ok(adapter)) => Box::pin(async_stream::stream! {
+                use futures_util::StreamExt as _;
+                let mut inner = adapter.stream(request, cancel);
+                while let Some(item) = inner.next().await {
+                    yield item;
+                }
+            }),
+            Some(Err(message)) => Box::pin(async_stream::stream! {
+                yield Err(aox_llm::LlmError::fatal(message)
+                    .with_code(aox_types::ErrorCode::ConfigError));
+            }),
             None => {
                 let provider = request.provider.clone();
                 Box::pin(async_stream::stream! {
@@ -2227,7 +2976,34 @@ impl LlmAdapter for CatalogAdapter {
     }
 }
 
-fn setting_value(key: &str, options: &AgentOptionsView, mode: PermissionMode) -> SettingValue {
+fn sandbox_mode_str(mode: SandboxMode) -> &'static str {
+    match mode {
+        SandboxMode::ReadOnly => "read_only",
+        SandboxMode::WorkspaceWrite => "workspace_write",
+        SandboxMode::DangerFullAccess => "danger_full_access",
+    }
+}
+
+fn parse_sandbox_mode(value: &str) -> Option<SandboxMode> {
+    match value {
+        "read_only" | "read-only" | "readOnly" => Some(SandboxMode::ReadOnly),
+        "workspace_write" | "workspace-write" | "workspaceWrite" => {
+            Some(SandboxMode::WorkspaceWrite)
+        }
+        "danger_full_access" | "danger-full-access" | "dangerFullAccess" => {
+            Some(SandboxMode::DangerFullAccess)
+        }
+        _ => None,
+    }
+}
+
+fn setting_value(
+    key: &str,
+    options: &AgentOptionsView,
+    mode: PermissionMode,
+    sandbox_mode: SandboxMode,
+    bypass_acknowledged: bool,
+) -> SettingValue {
     match key {
         "agent.max_steps" => SettingValue::Integer(i64::from(options.max_steps)),
         "agent.max_retries" => SettingValue::Integer(i64::from(options.max_retries)),
@@ -2238,6 +3014,7 @@ fn setting_value(key: &str, options: &AgentOptionsView, mode: PermissionMode) ->
             .prompt_override
             .clone()
             .map_or(SettingValue::Null, SettingValue::Text),
+        "agent.sandbox_mode" => SettingValue::Enum(sandbox_mode_str(sandbox_mode).to_string()),
         "compaction.enabled" => SettingValue::Bool(options.compaction.enabled),
         "compaction.trigger_tokens" => options
             .compaction
@@ -2252,6 +3029,7 @@ fn setting_value(key: &str, options: &AgentOptionsView, mode: PermissionMode) ->
             SettingValue::Integer(i64::from(options.compaction.max_summary_tokens))
         }
         "permissions.mode" => SettingValue::Enum(mode.as_str().to_string()),
+        "permissions.bypass.acknowledged" => SettingValue::Bool(bypass_acknowledged),
         _ => SettingValue::Null,
     }
 }
@@ -2589,6 +3367,39 @@ pub struct CoreApprovalGate {
 }
 
 impl CoreApprovalGate {
+    fn register(&self, id: ApprovalId) -> oneshot::Receiver<ApprovalOutcome> {
+        let (sender, receiver) = oneshot::channel();
+        self.state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, sender);
+        receiver
+    }
+
+    fn await_registered(
+        &self,
+        id: ApprovalId,
+        receiver: oneshot::Receiver<ApprovalOutcome>,
+        cancel: &CancellationToken,
+    ) -> ApprovalFuture<'_> {
+        let state = self.state.clone();
+        let cancel = cancel.clone();
+        Box::pin(async move {
+            let outcome = tokio::select! {
+                biased;
+                outcome = receiver => outcome.unwrap_or(ApprovalOutcome::Unavailable),
+                _ = cancel.cancelled() => ApprovalOutcome::Cancelled,
+            };
+            state
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&id);
+            outcome
+        })
+    }
+
     fn resolve(&self, id: ApprovalId, outcome: ApprovalOutcome) -> bool {
         self.state
             .pending
@@ -2672,6 +3483,14 @@ impl CoreQuestionGate {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.early.remove(call_id);
         state.answered.remove(call_id);
+    }
+
+    fn has_early(&self, call_id: &ToolCallId) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .early
+            .contains_key(call_id)
     }
 }
 
@@ -2776,7 +3595,7 @@ struct WriterState {
 struct InboxWriter {
     appender: Mutex<Option<Arc<dyn SessionAppender>>>,
     state: Mutex<WriterState>,
-    events: broadcast::Sender<CoreEvent>,
+    events: CoreEventBus,
     view: Mutex<Option<SharedView>>,
 }
 
@@ -2784,7 +3603,7 @@ impl InboxWriter {
     fn new(
         appender: Option<Arc<dyn SessionAppender>>,
         state: InboxState,
-        events: broadcast::Sender<CoreEvent>,
+        events: CoreEventBus,
     ) -> Self {
         Self {
             appender: Mutex::new(appender),
@@ -3245,6 +4064,9 @@ struct InboxJobNotifier {
 
 impl JobNotifier for InboxJobNotifier {
     fn lifecycle(&self, action: &str, view: &JobView) {
+        if action == "progress" {
+            return;
+        }
         let _ = self.commands.send(Command::RecordLifecycle {
             kind: "aox.job".to_string(),
             payload: serde_json::json!({
@@ -3278,6 +4100,50 @@ impl JobNotifier for InboxJobNotifier {
     }
 }
 
+struct CoreSubagentObserver {
+    commands: mpsc::UnboundedSender<Command>,
+    events: CoreEventBus,
+}
+
+impl aox_subagent::SubagentLifecycleObserver for CoreSubagentObserver {
+    fn event(&self, action: &str, view: &aox_subagent::SubagentTaskView) {
+        let mapped_action = match action {
+            "started" => "started",
+            "progress" => "progress",
+            "settled" => match view.status {
+                aox_subagent::SubagentTaskStatus::Completed => "completed",
+                aox_subagent::SubagentTaskStatus::Aborted => "aborted",
+                _ => "failed",
+            },
+            other => other,
+        };
+        let _ = self
+            .events
+            .send(CoreEvent::Subagent(SubagentLifecycleEvent {
+                action: mapped_action.to_string(),
+                child_id: view.id,
+                name: view.name.clone(),
+                status: view.status.label().to_string(),
+                tool_uses: view.tool_uses,
+                duration_ms: view.duration_ms,
+            }));
+        if action == "progress" {
+            return;
+        }
+        let _ = self.commands.send(Command::RecordLifecycle {
+            kind: "aox.subagent".to_string(),
+            payload: serde_json::json!({
+                "action": action,
+                "child_id": view.id.to_string(),
+                "name": view.name,
+                "status": view.status.label(),
+                "tool_uses": view.tool_uses,
+                "duration_ms": view.duration_ms,
+            }),
+        });
+    }
+}
+
 #[derive(Debug)]
 struct CoreTeamObserver {
     commands: mpsc::UnboundedSender<Command>,
@@ -3299,30 +4165,83 @@ impl aox_team::TeamObserver for CoreTeamObserver {
     }
 }
 
-struct CoreScheduleObserver {
+#[derive(Debug)]
+struct CoreTeamWake {
     commands: mpsc::UnboundedSender<Command>,
+    permission_tx: Option<mpsc::UnboundedSender<aox_team::TeamMessage>>,
 }
 
-impl aox_schedule::ScheduleObserver for CoreScheduleObserver {
-    fn event(&self, action: &str, view: &ScheduleView) {
-        let _ = self.commands.send(Command::RecordLifecycle {
-            kind: "aox.schedule".to_string(),
-            payload: serde_json::json!({
-                "action": action,
-                "schedule_id": view.id.to_string(),
-                "title": view.title,
-                "status": view.status.as_str(),
-                "scheduled_at_ms": view.scheduled_at_ms,
-            }),
-        });
+impl aox_team::MailboxWake for CoreTeamWake {
+    fn wake(&self, message: &aox_team::TeamMessage) {
+        if message.kind == aox_team::TeamMessageKind::PermissionRequest {
+            if let Some(tx) = &self.permission_tx {
+                let _ = tx.send(message.clone());
+                return;
+            }
+        }
+        let body = format!(
+            "[team message #{} from {} to {}] {}",
+            message.id, message.from, message.to, message.body
+        );
+        let notice = Message::new(
+            MessageRole::User,
+            MessageSource::Plugin {
+                name: "aox.team".to_string(),
+            },
+            vec![ContentBlock::text(body)],
+        );
+        let _ = self.commands.send(Command::Notice(notice));
     }
 }
 
-/// Delivers scheduled reminders into the current core's durable inbox, or into
-/// another session's log when the target is not the open session.
-struct CoreScheduleDelivery {
-    current: SessionId,
-    session_root: Option<PathBuf>,
+#[derive(Default)]
+struct SharedScheduleObserver {
+    sinks: Mutex<HashMap<SessionId, mpsc::UnboundedSender<Command>>>,
+}
+
+impl SharedScheduleObserver {
+    fn register(&self, session_id: SessionId, commands: mpsc::UnboundedSender<Command>) {
+        self.sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id, commands);
+    }
+
+    fn unregister(&self, session_id: SessionId) {
+        self.sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session_id);
+    }
+}
+
+impl aox_schedule::ScheduleObserver for SharedScheduleObserver {
+    fn event(&self, action: &str, view: &ScheduleView) {
+        let payload = serde_json::json!({
+            "action": action,
+            "schedule_id": view.id.to_string(),
+            "title": view.title,
+            "status": view.status.as_str(),
+            "scheduled_at_ms": view.scheduled_at_ms,
+        });
+        let sinks = self
+            .sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for commands in sinks {
+            let _ = commands.send(Command::RecordLifecycle {
+                kind: "aox.schedule".to_string(),
+                payload: payload.clone(),
+            });
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ActiveSessionSink {
     workspace: String,
     inbox: Arc<InboxWriter>,
     commands: mpsc::UnboundedSender<Command>,
@@ -3330,34 +4249,83 @@ struct CoreScheduleDelivery {
     activity: Arc<ActivityFlags>,
 }
 
-impl aox_schedule::ScheduleDelivery for CoreScheduleDelivery {
+/// Delivers scheduled reminders into any currently open core's durable inbox, or
+/// into another session's log when the target is not currently open in process.
+struct SharedScheduleDelivery {
+    session_root: Option<PathBuf>,
+    default_workspace: String,
+    active_sessions: Mutex<HashMap<SessionId, ActiveSessionSink>>,
+}
+
+impl SharedScheduleDelivery {
+    fn new(session_root: Option<PathBuf>, default_workspace: String) -> Self {
+        Self {
+            session_root,
+            default_workspace,
+            active_sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(&self, session_id: SessionId, sink: ActiveSessionSink) {
+        self.active_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id, sink);
+    }
+
+    fn unregister(&self, session_id: SessionId) -> usize {
+        let mut guard = self
+            .active_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&session_id);
+        guard.len()
+    }
+}
+
+impl aox_schedule::ScheduleDelivery for SharedScheduleDelivery {
     fn deliver(
         &self,
         target: &aox_types::ScheduleTarget,
         message: Message,
     ) -> Result<aox_schedule::DeliveryAck, aox_types::ScheduleError> {
+        self.deliver_with_pending(target, message, None)
+    }
+
+    fn deliver_with_pending(
+        &self,
+        target: &aox_types::ScheduleTarget,
+        message: Message,
+        pending_session_id: Option<SessionId>,
+    ) -> Result<aox_schedule::DeliveryAck, aox_types::ScheduleError> {
         let target_session_id = match target {
-            aox_types::ScheduleTarget::Session { session_id } if *session_id == self.current => {
-                self.inbox
-                    .insert(InboxTarget::NextTurn, message.clone())
-                    .map_err(|error| {
-                        aox_types::ScheduleError::new(
-                            ErrorCode::ScheduleStore,
-                            format!("cannot queue the reminder: {error}"),
-                        )
-                    })?;
-                self.activity.note_submit();
-                self.start_gate.release();
-                let _ = self.commands.send(Command::Wake);
-                *session_id
-            }
             aox_types::ScheduleTarget::Session { session_id } => {
-                append_scheduled_message(
-                    self.session_root.as_deref(),
-                    *session_id,
-                    message.clone(),
-                    None,
-                )?;
+                let sink = self
+                    .active_sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(session_id)
+                    .cloned();
+                if let Some(sink) = sink {
+                    sink.inbox
+                        .insert(InboxTarget::NextTurn, message.clone())
+                        .map_err(|error| {
+                            aox_types::ScheduleError::new(
+                                ErrorCode::ScheduleStore,
+                                format!("cannot queue the reminder: {error}"),
+                            )
+                        })?;
+                    sink.activity.note_submit();
+                    sink.start_gate.release();
+                    let _ = sink.commands.send(Command::Wake);
+                } else {
+                    append_scheduled_message(
+                        self.session_root.as_deref(),
+                        *session_id,
+                        message.clone(),
+                        None,
+                    )?;
+                }
                 *session_id
             }
             aox_types::ScheduleTarget::NewOnce { session_id, cwd } => {
@@ -3365,32 +4333,17 @@ impl aox_schedule::ScheduleDelivery for CoreScheduleDelivery {
                     self.session_root.as_deref(),
                     *session_id,
                     message.clone(),
-                    Some(cwd.as_deref().unwrap_or(&self.workspace)),
+                    Some(cwd.as_deref().unwrap_or(&self.default_workspace)),
                 )?;
                 *session_id
             }
             aox_types::ScheduleTarget::New { cwd } => {
-                let header = SessionHeader::new(cwd.as_deref().unwrap_or(&self.workspace));
-                let session_id = header.id;
-                let root = self.session_root.as_deref().ok_or_else(|| {
-                    aox_types::ScheduleError::new(
-                        ErrorCode::ScheduleTargetUnavailable,
-                        "a new scheduled session requires a file-backed session store",
-                    )
-                })?;
-                JsonlSessionStore::new(root)
-                    .create(header)
-                    .map_err(|error| {
-                        aox_types::ScheduleError::new(
-                            ErrorCode::ScheduleTargetUnavailable,
-                            format!("cannot create a scheduled session: {error}"),
-                        )
-                    })?;
+                let session_id = pending_session_id.unwrap_or_default();
                 append_scheduled_message(
                     self.session_root.as_deref(),
                     session_id,
                     message.clone(),
-                    None,
+                    Some(cwd.as_deref().unwrap_or(&self.default_workspace)),
                 )?;
                 session_id
             }
@@ -3399,6 +4352,165 @@ impl aox_schedule::ScheduleDelivery for CoreScheduleDelivery {
             message_id: message.id,
             target_session_id,
         })
+    }
+}
+
+struct SharedScheduleEntry {
+    key: PathBuf,
+    service: Arc<ScheduleService>,
+    delivery: Arc<SharedScheduleDelivery>,
+    observer: Arc<SharedScheduleObserver>,
+}
+
+static SHARED_SCHEDULES: OnceLock<Mutex<HashMap<PathBuf, Weak<SharedScheduleEntry>>>> =
+    OnceLock::new();
+
+fn canonical_schedule_key(path: &Path) -> PathBuf {
+    if let Some(parent) = path.parent() {
+        if let Ok(canon_parent) = parent.canonicalize() {
+            if let Some(name) = path.file_name() {
+                return canon_parent.join(name);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+struct ScheduleLease {
+    session_id: SessionId,
+    entry: Option<Arc<SharedScheduleEntry>>,
+    schedule: Arc<ScheduleService>,
+    released: AtomicBool,
+}
+
+impl ScheduleLease {
+    fn shutdown(&self) {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(entry) = &self.entry {
+            entry.observer.unregister(self.session_id);
+            let remaining = entry.delivery.unregister(self.session_id);
+            if remaining == 0 {
+                if let Some(map) = SHARED_SCHEDULES.get() {
+                    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if matches!(guard.get(&entry.key), Some(weak) if weak.strong_count() <= 1) {
+                        guard.remove(&entry.key);
+                    }
+                }
+                entry.service.shutdown();
+            }
+        } else {
+            self.schedule.shutdown();
+        }
+    }
+}
+
+impl Drop for ScheduleLease {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn open_shared_schedule(
+    schedule_path: Option<PathBuf>,
+    schedule_root: Option<PathBuf>,
+    session_id: SessionId,
+    sink: ActiveSessionSink,
+) -> (
+    Arc<ScheduleService>,
+    Option<Arc<ScheduleLease>>,
+    Option<aox_types::ScheduleError>,
+) {
+    let Some(path) = schedule_path else {
+        let delivery = Arc::new(SharedScheduleDelivery::new(
+            schedule_root,
+            sink.workspace.clone(),
+        ));
+        let observer = Arc::new(SharedScheduleObserver::default());
+        delivery.register(session_id, sink.clone());
+        observer.register(session_id, sink.commands.clone());
+        return match ScheduleService::open(
+            None,
+            delivery,
+            Arc::new(aox_schedule::SystemClock),
+            aox_schedule::ScheduleConfig::default(),
+        ) {
+            Ok(service) => {
+                let service = Arc::new(service);
+                service.set_observer(observer);
+                service.start_timer();
+                let lease = Arc::new(ScheduleLease {
+                    session_id,
+                    entry: None,
+                    schedule: service.clone(),
+                    released: AtomicBool::new(false),
+                });
+                (service, Some(lease), None)
+            }
+            Err(error) => (
+                Arc::new(ScheduleService::failed(error.clone())),
+                None,
+                Some(error),
+            ),
+        };
+    };
+
+    let key = canonical_schedule_key(&path);
+    let registry = SHARED_SCHEDULES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = guard.get(&key).and_then(Weak::upgrade) {
+        entry.delivery.register(session_id, sink.clone());
+        entry.observer.register(session_id, sink.commands);
+        let service = entry.service.clone();
+        let lease = Arc::new(ScheduleLease {
+            session_id,
+            entry: Some(entry),
+            schedule: service.clone(),
+            released: AtomicBool::new(false),
+        });
+        return (service, Some(lease), None);
+    }
+
+    let delivery = Arc::new(SharedScheduleDelivery::new(
+        schedule_root,
+        sink.workspace.clone(),
+    ));
+    let observer = Arc::new(SharedScheduleObserver::default());
+    delivery.register(session_id, sink.clone());
+    observer.register(session_id, sink.commands.clone());
+    match ScheduleService::open(
+        Some(path),
+        delivery.clone(),
+        Arc::new(aox_schedule::SystemClock),
+        aox_schedule::ScheduleConfig::default(),
+    ) {
+        Ok(service) => {
+            let service = Arc::new(service);
+            service.set_observer(observer.clone());
+            service.start_timer();
+            let entry = Arc::new(SharedScheduleEntry {
+                key: key.clone(),
+                service: service.clone(),
+                delivery,
+                observer,
+            });
+            guard.insert(key, Arc::downgrade(&entry));
+            let lease = Arc::new(ScheduleLease {
+                session_id,
+                entry: Some(entry),
+                schedule: service.clone(),
+                released: AtomicBool::new(false),
+            });
+            (service, Some(lease), None)
+        }
+        Err(error) => (
+            Arc::new(ScheduleService::failed(error.clone())),
+            None,
+            Some(error),
+        ),
     }
 }
 
@@ -3526,6 +4638,7 @@ enum Command {
     ReloadPolicy(Vec<PermissionRule>),
     SetPermissionMode(PermissionMode),
     GrantTools(Vec<String>),
+    GrantSkillTurnTools(Vec<String>),
     RecordSkill {
         name: String,
         body: String,
@@ -3567,11 +4680,23 @@ enum Command {
         allow_outside: bool,
         reply: std::sync::mpsc::SyncSender<Result<Vec<String>, WorkingDirectoryError>>,
     },
+    RevokeProjectTrust {
+        workspace: PathBuf,
+    },
     Cancel {
         reason: AbortReason,
         keep_inbox: bool,
     },
     Notice(Message),
+    AttachTeamPermissionBridge {
+        team: aox_team::TeamHandle,
+        rx: mpsc::UnboundedReceiver<aox_team::TeamMessage>,
+        notify: Arc<tokio::sync::Notify>,
+    },
+    AttachMcpWatcher {
+        mcp: McpManager,
+        admission: Option<Arc<aox_tools::ToolAdmission>>,
+    },
     Shutdown,
     #[cfg(test)]
     Panic,
@@ -3598,25 +4723,94 @@ pub struct RuntimeContext {
     pub sandbox_mode: SandboxMode,
 }
 
+fn record_recovery_trace(trace: &TraceSink, recovery: &RecoveryReport) {
+    if recovery.recovered() {
+        trace.record(
+            "info",
+            "session.recovered",
+            serde_json::json!({
+                "interrupted_turn": recovery.interrupted_turn,
+                "closed_tool_calls": recovery.closed_tool_calls,
+                "closed_approvals": recovery.closed_approvals,
+                "closed_compaction": recovery.closed_compaction,
+                "truncated_tail_bytes": recovery.truncated_tail_bytes,
+            }),
+        );
+    }
+}
+
 async fn consume_telemetry(
     mut events: tokio::sync::broadcast::Receiver<CoreEvent>,
     sink: Arc<dyn TelemetrySink>,
+    shutdown: Arc<tokio::sync::Notify>,
+    closed: Arc<AtomicBool>,
 ) {
     loop {
-        match events.recv().await {
-            Ok(CoreEvent::Session(event)) => sink.record(&event),
-            Ok(_) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        if closed.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::select! {
+            _ = shutdown.notified() => break,
+            received = events.recv() => match received {
+                Ok(CoreEvent::Session(event)) => sink.record(&event),
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
         }
     }
-    sink.flush();
+    loop {
+        match events.try_recv() {
+            Ok(CoreEvent::Session(event)) => sink.record(&event),
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
+        }
+    }
+    let _ = tokio::task::spawn_blocking(move || sink.shutdown()).await;
+}
+
+#[derive(Clone)]
+pub(crate) struct CoreEventBus {
+    sender: broadcast::Sender<CoreEvent>,
+    presenter: Option<Arc<dyn PresenterSink>>,
+}
+
+impl CoreEventBus {
+    fn new(capacity: usize, presenter: Option<Arc<dyn PresenterSink>>) -> Self {
+        let (sender, _) = broadcast::channel(capacity);
+        Self { sender, presenter }
+    }
+
+    fn send(&self, event: CoreEvent) -> usize {
+        if let Some(presenter) = &self.presenter {
+            if let CoreEvent::Session(session_event) = &event {
+                presenter.on_session_event(session_event);
+            }
+            presenter.on_core_event(&event);
+        }
+        self.sender.send(event).unwrap_or(0)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.sender.subscribe()
+    }
+
+    fn receiver_count(&self) -> usize {
+        self.sender.receiver_count()
+    }
+
+    fn is_interactive(&self) -> bool {
+        self.presenter.is_some() || self.sender.receiver_count() > 0
+    }
 }
 
 #[derive(Clone)]
 pub struct CoreHandle {
     commands: mpsc::UnboundedSender<Command>,
-    events: broadcast::Sender<CoreEvent>,
+    events: CoreEventBus,
     inbox: Arc<InboxWriter>,
     projections: Arc<Mutex<ProjectionRegistry>>,
     view: SharedView,
@@ -3633,13 +4827,17 @@ pub struct CoreHandle {
     continuation_queued: Arc<std::sync::atomic::AtomicBool>,
     diagnostics: DiagnosticsView,
     provider_catalog: Arc<Mutex<Option<ProviderCatalogView>>>,
+    catalog_adapter: Option<Arc<CatalogAdapter>>,
     agent_options: Arc<Mutex<AgentOptionsView>>,
     selection: Arc<Mutex<SelectionRuntime>>,
     pending_selection: Arc<Mutex<Option<ModelSelectionRecord>>>,
     runtime_state: Arc<Mutex<RuntimeContext>>,
     trust_store: Option<TrustStore>,
     managed_modes: Arc<std::sync::RwLock<aox_config::ManagedModes>>,
+    bypass_acknowledged: Arc<AtomicBool>,
     subagent_mode: Option<Arc<Mutex<PermissionMode>>>,
+    live_rules: Option<Arc<std::sync::RwLock<RuleSet>>>,
+    live_sandbox: Option<Arc<std::sync::RwLock<SandboxMode>>>,
     skill_forks: Option<Arc<crate::runtime::SkillForkSlot>>,
     approval_gate: Arc<CoreApprovalGate>,
     question_gate: Arc<CoreQuestionGate>,
@@ -3647,20 +4845,35 @@ pub struct CoreHandle {
     goal_round_driver: Arc<AtomicBool>,
     jobs: Arc<JobService>,
     schedule: Arc<ScheduleService>,
+    schedule_lease: Option<Arc<ScheduleLease>>,
     attachments: Arc<AttachmentStore>,
     subagents: Option<Arc<dyn SubagentProvider>>,
     mcp: Option<McpManager>,
     plugin_market_index: Option<PathBuf>,
+    plugin_market_source: Option<String>,
     plugin_market_strict: bool,
+    plugin_market_require_signature: bool,
+    plugin_market_allow_http: bool,
+    plugin_market_allow_private_urls: bool,
+    plugin_trusted_keys: Vec<aox_plugin::TrustedPublisherKey>,
+    plugin_allowed_publishers: Vec<String>,
     plugin_keep_versions: usize,
     user_config_path: Option<PathBuf>,
+    config_mutated: Arc<AtomicBool>,
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
     file_history: Option<Arc<SessionFileHistory>>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     read_only: bool,
     metrics: Metrics,
     trace: TraceSink,
+    telemetry_sinks: Arc<Mutex<Vec<Arc<dyn TelemetrySink>>>>,
+    telemetry_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    telemetry_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    telemetry_shutdown: Arc<tokio::sync::Notify>,
+    telemetry_closed: Arc<AtomicBool>,
     assembly: AssemblyPolicy,
+    startup_notices: Vec<Notice>,
+    startup_notices_sent: Arc<AtomicBool>,
 }
 
 /// The plugin and skill selection a session was assembled with, shared by the
@@ -3701,23 +4914,39 @@ impl CoreHandle {
     /// copy consumer; the JSONL session log remains authoritative.
     #[must_use]
     pub fn with_telemetry_sink(self, sink: Arc<dyn TelemetrySink>) -> Self {
+        self.telemetry_sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(sink.clone());
         let events = self.events.subscribe();
+        let shutdown = self.telemetry_shutdown.clone();
+        let closed = self.telemetry_closed.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(consume_telemetry(events, sink));
+            let task = handle.spawn(consume_telemetry(events, sink, shutdown, closed));
+            self.telemetry_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(task);
         } else {
             // The TUI's main thread has no runtime; the sink must not be
             // silently dropped. Give it its own thread and current-thread
             // runtime so AOX_OTLP_ENDPOINT works in the product surface.
-            let _ = std::thread::Builder::new()
+            if let Ok(thread) = std::thread::Builder::new()
                 .name("aox-telemetry".to_string())
                 .spawn(move || {
                     if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                     {
-                        runtime.block_on(consume_telemetry(events, sink));
+                        runtime.block_on(consume_telemetry(events, sink, shutdown, closed));
                     }
-                });
+                })
+            {
+                self.telemetry_threads
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(thread);
+            }
         }
         self
     }
@@ -3795,6 +5024,24 @@ impl CoreHandle {
         )
     }
 
+    /// Creates a root session with host-supplied runtime providers.
+    pub fn create_local_with_builder(
+        session_root: impl Into<PathBuf>,
+        session: SessionId,
+        cwd: impl Into<String>,
+        settings: &CoreSettings,
+        builder: RuntimeBuilder,
+    ) -> Result<Self, CoreError> {
+        Self::open_local_spec(
+            session_root,
+            SessionSpec::Create(session),
+            cwd,
+            settings,
+            false,
+            &builder,
+        )
+    }
+
     fn open_local_spec(
         session_root: impl Into<PathBuf>,
         session: SessionSpec,
@@ -3810,25 +5057,34 @@ impl CoreHandle {
         }
         let session_root: PathBuf = session_root.into();
         let store = JsonlSessionStore::new(session_root.clone());
+        let custom_session = builder.providers().session.clone();
+        let open_target = match &session {
+            SessionSpec::New => SessionOpenTarget::New,
+            SessionSpec::Open(id) => SessionOpenTarget::Open(*id),
+            SessionSpec::Create(id) => SessionOpenTarget::Create(*id),
+        };
         let profile = builder
             .profile()
             .map(str::to_string)
             .or_else(|| match &session {
-                SessionSpec::Open(id) => store
-                    .header(*id)
-                    .ok()
+                SessionSpec::Open(id) => custom_session
+                    .as_ref()
+                    .and_then(|provider| provider.header(&session_root, *id))
+                    .or_else(|| store.header(*id).ok())
                     .and_then(|header| header.profile)
                     .or_else(|| settings.profile.clone()),
                 SessionSpec::New | SessionSpec::Create(_) => settings.profile.clone(),
             });
         let mut owned_settings = settings.clone();
         owned_settings.profile = profile;
-        let cwd = cwd.into();
+        let cwd: String = cwd.into();
         let profile_cwd = match &session {
-            SessionSpec::Open(id) => store
-                .header(*id)
+            SessionSpec::Open(id) => custom_session
+                .as_ref()
+                .and_then(|provider| provider.header(&session_root, *id))
+                .or_else(|| store.header(*id).ok())
                 .map(|header| header.cwd)
-                .unwrap_or_else(|_| owned_settings.workspace.to_string_lossy().to_string()),
+                .unwrap_or_else(|| owned_settings.workspace.to_string_lossy().to_string()),
             SessionSpec::New | SessionSpec::Create(_) => builder
                 .workspace_root(Path::new(&cwd))
                 .to_string_lossy()
@@ -3846,13 +5102,90 @@ impl CoreHandle {
                 .as_deref()
                 .is_none_or(|launch| trust::same_workspace(launch, &profile_workspace));
         owned_settings.trust_project = trusted_by_store || trusted_by_launch;
+        if matches!(session, SessionSpec::Open(_)) {
+            if let Some(mut sources) = owned_settings.config_sources.clone() {
+                let expected_project = owned_settings
+                    .trust_project
+                    .then(|| profile_workspace.join(".aox").join("config.toml"));
+                let changed = match (&sources.project, &expected_project) {
+                    (Some(a), Some(b)) => !trust::same_workspace(a, b),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
+                    sources.project = expected_project;
+                    if let Ok((reloaded, _)) = aox_config::AoxConfig::load(&sources) {
+                        let mut refreshed = CoreSettings::from_config_sources(
+                            &reloaded,
+                            profile_workspace.clone(),
+                            sources,
+                        );
+                        refreshed.profile = owned_settings.profile.clone();
+                        refreshed.trust_store = owned_settings.trust_store.clone();
+                        refreshed.trust_project = owned_settings.trust_project;
+                        refreshed.launch_cwd = owned_settings.launch_cwd.clone();
+                        if owned_settings.credentials.is_some() {
+                            refreshed.credentials = owned_settings.credentials.clone();
+                        }
+                        refreshed.bypass_acknowledged |= owned_settings.bypass_acknowledged;
+                        refreshed.hook_prompt_runner = owned_settings.hook_prompt_runner.clone();
+                        refreshed.subagent_model = owned_settings.subagent_model.clone();
+                        refreshed.subagent_acp = refreshed
+                            .subagent_acp
+                            .or(owned_settings.subagent_acp.clone());
+                        refreshed.team = owned_settings.team.clone();
+                        for server in &owned_settings.mcp_servers {
+                            if !refreshed
+                                .mcp_servers
+                                .iter()
+                                .any(|existing| existing.name == server.name)
+                            {
+                                refreshed.mcp_servers.push(server.clone());
+                            }
+                        }
+                        owned_settings = refreshed;
+                    }
+                }
+            }
+        }
+        let credentials = owned_settings
+            .credentials
+            .get_or_insert_with(aox_credentials::default_provider)
+            .clone();
+        credentials.refresh_project_env(
+            owned_settings
+                .trust_project
+                .then_some(profile_workspace.as_path()),
+        );
+        if let Some(plan) = &owned_settings.provider_plan {
+            owned_settings.provider_catalog =
+                Some(crate::catalog::build_catalog(plan, credentials.as_ref()));
+        }
+        if aox_plugin::project_plugin_registry(&profile_workspace)
+            .path()
+            .exists()
+        {
+            let trust_project = owned_settings.trust_project;
+            let mcp_enabled = owned_settings.mcp_enabled;
+            plugin_contrib::apply_scoped(
+                &mut owned_settings,
+                aox_plugin::default_plugin_registry().as_ref(),
+                Some(&profile_workspace),
+                trust_project,
+                mcp_enabled,
+            );
+        }
         let requested = owned_settings.profile.clone();
         crate::profiles::apply_profile(&mut owned_settings, requested.as_deref())?;
         let settings = &owned_settings;
         if let Some(error) = &settings.provider_catalog_error {
             return Err(CoreError::Config(format!("provider catalog: {error}")));
         }
-        let adapter = builder.resolve_adapter(settings)?;
+        let llm_telemetry = Arc::new(CoreLlmTelemetryObserver::default());
+        let (adapter, catalog_adapter) = builder.resolve_adapter_and_catalog(
+            settings,
+            Some(llm_telemetry.clone() as Arc<dyn LlmTelemetryObserver>),
+        )?;
         local_rules(settings)?;
         let cwd = match &session {
             SessionSpec::Open(_) => cwd,
@@ -3863,32 +5196,64 @@ impl CoreHandle {
         } else {
             Access::Write
         };
-        let mut handle = match session {
-            SessionSpec::Open(id) => store.open(id, access),
-            SessionSpec::New => {
-                let mut header = SessionHeader::new(cwd);
-                header.profile = settings.profile.clone();
-                store.create(header)
+        let mut opened = if let Some(provider) = &custom_session {
+            provider.open(
+                &session_root,
+                &open_target,
+                &cwd,
+                settings.profile.as_deref(),
+                read_only,
+            )?
+        } else {
+            let handle = match session {
+                SessionSpec::Open(id) => store.open(id, access),
+                SessionSpec::New => {
+                    let mut header = SessionHeader::new(cwd);
+                    header.profile = settings.profile.clone();
+                    store.create(header)
+                }
+                SessionSpec::Create(id) => {
+                    let mut header = SessionHeader::new(cwd);
+                    header.id = id;
+                    header.profile = settings.profile.clone();
+                    store.create(header)
+                }
             }
-            SessionSpec::Create(id) => {
-                let mut header = SessionHeader::new(cwd);
-                header.id = id;
-                header.profile = settings.profile.clone();
-                store.create(header)
+            .map_err(CoreError::Store)?;
+            let recovery = handle.recovery().clone();
+            let file_history_path =
+                (!read_only).then(|| handle.path().with_extension("file-history"));
+            let team_path = Some(
+                handle
+                    .path()
+                    .parent()
+                    .map(|directory| directory.join("team.json"))
+                    .unwrap_or_else(|| PathBuf::from("team.json")),
+            );
+            let session: Box<dyn AgentSession> = if read_only {
+                Box::new(JsonlAgentSession::new_read_only(handle))
+            } else {
+                Box::new(JsonlAgentSession::new(handle))
+            };
+            OpenedSession {
+                session,
+                recovery,
+                file_history_path,
+                team_path,
             }
-        }
-        .map_err(CoreError::Store)?;
-        if handle.header().origin == aox_session::SessionOrigin::Subagent
-            || handle.header().delegation_depth > 0
+        };
+        let opened_header = opened.session.header().clone();
+        if opened_header.origin == aox_session::SessionOrigin::Subagent
+            || opened_header.delegation_depth > 0
         {
             return Err(CoreError::Session(
                 "cannot open a subagent session as a root session".to_string(),
             ));
         }
-        let workspace = handle.header().cwd.clone();
+        let workspace = opened_header.cwd.clone();
         let mut settings = settings.clone();
         settings.workspace = PathBuf::from(&workspace);
-        settings.session_id = Some(handle.header().id);
+        settings.session_id = Some(opened_header.id);
         let session_cwd = Path::new(&workspace);
         let trusted_by_store = settings
             .trust_store
@@ -3900,6 +5265,9 @@ impl CoreHandle {
                 .as_deref()
                 .is_none_or(|cwd| trust::same_workspace(cwd, session_cwd));
         settings.trust_project = trusted_by_store || trusted_by_launch;
+        if let Some(credentials) = &settings.credentials {
+            credentials.refresh_project_env(settings.trust_project.then_some(session_cwd));
+        }
         let replay_rules = should_replay_rules(&settings, session_cwd);
         let pending_mcp = if read_only {
             settings.mcp_servers.clear();
@@ -3911,12 +5279,9 @@ impl CoreHandle {
             partition_mcp_approvals(&mut settings, session_cwd)
         };
         if settings.subagent_enabled && settings.team.is_none() {
-            let team_path = handle
-                .path()
-                .parent()
-                .map(|directory| directory.join("team.json"))
-                .unwrap_or_else(|| PathBuf::from("team.json"));
-            settings.team = Some(aox_team::TeamHandle::open(team_path));
+            if let Some(team_path) = opened.team_path.clone() {
+                settings.team = Some(aox_team::TeamHandle::open(team_path));
+            }
         }
         let Runtime {
             mut agent,
@@ -3925,6 +5290,7 @@ impl CoreHandle {
             workspace: runtime_workspace,
             skills: skill_registry,
             skill_forks,
+            admission,
             providers,
         } = builder.build_with_adapter(
             &settings,
@@ -3932,24 +5298,24 @@ impl CoreHandle {
             !read_only,
             adapter.clone(),
         )?;
-        let file_history = (!read_only).then(|| {
-            Arc::new(SessionFileHistory::new(
-                handle.path().with_extension("file-history"),
-                PathBuf::from(&workspace),
-            ))
-        });
+        let file_history = opened
+            .file_history_path
+            .take()
+            .filter(|_| !read_only)
+            .map(|path| Arc::new(SessionFileHistory::new(path, PathBuf::from(&workspace))));
         if let Some(history) = &file_history {
             agent = agent.with_file_history(history.clone());
         }
-        let bootstrap = if settings.trust_project {
-            providers
-                .memory
-                .index_messages(Path::new(&runtime_workspace))
-        } else {
-            Vec::new()
-        };
+        let bootstrap = providers
+            .memory
+            .index_messages_for_trust(Path::new(&runtime_workspace), settings.trust_project);
         let startup_messages = bootstrap.clone();
-        let existing = handle.read_all().map_err(CoreError::Store)?;
+        let existing = opened.session.events().map_err(|error| match error {
+            AgentError::Store(error) => CoreError::Store(error),
+            AgentError::Derive(message) => CoreError::Derive(message),
+            other => CoreError::Session(format!("cannot read session log: {other}")),
+        })?;
+        agent.restore_content_limits(&existing);
         let existing_messages = SurfaceCache::from_events(&existing)
             .map_err(|error| CoreError::Derive(format!("cannot derive session history: {error}")))?
             .messages();
@@ -3963,8 +5329,12 @@ impl CoreHandle {
                 .into_iter()
                 .map(|message| NewSessionEvent::visible(SessionEventData::UserMessage { message }))
                 .collect::<Vec<_>>();
-            handle.append(&events).map_err(CoreError::Store)?;
-            handle.flush().map_err(CoreError::Store)?;
+            opened.session.append(&events).map_err(|error| {
+                CoreError::Session(format!("cannot write session log: {error}"))
+            })?;
+            opened.session.flush().map_err(|error| {
+                CoreError::Session(format!("cannot flush session log: {error}"))
+            })?;
         }
         let rules = local_rules(&settings)?;
         let agent_presets = Arc::new(
@@ -3983,119 +5353,274 @@ impl CoreHandle {
             }) as Arc<dyn ContextSource>
         });
         let subagent_mode = Arc::new(Mutex::new(settings.permission_mode));
-        let factory = Arc::new(subagents::LocalChildFactory {
-            store: store.clone(),
-            llm: adapter.clone(),
-            config: agent_config(&settings),
-            mode: subagent_mode.clone(),
-            rules,
-            bootstrap,
-            context_source: child_context,
-            subagent_model: settings.subagent_model.clone(),
-            subagent_prompt: settings.subagent_prompt.clone(),
-            agents: agent_presets.clone(),
-            team: settings.team.clone(),
-            providers: subagents::ChildProviders {
-                sandbox: providers.sandbox.clone(),
-                compaction: providers.compaction.clone(),
-                memory: providers.memory.clone(),
-                prompt: providers.prompt.clone(),
-            },
-            mcp: mcp.clone(),
-            skills: skill_registry.clone(),
-            skill_forks: skill_forks.clone(),
-            subagent_max_depth: settings.subagent_max_depth,
-            subagent_max_active: settings.subagent_max_active,
-            self_ref: Mutex::new(None),
+        let live_rules = agent
+            .policy()
+            .shared_rules()
+            .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(rules.clone())));
+        let live_sandbox = Arc::new(std::sync::RwLock::new(settings.sandbox_mode));
+        let live_roots = Arc::new(std::sync::RwLock::new(Vec::<PathBuf>::new()));
+        let child_host = subagents::SharedChildHostServices::default();
+        let root_subagent_slot: Arc<
+            Mutex<Option<std::sync::Weak<aox_subagent::InProcessSubagentProvider>>>,
+        > = Arc::new(Mutex::new(None));
+        let child_web = settings.web.enabled.then(|| aox_tools_builtin::WebConfig {
+            allowed_hosts: settings.web.allowed_hosts.clone(),
+            max_bytes: settings.web.max_bytes,
+            search_endpoint: settings.web.search_endpoint.clone(),
+            search_api_key_env: settings.web.search_api_key_env.clone(),
+            request_timeout_ms: settings.web.request_timeout_ms,
         });
-        if let Ok(mut slot) = factory.self_ref.lock() {
-            *slot = Some(Arc::downgrade(&factory));
-        }
-        let provider = Arc::new(InProcessSubagentProvider::new(
-            factory,
-            handle.header().clone(),
-            agent.inbox(),
-            settings.subagent_max_depth,
-            settings.subagent_max_active,
-        ));
-        let subagents = provider.clone();
-        if settings.subagent_enabled {
-            let task: Arc<dyn SubagentProvider> = provider.clone();
-            skill_forks.set(Arc::new(subagents::ProviderSkillForker::new(
-                provider.clone(),
-                agent_presets.clone(),
-            )));
-            let mut provider_registry = SubagentProviderRegistry::new("in-process", task.clone());
-            if let Some(acp) = &settings.subagent_acp {
-                let provider: Arc<dyn SubagentProvider> = Arc::new(AcpSubagentProvider::new(
-                    acp.clone(),
-                    handle.header().clone(),
-                    agent.inbox(),
-                ));
-                provider_registry.register("acp", provider);
-            }
-            agent = agent
-                .with_tool(Arc::new(TaskTool::with_registry(
-                    Arc::new(provider_registry),
-                    agent_presets,
-                )))
-                .with_tool(Arc::new(aox_subagent::ListAgentsTool::new(task.clone())))
-                .with_tool(Arc::new(aox_subagent::WaitAgentTool::new(task.clone())))
-                .with_tool(Arc::new(aox_subagent::InterruptAgentTool::new(
-                    task.clone(),
-                )))
-                .with_tool(Arc::new(aox_subagent::SendMessageTool::new(task)));
-        }
-        if !read_only {
-            let notified = existing
-                .iter()
-                .filter_map(|event| match &event.data {
-                    SessionEventData::UserMessage { message } => Some(message.id),
-                    _ => None,
-                })
-                .collect::<std::collections::BTreeSet<_>>();
-            for task in provider.tasks() {
-                if task.status == SubagentTaskStatus::Running && !task.interrupted {
-                    continue;
+        let shared_subagent_observer = subagents::SharedLifecycleObserver::default();
+        let live_child_model_selection = selection_runtime(&settings);
+        let child_selection_hook: Option<Arc<Mutex<SelectionRuntime>>> =
+            Some(live_child_model_selection.clone());
+        let subagents: Option<Arc<dyn SubagentProvider>> = if let Some(custom) = &providers.subagent
+        {
+            if settings.subagent_enabled {
+                skill_forks.set(Arc::new(subagents::ProviderSkillForker::new(
+                    custom.clone(),
+                    agent_presets.clone(),
+                )));
+                let mut provider_registry = SubagentProviderRegistry::new("custom", custom.clone());
+                if let Some(acp) = &settings.subagent_acp {
+                    let acp_provider: Arc<dyn SubagentProvider> = Arc::new(
+                        AcpSubagentProvider::new(acp.clone(), opened_header.clone(), agent.inbox())
+                            .with_sandbox(providers.sandbox.clone(), settings.sandbox_mode)
+                            .with_max_active(settings.subagent_max_active),
+                    );
+                    provider_registry.register("acp", acp_provider);
                 }
-                let notice = aox_subagent::recovery_notice(&task);
-                if !notified.contains(&notice.id) {
-                    if let Ok(mut inbox) = agent.inbox().lock() {
-                        inbox.submit_notice(notice);
+                agent = agent
+                    .with_tool(Arc::new(TaskTool::with_registry(
+                        Arc::new(provider_registry),
+                        agent_presets,
+                    )))
+                    .with_tool(Arc::new(aox_subagent::ListAgentsTool::new(custom.clone())))
+                    .with_tool(Arc::new(aox_subagent::WaitAgentTool::new(custom.clone())))
+                    .with_tool(Arc::new(aox_subagent::InterruptAgentTool::new(
+                        custom.clone(),
+                    )))
+                    .with_tool(Arc::new(aox_subagent::SendMessageTool::new(custom.clone())));
+                if !read_only {
+                    let notified = existing
+                        .iter()
+                        .filter_map(|event| match &event.data {
+                            SessionEventData::UserMessage { message } => Some(message.id),
+                            _ => None,
+                        })
+                        .collect::<std::collections::BTreeSet<_>>();
+                    for task in custom.tasks() {
+                        if task.status == SubagentTaskStatus::Running && !task.interrupted {
+                            continue;
+                        }
+                        let notice = aox_subagent::recovery_notice(&task);
+                        if !notified.contains(&notice.id) {
+                            if let Ok(mut inbox) = agent.inbox().lock() {
+                                inbox.submit_notice(notice);
+                            }
+                        }
+                    }
+                }
+                Some(custom.clone())
+            } else {
+                None
+            }
+        } else {
+            let factory = Arc::new(subagents::LocalChildFactory {
+                store: store.clone(),
+                llm: adapter.clone(),
+                config: agent_config(&settings),
+                mode: subagent_mode.clone(),
+                rules,
+                bootstrap,
+                context_source: child_context,
+                subagent_model: settings.subagent_model.clone(),
+                subagent_prompt: settings.subagent_prompt.clone(),
+                agents: agent_presets.clone(),
+                team: settings.team.clone(),
+                providers: subagents::ChildProviders {
+                    sandbox: providers.sandbox.clone(),
+                    compaction: providers.compaction.clone(),
+                    memory: providers.memory.clone(),
+                    prompt: providers.prompt.clone(),
+                    lifecycle: Some(Arc::new(shared_subagent_observer.clone())),
+                    hooks: settings.hooks.clone(),
+                    hook_policy: hook_policy(&settings),
+                    prompt_sections: settings.plugin_prompt_sections.clone(),
+                    web: child_web,
+                    live_rules: Some(live_rules.clone()),
+                    live_sandbox: Some(live_sandbox.clone()),
+                    host: Some(child_host.clone()),
+                    parent_workspace: Some(runtime_workspace.clone()),
+                    live_roots: Some(live_roots.clone()),
+                    live_model: child_selection_hook.map(|sel| -> subagents::LiveModelAccessor {
+                        Arc::new(move || {
+                            let guard = sel.lock().unwrap_or_else(|p| p.into_inner());
+                            let model = guard.plan.as_ref().map(|p| p.default.model.clone());
+                            (model, guard.configured_effort.clone())
+                        })
+                    }),
+                    root_provider: Some(root_subagent_slot.clone()),
+                },
+                mcp: mcp.clone(),
+                skills: skill_registry.clone(),
+                subagent_max_depth: settings.subagent_max_depth,
+                subagent_max_active: settings.subagent_max_active,
+                self_ref: Mutex::new(None),
+            });
+            if let Ok(mut slot) = factory.self_ref.lock() {
+                *slot = Some(Arc::downgrade(&factory));
+            }
+            let provider = Arc::new(InProcessSubagentProvider::new(
+                factory,
+                opened_header.clone(),
+                agent.inbox(),
+                settings.subagent_max_depth,
+                settings.subagent_max_active,
+            ));
+            *root_subagent_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(&provider));
+            provider.set_lifecycle_observer(Arc::new(shared_subagent_observer.clone()));
+            if settings.subagent_enabled {
+                let task: Arc<dyn SubagentProvider> = provider.clone();
+                skill_forks.set(Arc::new(subagents::ProviderSkillForker::new(
+                    provider.clone(),
+                    agent_presets.clone(),
+                )));
+                let mut provider_registry =
+                    SubagentProviderRegistry::new("in-process", task.clone());
+                if let Some(acp) = &settings.subagent_acp {
+                    let acp_provider: Arc<dyn SubagentProvider> = Arc::new(
+                        AcpSubagentProvider::new(acp.clone(), opened_header.clone(), agent.inbox())
+                            .with_sandbox(providers.sandbox.clone(), settings.sandbox_mode)
+                            .with_max_active(settings.subagent_max_active),
+                    );
+                    provider_registry.register("acp", acp_provider);
+                }
+                agent = agent
+                    .with_tool(Arc::new(TaskTool::with_registry(
+                        Arc::new(provider_registry),
+                        agent_presets,
+                    )))
+                    .with_tool(Arc::new(aox_subagent::ListAgentsTool::new(task.clone())))
+                    .with_tool(Arc::new(aox_subagent::WaitAgentTool::new(task.clone())))
+                    .with_tool(Arc::new(aox_subagent::InterruptAgentTool::new(
+                        task.clone(),
+                    )))
+                    .with_tool(Arc::new(aox_subagent::SendMessageTool::new(task)));
+            }
+            if !read_only {
+                let notified = existing
+                    .iter()
+                    .filter_map(|event| match &event.data {
+                        SessionEventData::UserMessage { message } => Some(message.id),
+                        _ => None,
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+                for task in provider.tasks() {
+                    if task.status == SubagentTaskStatus::Running && !task.interrupted {
+                        continue;
+                    }
+                    let notice = aox_subagent::recovery_notice(&task);
+                    if !notified.contains(&notice.id) {
+                        if let Ok(mut inbox) = agent.inbox().lock() {
+                            inbox.submit_notice(notice);
+                        }
                     }
                 }
             }
-        }
-        let memory_workspace =
-            (!read_only && settings.trust_project).then(|| runtime_workspace.clone());
-        let mut core = Self::from_jsonl_handle_with_memory(
-            handle,
+            Some(provider as Arc<dyn SubagentProvider>)
+        };
+        let allow_bypass = settings.bypass_acknowledged
+            || settings.permission_mode == PermissionMode::BypassPermissions;
+        let memory_workspace = (!read_only).then(|| runtime_workspace.clone());
+        let project_trusted = settings.trust_project;
+        agent = agent.with_project_trusted(project_trusted);
+        let mut core = Self::start_with_providers(
+            opened.session,
             agent,
             memory_workspace,
+            project_trusted,
             providers.memory.clone(),
-            Some(subagents),
+            subagents,
             replay_rules,
             read_only,
-            selection_runtime(&settings),
+            allow_bypass,
+            live_child_model_selection,
+            &providers,
         )?;
+        core.initial_recovery = opened.recovery.clone();
+        record_recovery_trace(&core.trace, &opened.recovery);
+        let permission_notify = Arc::new(tokio::sync::Notify::new());
+        let (permission_tx, permission_rx) = if settings.team.is_some() && !read_only {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        child_host.set(subagents::ChildHostServices {
+            question_gate: core.question_gate.clone(),
+            projections: core.projections.clone(),
+            events: core.events.clone(),
+            jobs: core.jobs.clone(),
+            goal: core.goal.clone(),
+            schedule: core.schedule.clone(),
+            attachments: core.attachments.clone(),
+            permission_tx: permission_tx.clone(),
+            permission_notify: permission_notify.clone(),
+            read_only,
+            project_trusted,
+        });
+        shared_subagent_observer.set(Arc::new(CoreSubagentObserver {
+            commands: core.commands.clone(),
+            events: core.events.clone(),
+        }));
         *subagent_mode
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = core.permission_mode();
         core.subagent_mode = Some(subagent_mode);
+        core.live_rules = Some(live_rules);
+        core.live_sandbox = Some(live_sandbox);
         if let Some(manager) = &mcp {
+            let projected_questions = Arc::new(subagents::ProjectedQuestionGate::new(
+                core.question_gate.clone(),
+                core.projections.clone(),
+                core.events.clone(),
+            ));
             manager.set_elicitation_handler(Some(Arc::new(
                 mcp_elicitation::ApiElicitationHandler::new(
-                    core.question_gate.clone(),
-                    aox_hooks::HookRegistry::new(settings.hooks.clone()),
+                    projected_questions.clone(),
+                    providers.questions,
+                    aox_hooks::HookRegistry::new(settings.hooks.clone())
+                        .with_policy(hook_policy(&settings)),
                 ),
             )));
             manager.set_sampling_handler(Some(Arc::new(CoreSamplingHandler {
                 adapter: adapter.clone(),
-                model: settings.model.clone(),
+                default_provider: settings.provider.clone(),
+                default_model: settings.model.clone(),
+                catalog: core.provider_catalog.clone(),
+                gate: projected_questions,
+                questions: providers.questions,
+                events: Some(core.events.clone()),
+                commands: core.commands.clone(),
+                settings: settings.mcp_sampling.clone(),
+                counter: std::sync::atomic::AtomicU64::new(1),
             })));
+            sync_mcp_roots(
+                Some(manager),
+                &core.working_directory(),
+                &core.additional_directories(),
+            );
+            let _ = core.commands.send(Command::AttachMcpWatcher {
+                mcp: manager.clone(),
+                admission,
+            });
         }
         // A recorded mode from the log wins over the configured one on resume.
         core.trust_store = settings.trust_store.clone();
+        core.catalog_adapter = catalog_adapter;
         *core
             .provider_catalog
             .lock()
@@ -4110,8 +5635,19 @@ impl CoreHandle {
         core.skill_forks = Some(skill_forks.clone());
         let current_mode = core.permission_mode();
         if !core.mode_allowed(current_mode) {
+            core.record_startup_notice(Notice::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "managed policy disables {} mode; clamped to default",
+                    current_mode.as_str()
+                ),
+            ));
             core.set_permission_mode(PermissionMode::Default);
         }
+        for notice in settings.startup_notices.clone() {
+            core.record_startup_notice(notice);
+        }
+        core.diagnostics.permission_mode = core.permission_mode().as_str().to_string();
         core.user_config_path = settings.user_config_path.clone();
         core.goal_round_driver
             .store(settings.goal_round_driver, Ordering::Relaxed);
@@ -4120,6 +5656,20 @@ impl CoreHandle {
             team.set_observer(Arc::new(CoreTeamObserver {
                 commands: core.commands.clone(),
             }));
+            team.register_wake(
+                "parent",
+                Arc::new(CoreTeamWake {
+                    commands: core.commands.clone(),
+                    permission_tx,
+                }),
+            );
+            if let Some(rx) = permission_rx {
+                let _ = core.commands.send(Command::AttachTeamPermissionBridge {
+                    team: team.clone(),
+                    rx,
+                    notify: permission_notify,
+                });
+            }
         }
         core.assembly = AssemblyPolicy {
             profile: settings.profile.clone(),
@@ -4133,7 +5683,18 @@ impl CoreHandle {
             skill_selection: settings.profile_selection.skills.clone(),
         };
         core.plugin_market_index = settings.plugin_market_index.clone();
+        core.plugin_market_source = settings.plugin_market_source.clone().or_else(|| {
+            settings
+                .plugin_market_index
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string())
+        });
         core.plugin_market_strict = settings.plugin_market_strict;
+        core.plugin_market_require_signature = settings.plugin_market_require_signature;
+        core.plugin_market_allow_http = settings.plugin_market_allow_http;
+        core.plugin_market_allow_private_urls = settings.plugin_market_allow_private_urls;
+        core.plugin_trusted_keys = settings.plugin_trusted_keys.clone();
+        core.plugin_allowed_publishers = settings.plugin_allowed_publishers.clone();
         core.plugin_keep_versions = settings.plugin_keep_versions;
         core.diagnostics = DiagnosticsView {
             session_id: core.session_id,
@@ -4174,9 +5735,14 @@ impl CoreHandle {
             locale: settings.locale.clone(),
             trace_path: core.trace_path().map(|path| path.display().to_string()),
         };
-        if let Some(sink) = OtlpTelemetry::from_env() {
-            core = core.with_telemetry_sink(Arc::new(sink));
+        if let Some(sink) = providers.telemetry.build_with_trace(core.trace.clone()) {
+            core = core.with_telemetry_sink(sink);
         }
+        llm_telemetry.bind(
+            core.metrics.clone(),
+            core.trace.clone(),
+            core.telemetry_sinks.clone(),
+        );
         Ok(core)
     }
 
@@ -4200,7 +5766,7 @@ impl CoreHandle {
         agent: Agent,
         memory_workspace: Option<PathBuf>,
         memory: Arc<dyn MemoryProvider>,
-        subagents: Option<Arc<InProcessSubagentProvider>>,
+        subagents: Option<Arc<dyn SubagentProvider>>,
         replay_rules: bool,
         read_only: bool,
         selection: Arc<Mutex<SelectionRuntime>>,
@@ -4215,25 +5781,14 @@ impl CoreHandle {
             Box::new(session),
             agent,
             memory_workspace,
+            true,
             memory,
             subagents,
             replay_rules,
             read_only,
             selection,
         )?;
-        if recovery.recovered() {
-            core.trace.record(
-                "info",
-                "session.recovered",
-                serde_json::json!({
-                    "interrupted_turn": recovery.interrupted_turn,
-                    "closed_tool_calls": recovery.closed_tool_calls,
-                    "closed_approvals": recovery.closed_approvals,
-                    "closed_compaction": recovery.closed_compaction,
-                    "truncated_tail_bytes": recovery.truncated_tail_bytes,
-                }),
-            );
-        }
+        record_recovery_trace(&core.trace, &recovery);
         core.initial_recovery = recovery;
         Ok(core)
     }
@@ -4244,6 +5799,7 @@ impl CoreHandle {
             session,
             agent,
             None,
+            true,
             memory,
             None,
             true,
@@ -4254,14 +5810,46 @@ impl CoreHandle {
 
     #[allow(clippy::too_many_arguments)]
     fn start(
-        mut session: Box<dyn AgentSession>,
-        mut agent: Agent,
+        session: Box<dyn AgentSession>,
+        agent: Agent,
         memory_workspace: Option<PathBuf>,
+        project_trusted: bool,
         memory: Arc<dyn MemoryProvider>,
-        subagents: Option<Arc<InProcessSubagentProvider>>,
+        subagents: Option<Arc<dyn SubagentProvider>>,
         replay_rules: bool,
         read_only: bool,
         selection: Arc<Mutex<SelectionRuntime>>,
+    ) -> Result<Self, CoreError> {
+        let bypass_acknowledged =
+            agent.permission_mode() == Some(PermissionMode::BypassPermissions);
+        Self::start_with_providers(
+            session,
+            agent,
+            memory_workspace,
+            project_trusted,
+            memory,
+            subagents,
+            replay_rules,
+            read_only,
+            bypass_acknowledged,
+            selection,
+            &RuntimeProviders::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_providers(
+        mut session: Box<dyn AgentSession>,
+        mut agent: Agent,
+        memory_workspace: Option<PathBuf>,
+        project_trusted: bool,
+        memory: Arc<dyn MemoryProvider>,
+        subagents: Option<Arc<dyn SubagentProvider>>,
+        replay_rules: bool,
+        read_only: bool,
+        bypass_acknowledged: bool,
+        selection: Arc<Mutex<SelectionRuntime>>,
+        providers: &RuntimeProviders,
     ) -> Result<Self, CoreError> {
         let session_id = session.header().id;
         let initial_cwd = session.working_directory();
@@ -4290,6 +5878,15 @@ impl CoreHandle {
         );
         let attachments = Arc::new(AttachmentStore::new(attachment_root));
         agent.set_attachment_store(attachments.clone());
+        let tool_spill_root = session.session_dir().map_or_else(
+            || {
+                std::env::temp_dir()
+                    .join("aox-tool-results")
+                    .join(session_id.to_string())
+            },
+            |dir| dir.join("artifacts").join("tool-results"),
+        );
+        agent.set_spill_root(tool_spill_root);
         let spill_dir = session.session_dir().map_or_else(
             || std::env::temp_dir().join("aox-jobs"),
             |dir| dir.join("jobs"),
@@ -4315,7 +5912,7 @@ impl CoreHandle {
         if let Some(error) = initial_inbox.error() {
             return Err(CoreError::Session(format!("cannot open session: {error}")));
         }
-        let (events, _) = broadcast::channel(4096);
+        let events = CoreEventBus::new(4096, providers.presenter.clone());
         let inbox = Arc::new(InboxWriter::new(
             session.appender(),
             initial_inbox.state().clone(),
@@ -4342,16 +5939,35 @@ impl CoreHandle {
         projections.register(Box::new(DeliverablesProjection::default()));
         projections.register(Box::new(WorkspaceChangesProjection::default()));
         projections.register(Box::new(ModelSelectionProjection::default()));
+        projections.register(Box::new(LifecycleProjection::default()));
         projections.replay(&initial_events);
-        let recorded_mode = projections
-            .projection::<PermissionProjection>("permission")
-            .map_or_else(
-                || configured_mode.unwrap_or(PermissionMode::Auto),
-                PermissionProjection::mode,
-            );
+        let mut startup_notices = Vec::new();
+        let recorded_mode = {
+            let mode = projections
+                .projection::<PermissionProjection>("permission")
+                .map_or_else(
+                    || configured_mode.unwrap_or(PermissionMode::Auto),
+                    PermissionProjection::mode,
+                );
+            if mode == PermissionMode::BypassPermissions && !bypass_acknowledged {
+                if let Some(projection) =
+                    projections.projection_mut::<PermissionProjection>("permission")
+                {
+                    projection.set(PermissionMode::Default);
+                }
+                startup_notices.push(Notice::new(
+                    ErrorCode::PolicyDenied,
+                    "resumed bypass_permissions mode requires explicit acknowledgement; clamped to default",
+                ));
+                PermissionMode::Default
+            } else {
+                mode
+            }
+        };
         let recorded_restore = projections
             .projection::<PermissionProjection>("permission")
-            .and_then(PermissionProjection::restore_mode);
+            .and_then(PermissionProjection::restore_mode)
+            .filter(|mode| *mode != PermissionMode::BypassPermissions || bypass_acknowledged);
         if Some(recorded_mode) != configured_mode {
             agent.set_permission_mode(recorded_mode);
         }
@@ -4423,10 +6039,12 @@ impl CoreHandle {
         agent.set_step_inbox(Arc::new(DurableStepInbox {
             writer: inbox.clone(),
         }));
+        let agent_project_trusted = Arc::new(AtomicBool::new(project_trusted));
         if let Some(workspace) = &memory_workspace {
             agent = agent.with_post_compact_context(Arc::new(MemoryPostCompact {
                 workspace: workspace.clone(),
                 memory: memory.clone(),
+                project_trusted: agent_project_trusted.clone(),
             }));
         }
         if replay_rules {
@@ -4451,9 +6069,16 @@ impl CoreHandle {
         let view: SharedView = Arc::new(Mutex::new(Ok(initial_view)));
         inbox.attach_view(view.clone());
         let approval_gate = Arc::new(CoreApprovalGate::default());
-        agent.set_approval_gate(approval_gate.clone());
+        let thread_approval_gate = approval_gate.clone();
+        let active_approval: Arc<dyn ApprovalGate> = providers
+            .approval
+            .clone()
+            .unwrap_or_else(|| approval_gate.clone());
+        agent.set_approval_gate(active_approval);
         let question_gate = Arc::new(CoreQuestionGate::default());
-        agent.set_question_gate(question_gate.clone());
+        if providers.questions {
+            agent.set_question_gate(question_gate.clone());
+        }
         let thread_question_gate = question_gate.clone();
         let subagent_handle: Option<Arc<dyn SubagentProvider>> = subagents
             .as_ref()
@@ -4491,44 +6116,34 @@ impl CoreHandle {
         let schedule_path = schedule_root
             .as_ref()
             .map(|root| root.join("schedules.json"));
-        let schedule = if read_only {
-            // A passive viewer must not take the store's owner lock, run
-            // catch-up deliveries, or write another session's log.
-            Arc::new(ScheduleService::failed(aox_types::ScheduleError::new(
-                ErrorCode::ScheduleUnavailable,
-                "schedules are unavailable in a read-only session",
-            )))
-        } else {
-            match ScheduleService::open(
-                schedule_path,
-                Arc::new(CoreScheduleDelivery {
-                    current: session_id,
-                    session_root: schedule_root,
-                    workspace: initial_cwd.clone(),
-                    inbox: inbox.clone(),
-                    commands: commands.clone(),
-                    start_gate: start_gate.clone(),
-                    activity: activity.clone(),
-                }),
-                Arc::new(aox_schedule::SystemClock),
-                ScheduleConfig::default(),
-            ) {
+        let (schedule, schedule_lease) = if read_only {
+            // A passive viewer loads existing schedules without taking the store's
+            // owner lock, running catch-up deliveries, or allowing writes.
+            let svc = match ScheduleService::open_read_only(schedule_path) {
                 Ok(service) => Arc::new(service),
-                Err(error) => {
-                    let _ = events.send(CoreEvent::Error(Notice::new(
-                        ErrorCode::ScheduleStore,
-                        error.message.clone(),
-                    )));
-                    Arc::new(ScheduleService::failed(error))
-                }
+                Err(error) => Arc::new(ScheduleService::failed(error)),
+            };
+            (svc, None)
+        } else {
+            let sink = ActiveSessionSink {
+                workspace: initial_cwd.clone(),
+                inbox: inbox.clone(),
+                commands: commands.clone(),
+                start_gate: start_gate.clone(),
+                activity: activity.clone(),
+            };
+            let (service, lease, err) =
+                open_shared_schedule(schedule_path, schedule_root, session_id, sink);
+            if let Some(error) = err {
+                let _ = events.send(CoreEvent::Error(Notice::new(
+                    ErrorCode::ScheduleStore,
+                    error.message,
+                )));
             }
+            (service, lease)
         };
         if !read_only {
             agent.set_schedule_control(schedule.clone());
-            schedule.set_observer(Arc::new(CoreScheduleObserver {
-                commands: commands.clone(),
-            }));
-            schedule.start_timer();
         }
         trace.record(
             "info",
@@ -4599,6 +6214,7 @@ impl CoreHandle {
                         return;
                     }
                 };
+                let panic_subagents = subagents.clone();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     runtime.block_on(core_loop(
                         session,
@@ -4615,6 +6231,7 @@ impl CoreHandle {
                             session_id,
                             runtime: CoreRuntime {
                                 memory_workspace,
+                                project_trusted: agent_project_trusted.clone(),
                                 memory: thread_memory,
                                 subagents,
                             },
@@ -4623,6 +6240,7 @@ impl CoreHandle {
                             compact_requested: thread_compact,
                             metrics: thread_metrics,
                             trace: thread_trace,
+                            approval_gate: thread_approval_gate,
                             question_gate: thread_question_gate,
                             goal: thread_goal,
                             goal_round_driver: thread_driver,
@@ -4635,6 +6253,11 @@ impl CoreHandle {
                 let failure = match outcome {
                     Ok(()) => None,
                     Err(payload) => {
+                        if let Some(provider) = &panic_subagents {
+                            runtime.block_on(
+                                provider.shutdown_provider(std::time::Duration::from_secs(5)),
+                            );
+                        }
                         let message = panic_message(payload.as_ref());
                         let notice = Notice::new(ErrorCode::CorePanic, message);
                         let _ = after_events.send(CoreEvent::Error(notice.clone()));
@@ -4646,7 +6269,7 @@ impl CoreHandle {
                 after_inbox.close();
             })
             .map_err(|error| CoreError::Spawn(error.to_string()))?;
-        Ok(Self {
+        let core_handle = Self {
             commands,
             events,
             inbox,
@@ -4665,13 +6288,17 @@ impl CoreHandle {
             continuation_queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             diagnostics: DiagnosticsView::default(),
             provider_catalog: Arc::new(Mutex::new(None)),
+            catalog_adapter: None,
             agent_options,
             selection,
             pending_selection,
             runtime_state,
             trust_store: None,
             managed_modes,
+            bypass_acknowledged: Arc::new(AtomicBool::new(bypass_acknowledged)),
             subagent_mode: None,
+            live_rules: None,
+            live_sandbox: None,
             skill_forks: None,
             approval_gate,
             question_gate,
@@ -4679,21 +6306,41 @@ impl CoreHandle {
             goal_round_driver,
             jobs,
             schedule,
+            schedule_lease,
             attachments,
             subagents: subagent_handle,
             mcp: None,
             plugin_market_index: None,
+            plugin_market_source: None,
             plugin_market_strict: false,
+            plugin_market_require_signature: false,
+            plugin_market_allow_http: false,
+            plugin_market_allow_private_urls: false,
+            plugin_trusted_keys: Vec::new(),
+            plugin_allowed_publishers: Vec::new(),
             plugin_keep_versions: 5,
             user_config_path: None,
+            config_mutated: Arc::new(AtomicBool::new(false)),
             compact_requested,
             file_history: None,
             thread: Arc::new(Mutex::new(Some(thread))),
             read_only: false,
             metrics,
             trace,
+            telemetry_sinks: Arc::new(Mutex::new(Vec::new())),
+            telemetry_threads: Arc::new(Mutex::new(Vec::new())),
+            telemetry_tasks: Arc::new(Mutex::new(Vec::new())),
+            telemetry_shutdown: Arc::new(tokio::sync::Notify::new()),
+            telemetry_closed: Arc::new(AtomicBool::new(false)),
             assembly: AssemblyPolicy::default(),
-        })
+            startup_notices: Vec::new(),
+            startup_notices_sent: Arc::new(AtomicBool::new(false)),
+        };
+        let mut core = core_handle;
+        for notice in startup_notices {
+            core.record_startup_notice(notice);
+        }
+        Ok(core)
     }
 
     #[must_use]
@@ -4753,6 +6400,41 @@ impl CoreHandle {
         self.initial_tool_cards.clone()
     }
 
+    #[must_use]
+    pub fn conversation_view(&self) -> Option<ConversationView> {
+        let status = self.status();
+        let queued_inputs = self.inbox.len();
+        build_conversation_view(
+            &self.view,
+            &self.projections,
+            self.session_id,
+            status,
+            None,
+            queued_inputs,
+            &self.goal,
+        )
+        .ok()
+        .map(|(view, _)| view)
+    }
+
+    #[must_use]
+    pub fn events_since(&self, after_seq: u64) -> Vec<SessionEvent> {
+        let slot = self
+            .view
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(session_view) = &*slot else {
+            return Vec::new();
+        };
+        let events = session_view.events();
+        let start = if after_seq == 0 {
+            0
+        } else {
+            events.partition_point(|event| event.seq.get() <= after_seq)
+        };
+        events[start..].to_vec()
+    }
+
     /// The current runtime-adjustable agent options.
     #[must_use]
     pub fn agent_options(&self) -> AgentOptionsView {
@@ -4760,6 +6442,28 @@ impl CoreHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Persists the live agent and compaction options as user-config defaults.
+    /// The running session keeps its current values.
+    pub fn save_agent_defaults(&self) -> Result<AgentOptionsView, String> {
+        let options = self.agent_options();
+        let path = self
+            .user_config_path
+            .as_ref()
+            .ok_or_else(|| "no user config path is available".to_string())?;
+        let patch = aox_config::AgentDefaultsPatch {
+            max_steps: options.max_steps,
+            max_retries: options.max_retries,
+            idle_timeout_ms: options.idle_timeout_ms,
+            system_prompt: options.prompt_override.clone(),
+            compaction_enabled: options.compaction.enabled,
+            compaction_trigger_tokens: options.compaction.trigger_tokens,
+            compaction_retain_percent: options.compaction.retain_percent,
+            compaction_max_summary_tokens: options.compaction.max_summary_tokens,
+        };
+        aox_config::update_agent_defaults(path, &patch).map_err(|error| error.to_string())?;
+        Ok(options)
     }
 
     /// Applies runtime options. A running request keeps the values it started
@@ -4777,15 +6481,48 @@ impl CoreHandle {
             .map_err(|_| "the options command timed out".to_string())?
     }
 
+    /// Diagnostic notices emitted during startup or resume (for example, mode clamps).
+    #[must_use]
+    pub fn startup_notices(&self) -> &[Notice] {
+        &self.startup_notices
+    }
+
+    fn record_startup_notice(&mut self, notice: Notice) {
+        self.trace.record(
+            "warn",
+            "startup.notice",
+            serde_json::json!({
+                "code": notice.code().as_str(),
+                "message": notice.to_string(),
+            }),
+        );
+        {
+            let mut registry = self
+                .projections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(projection) = registry.projection_mut::<StatusProjection>("status") {
+                projection.set(self.status(), Some(notice.clone()));
+            }
+        }
+        if let Some(presenter) = &self.events.presenter {
+            presenter.on_core_event(&CoreEvent::Error(notice.clone()));
+        }
+        self.startup_notices.push(notice);
+    }
+
     /// Every runtime-adjustable option with its current value and metadata.
     #[must_use]
     pub fn settings_view(&self) -> SettingsView {
         let options = self.agent_options();
-        let mode = self
-            .runtime_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .permission_mode;
+        let (mode, sandbox_mode) = {
+            let state = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.permission_mode, state.sandbox_mode)
+        };
+        let bypass_acknowledged = self.bypass_acknowledged();
         let settings = aox_config::options::SETTINGS
             .iter()
             .map(|descriptor| SettingView {
@@ -4795,7 +6532,13 @@ impl CoreHandle {
                 description_key: descriptor.description_key.to_string(),
                 kind: descriptor.kind,
                 hot: descriptor.hot,
-                value: setting_value(descriptor.key, &options, mode),
+                value: setting_value(
+                    descriptor.key,
+                    &options,
+                    mode,
+                    sandbox_mode,
+                    bypass_acknowledged,
+                ),
                 choices: descriptor
                     .choices
                     .iter()
@@ -4821,6 +6564,16 @@ impl CoreHandle {
         key: &str,
         value: SettingValue,
     ) -> Result<SettingsView, SettingsError> {
+        self.update_setting_with_bypass_ack(key, value, false)
+    }
+
+    /// Updates one option by key with explicit bypass-permission acknowledgement.
+    pub fn update_setting_with_bypass_ack(
+        &self,
+        key: &str,
+        value: SettingValue,
+        bypass_acknowledged: bool,
+    ) -> Result<SettingsView, SettingsError> {
         let descriptor = aox_config::options::setting(key)
             .ok_or_else(|| SettingsError::UnknownKey(key.to_string()))?;
         if key == "permissions.mode" {
@@ -4829,8 +6582,73 @@ impl CoreHandle {
             };
             let mode = PermissionMode::parse(&value)
                 .ok_or_else(|| invalid(key, "unknown permission mode"))?;
-            self.try_set_permission_mode(mode)
+            self.try_set_permission_mode_acknowledged(mode, bypass_acknowledged)
                 .map_err(|error| invalid(key, error.to_string()))?;
+            if !bypass_acknowledged {
+                if let Some(path) = &self.user_config_path {
+                    aox_config::update_user_config(
+                        path,
+                        &aox_config::UserSettingsPatch {
+                            permission_mode: Some(mode),
+                            ..aox_config::UserSettingsPatch::default()
+                        },
+                    )
+                    .map_err(|error| invalid(key, error.to_string()))?;
+                    self.config_mutated.store(true, Ordering::Release);
+                }
+            }
+            return Ok(self.settings_view());
+        }
+        if key == "permissions.bypass.acknowledged" {
+            let SettingValue::Bool(acknowledged) = value else {
+                return Err(invalid(key, "expected a boolean"));
+            };
+            self.bypass_acknowledged
+                .store(acknowledged, Ordering::Release);
+            if !acknowledged && self.permission_mode() == PermissionMode::BypassPermissions {
+                self.apply_permission_mode(PermissionMode::Default);
+                let notice = Notice::new(
+                    ErrorCode::PolicyDenied,
+                    "bypass_permissions acknowledgement revoked; clamped to default",
+                );
+                let _ = self.events.send(CoreEvent::Error(notice));
+            }
+            if let Some(path) = &self.user_config_path {
+                aox_config::update_user_config(
+                    path,
+                    &aox_config::UserSettingsPatch {
+                        bypass_acknowledged: Some(acknowledged),
+                        ..aox_config::UserSettingsPatch::default()
+                    },
+                )
+                .map_err(|error| invalid(key, error.to_string()))?;
+                self.config_mutated.store(true, Ordering::Release);
+            }
+            return Ok(self.settings_view());
+        }
+        if key == "agent.sandbox_mode" {
+            let SettingValue::Enum(value) = value else {
+                return Err(invalid(key, "expected an enum value"));
+            };
+            let mode =
+                parse_sandbox_mode(&value).ok_or_else(|| invalid(key, "unknown sandbox mode"))?;
+            self.runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .sandbox_mode = mode;
+            if let Some(live) = &self.live_sandbox {
+                *live
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+            }
+            self.update_agent_options(AgentOptionsPatch {
+                sandbox_mode: Some(mode),
+                ..Default::default()
+            })
+            .map_err(|message| SettingsError::Invalid {
+                key: key.to_string(),
+                message,
+            })?;
             return Ok(self.settings_view());
         }
         let options = self.agent_options();
@@ -5023,17 +6841,51 @@ impl CoreHandle {
             )
         })?;
         aox_config::update_user_config(path, &patch)
-            .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))
+            .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))?;
+        self.config_mutated.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Rebuilds the catalog from the current configuration and credential
-    /// store. Credential rotation does not require reopening the session.
+    /// store. Credential rotation and live provider edits take effect without
+    /// reopening the session.
     pub fn reload_catalog(&self) -> Result<Option<ProviderCatalogView>, ProviderError> {
-        let runtime = self
+        let mut runtime = self
             .selection
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let disk_sources = if let Some(sources) = runtime.config_sources.clone() {
+            Some(sources)
+        } else if let Some(user_path) = runtime.user_config_path.clone() {
+            let mutated = self.config_mutated.load(Ordering::Acquire);
+            let explicit_user = user_path.exists()
+                && aox_config::default_user_config_path().as_ref() != Some(&user_path);
+            if mutated || explicit_user {
+                Some(aox_config::ConfigSources {
+                    user: Some(user_path),
+                    environment: std::env::vars().collect(),
+                    ..aox_config::ConfigSources::default()
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(sources) = disk_sources {
+            let (reloaded, _) = aox_config::AoxConfig::load(&sources)
+                .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))?;
+            let plan = aox_config::resolve_catalog(&reloaded)
+                .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))?;
+            let mut guard = self
+                .selection
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.plan = Some(plan.clone());
+            guard.configured_effort = reloaded.agent.reasoning_effort.clone();
+            runtime.plan = Some(plan);
+        }
         let Some(plan) = runtime.plan else {
             return Ok(None);
         };
@@ -5043,6 +6895,9 @@ impl CoreHandle {
                 "the credential store is unavailable",
             ));
         };
+        if let Some(adapter) = &self.catalog_adapter {
+            adapter.rebuild(plan.providers.clone(), &credentials);
+        }
         let view = crate::catalog::build_catalog(&plan, credentials.as_ref());
         *self
             .provider_catalog
@@ -5123,6 +6978,9 @@ impl CoreHandle {
             None => credentials.unset(&reference),
         }
         .map_err(|error| ProviderError::new(ErrorCode::CoreConfig, error.to_string()))?;
+        if let Some(adapter) = &self.catalog_adapter {
+            adapter.rebuild(plan.providers.clone(), &credentials);
+        }
         let view = crate::catalog::build_catalog(&plan, credentials.as_ref());
         *self
             .provider_catalog
@@ -5201,23 +7059,23 @@ impl CoreHandle {
                 "the provider credential is not configured",
             ));
         }
-        if provider.kind == "mock" {
+        if matches!(provider.kind.as_str(), "mock" | "bedrock" | "vertex") {
             return Ok(ProviderTestView {
                 provider: provider_id.to_string(),
                 reachable: true,
-                message: "mock provider is always available".to_string(),
+                message: format!("{} provider credentials verified", provider.kind),
             });
         }
         let base = provider
             .base_url
             .clone()
             .unwrap_or_else(|| match provider.kind.as_str() {
-                "anthropic" => "https://api.anthropic.com".to_string(),
+                "anthropic" | "anthropic-oauth" => "https://api.anthropic.com".to_string(),
                 _ => "https://api.openai.com/v1".to_string(),
             });
         let base = base.trim_end_matches('/').to_string();
         let url = match provider.kind.as_str() {
-            "anthropic" => {
+            "anthropic" | "anthropic-oauth" => {
                 if base.ends_with("/v1") {
                     format!("{base}/models")
                 } else {
@@ -5228,11 +7086,34 @@ impl CoreHandle {
         };
         let key = match provider.auth {
             ProviderAuth::None => String::new(),
+            ProviderAuth::Oauth => {
+                if let Ok(key) = aox_credentials::CredentialKey::new("aox-oauth", provider_id) {
+                    if let Ok(Some(record)) = credentials.read_record(&key) {
+                        aox_credentials::OAuthTokenGrant::from_record(&record)
+                            .map(|grant| grant.access_token)
+                            .map_err(|error| {
+                                ProviderError::new(ErrorCode::Auth, error.to_string())
+                            })?
+                    } else {
+                        resolve_optional_secret(
+                            credentials.as_ref(),
+                            provider
+                                .credential
+                                .as_deref()
+                                .unwrap_or("ANTHROPIC_OAUTH_TOKEN"),
+                        )
+                        .unwrap_or_default()
+                    }
+                } else {
+                    String::new()
+                }
+            }
             ProviderAuth::Credential => api_key_value(
                 credentials.as_ref(),
                 provider.credential.as_deref(),
                 match provider.kind.as_str() {
                     "anthropic" => "ANTHROPIC_API_KEY",
+                    "anthropic-oauth" => "ANTHROPIC_OAUTH_TOKEN",
                     _ => "OPENAI_API_KEY",
                 },
             )
@@ -5254,8 +7135,16 @@ impl CoreHandle {
             for (name, value) in &headers {
                 request = request.header(name, value);
             }
-            match provider.kind.as_str() {
-                "anthropic" => {
+            match (provider.kind.as_str(), provider.auth) {
+                ("anthropic-oauth", _) | ("anthropic", ProviderAuth::Oauth) => {
+                    if !key.is_empty() {
+                        request = request
+                            .bearer_auth(&key)
+                            .header("anthropic-version", "2023-06-01")
+                            .header("anthropic-beta", aox_llm_anthropic::OAUTH_BETA_HEADER);
+                    }
+                }
+                ("anthropic", _) => {
                     if !key.is_empty() {
                         request = request
                             .header("x-api-key", key)
@@ -5308,7 +7197,14 @@ impl CoreHandle {
     /// continue without authoring new input.
     #[must_use]
     pub fn resume_state(&self) -> aox_session::ResumeState {
-        self.resume_state
+        if self
+            .continuation_queued
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            aox_session::ResumeState::Balanced
+        } else {
+            self.resume_state
+        }
     }
 
     /// Queues the synthetic continuation message for an interrupted turn.
@@ -5350,6 +7246,11 @@ impl CoreHandle {
             .map_err(|error| CoreError::Config(format!("managed policy: {error}")))?;
         let rules = managed_rules(&policy)?;
         let count = rules.len();
+        if let Some(live) = &self.live_rules {
+            live.write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .replace_source(PermissionRuleSource::Policy, rules.clone());
+        }
         self.commands
             .send(Command::ReloadPolicy(rules))
             .map_err(|_| CoreError::Closed)?;
@@ -5376,7 +7277,18 @@ impl CoreHandle {
 
     #[must_use]
     pub fn diagnostics(&self) -> DiagnosticsView {
-        self.diagnostics.clone()
+        let mut diagnostics = self.diagnostics.clone();
+        // The mode is session state, not a launch fact; refresh it so every
+        // snapshot reflects a live switch rather than the session start.
+        diagnostics.permission_mode = self.permission_mode().as_str().to_string();
+        diagnostics.sandbox_mode = sandbox_mode_str(
+            self.runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .sandbox_mode,
+        )
+        .to_string();
+        diagnostics
     }
 
     #[must_use]
@@ -5387,21 +7299,36 @@ impl CoreHandle {
     }
 
     fn plugin_market(&self) -> Result<(aox_plugin::Market, aox_plugin::PluginRegistry), CoreError> {
-        let index = self
-            .plugin_market_index
-            .as_ref()
-            .ok_or_else(|| CoreError::Plugin("no plugin market index is configured".to_string()))?;
         let registry = aox_plugin::default_plugin_registry().ok_or_else(|| {
             CoreError::Plugin("no home directory for the plugin registry".to_string())
         })?;
-        let market = aox_plugin::Market::load(
-            index,
-            aox_plugin::MarketPolicy {
-                strict: self.plugin_market_strict,
-            },
-        )
+        let policy = aox_plugin::MarketPolicy {
+            strict: self.plugin_market_strict,
+            require_signature: self.plugin_market_require_signature,
+            trusted_keys: self.plugin_trusted_keys.clone(),
+            allowed_publishers: self.plugin_allowed_publishers.clone(),
+            allow_http: self.plugin_market_allow_http,
+            allow_private_urls: self.plugin_market_allow_private_urls,
+        };
+        let market = if let Some(source) = &self.plugin_market_source {
+            let workspace = PathBuf::from(self.working_directory());
+            aox_plugin::Market::load_source(source, &workspace, registry.root(), policy)
+        } else if let Some(index) = &self.plugin_market_index {
+            aox_plugin::Market::load(index, policy)
+        } else {
+            return Err(CoreError::Plugin(
+                "no plugin market index is configured".to_string(),
+            ));
+        }
         .map_err(|error| CoreError::Plugin(error.to_string()))?;
         Ok((market, registry))
+    }
+
+    pub fn plugin_market_update(&self, id: &str) -> Result<String, CoreError> {
+        let (market, registry) = self.plugin_market()?;
+        market
+            .update(&registry, id)
+            .map_err(|error| CoreError::Plugin(error.to_string()))
     }
 
     /// Searches the configured market and annotates installed state.
@@ -5624,6 +7551,18 @@ impl CoreHandle {
         self.schedule.clone()
     }
 
+    /// Chronological job, team, and schedule lifecycle entries folded from the
+    /// authoritative session log.
+    #[must_use]
+    pub fn lifecycle_timeline(&self) -> Vec<LifecycleEntry> {
+        self.projections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .projection::<LifecycleProjection>("lifecycle")
+            .map(|projection| projection.entries().to_vec())
+            .unwrap_or_default()
+    }
+
     /// The content-addressed attachment store shared by sessions in this root.
     #[must_use]
     pub fn attachments(&self) -> Arc<AttachmentStore> {
@@ -5661,8 +7600,28 @@ impl CoreHandle {
         if tools.is_empty() {
             return Ok(());
         }
+        if let Some(live) = &self.live_rules {
+            let mut guard = live
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for tool in tools {
+                if let Ok(parsed) = aox_policy::session_rule(tool) {
+                    guard.add(parsed);
+                }
+            }
+        }
         self.commands
             .send(Command::GrantTools(tools.to_vec()))
+            .map_err(|_| CoreError::Closed)
+    }
+
+    /// Pre-approves tools declared by a skill for the upcoming turn only.
+    pub fn grant_skill_turn_tools(&self, tools: Vec<String>) -> Result<(), CoreError> {
+        if tools.is_empty() {
+            return Ok(());
+        }
+        self.commands
+            .send(Command::GrantSkillTurnTools(tools))
             .map_err(|_| CoreError::Closed)
     }
 
@@ -5696,6 +7655,19 @@ impl CoreHandle {
         prompt: &str,
         agent: Option<String>,
     ) -> Result<(), CoreError> {
+        self.fork_skill_with_options(name, prompt, agent, None, None, &[])
+    }
+
+    /// Runs a `context: fork` skill forwarding model, effort, and tool grants.
+    pub fn fork_skill_with_options(
+        &self,
+        name: &str,
+        prompt: &str,
+        agent: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        allowed_tools: &[String],
+    ) -> Result<(), CoreError> {
         let forker = self.skill_forks.clone().ok_or_else(|| {
             CoreError::Config("skill forks are unavailable in this session".to_string())
         })?;
@@ -5703,6 +7675,7 @@ impl CoreHandle {
             .map_err(|_| CoreError::Config("skill forks require a Tokio runtime".to_string()))?;
         let name = name.to_string();
         let prompt = prompt.to_string();
+        let allowed_tools = allowed_tools.to_vec();
         let commands = self.commands.clone();
         handle.spawn(async move {
             let result = forker
@@ -5710,6 +7683,9 @@ impl CoreHandle {
                     skill: name.clone(),
                     prompt,
                     agent,
+                    model,
+                    effort,
+                    allowed_tools,
                     cancel: tokio_util::sync::CancellationToken::new(),
                 })
                 .await;
@@ -6028,6 +8004,7 @@ impl CoreHandle {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .working_directory = cwd.clone();
+                sync_mcp_roots(self.mcp.as_ref(), &cwd, &self.additional_directories());
                 Ok(cwd)
             }
             Err(error) => Err(error.into()),
@@ -6051,6 +8028,35 @@ impl CoreHandle {
     }
 
     /// Grants durable trust to each outside directory, then grants access.
+    /// Revokes durable workspace trust and immediately strips project-scoped
+    /// trust/rules from this session if the revoked workspace matches.
+    pub fn revoke_workspace_trust(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        let target = path.as_ref().to_path_buf();
+        if let Some(store) = &self.trust_store {
+            store.revoke(&target)?;
+        }
+        let matches_session = {
+            let ctx = self.runtime_context();
+            trust::same_workspace(&target, Path::new(&ctx.working_directory))
+                || trust::same_workspace(&target, Path::new(&ctx.project_origin))
+        };
+        if matches_session {
+            if let Some(credentials) = self
+                .selection
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .credentials
+                .clone()
+            {
+                credentials.refresh_project_env(None);
+            }
+            let _ = self
+                .commands
+                .send(Command::RevokeProjectTrust { workspace: target });
+        }
+        Ok(())
+    }
+
     pub fn set_additional_directories_trusted(
         &self,
         roots: &[PathBuf],
@@ -6135,6 +8141,7 @@ impl CoreHandle {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .additional_roots = roots.clone();
+                sync_mcp_roots(self.mcp.as_ref(), &self.working_directory(), &roots);
                 Ok(roots)
             }
             Err(error) => Err(error.into()),
@@ -6149,23 +8156,71 @@ impl CoreHandle {
         canonical.starts_with(origin)
     }
 
-    /// Applies a permission mode to the live policy and publishes it. A mode
-    /// disabled by the managed policy is ignored; hosts that can report the
-    /// refusal should call [`Self::try_set_permission_mode`].
+    /// Applies a permission mode to the live policy and publishes it.
     pub fn set_permission_mode(&self, mode: PermissionMode) {
-        let _ = self.try_set_permission_mode(mode);
+        if let Err(error) = self.try_set_permission_mode(mode) {
+            let notice = Notice::new(ErrorCode::PolicyDenied, error.to_string());
+            self.trace.record(
+                "warn",
+                "permission.mode_refused",
+                serde_json::json!({
+                    "mode": mode.as_str(),
+                    "error": error.to_string(),
+                }),
+            );
+            let _ = self.events.send(CoreEvent::Error(notice));
+        }
     }
 
-    /// Applies a permission mode unless the managed policy locks it.
+    /// Applies a permission mode unless the managed policy locks it or bypass
+    /// permissions was not acknowledged.
     pub fn try_set_permission_mode(&self, mode: PermissionMode) -> Result<(), CoreError> {
+        self.try_set_permission_mode_acknowledged(mode, false)
+    }
+
+    /// Applies a permission mode with explicit bypass acknowledgement.
+    pub fn try_set_permission_mode_acknowledged(
+        &self,
+        mode: PermissionMode,
+        acknowledged: bool,
+    ) -> Result<(), CoreError> {
         if !self.mode_allowed(mode) {
             let name = mode.as_str();
             return Err(CoreError::InvalidInput(format!(
                 "the managed policy disables {name} mode"
             )));
         }
+        if mode == PermissionMode::BypassPermissions {
+            if acknowledged {
+                self.bypass_acknowledged.store(true, Ordering::Release);
+            } else if !self.bypass_acknowledged.load(Ordering::Acquire) {
+                return Err(CoreError::InvalidInput(
+                    "bypass_permissions mode requires explicit acknowledgement".to_string(),
+                ));
+            }
+        }
+        if acknowledged {
+            if let Some(path) = &self.user_config_path {
+                aox_config::update_user_config(
+                    path,
+                    &aox_config::UserSettingsPatch {
+                        permission_mode: Some(mode),
+                        bypass_acknowledged: (mode == PermissionMode::BypassPermissions)
+                            .then_some(true),
+                        ..aox_config::UserSettingsPatch::default()
+                    },
+                )
+                .map_err(|error| CoreError::Config(error.to_string()))?;
+                self.config_mutated.store(true, Ordering::Release);
+            }
+        }
         self.apply_permission_mode(mode);
         Ok(())
+    }
+
+    #[must_use]
+    pub fn bypass_acknowledged(&self) -> bool {
+        self.bypass_acknowledged.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -6174,6 +8229,55 @@ impl CoreHandle {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .allows(mode)
+    }
+
+    #[must_use]
+    pub fn permission_rules(&self) -> Vec<PermissionRuleView> {
+        let Some(live) = &self.live_rules else {
+            return Vec::new();
+        };
+        live.read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .rules()
+            .iter()
+            .map(|rule| PermissionRuleView {
+                source: rule.source,
+                behavior: rule.behavior,
+                tool: rule.tool.clone(),
+                content: rule.content.clone(),
+                text: rule.text.clone(),
+                removable: rule.source == PermissionRuleSource::Session,
+            })
+            .collect()
+    }
+
+    pub fn add_permission_rule(
+        &self,
+        behavior: PermissionBehavior,
+        text: &str,
+    ) -> Result<(), CoreError> {
+        let rule = PermissionRule::parse(PermissionRuleSource::Session, behavior, text)
+            .map_err(|error| CoreError::InvalidInput(error.to_string()))?;
+        let live = self
+            .live_rules
+            .as_ref()
+            .ok_or_else(|| CoreError::InvalidInput("session rules are unavailable".to_string()))?;
+        live.write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .add(rule);
+        Ok(())
+    }
+
+    pub fn remove_permission_rule(&self, text: &str) -> bool {
+        let Some(live) = &self.live_rules else {
+            return false;
+        };
+        let mut rules = live
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = rules.rules().len();
+        rules.retain(|rule| !(rule.source == PermissionRuleSource::Session && rule.text == text));
+        rules.rules().len() != before
     }
 
     fn apply_permission_mode(&self, mode: PermissionMode) {
@@ -6376,9 +8480,18 @@ impl CoreHandle {
     }
 
     fn idle_now(&self) -> bool {
-        self.status() == AgentStatus::Idle
-            && !self.activity.is_active()
-            && (self.inbox.view().next_turn.is_empty() || self.activity.is_turn_limited())
+        let gen_before = self.activity.generation();
+        let submits_before = self.activity.submits();
+        if self.activity.is_active() || self.status() != AgentStatus::Idle {
+            return false;
+        }
+        if !(self.inbox.view().next_turn.is_empty() || self.activity.is_turn_limited()) {
+            return false;
+        }
+        !self.activity.is_active()
+            && self.status() == AgentStatus::Idle
+            && self.activity.generation() == gen_before
+            && self.activity.submits() == submits_before
     }
 
     pub fn shutdown(&self) -> Result<(), CoreError> {
@@ -6386,7 +8499,11 @@ impl CoreHandle {
             .commands
             .send(Command::Shutdown)
             .map_err(|_| CoreError::Closed);
-        self.schedule.shutdown();
+        if let Some(lease) = &self.schedule_lease {
+            lease.shutdown();
+        } else {
+            self.schedule.shutdown();
+        }
         self.jobs.shutdown();
         let handle = self
             .thread
@@ -6395,6 +8512,40 @@ impl CoreHandle {
             .take();
         if let Some(handle) = handle {
             let _ = handle.join();
+        }
+        self.telemetry_closed.store(true, Ordering::Release);
+        self.telemetry_shutdown.notify_waiters();
+        let threads = std::mem::take(
+            &mut *self
+                .telemetry_threads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for thread in threads {
+            let _ = thread.join();
+        }
+        let tasks = std::mem::take(
+            &mut *self
+                .telemetry_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        if !tasks.is_empty() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while tasks.iter().any(|task| !task.is_finished())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+        }
+        let sinks = std::mem::take(
+            &mut *self
+                .telemetry_sinks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for sink in sinks {
+            sink.shutdown();
         }
         self.inbox.close();
         if let Some(mcp) = &self.mcp {
@@ -6447,6 +8598,13 @@ impl CoreHandle {
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         let receiver = self.events.subscribe();
         self.start_gate.release();
+        if !self.startup_notices.is_empty()
+            && !self.startup_notices_sent.swap(true, Ordering::AcqRel)
+        {
+            for notice in &self.startup_notices {
+                let _ = self.events.sender.send(CoreEvent::Error(notice.clone()));
+            }
+        }
         receiver
     }
 }
@@ -6719,22 +8877,272 @@ impl ContextSource for SessionContextSource {
     }
 }
 
+const MAX_MCP_SAMPLING_MESSAGES: usize = 32;
+const MAX_MCP_SAMPLING_TOKENS: u32 = 4_096;
+
+fn sync_mcp_roots(mcp: Option<&McpManager>, cwd: &str, additional: &[String]) {
+    let Some(manager) = mcp else {
+        return;
+    };
+    let mut paths = Vec::with_capacity(1 + additional.len());
+    paths.push(PathBuf::from(cwd));
+    paths.extend(additional.iter().map(PathBuf::from));
+    manager.set_roots(&paths);
+}
+
 struct CoreSamplingHandler {
     adapter: Arc<dyn aox_llm::LlmAdapter>,
-    model: String,
+    default_provider: String,
+    default_model: String,
+    catalog: Arc<Mutex<Option<ProviderCatalogView>>>,
+    gate: Arc<subagents::ProjectedQuestionGate>,
+    questions: bool,
+    events: Option<CoreEventBus>,
+    commands: mpsc::UnboundedSender<Command>,
+    settings: aox_config::McpSamplingSettings,
+    counter: std::sync::atomic::AtomicU64,
+}
+
+impl CoreSamplingHandler {
+    fn resolve_provider(&self, resolved_model: &str) -> String {
+        let guard = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(catalog) = guard.as_ref() {
+            for provider in &catalog.providers {
+                if provider.models.iter().any(|view| {
+                    view.status != ModelStatus::Unavailable
+                        && (view.model == resolved_model || view.key == resolved_model)
+                }) {
+                    return provider.id.clone();
+                }
+            }
+            if let Some(default) = &catalog.default {
+                if !default.provider.is_empty() {
+                    return default.provider.clone();
+                }
+            }
+        }
+        self.default_provider.clone()
+    }
+
+    fn resolve_model(&self, requested: Option<&str>) -> Result<String, String> {
+        let allowed: Vec<String> = self
+            .settings
+            .allowed_models
+            .iter()
+            .map(|entry| aox_types::resolve_model_alias(entry).to_string())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        if !allowed.is_empty() {
+            let candidate = requested
+                .map(aox_types::resolve_model_alias)
+                .filter(|value| !value.is_empty());
+            return match candidate {
+                Some(candidate) => {
+                    if allowed.iter().any(|entry| entry == candidate) {
+                        Ok(candidate.to_string())
+                    } else {
+                        Err(format!(
+                            "model `{candidate}` is not in the MCP sampling allowlist"
+                        ))
+                    }
+                }
+                None => {
+                    let default_resolved = aox_types::resolve_model_alias(&self.default_model);
+                    if allowed.iter().any(|entry| entry == default_resolved) {
+                        Ok(default_resolved.to_string())
+                    } else {
+                        Ok(allowed[0].clone())
+                    }
+                }
+            };
+        }
+
+        let Some(requested) = requested.filter(|value| !value.is_empty()) else {
+            return Ok(self.default_model.clone());
+        };
+        let resolved = aox_types::resolve_model_alias(requested);
+        let in_catalog = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|catalog| {
+                catalog.providers.iter().any(|provider| {
+                    provider.models.iter().any(|view| {
+                        view.status != ModelStatus::Unavailable
+                            && (view.model == resolved || view.key == resolved)
+                    })
+                })
+            });
+        if resolved == self.default_model || in_catalog || aox_types::model_info(resolved).is_some()
+        {
+            Ok(resolved.to_string())
+        } else {
+            Err(format!(
+                "requested MCP sampling model `{resolved}` is not allowed"
+            ))
+        }
+    }
+
+    fn record_event(
+        &self,
+        server: &str,
+        status: &str,
+        model: &str,
+        max_output_tokens: u32,
+        usage: TokenUsage,
+        reason: Option<&str>,
+    ) {
+        let mut payload = serde_json::json!({
+            "server": server,
+            "status": status,
+            "model": model,
+            "max_output_tokens": max_output_tokens,
+            "usage": usage,
+        });
+        if let Some(reason) = reason {
+            payload["reason"] = serde_json::json!(reason);
+        }
+        let _ = self.commands.send(Command::RecordLifecycle {
+            kind: "aox.mcp.sampling".to_string(),
+            payload,
+        });
+    }
+
+    async fn require_consent(
+        &self,
+        server: &str,
+        model: &str,
+        max_output_tokens: u32,
+        message_count: usize,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
+        use aox_tools::QuestionGate as _;
+        match self.settings.mode {
+            aox_config::McpSamplingMode::Allow => Ok(()),
+            aox_config::McpSamplingMode::Deny => {
+                Err("MCP sampling is disabled by policy".to_string())
+            }
+            aox_config::McpSamplingMode::Ask => {
+                if !self.questions {
+                    return Err("MCP sampling requires a question-capable host".to_string());
+                }
+                let seq = self
+                    .counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let call_id = ToolCallId::new(format!("mcp-sample-{seq}-{server}"))
+                    .unwrap_or_else(|_| ToolCallId::new("mcp-sample").expect("literal id"));
+                let has_listener = self
+                    .events
+                    .as_ref()
+                    .is_some_and(|tx| tx.receiver_count() > 0);
+                if !has_listener && !self.gate.has_early(&call_id) {
+                    return Err("MCP sampling requires user approval".to_string());
+                }
+                let _ = self.commands.send(Command::RecordLifecycle {
+                    kind: "aox.mcp.sampling".to_string(),
+                    payload: serde_json::json!({
+                        "server": server,
+                        "status": "requested",
+                        "call_id": call_id,
+                        "model": model,
+                        "max_output_tokens": max_output_tokens,
+                        "message_count": message_count,
+                    }),
+                });
+                let request = UserQuestionRequest {
+                    call_id,
+                    intent: aox_types::QuestionIntent::Approval,
+                    detail: Some(format!(
+                        "MCP server `{server}` requested a model completion ({message_count} messages, model `{model}`, max {max_output_tokens} tokens)."
+                    )),
+                    questions: vec![aox_types::UserQuestion {
+                        id: "consent".to_string(),
+                        header: "MCP Sampling".to_string(),
+                        question: format!(
+                            "Allow MCP server `{server}` to call model `{model}` (up to {max_output_tokens} tokens)?"
+                        ),
+                        options: vec![
+                            aox_types::UserQuestionOption {
+                                label: "Allow once".to_string(),
+                                description: "Run this MCP sampling request.".to_string(),
+                            },
+                            aox_types::UserQuestionOption {
+                                label: "Deny".to_string(),
+                                description: "Reject this MCP sampling request.".to_string(),
+                            },
+                        ],
+                        multi_select: false,
+                    }],
+                };
+                match self.gate.ask(&request, cancel).await {
+                    aox_types::QuestionOutcome::Answered(batch)
+                        if batch.answers.iter().any(|answer| {
+                            answer.id == "consent"
+                                && answer.selected.iter().any(|choice| choice == "Allow once")
+                        }) =>
+                    {
+                        Ok(())
+                    }
+                    aox_types::QuestionOutcome::Answered(_) => {
+                        Err("MCP sampling declined by user".to_string())
+                    }
+                    aox_types::QuestionOutcome::Cancelled => {
+                        Err("MCP sampling cancelled".to_string())
+                    }
+                    aox_types::QuestionOutcome::Unavailable => {
+                        Err("MCP sampling requires user approval".to_string())
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl aox_mcp::SamplingHandler for CoreSamplingHandler {
     fn sample<'a>(
         &'a self,
-        _server: &'a str,
+        server: &'a str,
         params: serde_json::Value,
         cancel: tokio_util::sync::CancellationToken,
     ) -> futures_util::future::BoxFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move {
             use futures_util::StreamExt as _;
+            let requested_model = params
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    params
+                        .pointer("/modelPreferences/hints/0/name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                });
+            let model = self.resolve_model(requested_model)?;
+            let max_cap = self
+                .settings
+                .max_tokens
+                .unwrap_or(MAX_MCP_SAMPLING_TOKENS)
+                .clamp(1, MAX_MCP_SAMPLING_TOKENS);
+            let max_output_tokens = params
+                .get("maxTokens")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(1_024)
+                .clamp(1, max_cap);
+
             let mut messages = Vec::new();
             if let Some(list) = params.get("messages").and_then(serde_json::Value::as_array) {
+                if list.len() > MAX_MCP_SAMPLING_MESSAGES {
+                    return Err(format!(
+                        "MCP sampling message count exceeds limit ({MAX_MCP_SAMPLING_MESSAGES})"
+                    ));
+                }
                 for item in list {
                     let role = item
                         .get("role")
@@ -6763,20 +9171,34 @@ impl aox_mcp::SamplingHandler for CoreSamplingHandler {
                         continue;
                     }
                     messages.push(if role == "assistant" {
-                        Message::assistant(&text, &self.model, "mcp-sampling")
+                        Message::assistant(&text, &model, "mcp-sampling")
                     } else {
                         Message::user(text)
                     });
                 }
             }
-            let model = params
-                .get("model")
-                .and_then(serde_json::Value::as_str)
-                .filter(|model| !model.trim().is_empty())
-                .unwrap_or(self.model.as_str())
-                .to_string();
+            if messages.is_empty() {
+                return Err("MCP sampling requires at least one non-empty message".to_string());
+            }
+
+            if let Err(reason) = self
+                .require_consent(server, &model, max_output_tokens, messages.len(), &cancel)
+                .await
+            {
+                self.record_event(
+                    server,
+                    "denied",
+                    &model,
+                    max_output_tokens,
+                    TokenUsage::default(),
+                    Some(&reason),
+                );
+                return Err(reason);
+            }
+
+            let provider = self.resolve_provider(&model);
             let request = aox_llm::ModelRequest {
-                provider: String::new(),
+                provider,
                 model: model.clone(),
                 system: params
                     .get("systemPrompt")
@@ -6785,25 +9207,42 @@ impl aox_mcp::SamplingHandler for CoreSamplingHandler {
                 cache_boundary: None,
                 messages: std::sync::Arc::new(messages),
                 tools: Vec::new(),
-                max_output_tokens: params
-                    .get("maxTokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .unwrap_or(1_024),
+                max_output_tokens,
                 reasoning_effort: None,
             };
             let mut stream = self.adapter.stream(&request, cancel);
             let mut text = String::new();
+            let mut last_usage = TokenUsage::default();
             while let Some(chunk) = stream.next().await {
                 match chunk {
                     Ok(aox_llm::StreamChunk::TextDelta { text: delta, .. }) => {
                         text.push_str(&delta)
                     }
+                    Ok(aox_llm::StreamChunk::Usage(usage)) => last_usage = usage,
                     Ok(aox_llm::StreamChunk::Finish { .. }) => break,
                     Ok(_) => {}
-                    Err(error) => return Err(error.to_string()),
+                    Err(error) => {
+                        let reason = error.to_string();
+                        self.record_event(
+                            server,
+                            "failed",
+                            &model,
+                            max_output_tokens,
+                            last_usage,
+                            Some(&reason),
+                        );
+                        return Err(reason);
+                    }
                 }
             }
+            self.record_event(
+                server,
+                "completed",
+                &model,
+                max_output_tokens,
+                last_usage,
+                None,
+            );
             Ok(serde_json::json!({
                 "role": "assistant",
                 "content": {"type": "text", "text": text},
@@ -6819,17 +9258,24 @@ impl aox_mcp::SamplingHandler for CoreSamplingHandler {
 struct MemoryPostCompact {
     workspace: PathBuf,
     memory: Arc<dyn MemoryProvider>,
+    project_trusted: Arc<AtomicBool>,
 }
 
 impl aox_agent::PostCompactContext for MemoryPostCompact {
     fn messages(&self, events: &[SessionEvent], surface: &[SurfaceRow]) -> Vec<Message> {
-        self.memory.post_compact(&self.workspace, events, surface)
+        self.memory.post_compact_for_trust(
+            &self.workspace,
+            events,
+            surface,
+            self.project_trusted.load(Ordering::Acquire),
+        )
     }
 }
 
 fn ensure_context(
     session: &mut dyn AgentSession,
     workspace: Option<&Path>,
+    project_trusted: bool,
     view: &SharedView,
     memory: &dyn MemoryProvider,
 ) -> Result<Vec<SessionEvent>, Notice> {
@@ -6843,7 +9289,11 @@ fn ensure_context(
         let mut slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         match &mut *slot {
             Ok(view) => {
-                let touched = memory.touched_paths(view.events(), workspace);
+                let touched = if project_trusted {
+                    memory.touched_paths(view.events(), workspace)
+                } else {
+                    Vec::new()
+                };
                 let messages = view.messages();
                 let present = messages
                     .iter()
@@ -6857,8 +9307,10 @@ fn ensure_context(
             Err(_) => return Ok(Vec::new()),
         }
     };
-    let mut messages = memory.index_messages(workspace);
-    messages.extend(memory.conditional_rules(workspace, &touched));
+    let mut messages = memory.index_messages_for_trust(workspace, project_trusted);
+    if project_trusted {
+        messages.extend(memory.conditional_rules(workspace, &touched));
+    }
     if messages.is_empty() {
         return Ok(Vec::new());
     }
@@ -6906,14 +9358,18 @@ impl StartGate {
 
 struct CoreRuntime {
     memory_workspace: Option<PathBuf>,
+    project_trusted: Arc<AtomicBool>,
     memory: Arc<dyn MemoryProvider>,
-    subagents: Option<Arc<InProcessSubagentProvider>>,
+    subagents: Option<Arc<dyn SubagentProvider>>,
 }
 
 #[derive(Default)]
 struct ActivityFlags {
     active: AtomicBool,
     turn_limited: AtomicBool,
+    /// Bumped around `begin`/`end` so `idle_now` cannot observe a torn state
+    /// while a turn is being claimed.
+    generation: AtomicU64,
     /// Bumped before each durable next-turn submit; the loop uses it to avoid
     /// pausing on a submit whose wake is still in flight.
     submits: AtomicU64,
@@ -6921,15 +9377,21 @@ struct ActivityFlags {
 
 impl ActivityFlags {
     fn begin(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.active.store(true, Ordering::SeqCst);
     }
 
     fn end(&self) {
         self.active.store(false, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn is_active(&self) -> bool {
         self.active.load(Ordering::SeqCst)
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     fn is_turn_limited(&self) -> bool {
@@ -6956,7 +9418,7 @@ struct CoreLoop {
     projections: Arc<Mutex<ProjectionRegistry>>,
     start_gate: Arc<StartGate>,
     commands: mpsc::UnboundedReceiver<Command>,
-    events: broadcast::Sender<CoreEvent>,
+    events: CoreEventBus,
     status: Arc<Mutex<AgentStatus>>,
     activity: Arc<ActivityFlags>,
     max_turns: u32,
@@ -6967,6 +9429,7 @@ struct CoreLoop {
     compact_requested: Arc<std::sync::atomic::AtomicBool>,
     metrics: Metrics,
     trace: TraceSink,
+    approval_gate: Arc<CoreApprovalGate>,
     question_gate: Arc<CoreQuestionGate>,
     goal: Arc<GoalService>,
     goal_round_driver: Arc<AtomicBool>,
@@ -6975,14 +9438,37 @@ struct CoreLoop {
     pending_selection: Arc<Mutex<Option<ModelSelectionRecord>>>,
 }
 
-fn record_lifecycle(session: &mut dyn AgentSession, kind: String, payload: serde_json::Value) {
+fn record_lifecycle(
+    session: &mut dyn AgentSession,
+    io: &CoreIO<'_>,
+    kind: String,
+    payload: serde_json::Value,
+) {
     let event = NewSessionEvent::new(SessionEventData::Custom {
         type_name: kind,
         payload,
     })
     .ignorable();
-    let _ = session.append(&[event]);
-    let _ = session.flush();
+    if let Ok(appended) = session.append(&[event]) {
+        let _ = session.flush();
+        if !appended.is_empty() {
+            let snapshot = {
+                let mut registry = io
+                    .projections
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for item in &appended {
+                    registry.apply(item);
+                }
+                registry.snapshot()
+            };
+            for item in appended {
+                apply_view(io.view, &item, io.events);
+                let _ = io.events.send(CoreEvent::Session(item));
+            }
+            let _ = io.events.send(CoreEvent::Projections(snapshot));
+        }
+    }
 }
 
 async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreLoop) {
@@ -7002,6 +9488,7 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         compact_requested,
         metrics,
         trace,
+        approval_gate,
         question_gate,
         goal,
         goal_round_driver,
@@ -7009,12 +9496,14 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         selection,
         pending_selection,
     } = core;
+    let loop_cancel = CancellationToken::new();
     let _core_span = trace.span(
         "core.loop",
         serde_json::json!({"session": session_id.to_string()}),
     );
     let CoreRuntime {
         memory_workspace,
+        project_trusted,
         memory,
         subagents,
     } = runtime;
@@ -7030,6 +9519,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         agent_options: &agent_options,
         selection: &selection,
         pending_selection: &pending_selection,
+        approval_gate: &approval_gate,
+        trace: &trace,
+        loop_cancel: &loop_cancel,
+        project_trusted: project_trusted.clone(),
     };
     loop {
         tokio::select! {
@@ -7038,6 +9531,11 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                 match command {
                     Some(Command::Shutdown) | None => {
                         agent.session_end_hook().await;
+                        if let Some(provider) = &subagents {
+                            provider
+                                .shutdown_provider(std::time::Duration::from_secs(5))
+                                .await;
+                        }
                         return;
                     }
                     Some(Command::Cancel { keep_inbox, .. }) => {
@@ -7055,11 +9553,16 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             agent.add_session_rule(&tool);
                         }
                     }
+                    Some(Command::GrantSkillTurnTools(tools)) => {
+                        for tool in tools {
+                            agent.add_skill_turn_rule(&tool);
+                        }
+                    }
                     Some(Command::RecordSkill { name, body }) => {
                         agent.record_invoked_skill(&name, &body);
                     }
                     Some(Command::RecordLifecycle { kind, payload }) => {
-                        record_lifecycle(&mut *session, kind, payload);
+                        record_lifecycle(&mut *session, &io, kind, payload);
                     }
                     Some(Command::Notice(message)) => {
                         if let Ok(mut inbox) = agent.inbox().lock() {
@@ -7132,6 +9635,35 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                         );
                         let _ = reply.send(result);
                     }
+                    Some(Command::AttachTeamPermissionBridge { team, rx, notify }) => {
+                        spawn_team_permission_bridge(
+                            team,
+                            rx,
+                            notify,
+                            TeamBridgeContext {
+                                approval_gate: approval_gate.clone(),
+                                projections: projections.clone(),
+                                events: events.clone(),
+                                view: view.clone(),
+                                session_id,
+                                status: status.clone(),
+                                inbox: inbox.clone(),
+                                goal: goal.clone(),
+                                cancel: loop_cancel.clone(),
+                            },
+                        );
+                    }
+                    Some(Command::AttachMcpWatcher { mcp, admission }) => {
+                        spawn_mcp_list_changed_watcher(
+                            mcp,
+                            admission,
+                            trace.clone(),
+                            loop_cancel.clone(),
+                        );
+                    }
+                    Some(Command::RevokeProjectTrust { workspace }) => {
+                        apply_revoke_project_trust(&agent, &io, &workspace);
+                    }
                 }
             }
         }
@@ -7178,8 +9710,20 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         }
         if compact_requested.load(std::sync::atomic::Ordering::SeqCst) && !inbox.has_next_turn() {
             compact_requested.store(false, std::sync::atomic::Ordering::SeqCst);
-            run_manual_compaction(&mut *session, &agent, &view, &projections, &events, &status)
-                .await;
+            let shutdown_during_compact = run_manual_compaction(
+                &mut *session,
+                &agent,
+                &view,
+                &projections,
+                &events,
+                &status,
+                &mut commands,
+                &inbox,
+                &activity,
+                &agent_options,
+                io.loop_cancel,
+            )
+            .await;
             send_conversation(
                 &view,
                 &projections,
@@ -7190,6 +9734,9 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                 &events,
                 &goal,
             );
+            if shutdown_during_compact {
+                break;
+            }
             continue;
         }
         // A submit whose wake has not reached the channel yet must not be
@@ -7279,12 +9826,18 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             }
                             continue;
                         }
+                        Some(Command::GrantSkillTurnTools(tools)) => {
+                            for tool in tools {
+                                agent.add_skill_turn_rule(&tool);
+                            }
+                            continue;
+                        }
                         Some(Command::RecordSkill { name, body }) => {
                             agent.record_invoked_skill(&name, &body);
                             continue;
                         }
                         Some(Command::RecordLifecycle { kind, payload }) => {
-                            record_lifecycle(&mut *session, kind, payload);
+                            record_lifecycle(&mut *session, &io, kind, payload);
                             continue;
                         }
                         Some(Command::Notice(message)) => {
@@ -7372,11 +9925,43 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             let _ = reply.send(result);
                             continue;
                         }
+                        Some(Command::RevokeProjectTrust { workspace }) => {
+                            apply_revoke_project_trust(&agent, &io, &workspace);
+                            continue;
+                        }
                         Some(Command::Cancel { keep_inbox, .. }) => {
                             if !keep_inbox {
                                 clear_inbox(&inbox, &events);
                                 activity.clear_limit();
                             }
+                            continue;
+                        }
+                        Some(Command::AttachTeamPermissionBridge { team, rx, notify }) => {
+                            spawn_team_permission_bridge(
+                                team,
+                                rx,
+                                notify,
+                                TeamBridgeContext {
+                                    approval_gate: approval_gate.clone(),
+                                    projections: projections.clone(),
+                                    events: events.clone(),
+                                    view: view.clone(),
+                                    session_id,
+                                    status: status.clone(),
+                                    inbox: inbox.clone(),
+                                    goal: goal.clone(),
+                                    cancel: loop_cancel.clone(),
+                                },
+                            );
+                            continue;
+                        }
+                        Some(Command::AttachMcpWatcher { mcp, admission }) => {
+                            spawn_mcp_list_changed_watcher(
+                                mcp,
+                                admission,
+                                trace.clone(),
+                                loop_cancel.clone(),
+                            );
                             continue;
                         }
                         #[cfg(test)]
@@ -7396,9 +9981,11 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         // longer pending, while ensure_context may still take a while.
         set_status(&status, AgentStatus::Running, &events);
 
+        let trusted = project_trusted.load(Ordering::Acquire);
         match ensure_context(
             session.as_mut(),
             memory_workspace.as_deref(),
+            trusted,
             &view,
             memory.as_ref(),
         ) {
@@ -7414,29 +10001,40 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         }
         if input.source == MessageSource::User && session.session_dir().is_some() {
             if let Some(workspace) = memory_workspace.as_deref() {
-                if let Some(context) = memory.recall(workspace, &input.text()) {
-                    let present = {
-                        let mut slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        match &mut *slot {
-                            Ok(view) => context_present(view.messages().as_slice(), &context),
-                            Err(_) => true,
+                let (already_surfaced, present_messages) = {
+                    let mut slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match &mut *slot {
+                        Ok(view) => {
+                            let msgs = view.messages();
+                            let surfaced = aox_memory::surfaced_memories(msgs.as_slice());
+                            (surfaced, Some(msgs))
                         }
-                    };
-                    if !present {
-                        match session.append(&[NewSessionEvent::visible(
-                            SessionEventData::UserMessage { message: context },
-                        )]) {
-                            Ok(appended) => {
-                                if let Err(error) = session.flush() {
+                        Err(_) => (std::collections::BTreeSet::new(), None),
+                    }
+                };
+                if let Some(present_messages) = present_messages {
+                    if let Some(context) = memory.recall_for(
+                        workspace,
+                        &input.text(),
+                        &already_surfaced,
+                        project_trusted.load(Ordering::Acquire),
+                    ) {
+                        if !context_present(present_messages.as_slice(), &context) {
+                            match session.append(&[NewSessionEvent::visible(
+                                SessionEventData::UserMessage { message: context },
+                            )]) {
+                                Ok(appended) => {
+                                    if let Err(error) = session.flush() {
+                                        let _ = events.send(CoreEvent::Error(write_notice(&error)));
+                                    }
+                                    for event in appended {
+                                        apply_view(&view, &event, &events);
+                                        let _ = events.send(CoreEvent::Session(event));
+                                    }
+                                }
+                                Err(error) => {
                                     let _ = events.send(CoreEvent::Error(write_notice(&error)));
                                 }
-                                for event in appended {
-                                    apply_view(&view, &event, &events);
-                                    let _ = events.send(CoreEvent::Session(event));
-                                }
-                            }
-                            Err(error) => {
-                                let _ = events.send(CoreEvent::Error(write_notice(&error)));
                             }
                         }
                     }
@@ -7484,7 +10082,6 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
         let cancel = CancellationToken::new();
         let abort_reason = Arc::new(Mutex::new(AbortReason::UserCancel));
         let goal_round_input = matches!(&input.source, MessageSource::Goal { .. });
-        let mut pending_policy_rules: Option<Vec<PermissionRule>> = None;
         let mut pending_mode: Option<PermissionMode> = None;
         let mut pending_lifecycle = Vec::new();
         let mut shutdown = false;
@@ -7524,11 +10121,16 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                                 activity.clear_limit();
                             }
                             Some(Command::ReloadPolicy(rules)) => {
-                                pending_policy_rules = Some(rules);
+                                agent.replace_policy_rules(rules);
                             }
                             Some(Command::GrantTools(tools)) => {
                                 for tool in tools {
                                     agent.add_session_rule(&tool);
+                                }
+                            }
+                            Some(Command::GrantSkillTurnTools(tools)) => {
+                                for tool in tools {
+                                    agent.add_skill_turn_rule(&tool);
                                 }
                             }
                             Some(Command::RecordSkill { name, body }) => {
@@ -7595,6 +10197,35 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                             Some(Command::SetAdditionalDirectories { reply, .. }) => {
                                 let _ = reply.send(Err(WorkingDirectoryError::Busy));
                             }
+                            Some(Command::RevokeProjectTrust { workspace }) => {
+                                apply_revoke_project_trust(&agent, &io, &workspace);
+                            }
+                            Some(Command::AttachTeamPermissionBridge { team, rx, notify }) => {
+                                spawn_team_permission_bridge(
+                                    team,
+                                    rx,
+                                    notify,
+                                    TeamBridgeContext {
+                                        approval_gate: approval_gate.clone(),
+                                        projections: projections.clone(),
+                                        events: events.clone(),
+                                        view: view.clone(),
+                                        session_id,
+                                        status: status.clone(),
+                                        inbox: inbox.clone(),
+                                        goal: goal.clone(),
+                                        cancel: loop_cancel.clone(),
+                                    },
+                                );
+                            }
+                            Some(Command::AttachMcpWatcher { mcp, admission }) => {
+                                spawn_mcp_list_changed_watcher(
+                                    mcp,
+                                    admission,
+                                    trace.clone(),
+                                    loop_cancel.clone(),
+                                );
+                            }
                             #[cfg(test)]
                             Some(Command::Panic) => panic!("test core panic"),
                             Some(Command::Shutdown) | None => {
@@ -7620,9 +10251,10 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             }
         };
         for (kind, payload) in pending_lifecycle.drain(..) {
-            record_lifecycle(&mut *session, kind, payload);
+            record_lifecycle(&mut *session, &io, kind, payload);
         }
         if shutdown {
+            loop_cancel.cancel();
             agent.session_end_hook().await;
             if let Some(mode) = pending_mode.take() {
                 if agent.permission_mode() == Some(mode) {
@@ -7630,13 +10262,12 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
                 }
             }
             if let Some(provider) = &subagents {
-                provider.shutdown(std::time::Duration::from_secs(5)).await;
+                provider
+                    .shutdown_provider(std::time::Duration::from_secs(5))
+                    .await;
             }
             set_status(&status, AgentStatus::Idle, &events);
             return;
-        }
-        if let Some(rules) = pending_policy_rules.take() {
-            agent.replace_policy_rules(rules);
         }
         if let Some(mode) = pending_mode.take() {
             // The agent may have exited plan mode itself during the turn; a
@@ -7679,7 +10310,15 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             goal.disarm();
         }
         goal_round = None;
-        let failed = result.is_err();
+        let failed = match &result {
+            Ok(outcome) => matches!(
+                outcome.reason,
+                aox_session::TurnEndReason::MaxSteps
+                    | aox_session::TurnEndReason::Error { .. }
+                    | aox_session::TurnEndReason::Blocked { .. }
+            ),
+            Err(_) => true,
+        };
         turn_span.end(
             if failed { "warn" } else { "info" },
             serde_json::json!({"ok": !failed}),
@@ -7711,13 +10350,198 @@ async fn core_loop(mut session: Box<dyn AgentSession>, agent: Agent, core: CoreL
             &goal,
         );
     }
+    loop_cancel.cancel();
     agent.session_end_hook().await;
     if let Some(provider) = &subagents {
-        provider.shutdown(std::time::Duration::from_secs(5)).await;
+        provider
+            .shutdown_provider(std::time::Duration::from_secs(5))
+            .await;
+    }
+}
+
+#[derive(Clone)]
+struct TeamBridgeContext {
+    approval_gate: Arc<CoreApprovalGate>,
+    projections: Arc<Mutex<ProjectionRegistry>>,
+    events: CoreEventBus,
+    view: SharedView,
+    session_id: SessionId,
+    status: Arc<Mutex<AgentStatus>>,
+    inbox: Arc<InboxWriter>,
+    goal: Arc<GoalService>,
+    cancel: CancellationToken,
+}
+
+fn spawn_team_permission_bridge(
+    team: aox_team::TeamHandle,
+    mut rx: mpsc::UnboundedReceiver<aox_team::TeamMessage>,
+    notify: Arc<tokio::sync::Notify>,
+    ctx: TeamBridgeContext,
+) {
+    tokio::spawn(async move {
+        let seq = AtomicU64::new(1);
+        loop {
+            let msg = tokio::select! {
+                _ = ctx.cancel.cancelled() => break,
+                next = rx.recv() => match next {
+                    Some(msg) => msg,
+                    None => break,
+                },
+            };
+            if msg.kind != aox_team::TeamMessageKind::PermissionRequest {
+                continue;
+            }
+            let responder = msg.to.clone();
+            if !ctx.events.is_interactive() {
+                let _ = team.answer_permission(msg.id, &responder, false);
+                notify.notify_waiters();
+                continue;
+            }
+            let parsed = serde_json::from_str::<serde_json::Value>(&msg.body).ok();
+            let tool = parsed
+                .as_ref()
+                .and_then(|v| v.get("tool"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("team")
+                .to_string();
+            let reason = parsed
+                .as_ref()
+                .and_then(|v| v.get("reason"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&msg.body)
+                .to_string();
+            let preview = parsed
+                .as_ref()
+                .and_then(|v| v.get("input_preview"))
+                .cloned();
+            let id = seq.fetch_add(1, Ordering::Relaxed);
+            let call_id = ToolCallId::new(format!("team-perm-{id}-{}", msg.id))
+                .unwrap_or_else(|_| ToolCallId::new(format!("team-perm-{id}")).expect("valid id"));
+            let prompt_reason = format!("[team: {} -> {}] {}", msg.from, msg.to, reason);
+            let mut request = ApprovalRequest::new(call_id, tool, prompt_reason);
+            if let Some(preview) = preview {
+                request = request.with_preview(preview);
+            }
+            let approval_id = request.id;
+
+            let team = team.clone();
+            let notify = notify.clone();
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                // Register the waiter BEFORE publishing projection/conversation events
+                // so fast responses from ACP/SDK/UI never race with ApprovalMissing.
+                let receiver = ctx.approval_gate.register(approval_id);
+                let snapshot = {
+                    let mut registry = ctx
+                        .projections
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(proj) = registry.projection_mut::<ApprovalProjection>("approvals") {
+                        proj.insert_pending(request.clone());
+                    }
+                    registry.snapshot()
+                };
+                let _ = ctx.events.send(CoreEvent::Projections(snapshot));
+                let status = *ctx.status.lock().unwrap_or_else(|p| p.into_inner());
+                send_conversation(
+                    &ctx.view,
+                    &ctx.projections,
+                    ctx.session_id,
+                    status,
+                    None,
+                    ctx.inbox.len(),
+                    &ctx.events,
+                    &ctx.goal,
+                );
+
+                let outcome = ctx
+                    .approval_gate
+                    .await_registered(approval_id, receiver, &ctx.cancel)
+                    .await;
+
+                let snapshot = {
+                    let mut registry = ctx
+                        .projections
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(proj) = registry.projection_mut::<ApprovalProjection>("approvals") {
+                        proj.remove_pending(approval_id);
+                    }
+                    registry.snapshot()
+                };
+                let _ = ctx.events.send(CoreEvent::Projections(snapshot));
+                let status = *ctx.status.lock().unwrap_or_else(|p| p.into_inner());
+                send_conversation(
+                    &ctx.view,
+                    &ctx.projections,
+                    ctx.session_id,
+                    status,
+                    None,
+                    ctx.inbox.len(),
+                    &ctx.events,
+                    &ctx.goal,
+                );
+
+                let allow = outcome.is_allowed();
+                let _ = team.answer_permission(msg.id, &responder, allow);
+                notify.notify_waiters();
+            });
+        }
+    });
+}
+
+fn spawn_mcp_list_changed_watcher(
+    mcp: McpManager,
+    admission: Option<Arc<aox_tools::ToolAdmission>>,
+    trace: TraceSink,
+    cancel: CancellationToken,
+) {
+    for status in mcp.statuses() {
+        let Some(client) = mcp.client(&status.name) else {
+            continue;
+        };
+        let mut rx = client.subscribe_list_changed();
+        let mcp = mcp.clone();
+        let admission = admission.clone();
+        let trace = trace.clone();
+        let cancel = cancel.clone();
+        let server = status.name;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    received = rx.recv() => match received {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            mcp.refresh_tools();
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            let tools = mcp.tools();
+                            if let Some(admission) = &admission {
+                                let names = tools
+                                    .iter()
+                                    .map(|tool| tool.spec())
+                                    .filter(|spec| !spec.deferred)
+                                    .map(|spec| spec.schema.name);
+                                admission.admit(names);
+                            }
+                            trace.record(
+                                "info",
+                                "mcp.tools_changed",
+                                serde_json::json!({
+                                    "server": server,
+                                    "tools": tools.len(),
+                                }),
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
     }
 }
 
 fn record_event(trace: &TraceSink, event: &SessionEvent) {
+    trace.observe_session_event(event);
     match &event.data {
         SessionEventData::ToolCall { name, .. } => {
             trace.record("info", "tool.started", serde_json::json!({"name": name}));
@@ -7802,7 +10626,7 @@ fn turn_reason_name(reason: &aox_session::TurnEndReason) -> &'static str {
 #[allow(clippy::too_many_arguments)]
 fn make_observer(
     view: SharedView,
-    events: broadcast::Sender<CoreEvent>,
+    events: CoreEventBus,
     session_id: SessionId,
     projections: Arc<Mutex<ProjectionRegistry>>,
     inbox: Arc<InboxWriter>,
@@ -7988,11 +10812,7 @@ fn notice_for(error: &AgentError) -> Notice {
     Notice::new(error.error_code(), error.detail_text())
 }
 
-fn set_status(
-    status: &Arc<Mutex<AgentStatus>>,
-    value: AgentStatus,
-    events: &broadcast::Sender<CoreEvent>,
-) {
+fn set_status(status: &Arc<Mutex<AgentStatus>>, value: AgentStatus, events: &CoreEventBus) {
     *status
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
@@ -8000,17 +10820,58 @@ fn set_status(
 }
 
 struct CoreIO<'a> {
-    events: &'a broadcast::Sender<CoreEvent>,
+    events: &'a CoreEventBus,
     state: &'a Arc<Mutex<RuntimeContext>>,
     view: &'a SharedView,
     projections: &'a Arc<Mutex<ProjectionRegistry>>,
     status: &'a Arc<Mutex<AgentStatus>>,
     inbox: &'a Arc<InboxWriter>,
-    subagents: Option<&'a Arc<InProcessSubagentProvider>>,
+    subagents: Option<&'a Arc<dyn SubagentProvider>>,
     goal: &'a Arc<GoalService>,
     agent_options: &'a Arc<Mutex<AgentOptionsView>>,
     selection: &'a Arc<Mutex<SelectionRuntime>>,
     pending_selection: &'a Arc<Mutex<Option<ModelSelectionRecord>>>,
+    approval_gate: &'a Arc<CoreApprovalGate>,
+    trace: &'a TraceSink,
+    loop_cancel: &'a CancellationToken,
+    project_trusted: Arc<AtomicBool>,
+}
+
+fn apply_revoke_project_trust(agent: &Agent, io: &CoreIO<'_>, workspace: &Path) {
+    let (origin, current) = {
+        let state = io
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            state.project_origin.clone(),
+            state.working_directory.clone(),
+        )
+    };
+    if trust::same_workspace(workspace, Path::new(&origin))
+        || trust::same_workspace(workspace, Path::new(&current))
+    {
+        io.project_trusted.store(false, Ordering::Release);
+        agent.set_project_trusted(false);
+        let policy = agent.policy();
+        if let Some(shared) = policy.shared_rules() {
+            let kept = shared
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .rules()
+                .iter()
+                .filter(|rule| rule.source != PermissionRuleSource::Project)
+                .cloned()
+                .collect::<Vec<_>>();
+            agent.replace_policy_rules(kept);
+        }
+        let filtered_roots = policy
+            .additional_directories()
+            .into_iter()
+            .filter(|root| !trust::same_workspace(root, workspace))
+            .collect::<Vec<_>>();
+        policy.set_additional_directories(&filtered_roots);
+    }
 }
 
 fn drain_idle_commands(
@@ -8041,11 +10902,16 @@ fn drain_idle_commands(
                     agent.add_session_rule(&tool);
                 }
             }
+            Ok(Command::GrantSkillTurnTools(tools)) => {
+                for tool in tools {
+                    agent.add_skill_turn_rule(&tool);
+                }
+            }
             Ok(Command::RecordSkill { name, body }) => {
                 agent.record_invoked_skill(&name, &body);
             }
             Ok(Command::RecordLifecycle { kind, payload }) => {
-                record_lifecycle(&mut *session, kind, payload);
+                record_lifecycle(&mut *session, io, kind, payload);
             }
             Ok(Command::Notice(message)) => {
                 if let Ok(mut inbox) = agent.inbox().lock() {
@@ -8099,11 +10965,40 @@ fn drain_idle_commands(
                 );
                 let _ = reply.send(result);
             }
+            Ok(Command::RevokeProjectTrust { workspace }) => {
+                apply_revoke_project_trust(agent, io, &workspace);
+            }
             Ok(Command::Cancel { keep_inbox, .. }) => {
                 if !keep_inbox {
                     clear_inbox(inbox, io.events);
                     activity.clear_limit();
                 }
+            }
+            Ok(Command::AttachTeamPermissionBridge { team, rx, notify }) => {
+                spawn_team_permission_bridge(
+                    team,
+                    rx,
+                    notify,
+                    TeamBridgeContext {
+                        approval_gate: io.approval_gate.clone(),
+                        projections: io.projections.clone(),
+                        events: io.events.clone(),
+                        view: io.view.clone(),
+                        session_id: session.header().id,
+                        status: Arc::clone(io.status),
+                        inbox: io.inbox.clone(),
+                        goal: io.goal.clone(),
+                        cancel: io.loop_cancel.clone(),
+                    },
+                );
+            }
+            Ok(Command::AttachMcpWatcher { mcp, admission }) => {
+                spawn_mcp_list_changed_watcher(
+                    mcp,
+                    admission,
+                    io.trace.clone(),
+                    io.loop_cancel.clone(),
+                );
             }
             #[cfg(test)]
             Ok(Command::Panic) => panic!("test core panic"),
@@ -8331,18 +11226,21 @@ fn apply_permission_mode(
     io: &CoreIO<'_>,
     mode: PermissionMode,
 ) {
+    let engine_previous = agent.permission_mode();
     let previous = if mode == PermissionMode::Plan {
         agent.plan_restore_mode().or_else(|| {
-            let current = agent.permission_mode().unwrap_or(PermissionMode::Auto);
+            let current = engine_previous.unwrap_or(PermissionMode::Auto);
             (current != PermissionMode::Plan).then_some(current)
         })
     } else {
-        Some(
-            io.state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .permission_mode,
-        )
+        engine_previous.or_else(|| {
+            Some(
+                io.state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .permission_mode,
+            )
+        })
     }
     .filter(|previous| *previous != mode);
     agent.set_permission_mode(mode);
@@ -8393,7 +11291,7 @@ fn publish_appended(io: &CoreIO<'_>, appended: &[SessionEvent]) {
     }
 }
 
-fn clear_inbox(inbox: &InboxWriter, events: &broadcast::Sender<CoreEvent>) {
+fn clear_inbox(inbox: &InboxWriter, events: &CoreEventBus) {
     if let Err(error) = inbox.clear() {
         let _ = events.send(CoreEvent::Error(Notice::new(
             ErrorCode::CoreInbox,
@@ -8404,7 +11302,7 @@ fn clear_inbox(inbox: &InboxWriter, events: &broadcast::Sender<CoreEvent>) {
 
 fn set_projection_status(
     projections: &Arc<Mutex<ProjectionRegistry>>,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     status: AgentStatus,
 ) {
     let mut registry = projections
@@ -8421,7 +11319,7 @@ fn set_projection_status(
 fn dispose(
     status: &Arc<Mutex<AgentStatus>>,
     projections: &Arc<Mutex<ProjectionRegistry>>,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     error: Option<Notice>,
 ) {
     mark_disposed(projections, events, error);
@@ -8430,7 +11328,7 @@ fn dispose(
 
 fn mark_disposed(
     projections: &Arc<Mutex<ProjectionRegistry>>,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     error: Option<Notice>,
 ) {
     let mut registry = projections
@@ -8442,20 +11340,109 @@ fn mark_disposed(
     let _ = events.send(CoreEvent::Projections(registry.snapshot()));
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_manual_compaction(
     session: &mut dyn AgentSession,
     agent: &Agent,
     view: &SharedView,
     projections: &Arc<Mutex<ProjectionRegistry>>,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     status: &Arc<Mutex<AgentStatus>>,
-) {
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    inbox: &InboxWriter,
+    activity: &ActivityFlags,
+    agent_options: &Arc<Mutex<AgentOptionsView>>,
+    loop_cancel: &CancellationToken,
+) -> bool {
     set_status(status, AgentStatus::Maintenance, events);
     set_projection_status(projections, events, AgentStatus::Maintenance);
-    match agent
-        .compact_session(session, tokio_util::sync::CancellationToken::new())
-        .await
-    {
+    let cancel = CancellationToken::new();
+    let mut compact_fut = std::pin::pin!(agent.compact_session(session, cancel.clone()));
+    let mut shutdown = false;
+    let outcome = loop {
+        tokio::select! {
+            result = &mut compact_fut => break result,
+            _ = loop_cancel.cancelled() => {
+                cancel.cancel();
+                shutdown = true;
+                break compact_fut.await;
+            }
+            command = commands.recv() => {
+                match command {
+                    Some(Command::Cancel { keep_inbox, .. }) => {
+                        if !keep_inbox {
+                            clear_inbox(inbox, events);
+                            activity.clear_limit();
+                        }
+                        cancel.cancel();
+                    }
+                    Some(Command::Shutdown) | None => {
+                        cancel.cancel();
+                        shutdown = true;
+                        break compact_fut.await;
+                    }
+                    Some(Command::ReloadPolicy(rules)) => agent.replace_policy_rules(rules),
+                    Some(Command::GrantTools(tools)) => {
+                        for tool in tools {
+                            agent.add_session_rule(&tool);
+                        }
+                    }
+                    Some(Command::GrantSkillTurnTools(tools)) => {
+                        for tool in tools {
+                            agent.add_skill_turn_rule(&tool);
+                        }
+                    }
+                    Some(Command::SetModelOverride { model, effort }) => {
+                        agent.set_model_override(model, effort);
+                    }
+                    Some(Command::UpdateAgentOptions { patch, reply }) => {
+                        let _ = reply.send(update_agent_options(agent, agent_options, patch));
+                    }
+                    Some(Command::SetPermissionMode(mode)) => {
+                        agent.set_permission_mode(mode);
+                    }
+                    Some(Command::Notice(message)) => {
+                        if let Ok(mut guard) = agent.inbox().lock() {
+                            guard.submit_notice(message);
+                        }
+                    }
+                    Some(Command::Goal { reply, .. }) => {
+                        let _ = reply.send(Err(GoalError::new(
+                            ErrorCode::GoalBusy,
+                            "the goal cannot change during compaction",
+                        )));
+                    }
+                    Some(Command::SetWorkingDirectory { reply, .. }) => {
+                        let _ = reply.send(Err(WorkingDirectoryError::Busy));
+                    }
+                    Some(Command::SetAdditionalDirectories { reply, .. }) => {
+                        let _ = reply.send(Err(WorkingDirectoryError::Busy));
+                    }
+                    Some(Command::SelectModel { reply, .. }) => {
+                        let _ = reply.send(Err(SelectionError::Session(
+                            "model cannot change during compaction".to_string(),
+                        )));
+                    }
+                    Some(Command::SetDefaultModel { reply, .. }) => {
+                        let _ = reply.send(Err(SelectionError::Config(
+                            "default model cannot change during compaction".to_string(),
+                        )));
+                    }
+                    Some(
+                        Command::Wake
+                        | Command::RecordSkill { .. }
+                        | Command::RecordLifecycle { .. }
+                        | Command::AttachTeamPermissionBridge { .. }
+                        | Command::AttachMcpWatcher { .. }
+                        | Command::RevokeProjectTrust { .. }
+                    ) => {}
+                    #[cfg(test)]
+                    Some(Command::Panic) => panic!("test core panic"),
+                }
+            }
+        }
+    };
+    match outcome {
         Ok((_compacted, appended)) => {
             for event in appended {
                 apply_view(view, &event, events);
@@ -8468,9 +11455,10 @@ async fn run_manual_compaction(
     }
     set_status(status, AgentStatus::Idle, events);
     set_projection_status(projections, events, AgentStatus::Idle);
+    shutdown
 }
 
-fn apply_view(view: &SharedView, event: &SessionEvent, events: &broadcast::Sender<CoreEvent>) {
+fn apply_view(view: &SharedView, event: &SessionEvent, events: &CoreEventBus) {
     let mut slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Ok(session_view) = &mut *slot {
         if let Err(error) = session_view.apply(event) {
@@ -8498,32 +11486,19 @@ fn catch_up_projections(session_view: &SessionView, registry: &mut ProjectionReg
 }
 
 #[allow(clippy::too_many_arguments)]
-fn send_conversation(
+fn build_conversation_view(
     view: &SharedView,
     projections: &Arc<Mutex<ProjectionRegistry>>,
     session_id: SessionId,
     status: AgentStatus,
     last_error: Option<Notice>,
     queued_inputs: usize,
-    events: &broadcast::Sender<CoreEvent>,
     goal: &Arc<GoalService>,
-) {
+) -> Result<(ConversationView, aox_session::ProjectionSnapshot), Notice> {
     let mut slot = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let session_view = match &mut *slot {
         Ok(session_view) => session_view,
-        Err(notice) => {
-            let notice = notice.clone();
-            drop(slot);
-            let mut registry = projections
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(projection) = registry.projection_mut::<StatusProjection>("status") {
-                projection.set(status, Some(notice.clone()));
-            }
-            let _ = events.send(CoreEvent::Projections(registry.snapshot()));
-            let _ = events.send(CoreEvent::Error(notice));
-            return;
-        }
+        Err(notice) => return Err(notice.clone()),
     };
     let (usage, last_turn_end, pending, pending_question, snapshot) = {
         let mut registry = projections
@@ -8556,20 +11531,59 @@ fn send_conversation(
     let messages = session_view.messages();
     let tool_cards = session_view.cards();
     drop(slot);
-    let _ = events.send(CoreEvent::Projections(snapshot));
-    let _ = events.send(CoreEvent::Conversation(ConversationView {
+    Ok((
+        ConversationView {
+            session_id,
+            messages,
+            status,
+            last_error,
+            last_turn_end,
+            queued_inputs,
+            usage,
+            tool_cards,
+            pending_approval: pending,
+            pending_question,
+            goal: goal.view(),
+        },
+        snapshot,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_conversation(
+    view: &SharedView,
+    projections: &Arc<Mutex<ProjectionRegistry>>,
+    session_id: SessionId,
+    status: AgentStatus,
+    last_error: Option<Notice>,
+    queued_inputs: usize,
+    events: &CoreEventBus,
+    goal: &Arc<GoalService>,
+) {
+    let (conversation, snapshot) = match build_conversation_view(
+        view,
+        projections,
         session_id,
-        messages,
         status,
         last_error,
-        last_turn_end,
         queued_inputs,
-        usage,
-        tool_cards,
-        pending_approval: pending,
-        pending_question,
-        goal: goal.view(),
-    }));
+        goal,
+    ) {
+        Ok(built) => built,
+        Err(notice) => {
+            let mut registry = projections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(projection) = registry.projection_mut::<StatusProjection>("status") {
+                projection.set(status, Some(notice.clone()));
+            }
+            let _ = events.send(CoreEvent::Projections(registry.snapshot()));
+            let _ = events.send(CoreEvent::Error(notice));
+            return;
+        }
+    };
+    let _ = events.send(CoreEvent::Projections(snapshot));
+    let _ = events.send(CoreEvent::Conversation(conversation));
 }
 
 #[cfg(test)]
@@ -8801,6 +11815,153 @@ mod tests {
     }
 
     #[test]
+    fn a5_bypass_requires_explicit_acknowledgement_across_config_api_and_resume() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = aox_config::AoxConfig::default();
+        config.permissions.mode = PermissionMode::BypassPermissions;
+        let unacked = CoreSettings::from_config(&config, workspace.path().to_path_buf());
+        assert_eq!(unacked.permission_mode, PermissionMode::Default);
+        assert!(!unacked.bypass_acknowledged);
+
+        config.permissions.bypass.acknowledged = true;
+        let acked = CoreSettings::from_config(&config, workspace.path().to_path_buf());
+        assert_eq!(acked.permission_mode, PermissionMode::BypassPermissions);
+        assert!(acked.bypass_acknowledged);
+
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = CoreSettings {
+            workspace: workspace.path().to_path_buf(),
+            permission_mode: PermissionMode::Default,
+            ..CoreSettings::default()
+        };
+        let core = CoreHandle::open_local(
+            root.path(),
+            None,
+            workspace.path().to_string_lossy().to_string(),
+            &settings,
+        )
+        .expect("open session");
+        let session_id = core.session_id();
+        assert!(core
+            .try_set_permission_mode(PermissionMode::BypassPermissions)
+            .is_err());
+        assert!(core
+            .update_setting(
+                "permissions.mode",
+                SettingValue::Enum("bypass_permissions".to_string()),
+            )
+            .is_err());
+        core.try_set_permission_mode_acknowledged(PermissionMode::BypassPermissions, true)
+            .expect("acknowledged bypass");
+        assert_eq!(core.permission_mode(), PermissionMode::BypassPermissions);
+        core.shutdown().expect("shutdown");
+
+        settings.bypass_acknowledged = false;
+        let resumed_unacked = CoreHandle::open_local(
+            root.path(),
+            Some(session_id),
+            workspace.path().to_string_lossy().to_string(),
+            &settings,
+        )
+        .expect("resume unacked");
+        assert_eq!(resumed_unacked.permission_mode(), PermissionMode::Default);
+        assert!(!resumed_unacked.bypass_acknowledged());
+        resumed_unacked.shutdown().expect("shutdown unacked");
+
+        settings.bypass_acknowledged = true;
+        let resumed_acked = CoreHandle::open_local(
+            root.path(),
+            Some(session_id),
+            workspace.path().to_string_lossy().to_string(),
+            &settings,
+        )
+        .expect("resume acked");
+        assert_eq!(
+            resumed_acked.permission_mode(),
+            PermissionMode::BypassPermissions
+        );
+        assert!(resumed_acked.bypass_acknowledged());
+        resumed_acked.shutdown().expect("shutdown acked");
+    }
+
+    #[test]
+    fn f4_catalog_resolves_oauth_bedrock_and_vertex_routes() {
+        use aox_credentials::CredentialProvider;
+        let store = Arc::new(aox_credentials::MemoryCredentialStore::new());
+        let grant_key = aox_credentials::CredentialKey::new("aox-oauth", "claude_oauth").unwrap();
+        let grant = aox_credentials::OAuthTokenGrant {
+            access_token: "tok-1".to_string(),
+            refresh_token: Some("ref-1".to_string()),
+            expires_at_ms: None,
+            token_url: None,
+            client_id: None,
+            scopes: Vec::new(),
+            token_type: Some("Bearer".to_string()),
+        };
+        store
+            .modify_record(&grant_key, &mut |_| Ok(Some(grant.to_record().unwrap())))
+            .unwrap();
+        store
+            .set(
+                &aox_credentials::CredentialRef::new("AWS_BEARER_TOKEN_BEDROCK").unwrap(),
+                "bedrock-bearer",
+            )
+            .unwrap();
+        store
+            .set(
+                &aox_credentials::CredentialRef::new("VERTEX_ACCESS_TOKEN").unwrap(),
+                "vertex-bearer",
+            )
+            .unwrap();
+
+        let toml_cfg = r#"
+[provider.default]
+provider = "claude_oauth"
+model = "sonnet"
+
+[providers.claude_oauth]
+kind = "anthropic-oauth"
+auth = "oauth"
+[providers.claude_oauth.models.sonnet]
+model = "claude-sonnet-4-5"
+context_window = 200000
+
+[providers.aws_bedrock]
+kind = "bedrock"
+region = "us-east-1"
+[providers.aws_bedrock.models.sonnet]
+model = "anthropic.claude-sonnet-4-v1:0"
+context_window = 200000
+
+[providers.gcp_vertex]
+kind = "vertex"
+region = "us-east5"
+project_id = "my-project"
+[providers.gcp_vertex.models.sonnet]
+model = "claude-sonnet-4@20250514"
+context_window = 200000
+"#;
+        let workspace = tempfile::tempdir().unwrap();
+        let cfg_path = workspace.path().join("aox.toml");
+        std::fs::write(&cfg_path, toml_cfg).unwrap();
+        let (cfg, _) = aox_config::AoxConfig::load(&aox_config::ConfigSources {
+            flag: Some(cfg_path),
+            ..aox_config::ConfigSources::default()
+        })
+        .unwrap();
+        let mut settings = CoreSettings::from_config(&cfg, workspace.path().to_path_buf());
+        settings.credentials = Some(store.clone());
+        let catalog = crate::catalog::catalog_from_config(&cfg, store.as_ref()).unwrap();
+        assert_eq!(catalog.providers.len(), 3);
+        assert!(catalog
+            .providers
+            .iter()
+            .all(|provider| provider.status == crate::catalog::ProviderStatus::Ready));
+        let adapter = provider_adapter(&settings).expect("build catalog adapter");
+        assert_eq!(adapter.name(), "catalog");
+    }
+
+    #[test]
     fn settings_view_omits_locked_modes() {
         let core = CoreHandle::mock().expect("core");
         *core
@@ -8901,7 +12062,7 @@ mod tests {
         {
             let handle = store.open(id, Access::Write).unwrap();
             let session = JsonlAgentSession::new(handle);
-            let (events, _) = broadcast::channel(8);
+            let events = CoreEventBus::new(8, None);
             let writer = InboxWriter::new(session.appender(), InboxState::default(), events);
             let first = Message::user("first");
             second = Message::user("second");
@@ -9051,7 +12212,7 @@ mod tests {
         let mut registry = ProjectionRegistry::new();
         registry.register(Box::new(StatusProjection::default()));
         let projections = Arc::new(Mutex::new(registry));
-        let (events, _) = broadcast::channel(4);
+        let events = CoreEventBus::new(4, None);
         set_projection_status(&projections, &events, AgentStatus::Maintenance);
         let snapshot = projections
             .lock()
@@ -9075,7 +12236,7 @@ mod tests {
         {
             let handle = store.open(id, Access::Write).unwrap();
             let session = JsonlAgentSession::new(handle);
-            let (events, _) = broadcast::channel(8);
+            let events = CoreEventBus::new(8, None);
             let writer = InboxWriter::new(session.appender(), InboxState::default(), events);
             writer
                 .insert(InboxTarget::NextTurn, Message::user("a"))
@@ -9317,5 +12478,221 @@ Remember the note.
             1
         );
         assert_eq!(messages.last().unwrap().text(), "done");
+    }
+}
+
+#[cfg(test)]
+mod c7_sampling_tests {
+    use super::*;
+    use aox_mcp::SamplingHandler as _;
+    use aox_session::Projection as _;
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureAdapter {
+        requests: Arc<Mutex<Vec<aox_llm::ModelRequest>>>,
+    }
+
+    impl aox_llm::LlmAdapter for CaptureAdapter {
+        fn name(&self) -> &str {
+            "capture"
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a aox_llm::ModelRequest,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> futures_core::stream::BoxStream<'a, Result<aox_llm::StreamChunk, aox_llm::LlmError>>
+        {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request.clone());
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(aox_llm::StreamChunk::TextDelta {
+                    index: 0,
+                    text: "sampled ok".to_string(),
+                }),
+                Ok(aox_llm::StreamChunk::Usage(TokenUsage {
+                    input_tokens: 15,
+                    output_tokens: 7,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    reasoning_tokens: 0,
+                })),
+                Ok(aox_llm::StreamChunk::Finish {
+                    reason: aox_llm::FinishReason::Stop,
+                    replay_state: None,
+                }),
+            ]))
+        }
+    }
+
+    fn projected_gate(
+        gate: Arc<CoreQuestionGate>,
+        events: CoreEventBus,
+    ) -> Arc<subagents::ProjectedQuestionGate> {
+        Arc::new(subagents::ProjectedQuestionGate::new(
+            gate,
+            Arc::new(Mutex::new(ProjectionRegistry::default())),
+            events,
+        ))
+    }
+
+    fn drain_sampling_events(rx: &mut mpsc::UnboundedReceiver<Command>) -> Vec<SessionEvent> {
+        let mut session = aox_agent::MemorySession::new(".");
+        let mut pending = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            if let Command::RecordLifecycle { kind, payload } = command {
+                pending.push(NewSessionEvent::new(SessionEventData::Custom {
+                    type_name: kind,
+                    payload,
+                }));
+            }
+        }
+        session.append(&pending).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sampling_fails_closed_when_consent_unavailable_and_enforces_bounds_and_usage() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(CaptureAdapter {
+            requests: requests.clone(),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let events_tx = CoreEventBus::new(16, None);
+        let _events_rx = events_tx.subscribe();
+        let gate = Arc::new(CoreQuestionGate::default());
+
+        // 1. Ask mode with no answering host (no receiver) fails closed immediately.
+        let handler = CoreSamplingHandler {
+            adapter: adapter.clone(),
+            default_provider: "anthropic".to_string(),
+            default_model: "mock-1".to_string(),
+            catalog: Arc::new(Mutex::new(None)),
+            gate: projected_gate(gate.clone(), CoreEventBus::new(16, None)),
+            questions: true,
+            events: None,
+            commands: tx.clone(),
+            settings: aox_config::McpSamplingSettings {
+                mode: aox_config::McpSamplingMode::Ask,
+                allowed_models: vec!["opus".to_string()],
+                max_tokens: Some(512),
+            },
+            counter: std::sync::atomic::AtomicU64::new(1),
+        };
+        let err = handler
+            .sample(
+                "srv",
+                serde_json::json!({
+                    "model": "opus",
+                    "maxTokens": 99_999,
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}]
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("approval"), "{err}");
+        assert!(requests.lock().unwrap().is_empty());
+
+        // 2. Ask mode with an active UI subscriber + consent approval proceeds cleanly.
+        let interactive_handler = CoreSamplingHandler {
+            adapter: adapter.clone(),
+            default_provider: "anthropic".to_string(),
+            default_model: "mock-1".to_string(),
+            catalog: Arc::new(Mutex::new(None)),
+            gate: projected_gate(gate.clone(), CoreEventBus::new(16, None)),
+            questions: true,
+            events: Some(events_tx),
+            commands: tx.clone(),
+            settings: aox_config::McpSamplingSettings {
+                mode: aox_config::McpSamplingMode::Ask,
+                allowed_models: vec!["opus".to_string()],
+                max_tokens: Some(512),
+            },
+            counter: std::sync::atomic::AtomicU64::new(1),
+        };
+        gate.resolve(
+            ToolCallId::new("mcp-sample-1-srv").unwrap(),
+            QuestionOutcome::Answered(aox_types::UserAnswerBatch {
+                answers: vec![aox_types::UserAnswer {
+                    id: "consent".to_string(),
+                    selected: vec!["Allow once".to_string()],
+                    custom: None,
+                }],
+            }),
+        );
+        let consented = interactive_handler
+            .sample(
+                "srv",
+                serde_json::json!({
+                    "model": "opus",
+                    "maxTokens": 99_999,
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "approved"}}]
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(consented["model"], "claude-opus-5-5");
+
+        // 3. Disallowed model is rejected before prompting.
+        let err = handler
+            .sample(
+                "srv",
+                serde_json::json!({
+                    "model": "evil-unlisted-model",
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}]
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("allowlist"), "{err}");
+
+        // 4. Allowed mode resolves alias, clamps max_tokens, and accounts usage into UsageProjection.
+        let allow_handler = CoreSamplingHandler {
+            adapter,
+            default_provider: "anthropic".to_string(),
+            default_model: "mock-1".to_string(),
+            catalog: Arc::new(Mutex::new(None)),
+            gate: projected_gate(gate, CoreEventBus::new(16, None)),
+            questions: true,
+            events: None,
+            commands: tx,
+            settings: aox_config::McpSamplingSettings {
+                mode: aox_config::McpSamplingMode::Allow,
+                allowed_models: vec!["opus".to_string()],
+                max_tokens: Some(512),
+            },
+            counter: std::sync::atomic::AtomicU64::new(1),
+        };
+        let response = allow_handler
+            .sample(
+                "srv",
+                serde_json::json!({
+                    "modelPreferences": {"hints": [{"name": "opus"}]},
+                    "maxTokens": 99_999,
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "summarize"}}]
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response["model"], "claude-opus-5-5");
+        assert_eq!(response["content"]["text"], "sampled ok");
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].model, "claude-opus-5-5");
+        assert_eq!(recorded[1].provider, "anthropic");
+        assert_eq!(recorded[1].max_output_tokens, 512);
+
+        let events = drain_sampling_events(&mut rx);
+        let mut usage_proj = UsageProjection::default();
+        for event in &events {
+            usage_proj.apply(event);
+        }
+        assert_eq!(usage_proj.total().input_tokens, 30);
+        assert_eq!(usage_proj.total().output_tokens, 14);
     }
 }

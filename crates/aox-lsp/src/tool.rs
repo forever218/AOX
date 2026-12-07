@@ -12,19 +12,35 @@ use crate::{LspAnswer, LspOperation, LspProvider, LspQuery, MAX_HOVER_CHARS, MAX
 
 pub struct LspTool {
     provider: Arc<dyn LspProvider>,
+    deferred: bool,
 }
 
 impl LspTool {
     #[must_use]
     pub fn new(provider: Arc<dyn LspProvider>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            deferred: false,
+        }
+    }
+
+    #[must_use]
+    pub fn deferred(mut self) -> Self {
+        self.deferred = true;
+        self
+    }
+
+    #[must_use]
+    pub fn with_deferred(mut self, deferred: bool) -> Self {
+        self.deferred = deferred;
+        self
     }
 }
 
 impl Tool for LspTool {
     fn spec(&self) -> ToolSpec {
         let mut description = String::from(
-            "Navigate code through a configured language server. Read-only: go to definition, find references, go to implementation, or hover.",
+            "Navigate code through a configured language server. Read-only: definitions, references, implementations, hover, document/workspace symbols, and call hierarchy.",
         );
         let servers = self.provider.servers();
         if !servers.is_empty() {
@@ -32,7 +48,7 @@ impl Tool for LspTool {
             description.push_str(&servers.join(", "));
             description.push('.');
         }
-        ToolSpec::new(
+        let spec = ToolSpec::new(
             ToolSchema::new(
                 "lsp",
                 description,
@@ -42,7 +58,17 @@ impl Tool for LspTool {
                     "properties": {
                         "operation": {
                             "type": "string",
-                            "enum": ["goToDefinition", "findReferences", "goToImplementation", "hover"]
+                            "enum": [
+                                "goToDefinition",
+                                "findReferences",
+                                "hover",
+                                "documentSymbol",
+                                "workspaceSymbol",
+                                "goToImplementation",
+                                "prepareCallHierarchy",
+                                "incomingCalls",
+                                "outgoingCalls"
+                            ]
                         },
                         "file_path": {
                             "type": "string",
@@ -59,7 +85,7 @@ impl Tool for LspTool {
                             "description": "1-based character offset on the line."
                         }
                     },
-                    "required": ["operation", "file_path", "line", "character"]
+                    "required": ["operation", "file_path"]
                 }),
             ),
             true,
@@ -69,7 +95,12 @@ impl Tool for LspTool {
             concurrency_safe: true,
             destructive: false,
             open_world: false,
-        })
+        });
+        if self.deferred {
+            spec.deferred()
+        } else {
+            spec
+        }
     }
 
     fn execute<'a>(
@@ -84,7 +115,7 @@ impl Tool for LspTool {
                 .and_then(LspOperation::parse)
                 .ok_or_else(|| {
                     ToolError::new(
-                        "operation must be goToDefinition, findReferences, goToImplementation, or hover",
+                        "operation must be one of goToDefinition, findReferences, hover, documentSymbol, workspaceSymbol, goToImplementation, prepareCallHierarchy, incomingCalls, or outgoingCalls",
                     )
                     .with_code(ErrorCode::InvalidArguments)
                 })?;
@@ -96,8 +127,17 @@ impl Tool for LspTool {
                 .ok_or_else(|| {
                     ToolError::new("file_path is required").with_code(ErrorCode::InvalidArguments)
                 })?;
-            let line = positive_integer(&input, "line")?;
-            let character = positive_integer(&input, "character")?;
+            let (line, character) = if operation.requires_position() {
+                (
+                    positive_integer(&input, "line")?,
+                    positive_integer(&input, "character")?,
+                )
+            } else {
+                (
+                    optional_positive_integer(&input, "line")?.unwrap_or(1),
+                    optional_positive_integer(&input, "character")?.unwrap_or(1),
+                )
+            };
             let file = if Path::new(raw_path).is_absolute() {
                 PathBuf::from(raw_path)
             } else {
@@ -154,46 +194,307 @@ fn positive_integer(input: &Value, field: &str) -> Result<u32, ToolError> {
     })
 }
 
+fn optional_positive_integer(input: &Value, field: &str) -> Result<Option<u32>, ToolError> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => positive_integer(input, field).map(Some),
+    }
+}
+
 pub(crate) fn format_answer(
     operation: LspOperation,
     result: &Value,
     workspace: &Path,
 ) -> LspAnswer {
-    if operation == LspOperation::Hover {
-        return format_hover(result);
-    }
-    let mut locations = Vec::new();
-    let mut files = BTreeSet::new();
-    match result {
-        Value::Array(items) => {
-            for item in items {
-                push_location(item, workspace, &mut locations, &mut files);
+    match operation {
+        LspOperation::Hover => format_hover(result),
+        LspOperation::DocumentSymbol => format_document_symbols(result, workspace),
+        LspOperation::WorkspaceSymbol => format_workspace_symbols(result, workspace),
+        LspOperation::PrepareCallHierarchy => format_call_hierarchy(result, workspace),
+        LspOperation::IncomingCalls => format_calls(result, workspace, true),
+        LspOperation::OutgoingCalls => format_calls(result, workspace, false),
+        LspOperation::GoToDefinition
+        | LspOperation::FindReferences
+        | LspOperation::GoToImplementation => {
+            let mut locations = Vec::new();
+            let mut files = BTreeSet::new();
+            match result {
+                Value::Array(items) => {
+                    for item in items {
+                        push_location(item, workspace, &mut locations, &mut files);
+                    }
+                }
+                Value::Object(_) => push_location(result, workspace, &mut locations, &mut files),
+                _ => {}
+            }
+            locations.dedup();
+            let result_count = locations.len();
+            let file_count = files.len();
+            if locations.is_empty() {
+                let message = match operation {
+                    LspOperation::GoToDefinition => "No definition found.",
+                    LspOperation::FindReferences => "No references found.",
+                    LspOperation::GoToImplementation => "No implementation found.",
+                    _ => unreachable!(),
+                };
+                return LspAnswer {
+                    text: message.to_string(),
+                    result_count: 0,
+                    file_count: 0,
+                };
+            }
+            LspAnswer {
+                text: locations.join("\n"),
+                result_count,
+                file_count,
             }
         }
-        Value::Object(_) => push_location(result, workspace, &mut locations, &mut files),
-        _ => {}
     }
-    locations.dedup();
-    let result_count = locations.len();
-    let file_count = files.len();
-    if locations.is_empty() {
-        let message = match operation {
-            LspOperation::GoToDefinition => "No definition found.",
-            LspOperation::FindReferences => "No references found.",
-            LspOperation::GoToImplementation => "No implementation found.",
-            LspOperation::Hover => unreachable!(),
-        };
+}
+
+fn symbol_kind_name(kind: u64) -> &'static str {
+    match kind {
+        1 => "File",
+        2 => "Module",
+        3 => "Namespace",
+        4 => "Package",
+        5 => "Class",
+        6 => "Method",
+        7 => "Property",
+        8 => "Field",
+        9 => "Constructor",
+        10 => "Enum",
+        11 => "Interface",
+        12 => "Function",
+        13 => "Variable",
+        14 => "Constant",
+        15 => "String",
+        16 => "Number",
+        17 => "Boolean",
+        18 => "Array",
+        19 => "Object",
+        20 => "Key",
+        21 => "Null",
+        22 => "EnumMember",
+        23 => "Struct",
+        24 => "Event",
+        25 => "Operator",
+        26 => "TypeParameter",
+        _ => "Unknown",
+    }
+}
+
+fn format_document_symbols(result: &Value, workspace: &Path) -> LspAnswer {
+    let Some(items) = result.as_array() else {
         return LspAnswer {
-            text: message.to_string(),
+            text: "No symbols found in document.".to_string(),
+            result_count: 0,
+            file_count: 0,
+        };
+    };
+    if items.is_empty() {
+        return LspAnswer {
+            text: "No symbols found in document.".to_string(),
+            result_count: 0,
+            file_count: 0,
+        };
+    }
+    if items[0].get("location").is_some() {
+        return format_workspace_symbols(result, workspace);
+    }
+    let mut lines = Vec::new();
+    let mut count = 0usize;
+    for item in items {
+        collect_document_symbol(item, 0, &mut lines, &mut count);
+    }
+    if count == 0 {
+        return LspAnswer {
+            text: "No symbols found in document.".to_string(),
             result_count: 0,
             file_count: 0,
         };
     }
     LspAnswer {
-        text: locations.join("\n"),
-        result_count,
-        file_count,
+        text: lines.join("\n"),
+        result_count: count,
+        file_count: 1,
     }
+}
+
+fn collect_document_symbol(
+    symbol: &Value,
+    indent: usize,
+    lines: &mut Vec<String>,
+    count: &mut usize,
+) {
+    if *count >= MAX_LSP_RESULTS {
+        return;
+    }
+    let Some(name) = symbol.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    let kind = symbol
+        .get("kind")
+        .and_then(Value::as_u64)
+        .map_or("Unknown", symbol_kind_name);
+    let line = symbol
+        .get("range")
+        .and_then(start_line)
+        .map_or(1, |value| value + 1);
+    let prefix = "  ".repeat(indent);
+    let mut row = format!("{prefix}{name} ({kind}) - Line {line}");
+    if let Some(detail) = symbol.get("detail").and_then(Value::as_str) {
+        if !detail.trim().is_empty() {
+            row.push(' ');
+            row.push_str(detail.trim());
+        }
+    }
+    lines.push(row);
+    *count += 1;
+    if let Some(children) = symbol.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_document_symbol(child, indent + 1, lines, count);
+        }
+    }
+}
+
+fn format_workspace_symbols(result: &Value, workspace: &Path) -> LspAnswer {
+    let Some(items) = result.as_array() else {
+        return LspAnswer {
+            text: "No symbols found in workspace.".to_string(),
+            result_count: 0,
+            file_count: 0,
+        };
+    };
+    let mut lines = Vec::new();
+    let mut files = BTreeSet::new();
+    for item in items {
+        if lines.len() >= MAX_LSP_RESULTS {
+            break;
+        }
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(location) = item.get("location") else {
+            continue;
+        };
+        let Some(uri) = location.get("uri").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_u64)
+            .map_or("Unknown", symbol_kind_name);
+        let line = location
+            .get("range")
+            .and_then(start_line)
+            .map_or(1, |value| value + 1);
+        let (shown, file) = display_path(uri, workspace);
+        files.insert(file);
+        lines.push(format!("{name} ({kind}) - {shown}:{line}"));
+    }
+    if lines.is_empty() {
+        return LspAnswer {
+            text: "No symbols found in workspace.".to_string(),
+            result_count: 0,
+            file_count: 0,
+        };
+    }
+    LspAnswer {
+        text: lines.join("\n"),
+        result_count: lines.len(),
+        file_count: files.len(),
+    }
+}
+
+fn format_call_hierarchy(result: &Value, workspace: &Path) -> LspAnswer {
+    let Some(items) = result.as_array() else {
+        return LspAnswer {
+            text: "No call hierarchy item found at this position.".to_string(),
+            result_count: 0,
+            file_count: 0,
+        };
+    };
+    let mut lines = Vec::new();
+    let mut files = BTreeSet::new();
+    for item in items {
+        if lines.len() >= MAX_LSP_RESULTS {
+            break;
+        }
+        if let Some((line_text, file)) = format_call_item(item, workspace) {
+            lines.push(line_text);
+            files.insert(file);
+        }
+    }
+    if lines.is_empty() {
+        return LspAnswer {
+            text: "No call hierarchy item found at this position.".to_string(),
+            result_count: 0,
+            file_count: 0,
+        };
+    }
+    LspAnswer {
+        text: lines.join("\n"),
+        result_count: lines.len(),
+        file_count: files.len(),
+    }
+}
+
+fn format_calls(result: &Value, workspace: &Path, incoming: bool) -> LspAnswer {
+    let empty_msg = if incoming {
+        "No incoming calls found."
+    } else {
+        "No outgoing calls found."
+    };
+    let Some(calls) = result.as_array() else {
+        return LspAnswer {
+            text: empty_msg.to_string(),
+            result_count: 0,
+            file_count: 0,
+        };
+    };
+    let key = if incoming { "from" } else { "to" };
+    let mut lines = Vec::new();
+    let mut files = BTreeSet::new();
+    for call in calls {
+        if lines.len() >= MAX_LSP_RESULTS {
+            break;
+        }
+        let Some(item) = call.get(key) else {
+            continue;
+        };
+        if let Some((line_text, file)) = format_call_item(item, workspace) {
+            lines.push(line_text);
+            files.insert(file);
+        }
+    }
+    if lines.is_empty() {
+        return LspAnswer {
+            text: empty_msg.to_string(),
+            result_count: 0,
+            file_count: 0,
+        };
+    }
+    LspAnswer {
+        text: lines.join("\n"),
+        result_count: lines.len(),
+        file_count: files.len(),
+    }
+}
+
+fn format_call_item(item: &Value, workspace: &Path) -> Option<(String, String)> {
+    let name = item.get("name").and_then(Value::as_str)?;
+    let uri = item.get("uri").and_then(Value::as_str)?;
+    let kind = item
+        .get("kind")
+        .and_then(Value::as_u64)
+        .map_or("Unknown", symbol_kind_name);
+    let line = item
+        .get("range")
+        .and_then(start_line)
+        .map_or(1, |value| value + 1);
+    let (shown, file) = display_path(uri, workspace);
+    Some((format!("{name} ({kind}) - {shown}:{line}"), file))
 }
 
 fn push_location(

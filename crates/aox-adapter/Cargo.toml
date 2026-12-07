@@ -10,6 +10,11 @@ description = "Shared JSON-RPC adapter configuration and framing for AOX"
 aox-api.workspace = true
 aox-config.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

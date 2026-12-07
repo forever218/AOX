@@ -145,12 +145,12 @@ fn parse_field(
         let (base, step) = match part.split_once('/') {
             Some((base, step)) => {
                 let step = step
-                    .parse::<i16>()
+                    .parse::<i32>()
                     .map_err(|_| invalid(format!("cron {label} step is not a number")))?;
                 if step <= 0 {
                     return Err(invalid(format!("cron {label} step must be positive")));
                 }
-                (base, step as i8)
+                (base, step)
             }
             None => (part, 1),
         };
@@ -167,9 +167,9 @@ fn parse_field(
             let value = parse_value(base, min, max, names, label)?;
             (value, value)
         };
-        let mut value = start;
-        while value <= end {
-            values.push(value);
+        let mut value = i32::from(start);
+        while value <= i32::from(end) {
+            values.push(value as i8);
             value += step;
         }
     }
@@ -259,5 +259,11 @@ mod tests {
         assert!(CronSpec::parse("60 * * * *").is_err());
         assert!(CronSpec::parse("*/0 * * * *").is_err());
         assert!(CronSpec::parse("5-1 * * * *").is_err());
+    }
+
+    #[test]
+    fn large_step_above_i8_max_does_not_overflow_or_loop() {
+        let spec = CronSpec::parse("*/128 * * * *").unwrap();
+        assert_eq!(spec.minutes, vec![0]);
     }
 }

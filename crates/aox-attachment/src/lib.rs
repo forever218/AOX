@@ -5,8 +5,10 @@
 
 mod control;
 
-use std::io::Cursor;
+use std::fs::OpenOptions;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aox_types::{
     AttachmentError, AttachmentId, ErrorCode, FileAttachmentRef, ImageAttachmentRef,
@@ -16,6 +18,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader};
 use sha2::{Digest, Sha256};
+
+static PUBLISH_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Admission and normalization limits for one store.
 #[derive(Clone, Copy, Debug)]
@@ -138,7 +142,8 @@ impl AttachmentStore {
             .map_err(|_| unsupported("unsupported or malformed image data"))?;
         let media_type = media_type(format)?;
         if let Some(declared) = declared_media_type {
-            if declared != media_type {
+            let normalized = normalize_media_type(declared);
+            if normalized != media_type {
                 return Err(invalid(format!(
                     "declared image type {declared} does not match {media_type}"
                 )));
@@ -226,7 +231,7 @@ impl AttachmentStore {
         let bytes = self.read_verified(&attachment.attachment_id, attachment.bytes)?;
         let format = image::guess_format(&bytes)
             .map_err(|_| corrupt("stored image has an unknown format"))?;
-        if media_type(format)? != attachment.media_type {
+        if normalize_media_type(&attachment.media_type) != media_type(format)? {
             return Err(corrupt("stored image type does not match its reference"));
         }
         let dimensions = ImageReader::new(Cursor::new(&bytes))
@@ -316,9 +321,20 @@ impl AttachmentStore {
             .ok_or_else(|| unavailable("attachment root is invalid"))?;
         std::fs::create_dir_all(parent)
             .map_err(|error| unavailable(format!("cannot create the attachment store: {error}")))?;
-        let temporary = path.with_extension("tmp");
-        std::fs::write(&temporary, data)
-            .map_err(|error| unavailable(format!("cannot write an attachment: {error}")))?;
+        let nonce = PUBLISH_NONCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!("{digest}.{}.{nonce}.tmp", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)?;
+            file.write_all(data)?;
+            file.sync_all()
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(unavailable(format!("cannot write an attachment: {error}")));
+        }
         if let Err(error) = std::fs::rename(&temporary, &path) {
             let _ = std::fs::remove_file(&temporary);
             if !path.exists() {
@@ -353,6 +369,15 @@ impl AttachmentStore {
     }
 }
 
+fn normalize_media_type(value: &str) -> String {
+    value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
 fn media_type(format: ImageFormat) -> Result<&'static str, AttachmentError> {
     match format {
         ImageFormat::Png => Ok("image/png"),
@@ -370,7 +395,7 @@ fn encode_within(
 ) -> Result<(Vec<u8>, String), AttachmentError> {
     let mut scale = 1.0f32;
     let mut smallest: Option<(Vec<u8>, String)> = None;
-    for _ in 0..8 {
+    for _ in 0..16 {
         let (width, height) = if scale < 1.0 {
             let width = ((image.width() as f32 * scale).round() as u32).max(1);
             let height = ((image.height() as f32 * scale).round() as u32).max(1);
@@ -383,9 +408,10 @@ fn encode_within(
         } else {
             image.clone()
         };
-        let qualities: &[u8] = if has_alpha { &[] } else { &[90, 75, 60] };
+        let mut last_len = usize::MAX;
         if has_alpha {
             let bytes = encode_png(&scaled)?;
+            last_len = bytes.len();
             if bytes.len() <= max_bytes {
                 return Ok((bytes, "image/png".to_string()));
             }
@@ -396,8 +422,9 @@ fn encode_within(
                 smallest = Some((bytes, "image/png".to_string()));
             }
         } else {
-            for quality in qualities {
-                let bytes = encode_jpeg(&scaled, *quality)?;
+            for quality in [90u8, 75, 60] {
+                let bytes = encode_jpeg(&scaled, quality)?;
+                last_len = last_len.min(bytes.len());
                 if bytes.len() <= max_bytes {
                     return Ok((bytes, "image/jpeg".to_string()));
                 }
@@ -409,7 +436,17 @@ fn encode_within(
                 }
             }
         }
-        scale *= 0.82;
+        if width == 1 && height == 1 {
+            break;
+        }
+        let ratio = if last_len > max_bytes && max_bytes > 0 {
+            (max_bytes as f32 / last_len as f32)
+                .sqrt()
+                .clamp(0.45, 0.80)
+        } else {
+            0.78
+        };
+        scale *= ratio;
     }
     smallest
         .filter(|(bytes, _)| bytes.len() <= max_bytes)

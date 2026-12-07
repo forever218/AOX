@@ -69,6 +69,7 @@ struct ManagerInner {
     instructions: Arc<RwLock<BTreeMap<String, String>>>,
     prompts: Arc<RwLock<Vec<crate::client::PromptInfo>>>,
     sampling: crate::client::SamplingSlot,
+    roots: crate::client::RootsSlot,
     commands: async_mpsc::UnboundedSender<ManagerCommand>,
     oauth: Arc<Mutex<BTreeMap<String, crate::oauth::OAuthFlow>>>,
     shutdown: CancellationToken,
@@ -79,6 +80,7 @@ type Reply<T> = std::sync::mpsc::SyncSender<Result<T, String>>;
 
 enum ManagerCommand {
     Refresh,
+    NotifyRootsChanged,
     Restart {
         server: String,
         reply: Reply<()>,
@@ -115,6 +117,13 @@ enum ManagerCommand {
     OAuthAuthorized {
         server: String,
     },
+    Disconnected {
+        server: String,
+    },
+    AutoReconnect {
+        server: String,
+        attempt: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +158,7 @@ struct ToolSnapshot {
 struct Ready {
     clients: BTreeMap<String, McpClient>,
     inits: BTreeMap<String, InitializeResult>,
+    tool_defs: BTreeMap<String, Vec<crate::protocol::ToolDef>>,
     tools: Vec<Arc<dyn Tool>>,
     errors: Vec<String>,
     instructions: BTreeMap<String, String>,
@@ -190,24 +200,6 @@ impl McpManager {
         workspace: &Path,
         sandbox: Arc<dyn SandboxProvider>,
     ) -> Result<Self, McpError> {
-        if servers.is_empty() {
-            let (commands, _) = async_mpsc::unbounded_channel();
-            return Ok(Self {
-                inner: Arc::new(ManagerInner {
-                    clients: Arc::new(RwLock::new(BTreeMap::new())),
-                    elicitation: Arc::new(RwLock::new(None)),
-                    snapshot: Arc::new(RwLock::new(ToolSnapshot::default())),
-                    errors: Arc::new(Mutex::new(Vec::new())),
-                    instructions: Arc::new(RwLock::new(BTreeMap::new())),
-                    prompts: Arc::new(RwLock::new(Vec::new())),
-                    sampling: Arc::new(RwLock::new(None)),
-                    commands,
-                    oauth: Arc::new(Mutex::new(BTreeMap::new())),
-                    shutdown: CancellationToken::new(),
-                    thread: Mutex::new(None),
-                }),
-            });
-        }
         let mut names = BTreeSet::new();
         let mut startup_budget = Duration::from_secs(10);
         for server in servers {
@@ -239,7 +231,7 @@ impl McpManager {
             instructions: Arc::new(RwLock::new(BTreeMap::new())),
             prompts: Arc::new(RwLock::new(Vec::new())),
             sampling: Arc::new(RwLock::new(None)),
-            roots: Arc::new(RwLock::new(workspace_roots(&workspace))),
+            roots: Arc::new(RwLock::new(encode_roots(std::slice::from_ref(&workspace)))),
             auth_scopes: Arc::new(Mutex::new(BTreeMap::new())),
         };
         let thread_shared = shared.clone();
@@ -310,6 +302,7 @@ impl McpManager {
                         thread_configs,
                         ready.clients,
                         ready.inits,
+                        ready.tool_defs,
                         thread_shared,
                         command_rx,
                         thread_commands,
@@ -351,6 +344,7 @@ impl McpManager {
                 instructions: shared.instructions,
                 prompts: shared.prompts,
                 sampling: shared.sampling.clone(),
+                roots: shared.roots.clone(),
                 commands,
                 oauth,
                 shutdown,
@@ -473,6 +467,17 @@ impl McpManager {
             .sampling
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler;
+    }
+
+    /// Replaces the host roots visible to MCP servers and broadcasts
+    /// `notifications/roots/list_changed` to every connected server.
+    pub fn set_roots(&self, roots: &[PathBuf]) {
+        *self
+            .inner
+            .roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = encode_roots(roots);
+        let _ = self.inner.commands.send(ManagerCommand::NotifyRootsChanged);
     }
 
     #[must_use]
@@ -598,11 +603,28 @@ fn auth_source(
     Ok(Some(Arc::new(provider)))
 }
 
-fn workspace_roots(workspace: &Path) -> Vec<serde_json::Value> {
-    reqwest::Url::from_file_path(workspace)
-        .ok()
-        .map(|url| vec![json!({"uri": url.as_str(), "name": "workspace"})])
-        .unwrap_or_default()
+fn encode_roots(paths: &[PathBuf]) -> Vec<serde_json::Value> {
+    let mut encoded = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, path) in paths.iter().enumerate() {
+        let Ok(url) = reqwest::Url::from_file_path(path) else {
+            continue;
+        };
+        let uri = url.to_string();
+        if !seen.insert(uri.clone()) {
+            continue;
+        }
+        let name = if index == 0 {
+            "workspace".to_string()
+        } else {
+            path.file_name()
+                .map(|part| part.to_string_lossy().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| uri.clone())
+        };
+        encoded.push(json!({"uri": uri, "name": name}));
+    }
+    encoded
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -762,25 +784,29 @@ async fn start_servers(
         }
     }
 
+    connected.sort_by(|left, right| left.0.name.cmp(&right.0.name));
     let prompt_targets = connected
         .iter()
         .filter(|(config, _, init, _)| config.enable_prompts && supports_prompts(init))
-        .map(|(config, client, init, _)| (config.clone(), client.clone(), init.clone()))
+        .map(|(config, client, _, _)| (config.clone(), client.clone()))
         .collect::<Vec<_>>();
     let mut prompts = Vec::new();
-    for (config, client, init) in prompt_targets {
-        if config.enable_prompts && supports_prompts(&init) {
-            match client
-                .list_prompts(config.tool_timeout, shutdown.clone())
-                .await
-            {
-                Ok(mut listed) => prompts.append(&mut listed),
-                Err(error) => errors.push(format!("{}: prompts: {error}", config.name)),
-            }
+    let prompt_futures = prompt_targets.into_iter().map(|(config, client)| {
+        let shutdown = shutdown.clone();
+        async move {
+            let result = client.list_prompts(config.tool_timeout, shutdown).await;
+            (config.name, result)
+        }
+    });
+    for (name, result) in futures_util::future::join_all(prompt_futures).await {
+        match result {
+            Ok(mut listed) => prompts.append(&mut listed),
+            Err(error) => errors.push(format!("{name}: prompts: {error}")),
         }
     }
     let mut used = BTreeSet::new();
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    let mut tool_defs = BTreeMap::new();
     let mut instructions = BTreeMap::new();
     for (config, client, init, defs) in connected {
         let mut count = 0;
@@ -790,6 +816,7 @@ async fn start_servers(
         } else {
             Vec::new()
         };
+        tool_defs.insert(config.name.clone(), defs.clone());
         for def in defs {
             if !raw_used.insert(def.name.clone()) {
                 errors.push(format!(
@@ -871,6 +898,7 @@ async fn start_servers(
     Ok(Ready {
         clients,
         inits,
+        tool_defs,
         tools,
         errors,
         instructions,
@@ -884,6 +912,7 @@ async fn supervise(
     mut configs: Vec<ServerConfig>,
     mut clients: BTreeMap<String, McpClient>,
     mut inits: BTreeMap<String, InitializeResult>,
+    mut cached_tools: BTreeMap<String, Vec<crate::protocol::ToolDef>>,
     shared: ManagerShared,
     mut commands: async_mpsc::UnboundedReceiver<ManagerCommand>,
     command_tx: async_mpsc::UnboundedSender<ManagerCommand>,
@@ -893,6 +922,7 @@ async fn supervise(
     sandbox: Arc<dyn SandboxProvider>,
 ) {
     let mut watchers: BTreeMap<String, tokio::task::JoinHandle<()>> = BTreeMap::new();
+    let mut reconnect_timers: BTreeMap<String, tokio::task::JoinHandle<()>> = BTreeMap::new();
     let mut unavailable: BTreeMap<String, (String, Option<String>, bool)> = BTreeMap::new();
     watch_clients(&clients, &mut watchers, &command_tx, &shutdown);
     loop {
@@ -905,14 +935,31 @@ async fn supervise(
         };
         match command {
             ManagerCommand::Refresh => {
-                publish(&configs, &clients, &inits, &shared, &unavailable).await;
+                publish(
+                    &configs,
+                    &clients,
+                    &inits,
+                    &mut cached_tools,
+                    &shared,
+                    &unavailable,
+                )
+                .await;
+            }
+            ManagerCommand::NotifyRootsChanged => {
+                for client in clients.values() {
+                    let _ = client.notify_roots_list_changed().await;
+                }
             }
             ManagerCommand::Restart { server, reply } => {
+                if let Some(timer) = reconnect_timers.remove(&server) {
+                    timer.abort();
+                }
                 let result = reconnect(
                     &server,
                     &configs,
                     &mut clients,
                     &mut inits,
+                    &mut cached_tools,
                     &mut watchers,
                     &mut unavailable,
                     &shared,
@@ -929,12 +976,16 @@ async fn supervise(
                 enabled,
                 reply,
             } => {
+                if let Some(timer) = reconnect_timers.remove(&server) {
+                    timer.abort();
+                }
                 let result = set_enabled(
                     &server,
                     enabled,
                     &mut configs,
                     &mut clients,
                     &mut inits,
+                    &mut cached_tools,
                     &mut watchers,
                     &mut unavailable,
                     &shared,
@@ -958,6 +1009,7 @@ async fn supervise(
                         &configs,
                         &mut clients,
                         &mut inits,
+                        &mut cached_tools,
                         &mut watchers,
                         &mut unavailable,
                         &shared,
@@ -982,6 +1034,7 @@ async fn supervise(
                                 &configs,
                                 &mut clients,
                                 &mut inits,
+                                &mut cached_tools,
                                 &mut watchers,
                                 &mut unavailable,
                                 &shared,
@@ -998,6 +1051,9 @@ async fn supervise(
                 let _ = reply.send(result);
             }
             ManagerCommand::Remove { server, reply } => {
+                if let Some(timer) = reconnect_timers.remove(&server) {
+                    timer.abort();
+                }
                 let result =
                     if let Some(index) = configs.iter().position(|config| config.name == server) {
                         configs.remove(index);
@@ -1006,13 +1062,22 @@ async fn supervise(
                             client.close().await;
                         }
                         inits.remove(&server);
+                        cached_tools.remove(&server);
                         unavailable.remove(&server);
                         shared
                             .prompts
                             .write()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .retain(|prompt| prompt.server != server);
-                        publish(&configs, &clients, &inits, &shared, &unavailable).await;
+                        publish(
+                            &configs,
+                            &clients,
+                            &inits,
+                            &mut cached_tools,
+                            &shared,
+                            &unavailable,
+                        )
+                        .await;
                         Ok(())
                     } else {
                         Err(format!("MCP server {server} does not exist"))
@@ -1064,11 +1129,15 @@ async fn supervise(
                 let _ = reply.send(result);
             }
             ManagerCommand::OAuthAuthorized { server } => {
+                if let Some(timer) = reconnect_timers.remove(&server) {
+                    timer.abort();
+                }
                 let _ = reconnect(
                     &server,
                     &configs,
                     &mut clients,
                     &mut inits,
+                    &mut cached_tools,
                     &mut watchers,
                     &mut unavailable,
                     &shared,
@@ -1079,7 +1148,78 @@ async fn supervise(
                 )
                 .await;
             }
+            ManagerCommand::Disconnected { server } => {
+                if let Some(client) = clients.remove(&server) {
+                    unwatch(&mut watchers, &server);
+                    client.close().await;
+                    inits.remove(&server);
+                    cached_tools.remove(&server);
+                    unavailable.insert(
+                        server.clone(),
+                        (
+                            "MCP server disconnected; reconnecting".to_string(),
+                            None,
+                            false,
+                        ),
+                    );
+                    publish(
+                        &configs,
+                        &clients,
+                        &inits,
+                        &mut cached_tools,
+                        &shared,
+                        &unavailable,
+                    )
+                    .await;
+                    schedule_auto_reconnect(
+                        &server,
+                        0,
+                        &configs,
+                        &mut reconnect_timers,
+                        &command_tx,
+                        &shutdown,
+                    );
+                }
+            }
+            ManagerCommand::AutoReconnect { server, attempt } => {
+                reconnect_timers.remove(&server);
+                let should_reconnect = configs
+                    .iter()
+                    .find(|cfg| cfg.name == server)
+                    .is_some_and(|cfg| cfg.enabled)
+                    && !clients.contains_key(&server);
+                if should_reconnect {
+                    let _ = reconnect(
+                        &server,
+                        &configs,
+                        &mut clients,
+                        &mut inits,
+                        &mut cached_tools,
+                        &mut watchers,
+                        &mut unavailable,
+                        &shared,
+                        &command_tx,
+                        &shutdown,
+                        &workspace,
+                        &sandbox,
+                    )
+                    .await;
+                    if !clients.contains_key(&server) {
+                        schedule_auto_reconnect(
+                            &server,
+                            attempt.saturating_add(1),
+                            &configs,
+                            &mut reconnect_timers,
+                            &command_tx,
+                            &shutdown,
+                        );
+                    }
+                }
+            }
         }
+    }
+    for timer in reconnect_timers.into_values() {
+        timer.abort();
     }
     for watcher in watchers.into_values() {
         watcher.abort();
@@ -1106,6 +1246,7 @@ fn watch_clients(
         let mut receiver = client.subscribe_list_changed();
         let sender = command_tx.clone();
         let stop = shutdown.clone();
+        let server_name = name.clone();
         let handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1114,13 +1255,54 @@ fn watch_clients(
                         Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
                             let _ = sender.send(ManagerCommand::Refresh);
                         }
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            let _ = sender.send(ManagerCommand::Disconnected {
+                                server: server_name,
+                            });
+                            break;
+                        }
                     }
                 }
             }
         });
         watchers.insert(name.clone(), handle);
     }
+}
+
+fn schedule_auto_reconnect(
+    server: &str,
+    attempt: u32,
+    configs: &[ServerConfig],
+    timers: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
+    command_tx: &async_mpsc::UnboundedSender<ManagerCommand>,
+    shutdown: &CancellationToken,
+) {
+    let enabled = configs
+        .iter()
+        .find(|cfg| cfg.name == server)
+        .is_some_and(|cfg| cfg.enabled);
+    if !enabled {
+        return;
+    }
+    if let Some(prev) = timers.remove(server) {
+        prev.abort();
+    }
+    let delay = Duration::from_secs(1u64 << attempt.min(5));
+    let sender = command_tx.clone();
+    let stop = shutdown.clone();
+    let name = server.to_string();
+    let handle = tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            () = tokio::time::sleep(delay) => {
+                let _ = sender.send(ManagerCommand::AutoReconnect {
+                    server: name,
+                    attempt,
+                });
+            }
+        }
+    });
+    timers.insert(server.to_string(), handle);
 }
 
 fn unwatch(watchers: &mut BTreeMap<String, tokio::task::JoinHandle<()>>, server: &str) {
@@ -1135,6 +1317,7 @@ async fn reconnect(
     configs: &[ServerConfig],
     clients: &mut BTreeMap<String, McpClient>,
     inits: &mut BTreeMap<String, InitializeResult>,
+    cached_tools: &mut BTreeMap<String, Vec<crate::protocol::ToolDef>>,
     watchers: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
     unavailable: &mut BTreeMap<String, (String, Option<String>, bool)>,
     shared: &ManagerShared,
@@ -1151,6 +1334,7 @@ async fn reconnect(
         client.close().await;
     }
     inits.remove(server);
+    cached_tools.remove(server);
     unavailable.remove(server);
     if config.enabled {
         match connect_server(
@@ -1164,7 +1348,8 @@ async fn reconnect(
         )
         .await
         {
-            Ok((client, init, _tools)) => {
+            Ok((client, init, tools)) => {
+                cached_tools.insert(server.to_string(), tools);
                 let listed = if config.enable_prompts && supports_prompts(&init) {
                     match client
                         .list_prompts(config.tool_timeout, shutdown.clone())
@@ -1212,7 +1397,7 @@ async fn reconnect(
             }
         }
     }
-    publish(configs, clients, inits, shared, unavailable).await;
+    publish(configs, clients, inits, cached_tools, shared, unavailable).await;
     watch_clients(clients, watchers, command_tx, shutdown);
     Ok(())
 }
@@ -1224,6 +1409,7 @@ async fn set_enabled(
     configs: &mut [ServerConfig],
     clients: &mut BTreeMap<String, McpClient>,
     inits: &mut BTreeMap<String, InitializeResult>,
+    cached_tools: &mut BTreeMap<String, Vec<crate::protocol::ToolDef>>,
     watchers: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
     unavailable: &mut BTreeMap<String, (String, Option<String>, bool)>,
     shared: &ManagerShared,
@@ -1246,6 +1432,7 @@ async fn set_enabled(
             configs,
             clients,
             inits,
+            cached_tools,
             watchers,
             unavailable,
             shared,
@@ -1261,9 +1448,10 @@ async fn set_enabled(
         client.close().await;
     }
     inits.remove(server);
+    cached_tools.remove(server);
     unavailable.remove(server);
     let _ = config;
-    publish(configs, clients, inits, shared, unavailable).await;
+    publish(configs, clients, inits, cached_tools, shared, unavailable).await;
     Ok(())
 }
 
@@ -1271,6 +1459,7 @@ async fn publish(
     configs: &[ServerConfig],
     clients: &BTreeMap<String, McpClient>,
     inits: &BTreeMap<String, InitializeResult>,
+    cached_tools: &mut BTreeMap<String, Vec<crate::protocol::ToolDef>>,
     shared: &ManagerShared,
     unavailable: &BTreeMap<String, (String, Option<String>, bool)>,
 ) {
@@ -1280,7 +1469,15 @@ async fn publish(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .statuses
         .clone();
-    let next = rebuild_tools(configs, clients, inits, &previous, unavailable).await;
+    let next = rebuild_tools(
+        configs,
+        clients,
+        inits,
+        cached_tools,
+        &previous,
+        unavailable,
+    )
+    .await;
     *shared
         .clients
         .write()
@@ -1425,13 +1622,16 @@ async fn rebuild_tools(
     configs: &[ServerConfig],
     clients: &BTreeMap<String, McpClient>,
     inits: &BTreeMap<String, InitializeResult>,
+    cached_tools: &mut BTreeMap<String, Vec<crate::protocol::ToolDef>>,
     previous: &[McpServerStatus],
     unavailable: &BTreeMap<String, (String, Option<String>, bool)>,
 ) -> ToolSnapshot {
+    let mut ordered_configs = configs.to_vec();
+    ordered_configs.sort_by(|left, right| left.name.cmp(&right.name));
     let mut used = BTreeSet::new();
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     let mut statuses = Vec::new();
-    for config in configs {
+    for config in &ordered_configs {
         if !config.enabled {
             statuses.push(disabled_status(config));
             continue;
@@ -1463,13 +1663,27 @@ async fn rebuild_tools(
             });
             continue;
         };
-        let definitions = if config.enable_tools {
-            client
+        let (definitions, warning) = if config.enable_tools {
+            match client
                 .list_tools(config.tool_timeout, CancellationToken::new())
                 .await
-                .unwrap_or_default()
+            {
+                Ok(defs) => {
+                    cached_tools.insert(config.name.clone(), defs.clone());
+                    (defs, None)
+                }
+                Err(error) => {
+                    let prior = cached_tools.get(&config.name).cloned().unwrap_or_default();
+                    let warning = format!(
+                        "{}: tools/list failed (retaining cached tools): {}",
+                        config.name,
+                        aox_types::redact_secrets(&error.to_string())
+                    );
+                    (prior, Some(warning))
+                }
+            }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let mut count = 0;
         let mut raw_used = BTreeSet::new();
@@ -1532,7 +1746,7 @@ async fn rebuild_tools(
             connected: true,
             state: McpServerState::Connected,
             tools: count,
-            error: None,
+            error: warning,
             error_code: None,
             sandbox: config.sandbox,
             needs_auth: false,

@@ -31,10 +31,20 @@ pub fn session_rule(rule: &str) -> Result<PermissionRule, crate::RuleParseError>
     )
 }
 
+/// Parse a turn-scoped skill allow rule removed when the current turn ends.
+pub fn turn_rule(rule: &str) -> Result<PermissionRule, crate::RuleParseError> {
+    PermissionRule::parse(
+        PermissionRuleSource::SkillTurn,
+        PermissionBehavior::Allow,
+        rule,
+    )
+}
+
 fn content_for<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
     match tool {
         "shell" => input.get("command").and_then(Value::as_str),
-        "read_file" | "write_file" | "edit_file" | "list_dir" | "glob" | "grep" => input
+        "read_file" | "write_file" | "edit_file" | "delete_file" | "read_pdf" | "read_notebook"
+        | "edit_notebook" | "list_dir" | "glob" | "grep" | "lsp" => input
             .get("file_path")
             .or_else(|| input.get("path"))
             .and_then(Value::as_str),

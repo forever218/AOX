@@ -79,6 +79,8 @@ pub struct ProviderView {
     pub id: String,
     pub display_name: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     pub auth: ProviderAuth,
     pub status: ProviderStatus,
     pub credential: CredentialInfo,
@@ -149,6 +151,7 @@ pub fn build_catalog(
             id: id.clone(),
             display_name: display_name(id, definition),
             kind: definition.kind.clone(),
+            base_url: definition.base_url.clone(),
             auth: definition.auth,
             status,
             credential,
@@ -188,6 +191,49 @@ fn credential_status(
             ProviderStatus::Ready,
         );
     }
+    if provider.auth == ProviderAuth::Oauth || provider.kind == "anthropic-oauth" {
+        if let Ok(key) = aox_credentials::CredentialKey::new("aox-oauth", id) {
+            match credentials.describe_record(&key) {
+                Ok(info) if info.configured => {
+                    return (
+                        CredentialInfo {
+                            configured: true,
+                            source: Some(aox_credentials::CredentialSource::Stored),
+                            writable: info.writable,
+                            masked: None,
+                        },
+                        ProviderStatus::Ready,
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    failures.push(CatalogFailure {
+                        provider: id.to_string(),
+                        message: format!("OAuth grant lookup failed: {error}"),
+                    });
+                    return (CredentialInfo::default(), ProviderStatus::Invalid);
+                }
+            }
+        }
+    }
+    if provider.kind == "bedrock" && provider.credential.is_none() {
+        if let Some(info) = resolve_first_credential(
+            credentials,
+            &["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID"],
+        ) {
+            return (info, ProviderStatus::Ready);
+        }
+        return (CredentialInfo::default(), ProviderStatus::CredentialMissing);
+    }
+    if provider.kind == "vertex" && provider.credential.is_none() {
+        if let Some(info) = resolve_first_credential(
+            credentials,
+            &["VERTEX_ACCESS_TOKEN", "GOOGLE_CLOUD_ACCESS_TOKEN"],
+        ) {
+            return (info, ProviderStatus::Ready);
+        }
+        return (CredentialInfo::default(), ProviderStatus::CredentialMissing);
+    }
     let reference = provider
         .credential
         .clone()
@@ -215,9 +261,28 @@ fn credential_status(
     }
 }
 
+fn resolve_first_credential(
+    credentials: &dyn CredentialProvider,
+    names: &[&str],
+) -> Option<CredentialInfo> {
+    for name in names {
+        if let Ok(reference) = CredentialRef::new(*name) {
+            if let Ok(info) = credentials.describe(&reference) {
+                if info.configured {
+                    return Some(info);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn default_credential(kind: &str) -> Option<String> {
     match kind {
         "anthropic" => Some("ANTHROPIC_API_KEY".to_string()),
+        "anthropic-oauth" => Some("ANTHROPIC_OAUTH_TOKEN".to_string()),
+        "bedrock" => Some("AWS_BEARER_TOKEN_BEDROCK".to_string()),
+        "vertex" => Some("VERTEX_ACCESS_TOKEN".to_string()),
         "openai" | "openai-compatible" => Some("OPENAI_API_KEY".to_string()),
         _ => None,
     }
@@ -244,7 +309,7 @@ fn model_view(key: &str, definition: &ModelDefinition, status: ModelStatus) -> M
     let image_input = definition
         .image_input
         .or_else(|| info.map(|info| info.image_input))
-        .unwrap_or(false);
+        .unwrap_or(true);
     let reasoning_efforts = if definition.reasoning_efforts.is_empty() {
         info.map_or_else(Vec::new, |info| {
             info.reasoning_efforts
@@ -321,7 +386,7 @@ pub fn route_for(
     let image_input = model
         .image_input
         .or_else(|| info.map(|info| info.image_input))
-        .unwrap_or(false);
+        .unwrap_or(true);
     let default_effort = model
         .default_reasoning
         .clone()
@@ -364,6 +429,29 @@ pub fn provider_ready(
     if provider.auth == ProviderAuth::None {
         return Ok(true);
     }
+    if provider.auth == ProviderAuth::Oauth || provider.kind == "anthropic-oauth" {
+        if let Ok(key) = aox_credentials::CredentialKey::new("aox-oauth", id) {
+            if let Ok(info) = credentials.describe_record(&key) {
+                if info.configured {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if provider.kind == "bedrock" && provider.credential.is_none() {
+        return Ok(resolve_first_credential(
+            credentials,
+            &["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID"],
+        )
+        .is_some());
+    }
+    if provider.kind == "vertex" && provider.credential.is_none() {
+        return Ok(resolve_first_credential(
+            credentials,
+            &["VERTEX_ACCESS_TOKEN", "GOOGLE_CLOUD_ACCESS_TOKEN"],
+        )
+        .is_some());
+    }
     let Some(reference) = provider
         .credential
         .clone()
@@ -386,6 +474,257 @@ pub fn catalog_from_config(
 ) -> Result<ProviderCatalogView, aox_config::ConfigError> {
     let plan = aox_config::resolve_catalog(config)?;
     Ok(build_catalog(&plan, credentials))
+}
+
+/// Normalizes a user-supplied provider endpoint by trimming trailing slashes
+/// and stripping accidental request-path suffixes such as `/v1/messages` or
+/// `/chat/completions`.
+#[must_use]
+pub fn normalize_provider_base_url(kind: &str, raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let stripped = if matches!(kind, "anthropic" | "anthropic-oauth") {
+        lowered
+            .strip_suffix("/v1/messages")
+            .or_else(|| lowered.strip_suffix("/messages"))
+            .map(|prefix| &trimmed[..prefix.len()])
+            .unwrap_or(trimmed)
+    } else {
+        lowered
+            .strip_suffix("/chat/completions")
+            .or_else(|| lowered.strip_suffix("/responses"))
+            .or_else(|| lowered.strip_suffix("/completions"))
+            .map(|prefix| &trimmed[..prefix.len()])
+            .unwrap_or(trimmed)
+    };
+    let normalized = stripped.trim_end_matches('/');
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannedModelView {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+}
+
+fn model_scan_urls(kind: &str, base_url: Option<&str>) -> Vec<String> {
+    let is_anthropic = matches!(kind, "anthropic" | "anthropic-oauth");
+    let default_base = if is_anthropic {
+        "https://api.anthropic.com"
+    } else {
+        "https://api.openai.com/v1"
+    };
+    let base =
+        normalize_provider_base_url(kind, base_url).unwrap_or_else(|| default_base.to_string());
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        vec![format!("{base}/models")]
+    } else {
+        vec![format!("{base}/v1/models"), format!("{base}/models")]
+    }
+}
+
+fn parse_scanned_models(body: &str) -> Result<Vec<ScannedModelView>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| format!("invalid models response: {error}"))?;
+    let items = if let Some(arr) = value.as_array() {
+        arr
+    } else if let Some(arr) = value.get("data").and_then(serde_json::Value::as_array) {
+        arr
+    } else if let Some(arr) = value.get("models").and_then(serde_json::Value::as_array) {
+        arr
+    } else {
+        return Err("models endpoint did not return a model list".to_string());
+    };
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut models = Vec::new();
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let id = id.strip_prefix("models/").unwrap_or(id);
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let info = model_info(id);
+        let display_name = item
+            .get("display_name")
+            .or_else(|| item.get("displayName"))
+            .or_else(|| item.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != id)
+            .map(ToString::to_string);
+        let context_window = item
+            .get("context_window")
+            .or_else(|| item.get("context_length"))
+            .or_else(|| item.get("max_input_tokens"))
+            .or_else(|| item.get("input_token_limit"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&v| v > 0)
+            .or_else(|| info.map(|meta| meta.context_window));
+        let max_output_tokens = item
+            .get("max_output_tokens")
+            .or_else(|| item.get("max_completion_tokens"))
+            .or_else(|| item.get("output_token_limit"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .or_else(|| info.map(|meta| meta.max_output_tokens));
+        let image_input =
+            parse_image_capability(item).or_else(|| info.map(|meta| meta.image_input));
+        let reasoning_efforts = parse_reasoning_efforts(item).unwrap_or_else(|| {
+            info.map_or_else(Vec::new, |meta| {
+                meta.reasoning_efforts
+                    .iter()
+                    .map(|effort| (*effort).to_string())
+                    .collect()
+            })
+        });
+        models.push(ScannedModelView {
+            id: id.to_string(),
+            display_name,
+            context_window,
+            max_output_tokens,
+            image_input,
+            reasoning_efforts,
+        });
+    }
+    models.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(models)
+}
+
+fn parse_image_capability(item: &serde_json::Value) -> Option<bool> {
+    let inputs = item
+        .pointer("/modalities/input")
+        .or_else(|| item.pointer("/architecture/input_modalities"))
+        .and_then(serde_json::Value::as_array)?;
+    Some(inputs.iter().any(|entry| {
+        entry
+            .as_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case("image"))
+    }))
+}
+
+fn parse_reasoning_efforts(item: &serde_json::Value) -> Option<Vec<String>> {
+    let levels = item
+        .get("reasoning_levels")
+        .or_else(|| item.get("reasoning_efforts"))
+        .and_then(serde_json::Value::as_array)?;
+    let mut out = Vec::new();
+    for entry in levels {
+        let Some(raw) = entry.as_str() else {
+            continue;
+        };
+        let normalized = match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" | "extra" => "xhigh",
+            "max" => "max",
+            _ => continue,
+        };
+        if !out.iter().any(|existing| existing == normalized) {
+            out.push(normalized.to_string());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Scans an Anthropic or OpenAI-compatible provider `/models` endpoint without
+/// modifying any saved configuration.
+pub fn scan_provider_models(
+    kind: &str,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<Vec<ScannedModelView>, String> {
+    let is_anthropic = matches!(kind, "anthropic" | "anthropic-oauth");
+    let key = api_key.map(str::trim).filter(|value| !value.is_empty());
+    let urls = model_scan_urls(kind, base_url);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("runtime error: {error}"))?;
+    runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .user_agent(format!("aox/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .map_err(|error| format!("http client error: {error}"))?;
+        let mut last_error = String::new();
+        for (url_index, url) in urls.iter().enumerate() {
+            let auth_modes: &[bool] = if is_anthropic && key.is_some() {
+                &[false, true]
+            } else {
+                &[true]
+            };
+            for &use_bearer in auth_modes {
+                let mut request = client.get(url);
+                if is_anthropic {
+                    request = request.header("anthropic-version", "2023-06-01");
+                    if let Some(secret) = key {
+                        request = if use_bearer {
+                            request.bearer_auth(secret)
+                        } else {
+                            request.header("x-api-key", secret)
+                        };
+                    }
+                } else if let Some(secret) = key {
+                    request = request.bearer_auth(secret);
+                }
+                let response = match request.send().await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        last_error = format!("connection failed: {error}");
+                        break;
+                    }
+                };
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                if status.is_success() {
+                    return parse_scanned_models(&body);
+                }
+                let snippet = aox_types::redact_secrets(&body)
+                    .chars()
+                    .take(200)
+                    .collect::<String>();
+                last_error = format!("HTTP {}: {snippet}", status.as_u16());
+                if is_anthropic
+                    && !use_bearer
+                    && matches!(
+                        status,
+                        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                    )
+                {
+                    continue;
+                }
+                if status == reqwest::StatusCode::NOT_FOUND && url_index + 1 < urls.len() {
+                    break;
+                }
+                return Err(aox_types::redact_secrets(&last_error));
+            }
+        }
+        Err(aox_types::redact_secrets(&last_error))
+    })
 }
 
 #[cfg(test)]
@@ -479,6 +818,9 @@ mod tests {
                 auth: ProviderAuth::None,
                 credential: None,
                 base_url: None,
+                region: None,
+                project_id: None,
+                oauth: None,
                 headers: BTreeMap::new(),
                 request_timeout_ms: None,
                 models: BTreeMap::from([(
@@ -536,5 +878,54 @@ mod tests {
             ModelStatus::Unavailable
         );
         assert!(!catalog.available(catalog.default.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn normalize_base_url_and_scan_parser_handle_proxy_models_payload() {
+        assert_eq!(
+            normalize_provider_base_url("anthropic", Some(" http://127.0.0.1:3425/v1/messages/ ")),
+            Some("http://127.0.0.1:3425".to_string())
+        );
+        assert_eq!(
+            normalize_provider_base_url(
+                "openai",
+                Some("https://api.example.com/v1/chat/completions")
+            ),
+            Some("https://api.example.com/v1".to_string())
+        );
+        assert_eq!(
+            model_scan_urls("anthropic", Some("http://127.0.0.1:3425")),
+            vec![
+                "http://127.0.0.1:3425/v1/models".to_string(),
+                "http://127.0.0.1:3425/models".to_string()
+            ]
+        );
+        assert_eq!(
+            model_scan_urls("openai", Some("https://api.example.com/v1")),
+            vec!["https://api.example.com/v1/models".to_string()]
+        );
+
+        let payload = r#"{
+            "data": [
+                {
+                    "id": "auto/deepseek-v4.1-flash-1017",
+                    "display_name": "DeepSeek V4.1 Flash 1017",
+                    "context_window": 1000000,
+                    "max_output_tokens": 131072,
+                    "modalities": { "input": ["text", "image"] },
+                    "reasoning_levels": ["none", "low", "high", "max"]
+                }
+            ]
+        }"#;
+        let models = parse_scanned_models(payload).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "auto/deepseek-v4.1-flash-1017");
+        assert_eq!(models[0].context_window, Some(1_000_000));
+        assert_eq!(models[0].max_output_tokens, Some(131_072));
+        assert_eq!(models[0].image_input, Some(true));
+        assert_eq!(
+            models[0].reasoning_efforts,
+            vec!["low".to_string(), "high".to_string(), "max".to_string()]
+        );
     }
 }

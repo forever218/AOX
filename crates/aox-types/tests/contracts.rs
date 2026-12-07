@@ -1,6 +1,6 @@
 use aox_types::{
     redact_secrets, AoxError, ContentBlock, ErrorCode, EventSeq, Message, MessageKey, MessageRole,
-    PermissionDecision, ToolCallId, ToolResult, TurnId,
+    PermissionDecision, PermissionMode, SandboxMode, ToolCallId, ToolResult, TurnId,
 };
 
 #[test]
@@ -94,4 +94,80 @@ fn error_codes_are_stable_and_notices_redact() {
     assert_eq!(error.message_key(), MessageKey::ErrorLlm);
     assert!(!error.text().contains("hunter2"));
     assert!(error.text().contains("[REDACTED]"));
+}
+
+#[test]
+fn permission_mode_accepts_snake_camel_and_kebab_aliases() {
+    for (input, expected) in [
+        ("\"auto\"", PermissionMode::Auto),
+        ("\"default\"", PermissionMode::Default),
+        ("\"manual\"", PermissionMode::Default),
+        ("\"ask\"", PermissionMode::Default),
+        ("\"accept_edits\"", PermissionMode::AcceptEdits),
+        ("\"acceptEdits\"", PermissionMode::AcceptEdits),
+        ("\"accept-edits\"", PermissionMode::AcceptEdits),
+        ("\"plan\"", PermissionMode::Plan),
+        ("\"bypass_permissions\"", PermissionMode::BypassPermissions),
+        ("\"bypassPermissions\"", PermissionMode::BypassPermissions),
+        ("\"bypass-permissions\"", PermissionMode::BypassPermissions),
+        ("\"dont_ask\"", PermissionMode::DontAsk),
+        ("\"dontAsk\"", PermissionMode::DontAsk),
+        ("\"dont-ask\"", PermissionMode::DontAsk),
+    ] {
+        let parsed: PermissionMode = serde_json::from_str(input).unwrap();
+        assert_eq!(parsed, expected, "input {input}");
+        assert_eq!(
+            PermissionMode::parse(input.trim_matches('"')),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        serde_json::to_string(&PermissionMode::BypassPermissions).unwrap(),
+        "\"bypass_permissions\""
+    );
+}
+
+#[test]
+fn sandbox_mode_defaults_serializes_and_accepts_aliases() {
+    assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
+    for (input, expected, canonical) in [
+        ("\"read_only\"", SandboxMode::ReadOnly, "\"read_only\""),
+        ("\"read-only\"", SandboxMode::ReadOnly, "\"read_only\""),
+        ("\"readOnly\"", SandboxMode::ReadOnly, "\"read_only\""),
+        (
+            "\"workspace_write\"",
+            SandboxMode::WorkspaceWrite,
+            "\"workspace_write\"",
+        ),
+        (
+            "\"workspace-write\"",
+            SandboxMode::WorkspaceWrite,
+            "\"workspace_write\"",
+        ),
+        (
+            "\"workspaceWrite\"",
+            SandboxMode::WorkspaceWrite,
+            "\"workspace_write\"",
+        ),
+        (
+            "\"danger_full_access\"",
+            SandboxMode::DangerFullAccess,
+            "\"danger_full_access\"",
+        ),
+        (
+            "\"danger-full-access\"",
+            SandboxMode::DangerFullAccess,
+            "\"danger_full_access\"",
+        ),
+        (
+            "\"dangerFullAccess\"",
+            SandboxMode::DangerFullAccess,
+            "\"danger_full_access\"",
+        ),
+    ] {
+        let parsed: SandboxMode = serde_json::from_str(input).unwrap();
+        assert_eq!(parsed, expected, "input {input}");
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), canonical);
+        assert_eq!(SandboxMode::parse(input.trim_matches('"')), Some(expected));
+    }
 }

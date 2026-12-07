@@ -143,9 +143,19 @@ impl UiController {
         key: &str,
         value: aox_api::SettingValue,
     ) -> Result<aox_api::SettingsView, aox_api::SettingsError> {
+        self.update_setting_with_bypass_ack(key, value, false)
+    }
+
+    /// Updates one core option with explicit bypass-permission acknowledgement.
+    pub fn update_setting_with_bypass_ack(
+        &self,
+        key: &str,
+        value: aox_api::SettingValue,
+        bypass_acknowledged: bool,
+    ) -> Result<aox_api::SettingsView, aox_api::SettingsError> {
         self.core.as_ref().map_or_else(
             || Err(aox_api::SettingsError::Closed),
-            |core| core.update_setting(key, value),
+            |core| core.update_setting_with_bypass_ack(key, value, bypass_acknowledged),
         )
     }
 
@@ -314,7 +324,7 @@ impl UiController {
                 outcome.message_id = Some(submit(core, status, Message::user(text), priority)?);
             }
             UiIntent::CancelTurn => {
-                core.cancel(AbortReason::UserCancel, true)?;
+                core.cancel(AbortReason::UserCancel, false)?;
             }
             UiIntent::Approve {
                 id,
@@ -328,8 +338,8 @@ impl UiController {
             } => {
                 core.respond_question(call, answer)?;
             }
-            UiIntent::SetPermissionMode(mode) => {
-                core.try_set_permission_mode(mode)?;
+            UiIntent::SetPermissionMode { mode, acknowledged } => {
+                core.try_set_permission_mode_acknowledged(mode, acknowledged)?;
             }
             UiIntent::SelectModel { selection, scope } => match scope {
                 aox_api::SelectionScope::Session => {

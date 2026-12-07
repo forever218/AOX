@@ -14,4 +14,5 @@ pub use service::{
     Clock, DeliveryAck, ManualClock, ScheduleConfig, ScheduleDelivery, ScheduleObserver,
     ScheduleService, SystemClock,
 };
+pub use store::{ScheduleOpenMode, ScheduleOwner};
 pub use timing::format_instant;

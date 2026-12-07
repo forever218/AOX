@@ -337,10 +337,13 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             .as_ref()
             .is_none_or(|cache| cache.width != inner_width)
     {
-        let lines = wrap_lines(build_committed_lines(app), usize::from(inner_width));
+        let (unwrapped, card_headers) = build_committed_lines_with_cards(app);
+        let (lines, tool_card_lines) =
+            wrap_lines_with_tags(unwrapped, usize::from(inner_width), &card_headers);
         app.transcript_cache = Some(crate::app::TranscriptCache {
             width: inner_width,
             lines,
+            tool_card_lines,
         });
         app.transcript_dirty = false;
     }
@@ -391,6 +394,39 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     });
     let transcript = Paragraph::new(Text::from(visible)).block(Block::bordered());
     frame.render_widget(transcript, area);
+    if app.active_surface().is_none() {
+        let card_hits = app
+            .transcript_cache
+            .as_ref()
+            .map(|cache| {
+                cache
+                    .tool_card_lines
+                    .iter()
+                    .filter(|(line_idx, _)| {
+                        *line_idx >= scroll && *line_idx < scroll.saturating_add(view_height)
+                    })
+                    .map(|(line_idx, call_id)| {
+                        let row = area
+                            .y
+                            .saturating_add(1)
+                            .saturating_add((*line_idx - scroll) as u16);
+                        (row, call_id.clone())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for (row, call_id) in card_hits {
+            app.push_hit(
+                Rect::new(
+                    area.x.saturating_add(1),
+                    row,
+                    area.width.saturating_sub(2),
+                    1,
+                ),
+                HitAction::ToggleToolCard(call_id),
+            );
+        }
+    }
     render_error_card(frame, area, app);
     if let Some(prompt) = app.sticky_prompt() {
         let width = usize::from(area.width.saturating_sub(2));
@@ -523,11 +559,19 @@ fn render_error_card(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             .border_style(Style::default().fg(token::DANGER)),
     );
     frame.render_widget(card, rect);
-    app.push_hit(rect, HitAction::OpenErrorDetails);
+    if app.active_surface().is_none() {
+        app.push_hit(rect, HitAction::OpenErrorDetails);
+    }
 }
 
+#[cfg(test)]
 fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
+    build_committed_lines_with_cards(app).0
+}
+
+fn build_committed_lines_with_cards(app: &App) -> (Vec<Line<'static>>, Vec<(usize, ToolCallId)>) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut card_headers: Vec<(usize, ToolCallId)> = Vec::new();
     let cards: BTreeMap<&ToolCallId, &ToolCardView> = app
         .tool_cards
         .iter()
@@ -624,6 +668,7 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
                         continue;
                     }
                     if let Some(card) = cards.get(id) {
+                        card_headers.push((lines.len(), card.call_id.clone()));
                         push_tool_card(&mut lines, app, card);
                         rendered_cards.insert(id.clone());
                         rendered = true;
@@ -642,11 +687,12 @@ fn build_committed_lines(app: &App) -> Vec<Line<'static>> {
     }
     for card in app.tool_cards.iter() {
         if !rendered_cards.contains(&card.call_id) {
+            card_headers.push((lines.len(), card.call_id.clone()));
             push_tool_card(&mut lines, app, card);
         }
     }
     push_presentation_cards(&mut lines, app);
-    lines
+    (lines, card_headers)
 }
 
 /// Delivered files and the latest turn's changed-file summary. Both events
@@ -772,11 +818,25 @@ fn build_live_lines(app: &App) -> Vec<Line<'static>> {
 }
 
 fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    wrap_lines_with_tags(lines, width, &[]).0
+}
+
+fn wrap_lines_with_tags(
+    lines: Vec<Line<'static>>,
+    width: usize,
+    tags: &[(usize, ToolCallId)],
+) -> (Vec<Line<'static>>, Vec<(usize, ToolCallId)>) {
     if width == 0 {
-        return lines;
+        return (lines, tags.to_vec());
     }
+    let tag_map: BTreeMap<usize, &ToolCallId> =
+        tags.iter().map(|(index, id)| (*index, id)).collect();
+    let mut tagged_out = Vec::new();
     let mut out = Vec::new();
-    for line in lines {
+    for (input_index, line) in lines.into_iter().enumerate() {
+        if let Some(id) = tag_map.get(&input_index) {
+            tagged_out.push((out.len(), (*id).clone()));
+        }
         if line.spans.is_empty() {
             out.push(Line::from(""));
             continue;
@@ -821,7 +881,7 @@ fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
             out.push(Line::from(current_spans));
         }
     }
-    out
+    (out, tagged_out)
 }
 
 fn recovery_text(app: &App) -> String {
@@ -854,6 +914,7 @@ fn recovery_text(app: &App) -> String {
 }
 
 fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView) {
+    let expanded = app.diff_expanded || app.expanded_tool_cards.contains(&card.call_id);
     let (status, color) = match card.status {
         ToolCardStatus::Running => ("tool-status-running", token::WARNING),
         ToolCardStatus::Succeeded => ("tool-status-succeeded", token::SUCCESS),
@@ -880,7 +941,7 @@ fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView
         )));
     }
     if let Some(diff) = &card.diff {
-        let limit = if app.diff_expanded { usize::MAX } else { 20 };
+        let limit = if expanded { usize::MAX } else { 20 };
         let mut shown = 0;
         for line in diff.lines.iter().take(limit) {
             let number = line
@@ -899,7 +960,7 @@ fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView
             shown += 1;
         }
         if diff.lines.len() > shown {
-            let key = if app.diff_expanded {
+            let key = if expanded {
                 "tool-diff-truncated"
             } else {
                 "tool-diff-expand"
@@ -929,14 +990,17 @@ fn push_tool_card(lines: &mut Vec<Line<'static>>, app: &App, card: &ToolCardView
             Style::default().fg(token::MUTED),
         )));
     }
-    if !card.output.is_empty() && card.diff.is_none() {
-        for line in card.output.lines().take(6) {
+    if !card.output.is_empty() && (card.diff.is_none() || expanded) {
+        let limit = if expanded { usize::MAX } else { 6 };
+        let mut shown = 0usize;
+        for line in card.output.lines().take(limit) {
             lines.push(Line::from(Span::styled(
                 format!("    {line}"),
                 Style::default().fg(token::MUTED),
             )));
+            shown += 1;
         }
-        if card.output.lines().count() > 6 || card.output_truncated {
+        if card.output.lines().count() > shown || card.output_truncated {
             lines.push(Line::from(Span::styled(
                 format!("    … {}", app.i18n.text("tool-more-lines")),
                 Style::default().fg(token::MUTED),
@@ -1189,7 +1253,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(footer, area);
 }
 
-fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let Some(approval) = &app.pending_approval else {
         return;
     };
@@ -1265,6 +1329,7 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         lines.push(Line::from(""));
     }
+    let mut choice_hits = Vec::new();
     for (index, key) in [
         "approval-deny",
         "approval-allow-once",
@@ -1287,6 +1352,7 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
         } else {
             " "
         };
+        choice_hits.push((lines.len(), index));
         lines.push(Line::from(Span::styled(format!("{marker} {label}"), style)));
     }
     if hint_rows > 0 {
@@ -1301,135 +1367,169 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, app: &App) {
             )));
         }
     }
+    let title = app.i18n.text("approval-title");
     let modal = Paragraph::new(Text::from(lines))
-        .block(Block::bordered().title(app.i18n.text("approval-title")))
+        .block(Block::bordered().title(title))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
+    for (line_index, choice_index) in choice_hits {
+        let row = popup.y.saturating_add(1 + line_index as u16);
+        if row < popup.y.saturating_add(popup.height.saturating_sub(1)) {
+            app.push_hit(
+                Rect::new(
+                    popup.x.saturating_add(1),
+                    row,
+                    popup.width.saturating_sub(2),
+                    1,
+                ),
+                HitAction::ChooseApproval(choice_index),
+            );
+        }
+    }
 }
 
 fn render_question(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let Some(view) = &app.pending_question else {
-        return;
-    };
-    let Some(question) = view.questions.get(app.question_index) else {
-        return;
-    };
     let popup = centered_rect(80, 75, area);
     frame.render_widget(Clear, popup);
-    let width = usize::from(popup.width.saturating_sub(4)).max(8);
-    let progress = app.i18n.text_args(
-        "question-progress",
-        &[
-            ("current", &(app.question_index + 1).to_string()),
-            ("total", &view.questions.len().to_string()),
-        ],
-    );
-    let plan_review = view.intent == QuestionIntent::PlanReview;
-    let title = if plan_review {
-        app.i18n.text("plan-review-title")
-    } else {
-        format!("{}: {}", question.header, progress)
-    };
-    let mut lines = vec![
-        Line::from(Span::styled(
-            truncate_display(&title, width),
-            Style::default()
-                .fg(token::WARNING)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
-    if let Some(detail) = view.detail.as_deref().filter(|_| plan_review) {
-        let mut detail_rows = Vec::new();
-        for line in detail.lines() {
-            detail_rows.extend(wrap_composer_line(line, width));
-        }
-        // Reserve the title, blanks, option rows, and hint; on a short
-        // terminal the options win over the plan preview.
-        let base = question.options.len() * 2 + 5;
-        let visible = usize::from(popup.height.saturating_sub(2)).saturating_sub(base);
-        let max_scroll = if visible == 0 {
-            0
-        } else {
-            detail_rows.len().saturating_sub(visible)
+    let (lines, option_hits, title_block) = {
+        let Some(view) = &app.pending_question else {
+            return;
         };
-        let scroll = usize::from(app.question_scroll).min(max_scroll);
-        app.question_scroll = scroll.min(u16::MAX as usize) as u16;
-        app.question_scroll_max = max_scroll.min(u16::MAX as usize) as u16;
-        if visible > 0 {
-            for row in detail_rows.iter().skip(scroll).take(visible) {
-                lines.push(Line::from(Span::styled(
-                    row.clone(),
-                    Style::default().fg(token::SUBTLE),
-                )));
+        let Some(question) = view.questions.get(app.question_index) else {
+            return;
+        };
+        let width = usize::from(popup.width.saturating_sub(4)).max(8);
+        let progress = app.i18n.text_args(
+            "question-progress",
+            &[
+                ("current", &(app.question_index + 1).to_string()),
+                ("total", &view.questions.len().to_string()),
+            ],
+        );
+        let plan_review = view.intent == QuestionIntent::PlanReview;
+        let title = if plan_review {
+            app.i18n.text("plan-review-title")
+        } else {
+            format!("{}: {}", question.header, progress)
+        };
+        let mut lines = vec![
+            Line::from(Span::styled(
+                truncate_display(&title, width),
+                Style::default()
+                    .fg(token::WARNING)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        if let Some(detail) = view.detail.as_deref().filter(|_| plan_review) {
+            let mut detail_rows = Vec::new();
+            for line in detail.lines() {
+                detail_rows.extend(wrap_composer_line(line, width));
+            }
+            // Reserve the title, blanks, option rows, and hint; on a short
+            // terminal the options win over the plan preview.
+            let base = question.options.len() * 2 + 5;
+            let visible = usize::from(popup.height.saturating_sub(2)).saturating_sub(base);
+            let max_scroll = if visible == 0 {
+                0
+            } else {
+                detail_rows.len().saturating_sub(visible)
+            };
+            let scroll = usize::from(app.question_scroll).min(max_scroll);
+            app.question_scroll = scroll.min(u16::MAX as usize) as u16;
+            app.question_scroll_max = max_scroll.min(u16::MAX as usize) as u16;
+            if visible > 0 {
+                for row in detail_rows.iter().skip(scroll).take(visible) {
+                    lines.push(Line::from(Span::styled(
+                        row.clone(),
+                        Style::default().fg(token::SUBTLE),
+                    )));
+                }
+                lines.push(Line::from(""));
+            }
+        } else {
+            app.question_scroll = 0;
+            app.question_scroll_max = 0;
+        }
+        if !plan_review {
+            for row in wrap_composer_line(&question.question, width) {
+                lines.push(Line::from(row));
             }
             lines.push(Line::from(""));
         }
-    } else {
-        app.question_scroll = 0;
-        app.question_scroll_max = 0;
-    }
-    if !plan_review {
-        for row in wrap_composer_line(&question.question, width) {
-            lines.push(Line::from(row));
-        }
-        lines.push(Line::from(""));
-    }
-    let selected = app
-        .question_selected
-        .get(app.question_index)
-        .cloned()
-        .unwrap_or_default();
-    for (index, option) in question.options.iter().enumerate() {
-        let checked = selected.contains(&option.label);
-        let marker = if checked { "[x]" } else { "[ ]" };
-        let style = if checked {
-            Style::default()
-                .fg(token::INVERSE)
-                .bg(token::WARNING)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(token::TEXT)
-        };
-        let line = format!("{marker} {}. {}", index + 1, option.label);
-        lines.push(Line::from(Span::styled(
-            truncate_display(&line, width),
-            style,
-        )));
-        if !option.description.is_empty() {
+        let selected = app
+            .question_selected
+            .get(app.question_index)
+            .cloned()
+            .unwrap_or_default();
+        let mut option_hits = Vec::new();
+        for (index, option) in question.options.iter().enumerate() {
+            let checked = selected.contains(&option.label);
+            let marker = if checked { "[x]" } else { "[ ]" };
+            let style = if checked {
+                Style::default()
+                    .fg(token::INVERSE)
+                    .bg(token::WARNING)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(token::TEXT)
+            };
+            let line = format!("{marker} {}. {}", index + 1, option.label);
+            option_hits.push((lines.len(), index));
             lines.push(Line::from(Span::styled(
-                truncate_display(&format!("      {}", option.description), width),
-                Style::default().fg(token::SUBTLE),
+                truncate_display(&line, width),
+                style,
+            )));
+            if !option.description.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    truncate_display(&format!("      {}", option.description), width),
+                    Style::default().fg(token::SUBTLE),
+                )));
+            }
+        }
+        if question.options.is_empty() {
+            let custom = app
+                .question_custom
+                .get(app.question_index)
+                .map(String::as_str)
+                .unwrap_or_default();
+            lines.push(Line::from(Span::styled(
+                format!("{}: {custom}", app.i18n.text("question-input")),
+                Style::default().fg(token::WARNING),
             )));
         }
-    }
-    if question.options.is_empty() {
-        let custom = app
-            .question_custom
-            .get(app.question_index)
-            .map(String::as_str)
-            .unwrap_or_default();
-        lines.push(Line::from(Span::styled(
-            format!("{}: {custom}", app.i18n.text("question-input")),
-            Style::default().fg(token::WARNING),
-        )));
-    }
-    lines.push(Line::from(""));
-    let hint = if plan_review {
-        app.i18n.text("plan-review-hint")
-    } else {
-        app.i18n.text("question-hint")
+        lines.push(Line::from(""));
+        let hint = if plan_review {
+            app.i18n.text("plan-review-hint")
+        } else {
+            app.i18n.text("question-hint")
+        };
+        for row in wrap_composer_line(&hint, width) {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(token::MUTED),
+            )));
+        }
+        (lines, option_hits, app.i18n.text("question-title"))
     };
-    for row in wrap_composer_line(&hint, width) {
-        lines.push(Line::from(Span::styled(
-            row,
-            Style::default().fg(token::MUTED),
-        )));
-    }
     let modal = Paragraph::new(Text::from(lines))
-        .block(Block::bordered().title(app.i18n.text("question-title")))
+        .block(Block::bordered().title(title_block))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
+    for (line_index, option_index) in option_hits {
+        let row = popup.y.saturating_add(1 + line_index as u16);
+        if row < popup.y.saturating_add(popup.height.saturating_sub(1)) {
+            app.push_hit(
+                Rect::new(
+                    popup.x.saturating_add(1),
+                    row,
+                    popup.width.saturating_sub(2),
+                    1,
+                ),
+                HitAction::SelectQuestionOption(option_index),
+            );
+        }
+    }
 }
 
 fn truncate_display(value: &str, width: usize) -> String {
@@ -2221,6 +2321,7 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         ActivityTab::Jobs => render_jobs(frame, area, app),
         ActivityTab::Schedules => render_schedules(frame, area, app),
         ActivityTab::Queue => render_queue(frame, area, app),
+        ActivityTab::Timeline => render_timeline(frame, area, app),
     }
 }
 
@@ -2237,12 +2338,83 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(Clear, popup);
     let labels = tab_labels(app, true);
     push_tab_hits(app, popup, &labels, popup.y + 1, true);
-    let mut lines: Vec<Line<'static>> = vec![
+    let inner_width = usize::from(popup.width.saturating_sub(2)).max(1);
+    let inner_height = usize::from(popup.height.saturating_sub(2));
+    let mut header_lines: Vec<Line<'static>> = vec![
         tab_line(&labels, ActivityTab::Tasks.index()),
         Line::from(""),
     ];
+    let mut row_hits: Vec<(usize, usize)> = Vec::new();
+    let mut body_lines: Vec<Line<'static>> = Vec::new();
     if app.tasks.is_empty() {
-        lines.push(Line::from(app.i18n.text("tasks-empty")));
+        body_lines.push(Line::from(app.i18n.text("tasks-empty")));
+    } else if app.task_inspect {
+        if let Some(task) = app.tasks.get(app.task_selected) {
+            let status_label = app
+                .i18n
+                .text(&format!("task-status-{}", task.status.label()));
+            let summary = app.i18n.text_args(
+                "tasks-summary",
+                &[
+                    ("duration", &task.duration_ms.to_string()),
+                    ("tools", &task.tool_uses.to_string()),
+                    ("tokens", &task.usage.total_tokens().to_string()),
+                ],
+            );
+            body_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("[{status_label}] "),
+                    Style::default().fg(task_color(task.status)),
+                ),
+                Span::styled(
+                    task.name.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {summary}"), Style::default().fg(token::MUTED)),
+            ]));
+            body_lines.push(Line::from(format!(
+                "{}: {}",
+                app.i18n.text("tasks-id"),
+                task.id
+            )));
+            if let Some(activity) = &task.last_activity {
+                let activity_text = if task.interrupted {
+                    app.i18n
+                        .text_args("tasks-interrupted", &[("activity", activity)])
+                } else {
+                    activity.clone()
+                };
+                body_lines.push(Line::from(Span::styled(
+                    format!("{}: {activity_text}", app.i18n.text("tasks-activity")),
+                    Style::default().fg(token::SUBTLE),
+                )));
+            }
+            if !task.recent_tools.is_empty() {
+                body_lines.push(Line::from(Span::styled(
+                    format!(
+                        "{}: {}",
+                        app.i18n.text("tasks-recent-tools"),
+                        task.recent_tools.join(", ")
+                    ),
+                    Style::default().fg(token::SUBTLE),
+                )));
+            }
+            body_lines.push(Line::from(""));
+            body_lines.push(Line::from(Span::styled(
+                format!("{}: {}", app.i18n.text("tasks-prompt"), task.prompt),
+                Style::default().fg(token::SUBTLE),
+            )));
+            if !task.output.is_empty() {
+                body_lines.push(Line::from(""));
+                body_lines.push(Line::from(Span::styled(
+                    format!("{}:", app.i18n.text("tasks-output")),
+                    Style::default()
+                        .fg(token::ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                body_lines.extend(task.output.lines().map(|line| Line::from(line.to_string())));
+            }
+        }
     } else {
         for (index, task) in app.tasks.iter().enumerate() {
             let marker = if index == app.task_selected {
@@ -2251,7 +2423,16 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 "  "
             };
             let status_color = task_color(task.status);
-            lines.push(Line::from(vec![
+            let summary = app.i18n.text_args(
+                "tasks-summary",
+                &[
+                    ("duration", &task.duration_ms.to_string()),
+                    ("tools", &task.tool_uses.to_string()),
+                    ("tokens", &task.usage.total_tokens().to_string()),
+                ],
+            );
+            row_hits.push((header_lines.len() + body_lines.len(), index));
+            body_lines.push(Line::from(vec![
                 Span::styled(marker.to_string(), Style::default().fg(token::ACCENT)),
                 Span::styled(
                     format!(
@@ -2265,55 +2446,112 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                     task.name.clone(),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!(
-                        "  {} ms · {} tools · {} tok",
-                        task.duration_ms,
-                        task.tool_uses,
-                        task.usage.total_tokens()
-                    ),
-                    Style::default().fg(token::MUTED),
-                ),
+                Span::styled(format!("  {summary}"), Style::default().fg(token::MUTED)),
             ]));
             if let Some(activity) = &task.last_activity {
                 let label = if task.interrupted {
-                    format!("    {} · interrupted", activity)
+                    format!(
+                        "    {}",
+                        app.i18n
+                            .text_args("tasks-interrupted", &[("activity", activity)])
+                    )
                 } else {
                     format!("    {activity}")
                 };
-                lines.push(Line::from(Span::styled(
+                body_lines.push(Line::from(Span::styled(
                     label,
                     Style::default().fg(token::SUBTLE),
                 )));
             }
+            if !task.recent_tools.is_empty() {
+                body_lines.push(Line::from(Span::styled(
+                    format!(
+                        "    {}: {}",
+                        app.i18n.text("tasks-recent-tools"),
+                        task.recent_tools.join(", ")
+                    ),
+                    Style::default().fg(token::MUTED),
+                )));
+            }
         }
         if let Some(task) = app.tasks.get(app.task_selected) {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
+            body_lines.push(Line::from(""));
+            body_lines.push(Line::from(Span::styled(
                 format!("{}: {}", app.i18n.text("tasks-prompt"), task.prompt),
                 Style::default().fg(token::SUBTLE),
             )));
             if !task.output.is_empty() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
+                body_lines.push(Line::from(""));
+                body_lines.push(Line::from(Span::styled(
                     format!("{}:", app.i18n.text("tasks-output")),
                     Style::default()
                         .fg(token::ACCENT)
                         .add_modifier(Modifier::BOLD),
                 )));
-                lines.extend(task.output.lines().map(|line| Line::from(line.to_string())));
+                body_lines.extend(task.output.lines().map(|line| Line::from(line.to_string())));
             }
         }
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        app.i18n.text("tasks-hint"),
-        Style::default().fg(token::MUTED),
-    )));
-    let modal = Paragraph::new(Text::from(lines))
-        .block(Block::bordered().title(app.i18n.text("tasks-title")))
-        .wrap(Wrap { trim: false });
+    let mut footer_lines: Vec<Line<'static>> = vec![Line::from("")];
+    if let Some(input) = &app.task_steer_edit {
+        footer_lines.push(Line::from(format!(
+            "{}: {input}_",
+            app.i18n.text("tasks-steer-label")
+        )));
+        footer_lines.push(Line::from(Span::styled(
+            app.i18n.text("tasks-steer-hint"),
+            Style::default().fg(token::MUTED),
+        )));
+    } else {
+        if let Some(notice) = &app.task_notice {
+            footer_lines.push(Line::from(Span::styled(
+                notice.clone(),
+                Style::default().fg(token::SUCCESS),
+            )));
+        }
+        let hint_key = if app.task_inspect {
+            "tasks-inspect-hint"
+        } else {
+            "tasks-hint"
+        };
+        footer_lines.push(Line::from(Span::styled(
+            app.i18n.text(hint_key),
+            Style::default().fg(token::MUTED),
+        )));
+    }
+    let wrapped_body = wrap_lines(body_lines, inner_width);
+    let wrapped_footer = wrap_lines(footer_lines, inner_width);
+    let body_budget = inner_height.saturating_sub(header_lines.len() + wrapped_footer.len());
+    let max_scroll = wrapped_body.len().saturating_sub(body_budget);
+    app.task_scroll = app.task_scroll.min(max_scroll);
+    header_lines.extend(
+        wrapped_body
+            .into_iter()
+            .skip(app.task_scroll)
+            .take(body_budget),
+    );
+    header_lines.extend(wrapped_footer);
+    let modal = Paragraph::new(Text::from(header_lines))
+        .block(Block::bordered().title(app.i18n.text("tasks-title")));
     frame.render_widget(modal, popup);
+    if !app.task_inspect {
+        for (line_index, task_index) in row_hits {
+            if let Some(screen_offset) = line_index.checked_sub(app.task_scroll) {
+                let row = popup.y.saturating_add(1 + screen_offset as u16);
+                if row < popup.y.saturating_add(popup.height.saturating_sub(1)) {
+                    app.push_hit(
+                        Rect::new(
+                            popup.x.saturating_add(1),
+                            row,
+                            popup.width.saturating_sub(2),
+                            1,
+                        ),
+                        HitAction::PickTask(task_index),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn render_jobs(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
@@ -2557,6 +2795,80 @@ fn render_queue(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     }
     let modal = Paragraph::new(Text::from(lines))
         .block(Block::bordered().title(app.i18n.text("queue-title")))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, popup);
+}
+
+fn render_timeline(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let popup = centered_rect(84, 72, area);
+    frame.render_widget(Clear, popup);
+    let labels = tab_labels(app, true);
+    push_tab_hits(app, popup, &labels, popup.y + 1, true);
+    let mut lines: Vec<Line<'static>> = vec![
+        tab_line(&labels, ActivityTab::Timeline.index()),
+        Line::from(""),
+    ];
+    if app.timeline.is_empty() {
+        lines.push(Line::from(app.i18n.text("timeline-empty")));
+    } else {
+        let visible = 12usize;
+        let selected = app.timeline_selected.min(app.timeline.len() - 1);
+        let start = selected
+            .saturating_sub(visible / 2)
+            .min(app.timeline.len().saturating_sub(visible));
+        let end = (start + visible).min(app.timeline.len());
+        for (index, entry) in app.timeline.iter().enumerate().take(end).skip(start) {
+            let marker = if index == selected { "> " } else { "  " };
+            let source_color = match entry.source.as_str() {
+                "job" => token::WARNING,
+                "team" => token::INFO,
+                "schedule" => token::SUCCESS,
+                _ => token::SUBTLE,
+            };
+            let mut spans = vec![
+                Span::styled(marker.to_string(), Style::default().fg(token::ACCENT)),
+                Span::styled(
+                    format!("[{}] ", entry.source),
+                    Style::default().fg(source_color),
+                ),
+                Span::styled(
+                    format!("{} ", entry.action),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(entry.subject.clone()),
+            ];
+            if let Some(status) = &entry.status {
+                spans.push(Span::styled(
+                    format!("  [{status}]"),
+                    Style::default().fg(token::SUBTLE),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+        if let Some(entry) = app.timeline.get(selected) {
+            lines.push(Line::from(""));
+            let mut meta = format!(
+                "#{} · {} · {}",
+                entry.seq,
+                aox_api::format_instant(entry.time),
+                entry.action
+            );
+            if let Some(detail) = &entry.detail {
+                meta.push_str(&format!(" · {detail}"));
+            }
+            lines.push(Line::from(Span::styled(
+                meta,
+                Style::default().fg(token::SUBTLE),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.i18n.text("timeline-hint"),
+        Style::default().fg(token::MUTED),
+    )));
+    let modal = Paragraph::new(Text::from(lines))
+        .block(Block::bordered().title(app.i18n.text("timeline-title")))
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, popup);
 }
@@ -2875,10 +3187,15 @@ fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Style::default().fg(token::WARNING),
         )));
     }
-    if app.diagnostics.mcp_servers.is_empty() && app.diagnostics.pending_mcp.is_empty() {
+    let live_servers = if !app.mcp_servers.is_empty() || app.has_core() {
+        &app.mcp_servers
+    } else {
+        &app.diagnostics.mcp_servers
+    };
+    if live_servers.is_empty() && app.diagnostics.pending_mcp.is_empty() {
         lines.push(Line::from(app.i18n.text("plugins-mcp-empty")));
     } else {
-        for server in &app.diagnostics.mcp_servers {
+        for server in live_servers {
             let status = if server.connected {
                 app.i18n.text_args(
                     "plugins-mcp-connected",
@@ -2887,11 +3204,13 @@ fn render_plugins(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                         ("sandbox", &server.sandbox),
                     ],
                 )
+            } else if !server.enabled {
+                app.i18n.text("plugins-disabled")
             } else {
                 format!(
                     "{}: {}",
                     app.i18n.text("plugins-mcp-failed"),
-                    server.error.as_deref().unwrap_or("-")
+                    server.error.as_deref().unwrap_or(server.state.as_str())
                 )
             };
             lines.push(Line::from(format!("{}: {status}", server.name)));
@@ -3529,28 +3848,31 @@ fn bottom_rect(area: Rect, height: u16) -> Rect {
     }
 }
 
-fn render_info_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let Some(panel) = &app.info_panel else {
+fn render_info_panel(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let Some(panel) = &mut app.info_panel else {
         return;
     };
     let popup = centered_rect(76, 70, area);
     frame.render_widget(Clear, popup);
-    let visible = usize::from(popup.height.saturating_sub(2)) as usize;
-    let lines = panel
-        .lines
-        .iter()
+    let inner_width = usize::from(popup.width.saturating_sub(2)).max(1);
+    let visible = usize::from(popup.height.saturating_sub(2));
+    let wrapped = wrap_lines(
+        panel
+            .lines
+            .iter()
+            .map(|line| Line::from(line.clone()))
+            .collect(),
+        inner_width,
+    );
+    let max_scroll = wrapped.len().saturating_sub(visible);
+    panel.scroll = panel.scroll.min(max_scroll);
+    let lines = wrapped
+        .into_iter()
         .skip(panel.scroll)
         .take(visible)
-        .map(|line| {
-            Line::from(truncate_display(
-                line,
-                usize::from(popup.width.saturating_sub(4)),
-            ))
-        })
         .collect::<Vec<_>>();
-    let modal = Paragraph::new(Text::from(lines))
-        .block(Block::bordered().title(panel.title.clone()))
-        .wrap(Wrap { trim: false });
+    let modal =
+        Paragraph::new(Text::from(lines)).block(Block::bordered().title(panel.title.clone()));
     frame.render_widget(modal, popup);
 }
 

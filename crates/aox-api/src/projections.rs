@@ -120,11 +120,10 @@ impl ApprovalProjection {
         self.pending
             .values()
             .map(|request| {
-                let input = self
-                    .inputs
-                    .get(&request.call_id)
-                    .cloned()
-                    .or_else(|| request.input_preview.clone())
+                let input = request
+                    .input_preview
+                    .clone()
+                    .or_else(|| self.inputs.get(&request.call_id).cloned())
                     .unwrap_or(Value::Null);
                 ApprovalView {
                     id: request.id,
@@ -141,6 +140,14 @@ impl ApprovalProjection {
     #[must_use]
     pub fn last(&self) -> Option<ApprovalView> {
         self.views().into_iter().next_back()
+    }
+
+    pub(crate) fn insert_pending(&mut self, request: ApprovalRequest) {
+        self.pending.insert(request.id, request);
+    }
+
+    pub(crate) fn remove_pending(&mut self, id: ApprovalId) {
+        self.pending.remove(&id);
     }
 }
 
@@ -234,6 +241,29 @@ impl QuestionProjection {
     fn push(&mut self, call_id: &ToolCallId, question: PendingQuestion) {
         self.order.push(call_id.clone());
         self.questions.insert(call_id.clone(), question);
+    }
+
+    pub(crate) fn insert_pending(
+        &mut self,
+        call_id: ToolCallId,
+        intent: QuestionIntent,
+        detail: Option<String>,
+        questions: Vec<UserQuestion>,
+    ) {
+        self.reset(&call_id);
+        self.started.insert(call_id.clone());
+        self.push(
+            &call_id,
+            PendingQuestion {
+                intent,
+                detail,
+                questions,
+            },
+        );
+    }
+
+    pub(crate) fn finish_pending(&mut self, call_id: &ToolCallId) {
+        self.finished.insert(call_id.clone());
     }
 }
 

@@ -1,13 +1,14 @@
 //! Test-only stdio LSP server used by the integration tests.
 
 use std::io::{BufRead, BufReader, Write};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
 fn main() {
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
-    let mut stdout = std::io::stdout();
+    let stdout = Arc::new(Mutex::new(std::io::stdout()));
     loop {
         let Some(message) = read_message(&mut reader) else {
             return;
@@ -28,13 +29,41 @@ fn main() {
             .and_then(|document| document.get("uri"))
             .and_then(Value::as_str)
             .unwrap_or("file:///unknown");
+        let line = message
+            .get("params")
+            .and_then(|params| params.get("position"))
+            .and_then(|pos| pos.get("line"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if method == "textDocument/hover" && line == 99 {
+            let stdout = stdout.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2_000));
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"contents": {"kind": "markdown", "value": "Fixture hover."}}
+                });
+                if let Ok(mut guard) = stdout.lock() {
+                    let _ = write_message(&mut *guard, &response);
+                }
+            });
+            continue;
+        }
+        if method == "textDocument/hover" && line == 98 {
+            eprintln!("fixture fatal stderr diagnostic");
+            return;
+        }
         let result = match method {
             "initialize" => json!({
                 "capabilities": {
                     "definitionProvider": true,
                     "referencesProvider": true,
                     "implementationProvider": true,
-                    "hoverProvider": true
+                    "hoverProvider": true,
+                    "documentSymbolProvider": true,
+                    "workspaceSymbolProvider": true,
+                    "callHierarchyProvider": true
                 }
             }),
             "shutdown" => Value::Null,
@@ -46,10 +75,85 @@ fn main() {
             "textDocument/hover" => json!({
                 "contents": {"kind": "markdown", "value": "Fixture hover."}
             }),
+            "textDocument/documentSymbol" => json!([
+                {
+                    "name": "main",
+                    "kind": 12,
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 2, "character": 1}
+                    },
+                    "selectionRange": {
+                        "start": {"line": 0, "character": 3},
+                        "end": {"line": 0, "character": 7}
+                    }
+                }
+            ]),
+            "workspace/symbol" => json!([
+                {
+                    "name": "answer",
+                    "kind": 12,
+                    "location": location(uri, 1, 4)
+                }
+            ]),
+            "textDocument/prepareCallHierarchy" => json!([
+                {
+                    "name": "answer",
+                    "kind": 12,
+                    "uri": uri,
+                    "range": {
+                        "start": {"line": 1, "character": 4},
+                        "end": {"line": 1, "character": 10}
+                    },
+                    "selectionRange": {
+                        "start": {"line": 1, "character": 4},
+                        "end": {"line": 1, "character": 10}
+                    }
+                }
+            ]),
+            "callHierarchy/incomingCalls" => json!([
+                {
+                    "from": {
+                        "name": "main",
+                        "kind": 12,
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 2, "character": 1}
+                        },
+                        "selectionRange": {
+                            "start": {"line": 0, "character": 3},
+                            "end": {"line": 0, "character": 7}
+                        }
+                    },
+                    "fromRanges": []
+                }
+            ]),
+            "callHierarchy/outgoingCalls" => json!([
+                {
+                    "to": {
+                        "name": "compute",
+                        "kind": 12,
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": 4, "character": 0},
+                            "end": {"line": 4, "character": 10}
+                        },
+                        "selectionRange": {
+                            "start": {"line": 4, "character": 3},
+                            "end": {"line": 4, "character": 10}
+                        }
+                    },
+                    "fromRanges": []
+                }
+            ]),
             _ => Value::Null,
         };
         let response = json!({"jsonrpc": "2.0", "id": id, "result": result});
-        if write_message(&mut stdout, &response).is_err() {
+        let Ok(mut guard) = stdout.lock() else {
+            return;
+        };
+        if write_message(&mut *guard, &response).is_err() {
             return;
         }
     }

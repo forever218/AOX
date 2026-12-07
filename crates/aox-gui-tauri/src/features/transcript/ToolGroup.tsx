@@ -11,6 +11,7 @@ import type { ToolCardView } from '../../backend/types'
 import { DiffBlock } from '../../components/DiffLines'
 import { cn } from '../../lib/cn'
 import { groupSummaryText, summarizeGroup, toolTitle, type ToolGroupCounts } from '../../lib/transcript'
+import { tr } from '../../i18n'
 
 function StatusIcon({ card }: { card: ToolCardView }) {
   if (card.status === 'running') {
@@ -75,7 +76,7 @@ function ToolStep({ card, verbose }: { card: ToolCardView; verbose: boolean }) {
           {card.input !== null && card.input !== undefined ? (
             <div>
               <div className="mb-[var(--gap-1)] text-xs-ui uppercase tracking-[0.04em] text-tertiary">
-                Input
+                {tr("Input")}
               </div>
               <pre className="text-code max-h-[calc(var(--space)*55)] overflow-auto whitespace-pre-wrap rounded-[var(--r-sm)] border border-subtle bg-[var(--bg-canvas)] p-[var(--gap-2)] text-secondary">
                 {pretty(card.input)}
@@ -85,7 +86,7 @@ function ToolStep({ card, verbose }: { card: ToolCardView; verbose: boolean }) {
           {card.output ? (
             <div>
               <div className="mb-[var(--gap-1)] text-xs-ui uppercase tracking-[0.04em] text-tertiary">
-                Output {card.output_truncated ? '· truncated' : ''}
+                {tr("Output")} {card.output_truncated ? tr("· truncated") : ''}
               </div>
               <pre className="text-code max-h-[calc(var(--space)*80)] overflow-auto whitespace-pre-wrap rounded-[var(--r-sm)] border border-subtle bg-[var(--bg-canvas)] p-[var(--gap-2)] text-secondary">
                 {card.output}
@@ -134,7 +135,9 @@ export function ToolSummaryPill({
         <span className="shrink-0 text-[var(--diff-del)]">−{counts.removed}</span>
       ) : null}
       {counts.failed > 0 ? (
-        <span className="shrink-0 text-[var(--diff-del)]">{counts.failed} failed</span>
+        <span className="shrink-0 text-[var(--diff-del)]">
+          {tr("{count} failed", { count: counts.failed })}
+        </span>
       ) : null}
       <ChevronRight
         size={14}

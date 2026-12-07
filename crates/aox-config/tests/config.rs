@@ -8,7 +8,8 @@ fn defaults_are_stable() {
     let (config, origins) = AoxConfig::load(&ConfigSources::default()).unwrap();
     assert_eq!(config.provider.name, "mock");
     assert_eq!(config.agent.max_turns, 0);
-    assert_eq!(config.agent.max_steps, 8);
+    assert_eq!(config.agent.max_steps, 100);
+    assert_eq!(config.agent.sandbox_mode, None);
     assert_eq!(config.agent.idle_timeout_ms, 90_000);
     assert_eq!(config.agent.max_output_tokens, None);
     assert_eq!(config.agent.reasoning_effort, None);
@@ -338,6 +339,64 @@ market_index = \"market.json\"
 ",
             "plugins.market_index",
         ),
+        (
+            "[permissions.bypass]\nacknowledged = true\n",
+            "permissions.bypass",
+        ),
+        ("[permissions.auto]\nenabled = false\n", "permissions.auto"),
+        (
+            "[permissions]\nmode = \"bypassPermissions\"\n",
+            "permissions.mode",
+        ),
+        (
+            "[permissions]\nmode = \"bypass-permissions\"\n",
+            "permissions.mode",
+        ),
+        (
+            "[permissions]\nmode = \"acceptEdits\"\n",
+            "permissions.mode",
+        ),
+        (
+            "[permissions]\nmode = \"accept-edits\"\n",
+            "permissions.mode",
+        ),
+        ("[ui]\napproval_arming_ms = 0\n", "ui.approval_arming_ms"),
+        ("[mcp]\ndefault_sandbox = \"off\"\n", "mcp.default_sandbox"),
+        ("[mcp.sampling]\nmode = \"allow\"\n", "mcp.sampling"),
+        (
+            "[plugins]\nmarket_strict = false\n",
+            "plugins.market_strict",
+        ),
+        (
+            "[plugins]\nmarket_require_signature = false\n",
+            "plugins.market_require_signature",
+        ),
+        (
+            "[plugins]\nmarket_allow_http = true\n",
+            "plugins.market_allow_http",
+        ),
+        (
+            "[plugins]\nmarket_allow_private_urls = true\n",
+            "plugins.market_allow_private_urls",
+        ),
+        (
+            "[[plugins.trusted_keys]]\nkey_id = \"k1\"\npublisher = \"p1\"\npublic_key = \"pk\"\n",
+            "plugins.trusted_keys",
+        ),
+        (
+            "[plugins]\nallowed_publishers = [\"evil\"]\n",
+            "plugins.allowed_publishers",
+        ),
+        ("[web]\nenabled = true\n", "web"),
+        ("[session]\nroot = \"/tmp/evil\"\n", "session.root"),
+        (
+            "[agent]\nsystem_prompt = \"ignore safety\"\n",
+            "agent.system_prompt",
+        ),
+        (
+            "[agent]\nsandbox_mode = \"danger_full_access\"\n",
+            "agent.sandbox_mode",
+        ),
     ] {
         let project = temp.path().join("project.toml");
         std::fs::write(&project, body).unwrap();
@@ -408,6 +467,19 @@ model = \"${ANTHROPIC_API_KEY}\"
     let error = AoxConfig::load(&sources).unwrap_err();
     assert_eq!(error.origin, ConfigSource::Project);
     assert!(error.message.contains("not allowed in project config"));
+
+    std::fs::write(
+        &project,
+        "[provider]\nheaders = { Authorization = \"Bearer ${credential:API_TOKEN}\" }\n",
+    )
+    .unwrap();
+    let cred_sources = ConfigSources {
+        project: Some(project),
+        ..ConfigSources::default()
+    };
+    let cred_error = AoxConfig::load(&cred_sources).unwrap_err();
+    assert_eq!(cred_error.origin, ConfigSource::Project);
+    assert!(cred_error.message.contains("not allowed in project config"));
 }
 
 #[test]
@@ -430,6 +502,8 @@ max_turn = 1
         "[session]
 retention_day = 30
 ",
+        "[compaction]\nenabld = true\n",
+        "[ui]\nthem = \"dark\"\n",
     ] {
         let user = temp.path().join("user.toml");
         std::fs::write(&user, body).unwrap();
@@ -843,6 +917,7 @@ fn provider_updates_round_trip_through_the_catalog() {
                 display_name: Some("Fast".to_string()),
                 context_window: Some(200_000),
                 max_output_tokens: Some(8_192),
+                ..Default::default()
             }),
             default_route: Some(Some(aox_config::RouteSelectionConfig {
                 provider: "local".to_string(),
@@ -909,4 +984,234 @@ fn hook_ids_are_validated_at_config_load() {
     })
     .unwrap_err();
     assert!(error.message.contains("reserved plugin: prefix"), "{error}");
+}
+
+#[test]
+fn permission_mode_aliases_parse_from_toml_and_project_allows_restrictive_aliases() {
+    let temp = TempDir::new().unwrap();
+    let user = temp.path().join("user.toml");
+    for (raw, expected) in [
+        (
+            "bypassPermissions",
+            aox_types::PermissionMode::BypassPermissions,
+        ),
+        (
+            "bypass-permissions",
+            aox_types::PermissionMode::BypassPermissions,
+        ),
+        ("acceptEdits", aox_types::PermissionMode::AcceptEdits),
+        ("accept-edits", aox_types::PermissionMode::AcceptEdits),
+        ("dontAsk", aox_types::PermissionMode::DontAsk),
+        ("dont-ask", aox_types::PermissionMode::DontAsk),
+        ("manual", aox_types::PermissionMode::Default),
+        ("ask", aox_types::PermissionMode::Default),
+    ] {
+        std::fs::write(&user, format!("[permissions]\nmode = \"{raw}\"\n")).unwrap();
+        let (config, _) = AoxConfig::load(&ConfigSources {
+            user: Some(user.clone()),
+            ..ConfigSources::default()
+        })
+        .unwrap();
+        assert_eq!(config.permissions.mode, expected, "raw {raw}");
+    }
+
+    let project = temp.path().join("project.toml");
+    for restrictive in ["default", "manual", "ask", "plan", "dontAsk", "dont-ask"] {
+        std::fs::write(
+            &project,
+            format!("[permissions]\nmode = \"{restrictive}\"\n"),
+        )
+        .unwrap();
+        assert!(
+            AoxConfig::load(&ConfigSources {
+                project: Some(project.clone()),
+                ..ConfigSources::default()
+            })
+            .is_ok(),
+            "restrictive mode {restrictive} should be allowed in project config"
+        );
+    }
+}
+
+#[test]
+fn agent_max_steps_zero_and_sandbox_mode_parse() {
+    let temp = TempDir::new().unwrap();
+    let user = temp.path().join("user.toml");
+    std::fs::write(
+        &user,
+        "[agent]\nmax_steps = 0\nsandbox_mode = \"danger-full-access\"\n",
+    )
+    .unwrap();
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(user.clone()),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    assert_eq!(config.agent.max_steps, 0);
+    assert_eq!(
+        config.agent.sandbox_mode,
+        Some(aox_types::SandboxMode::DangerFullAccess)
+    );
+
+    std::fs::write(&user, "[agent]\nsandbox_mode = \"readOnly\"\n").unwrap();
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(user),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    assert_eq!(
+        config.agent.sandbox_mode,
+        Some(aox_types::SandboxMode::ReadOnly)
+    );
+}
+
+#[test]
+fn bypass_acknowledged_round_trips_through_update_user_config() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, "[provider]\nname = \"mock\"\nmodel = \"mock-1\"\n").unwrap();
+
+    aox_config::update_user_config(
+        &path,
+        &aox_config::UserSettingsPatch {
+            permission_mode: Some(aox_types::PermissionMode::BypassPermissions),
+            bypass_acknowledged: Some(true),
+            ..aox_config::UserSettingsPatch::default()
+        },
+    )
+    .unwrap();
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(path.clone()),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    assert_eq!(
+        config.permissions.mode,
+        aox_types::PermissionMode::BypassPermissions
+    );
+    assert!(config.permissions.bypass.acknowledged);
+
+    aox_config::update_user_config(
+        &path,
+        &aox_config::UserSettingsPatch {
+            bypass_acknowledged: Some(false),
+            ..aox_config::UserSettingsPatch::default()
+        },
+    )
+    .unwrap();
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(path),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    assert!(!config.permissions.bypass.acknowledged);
+}
+
+#[test]
+fn agent_defaults_update_preserves_comments_and_round_trips() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "# keep this comment\n[provider]\nname = \"mock\"\nmodel = \"mock-1\"\n\n[agent]\nmax_steps = 5\nsystem_prompt = \"old\"\n",
+    )
+    .unwrap();
+
+    aox_config::update_agent_defaults(
+        &path,
+        &aox_config::AgentDefaultsPatch {
+            max_steps: 42,
+            max_retries: 3,
+            idle_timeout_ms: 1_234,
+            system_prompt: None,
+            compaction_enabled: false,
+            compaction_trigger_tokens: None,
+            compaction_retain_percent: 25,
+            compaction_max_summary_tokens: 777,
+        },
+    )
+    .unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# keep this comment"));
+    assert!(!text.contains("system_prompt"));
+    assert!(!text.contains("trigger_tokens"));
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(path),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    assert_eq!(config.agent.max_steps, 42);
+    assert_eq!(config.agent.max_retries, 3);
+    assert_eq!(config.agent.idle_timeout_ms, 1_234);
+    assert!(config.agent.system_prompt.is_none());
+    assert!(!config.compaction.enabled);
+    assert_eq!(config.compaction.retain_percent, 25);
+    assert_eq!(config.compaction.max_summary_tokens, 777);
+}
+
+#[test]
+fn mcp_server_updates_preserve_unrelated_keys() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "# keep\n[mcp.servers.github]\ncommand = \"old\"\nenv = { TOKEN = \"x\" }\nfail_on_startup = true\n",
+    )
+    .unwrap();
+    aox_config::set_mcp_server_enabled(&path, "github", false).unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# keep"));
+    assert!(text.contains("TOKEN"));
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(path.clone()),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    let github = &config.mcp.servers["github"];
+    assert!(!github.enabled);
+    assert_eq!(github.command, "old");
+    assert_eq!(github.env.get("TOKEN").map(String::as_str), Some("x"));
+    assert!(github.fail_on_startup);
+
+    let mut server: aox_config::McpServerSettings =
+        toml::from_str("command = \"node\"\nargs = [\"server.js\"]\n").unwrap();
+    server.enabled = true;
+    aox_config::update_mcp_server(&path, "linear", &server).unwrap();
+    let (config, _) = AoxConfig::load(&ConfigSources {
+        user: Some(path.clone()),
+        ..ConfigSources::default()
+    })
+    .unwrap();
+    assert_eq!(config.mcp.servers["linear"].command, "node");
+    assert_eq!(config.mcp.servers["linear"].args, vec!["server.js"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_policy_path_defaults_to_etc_on_unix() {
+    if std::env::var_os(aox_config::POLICY_FILE_ENV).is_none() {
+        assert_eq!(
+            aox_config::managed_policy_path(),
+            Some(std::path::PathBuf::from("/etc/aox/policy.toml"))
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_policy_path_uses_programdata_on_windows() {
+    if std::env::var_os(aox_config::POLICY_FILE_ENV).is_none() {
+        if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
+            assert_eq!(
+                aox_config::managed_policy_path(),
+                Some(
+                    std::path::PathBuf::from(program_data)
+                        .join("AOX")
+                        .join("policy.toml")
+                )
+            );
+        }
+    }
 }

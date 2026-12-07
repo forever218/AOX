@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import { tr } from '../i18n'
 
 export const COLOR_TOKENS = [
   'bg-canvas',
@@ -145,17 +146,18 @@ export const DEFAULT_THEME: ThemeConfig = {
   colorsLight: LIGHT_PALETTE,
 }
 
-const UI_FALLBACK =
-  "'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif"
-const PROSE_FALLBACK =
-  "'Noto Serif SC', Georgia, 'Songti SC', SimSun, serif"
+const CJK_UI_FALLBACK =
+  "'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC'"
+const UI_FALLBACK = `'Segoe UI Variable', 'Segoe UI', ${CJK_UI_FALLBACK}, system-ui, sans-serif`
+const PROSE_FALLBACK = `${CJK_UI_FALLBACK}, 'Noto Serif SC', 'Songti SC', SimSun, serif`
 const MONO_FALLBACK =
   "'Cascadia Code', 'Cascadia Mono', Consolas, 'Microsoft YaHei UI', monospace"
 
 function family(name: string, fallback: string): string {
   const trimmed = name.trim()
   if (!trimmed) return fallback
-  const quoted = /['"]/.test(trimmed) || /,/.test(trimmed) ? trimmed : `'${trimmed}'`
+  if (trimmed.includes(',')) return `${trimmed}, ${fallback}`
+  const quoted = `'${trimmed.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
   return `${quoted}, ${fallback}`
 }
 
@@ -179,7 +181,13 @@ export function applyTheme(config: ThemeConfig) {
     root.style.setProperty(`--${token}`, palette[token])
   }
   root.style.setProperty('--font-ui', family(config.uiFont, UI_FALLBACK))
-  root.style.setProperty('--font-prose', family(config.proseFont, PROSE_FALLBACK))
+  root.style.setProperty(
+    '--font-prose',
+    family(
+      config.proseFont,
+      `Georgia, 'Times New Roman', ${family(config.uiFont, PROSE_FALLBACK)}`,
+    ),
+  )
   root.style.setProperty('--font-mono', family(config.monoFont, MONO_FALLBACK))
   root.style.setProperty('--text-base', `${config.uiSize}px`)
   root.style.setProperty('--text-sm', `${config.uiSize - 1}px`)
@@ -286,7 +294,7 @@ if (typeof window !== 'undefined') {
 }
 
 export const DENSITY_PRESETS = [
-  { id: 'compact', label: 'Compact', value: 0.88 },
-  { id: 'default', label: 'Default', value: 1 },
-  { id: 'comfortable', label: 'Comfortable', value: 1.14 },
+  { id: 'compact', label: tr('Compact'), value: 0.88 },
+  { id: 'default', label: tr('Default density'), value: 1 },
+  { id: 'comfortable', label: tr('Comfortable'), value: 1.14 },
 ] as const

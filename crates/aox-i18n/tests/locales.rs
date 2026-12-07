@@ -31,6 +31,12 @@ fn locale_formats_arguments() {
 #[test]
 fn locale_keys_are_in_parity() {
     I18n::validate_parity().unwrap();
+    let zh = I18n::new(Locale::ZhCn).unwrap();
+    let policy = zh.text_args(
+        "diagnostics-policy-value",
+        &[("rules", "3"), ("source", "test")],
+    );
+    assert!(!policy.contains("rules"), "{policy}");
 }
 
 #[test]

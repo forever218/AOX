@@ -12,7 +12,7 @@ import type { DiffView, GitSummary } from '../../backend/types'
 import { DiffBlock } from '../../components/DiffLines'
 import { cn } from '../../lib/cn'
 import { parseUnifiedDiff } from '../../lib/diff'
-import { t } from '../../i18n/en'
+import { t, tr } from '../../i18n'
 
 function FileIcon({ path }: { path: string }) {
   const extension = path.split('.').pop()?.toLowerCase()
@@ -61,8 +61,10 @@ export function DiffPane({ project }: { project: string }) {
     setExpanded(next)
     if (!diffs[path] && next.has(path)) {
       try {
-        const text = await backend.gitFileDiff(project, path)
-        setDiffs((current) => ({ ...current, [path]: parseUnifiedDiff(text) }))
+        const result = await backend.gitFileDiff(project, path)
+        const view = parseUnifiedDiff(result.text, result.truncated)
+        view.path = path
+        setDiffs((current) => ({ ...current, [path]: view }))
       } catch (reason) {
         setError(String(reason))
       }
@@ -72,16 +74,14 @@ export function DiffPane({ project }: { project: string }) {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-[var(--toolbar-h)] shrink-0 items-center gap-[var(--gap-2)] border-b border-subtle px-[var(--gap-2)]">
-        <button
-          type="button"
-          className="inline-flex h-[calc(var(--icon-btn)+2px)] items-center gap-[var(--gap-1)] rounded-[var(--r-sm)] px-[var(--gap-1)] text-sm-ui text-secondary hover:bg-hover hover:text-primary"
-          title="Compare against the base branch"
+        <span
+          className="inline-flex h-[calc(var(--icon-btn)+2px)] items-center gap-[var(--gap-1)] px-[var(--gap-1)] text-sm-ui text-secondary"
+          title={tr("Compare against the base branch")}
         >
           <span className="font-medium text-primary">{git?.base ?? 'main'}</span>
           <span className="text-tertiary">→</span>
           <span>{t.workingTree}</span>
-          <ChevronDown size={13} className="text-tertiary" />
-        </button>
+        </span>
         {large ? (
           <span className="rounded-full border border-subtle px-[var(--gap-2)] py-[calc(var(--space)*0.25)] text-xs-ui text-tertiary">
             {t.largeDiff}
@@ -95,7 +95,7 @@ export function DiffPane({ project }: { project: string }) {
           <input
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
-            placeholder="Filter files"
+            placeholder={tr("Filter files")}
             className="min-w-0 flex-1 bg-transparent text-xs-ui text-primary placeholder:text-tertiary"
           />
         </label>

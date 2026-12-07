@@ -3,7 +3,7 @@
 //! readable file text.
 
 use aox_attachment::AttachmentStore;
-use aox_types::{ContentBlock, Message, MAX_MEDIA_PER_REQUEST};
+use aox_types::{ContentBlock, Message};
 use base64::Engine as _;
 
 const MAX_INLINE_FILE_BYTES: usize = 64 * 1024;
@@ -28,8 +28,8 @@ pub(crate) fn resolve(store: Option<&AttachmentStore>, messages: &mut [Message],
         return;
     }
     let target = aox_attachment::ImageRequestTarget::route(provider);
-    let mut images = 0usize;
-    for message in messages {
+    let omitted = aox_llm::excess_media(messages);
+    for (message_index, message) in messages.iter_mut().enumerate() {
         if !message.content.iter().any(|block| {
             matches!(
                 block,
@@ -38,28 +38,23 @@ pub(crate) fn resolve(store: Option<&AttachmentStore>, messages: &mut [Message],
         }) {
             continue;
         }
+        let omitted_blocks = omitted.get(&message_index);
         let mut content = Vec::with_capacity(message.content.len());
-        for block in std::mem::take(&mut message.content) {
+        for (block_index, block) in std::mem::take(&mut message.content).into_iter().enumerate() {
             match block {
-                ContentBlock::Image { .. } => {
-                    images += 1;
-                    content.push(block);
-                }
                 ContentBlock::ImageRef { attachment } => {
-                    let slot = images;
-                    images += 1;
+                    if omitted_blocks.is_some_and(|blocks| blocks.contains(&block_index)) {
+                        content.push(ContentBlock::text(
+                            "[image omitted: request media limit reached]",
+                        ));
+                        continue;
+                    }
                     let Some(store) = store else {
                         content.push(ContentBlock::text(
                             "[image attachment unavailable: no attachment store]",
                         ));
                         continue;
                     };
-                    if slot >= MAX_MEDIA_PER_REQUEST {
-                        content.push(ContentBlock::text(
-                            "[image omitted: request media limit reached]",
-                        ));
-                        continue;
-                    }
                     match store.project_image(&attachment, &target) {
                         Ok(image) => content.push(ContentBlock::Image {
                             source: base64::engine::general_purpose::STANDARD.encode(image.data),
@@ -195,18 +190,16 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let store = AttachmentStore::new(temp.path());
         let mut content = Vec::new();
-        for _ in 0..=MAX_MEDIA_PER_REQUEST {
-            content.push(ContentBlock::ImageRef {
-                attachment: aox_types::ImageAttachmentRef {
-                    attachment_id: aox_types::AttachmentId::from_digest_hex(&"0".repeat(64)),
-                    media_type: "image/png".to_string(),
-                    bytes: 1,
-                    width: 1,
-                    height: 1,
-                    name: None,
-                    original_dimensions: None,
-                },
-            });
+        for index in 0..=aox_types::MAX_MEDIA_PER_REQUEST {
+            let label = format!("img-{index:02}.png");
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([index as u8, 0, 0, 255]));
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let mut attachment = store.save_image(&png, None, Some(&label)).unwrap();
+            attachment.name = Some(label);
+            content.push(ContentBlock::ImageRef { attachment });
         }
         let mut messages = vec![Message::new(
             MessageRole::User,
@@ -214,8 +207,12 @@ mod tests {
             content,
         )];
         resolve(Some(&store), &mut messages, "openai");
-        assert!(messages[0].content.iter().any(|block| block
+        // Oldest image (index 0) is omitted; newest 20 remain inline images.
+        assert!(messages[0].content[0]
             .as_text()
-            .is_some_and(|text| text.contains("media limit"))));
+            .is_some_and(|text| text.contains("media limit")));
+        assert!(messages[0].content[1..]
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Image { .. })));
     }
 }

@@ -23,6 +23,12 @@ pub struct GitSummary {
     pub files: Vec<GitFileChange>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct GitFileDiff {
+    pub text: String,
+    pub truncated: bool,
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn git_summary(project: String) -> Result<GitSummary, String> {
     tauri::async_runtime::spawn_blocking(move || git_summary_sync(&project))
@@ -31,7 +37,7 @@ pub async fn git_summary(project: String) -> Result<GitSummary, String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn git_file_diff(project: String, path: String) -> Result<String, String> {
+pub async fn git_file_diff(project: String, path: String) -> Result<GitFileDiff, String> {
     tauri::async_runtime::spawn_blocking(move || git_file_diff_sync(&project, &path))
         .await
         .map_err(|error| error.to_string())?
@@ -188,7 +194,7 @@ fn count_lines(path: &Path) -> (u64, bool) {
     (text.lines().count() as u64, false)
 }
 
-fn git_file_diff_sync(project: &str, path: &str) -> Result<String, String> {
+fn git_file_diff_sync(project: &str, path: &str) -> Result<GitFileDiff, String> {
     let repo = repo_root(project)?;
     let base = base_branch(&repo);
     let statuses = status_map(&repo);
@@ -203,32 +209,41 @@ fn git_file_diff_sync(project: &str, path: &str) -> Result<String, String> {
         }
         let bytes = fs::read(&canonical).map_err(|error| error.to_string())?;
         if bytes.contains(&0) {
-            return Ok(String::new());
+            return Ok(GitFileDiff {
+                text: String::new(),
+                truncated: false,
+            });
         }
         let text = String::from_utf8_lossy(&bytes);
-        let mut lines: Vec<&str> = text.lines().collect();
+        let lines: Vec<&str> = text.lines().collect();
         let truncated = lines.len() > 2000;
-        if truncated {
-            lines.truncate(2000);
-        }
-        let count = lines.len();
+        let lines = lines.into_iter().take(2000);
         let mut output = format!(
-            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{count} @@\n"
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+            lines.clone().count()
         );
         for line in lines {
             output.push('+');
             output.push_str(line);
             output.push('\n');
         }
-        if truncated {
-            output.push_str("\\ No newline at end of file\n");
-        }
-        return Ok(output);
+        return Ok(GitFileDiff {
+            text: output,
+            truncated,
+        });
     }
 
     let mut output = run_git(&repo, &["diff", "--no-color", &base, "--", path])?;
-    if output.len() > 4_000_000 {
-        output.truncate(4_000_000);
+    let truncated = output.len() > 4_000_000;
+    if truncated {
+        let mut cut = 4_000_000;
+        while cut > 0 && !output.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        output.truncate(cut);
     }
-    Ok(output)
+    Ok(GitFileDiff {
+        text: output,
+        truncated,
+    })
 }

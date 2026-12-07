@@ -9,14 +9,15 @@ import {
   Pencil,
   RotateCcw,
 } from 'lucide-react'
-import type { AoxError, Message, ToolCardView } from '../../backend/types'
+import type { AoxError, Message, ToolCardView, TurnEndReason } from '../../backend/types'
 import { BrandMark } from '../../components/ui/BrandMark'
 import { Button, IconButton } from '../../components/ui/Button'
 import { cn } from '../../lib/cn'
 import { relativeTime } from '../../lib/time'
 import { contentAttachments, buildTranscript, type TranscriptItem } from '../../lib/transcript'
 import { useCopy } from '../../lib/useCopy'
-import { t } from '../../i18n/en'
+import { confirmDialog } from '../../stores/dialogStore'
+import { t, tr } from '../../i18n'
 import { usePrefsStore } from '../../stores/prefsStore'
 import { activeLive, useSessionStore } from '../../stores/sessionStore'
 import { useUiStore } from '../../stores/uiStore'
@@ -38,6 +39,18 @@ function UserMessage({
   const attachments = contentAttachments(message)
   const { copied, copy } = useCopy()
   const setComposerInsert = useUiStore((state) => state.setComposerInsert)
+  const rewindLastTurn = useSessionStore((state) => state.rewindLastTurn)
+  const forkFrom = useSessionStore((state) => state.forkFrom)
+  const running = useSessionStore((state) =>
+    state.activeSessionId
+      ? state.snapshots[state.activeSessionId]?.status === 'running'
+      : false,
+  )
+  const readOnly = useSessionStore((state) =>
+    state.activeSessionId
+      ? Boolean(state.snapshots[state.activeSessionId]?.diagnostics.read_only)
+      : false,
+  )
 
   return (
     <div className="group flex flex-col items-end">
@@ -73,23 +86,41 @@ function UserMessage({
           <CopyIcon size={14} />
         </IconButton>
         <IconButton
-          label={t.edit}
-          tooltip={t.edit}
+          label={tr("Edit in composer")}
+          tooltip={tr("Copy this message into the composer and revise it")}
           onClick={() => setComposerInsert(text)}
         >
           <Pencil size={14} />
         </IconButton>
-        <IconButton
-          label={t.rewind}
-          tooltip="Rewind is not supported by this agent yet"
-          disabled
-        >
-          <RotateCcw size={14} />
-        </IconButton>
+        {isLatest ? (
+          <IconButton
+            label={t.rewind}
+            tooltip={
+              running
+                ? tr("Available when the turn ends")
+                : tr("Restore files changed by the latest turn")
+            }
+            disabled={running || readOnly}
+            onClick={() => {
+              void confirmDialog({
+                title: tr("Restore files from the latest turn"),
+                description:
+                  'This restores the files changed by the latest turn. It does not remove messages from the conversation.',
+                confirmLabel: tr("Restore files"),
+                danger: true,
+              }).then((confirmed) => {
+                if (confirmed) void rewindLastTurn()
+              })
+            }}
+          >
+            <RotateCcw size={14} />
+          </IconButton>
+        ) : null}
         <IconButton
           label={t.fork}
-          tooltip="Fork from this message is not supported by this agent yet"
-          disabled
+          tooltip={tr("Fork the session from this message")}
+          disabled={running}
+          onClick={() => void forkFrom(message.id)}
         >
           <GitFork size={14} />
         </IconButton>
@@ -127,25 +158,67 @@ function NoticeRow({
   text,
   tone,
 }: {
-  role: string
+  role?: string
   text: string
   tone: 'muted' | 'accent' | 'error'
 }) {
   return (
     <div className="flex items-start gap-[var(--gap-2)] py-[var(--gap-1)] text-sm-ui">
+      {role ? (
+        <span
+          className={cn(
+            'mt-[calc(var(--space)*0.25)] w-[calc(var(--space)*19)] shrink-0 text-right text-xs-ui uppercase tracking-[0.03em]',
+            tone === 'accent' && 'text-[var(--accent-mode)]',
+            tone === 'error' && 'text-[var(--diff-del)]',
+            tone === 'muted' && 'text-tertiary',
+          )}
+        >
+          {role}
+        </span>
+      ) : null}
       <span
         className={cn(
-          'mt-[calc(var(--space)*0.25)] w-[calc(var(--space)*19)] shrink-0 text-right text-xs-ui uppercase tracking-[0.03em]',
-          tone === 'accent' && 'text-[var(--accent-mode)]',
-          tone === 'error' && 'text-[var(--diff-del)]',
-          tone === 'muted' && 'text-tertiary',
+          'min-w-0 flex-1 whitespace-pre-wrap selectable',
+          tone === 'error' ? 'text-[var(--diff-del)]' : 'text-secondary',
         )}
       >
-        {role}
+        {text}
       </span>
-      <span className="min-w-0 flex-1 whitespace-pre-wrap text-secondary selectable">{text}</span>
     </div>
   )
+}
+
+function turnEndText(reason: TurnEndReason): string {
+  switch (reason.kind) {
+    case 'completed':
+      return tr("Turn completed.")
+    case 'interrupted':
+      return tr("Turn interrupted.")
+    case 'aborted':
+      return tr("Turn aborted: {reason}", { reason: reason.reason })
+    case 'blocked':
+      return tr("Turn blocked: {reason}", { reason: reason.reason })
+    case 'error':
+      return tr("Turn failed ({code}): {message}", { code: reason.code, message: reason.message })
+    case 'max_tokens':
+      return tr("Turn stopped at the output token limit.")
+    case 'max_steps':
+      return tr("Turn stopped at the maximum step count.")
+    case 'max_turns':
+      return tr("Turn stopped at the maximum turn count.")
+    case 'forked':
+      return tr("Session forked.")
+    default:
+      return tr("Turn ended.")
+  }
+}
+
+function turnEndTone(reason: TurnEndReason): 'muted' | 'accent' | 'error' {
+  if (reason.kind === 'error') return 'error'
+  if (reason.kind === 'blocked' || reason.kind === 'max_steps' || reason.kind === 'max_turns') {
+    return 'accent'
+  }
+  return 'muted'
 }
 
 function ErrorCard({ error }: { error: AoxError }) {
@@ -156,7 +229,7 @@ function ErrorCard({ error }: { error: AoxError }) {
     <div className="rounded-[var(--r-lg)] border border-[var(--diff-del)]/40 bg-[var(--diff-del-bg)] p-[var(--gap-4)]">
       <div className="flex items-start gap-[var(--gap-2)] text-sm-ui font-medium text-[var(--diff-del)]">
         <AlertTriangle size={15} className="mt-[calc(var(--space)*0.5)] shrink-0" />
-        <span>The turn ended with an error.</span>
+        <span>{tr("The turn ended with an error.")}</span>
       </div>
       <div className="mt-[var(--gap-1)] text-xs-ui text-tertiary">{error.code}</div>
       {error.detail ? (
@@ -166,7 +239,7 @@ function ErrorCard({ error }: { error: AoxError }) {
       ) : null}
       <div className="mt-[var(--gap-2)] flex items-center gap-[var(--gap-1)]">
         <Button size="sm" variant="ghost" onClick={() => void copy(details)}>
-          {copied ? t.copied : 'Copy details'}
+          {copied ? t.copied : tr("Copy details")}
         </Button>
         {error.detail ? (
           <Button size="sm" variant="ghost" onClick={() => setOpen((value) => !value)}>
@@ -195,7 +268,7 @@ function LiveIndicator() {
           />
         ))}
       </span>
-      Working…
+      {tr("Working…")}
     </div>
   )
 }
@@ -206,7 +279,10 @@ export function Transcript() {
     state.activeSessionId ? state.snapshots[state.activeSessionId] : undefined,
   )
   const live = useSessionStore((state) => activeLive(state))
-  const view = usePrefsStore((state) => state.transcriptView)
+  const defaultView = usePrefsStore((state) => state.transcriptView)
+  const sessionViews = usePrefsStore((state) => state.sessionTranscriptViews)
+  const view =
+    (activeSessionId ? sessionViews[activeSessionId] : undefined) ?? defaultView
   const running = snapshot?.status === 'running'
   const scroll = useRef<HTMLDivElement>(null)
   const [atBottom, setAtBottom] = useState(true)
@@ -214,6 +290,7 @@ export function Transcript() {
   const messages = snapshot?.conversation.messages ?? []
   const cards = snapshot?.conversation.tool_cards ?? []
   const lastError = snapshot?.conversation.last_error
+  const turnEnd = snapshot?.conversation.last_turn_end
   const items = useMemo(
     () => (snapshot ? buildTranscript(messages, cards, view) : []),
     [snapshot, messages, cards, view],
@@ -302,12 +379,21 @@ export function Transcript() {
             <ErrorCard error={lastError} />
           </div>
         ) : null}
+        {turnEnd &&
+        turnEnd.kind !== 'completed' &&
+        turnEnd.kind !== 'forked' &&
+        !running &&
+        !lastError ? (
+          <div className="transcript-item mx-auto w-full max-w-[var(--composer-max)] px-[var(--gap-block)] pb-[var(--gap-block)]">
+            <NoticeRow text={turnEndText(turnEnd)} tone={turnEndTone(turnEnd)} />
+          </div>
+        ) : null}
         <div className="h-[var(--gap-turn)]" />
       </div>
       {(running || !atBottom) && allItems.length > 0 ? (
         <button
           type="button"
-          aria-label="Scroll to bottom"
+          aria-label={tr("Scroll to bottom")}
           onClick={() => jumpToBottom(true)}
           className="absolute bottom-[var(--gap-block)] left-1/2 z-10 grid h-[var(--activity-btn)] w-[var(--activity-btn)] -translate-x-1/2 place-items-center rounded-full border border-default bg-raised shadow-popover hover:bg-hover"
         >

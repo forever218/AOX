@@ -51,6 +51,11 @@ pub fn ui_actions() -> Vec<UiAction> {
             shortcut: "F7",
         },
         UiAction {
+            label_key: "action-timeline",
+            action: Action::TimelineOpen,
+            shortcut: "",
+        },
+        UiAction {
             label_key: "action-mcp",
             action: Action::RunCommand("mcp".to_string()),
             shortcut: "/mcp",

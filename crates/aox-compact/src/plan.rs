@@ -28,20 +28,26 @@ pub fn plan_compaction(rows: &[SurfaceRow], retain_tokens: u64) -> Option<Compac
         )
     })?;
     let mut cut = retained_cut(rows, first, retain_tokens);
-    while cut > first && !balanced(&rows[..cut]) {
+    while cut > first && (!balanced(&rows[..cut]) || splits_api_round(rows, cut)) {
         cut -= 1;
     }
     if cut <= first {
-        return None;
+        // If one API round spans the entire tail after `first`, summarize all
+        // of `rows[first..]` with no retained tail rather than failing forever.
+        if rows.len() > first && balanced(&rows[..rows.len()]) {
+            cut = rows.len();
+        } else {
+            return None;
+        }
     }
     let selected = &rows[first..cut];
-    let prefix = selected
+    let prefix = rows[..cut]
         .iter()
         .map(|row| row.message.clone())
         .collect::<Vec<_>>();
-    let tokens = prefix
+    let tokens = selected
         .iter()
-        .map(estimate_message)
+        .map(|row| estimate_message(&row.message))
         .fold(0, u64::saturating_add);
     let tail = &rows[cut..];
     let preserved_range = match (tail.first(), tail.last()) {
@@ -67,6 +73,51 @@ pub fn plan_compaction(rows: &[SurfaceRow], retain_tokens: u64) -> Option<Compac
         preserved_range,
         discovered_tools,
     })
+}
+
+/// Groups surface rows at API-round boundaries: a new round starts when an
+/// assistant message carries a new `MessageId`. Prevents splitting streamed
+/// multi-block assistant responses or tool-call/result rounds.
+#[must_use]
+pub fn group_by_api_round(rows: &[SurfaceRow]) -> Vec<&[SurfaceRow]> {
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    let mut last_assistant_id = None;
+    for (idx, row) in rows.iter().enumerate() {
+        if row.message.role == MessageRole::Assistant {
+            if Some(row.message.id) != last_assistant_id && idx > start {
+                groups.push(&rows[start..idx]);
+                start = idx;
+            }
+            last_assistant_id = Some(row.message.id);
+        }
+    }
+    if start < rows.len() {
+        groups.push(&rows[start..]);
+    }
+    groups
+}
+
+fn splits_api_round(rows: &[SurfaceRow], cut: usize) -> bool {
+    let (Some(left), Some(right)) = (rows.get(cut.saturating_sub(1)), rows.get(cut)) else {
+        return false;
+    };
+    if matches!(
+        left.message.role,
+        MessageRole::Assistant | MessageRole::Tool
+    ) && right.message.role == MessageRole::Assistant
+    {
+        // Do not split two assistant blocks belonging to the same API message id
+        // (even if tool results appeared between streamed assistant chunks).
+        let left_assistant = rows[..cut]
+            .iter()
+            .rev()
+            .find_map(|row| (row.message.role == MessageRole::Assistant).then_some(row.message.id));
+        if left_assistant == Some(right.message.id) {
+            return true;
+        }
+    }
+    false
 }
 
 fn retained_cut(rows: &[SurfaceRow], first: usize, retain_tokens: u64) -> usize {
@@ -445,5 +496,38 @@ mod plan_tests {
         // The retained tail is not shadowed.
         assert!(!plan.shadowed.contains(&EventSeq::new(3)));
         let _ = ToolSchema::new("echo", "echo", serde_json::json!({}));
+    }
+
+    #[test]
+    fn b1_plan_respects_assistant_message_id_boundaries_and_keeps_leading_system_prefix() {
+        let mut a1 = Message::assistant("part 1", "mock", "mock-1");
+        let shared_id = a1.id;
+        a1.content.push(ContentBlock::ToolCall {
+            id: ToolCallId::new("c1").unwrap(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        });
+        let t1 = Message::new(
+            MessageRole::Tool,
+            MessageSource::Tool {
+                call_id: ToolCallId::new("c1").unwrap(),
+            },
+            vec![ContentBlock::text("ok")],
+        );
+        let mut a2 = Message::assistant("part 2", "mock", "mock-1");
+        a2.id = shared_id;
+        let rows = vec![
+            row(0, Message::system("sys")),
+            row(1, Message::user("start")),
+            row(2, a1),
+            row(3, t1),
+            row(4, a2),
+            row(5, Message::user("final tail")),
+        ];
+        assert_eq!(group_by_api_round(&rows).len(), 2);
+        let plan = plan_compaction(&rows, 5).expect("plan");
+        assert!(plan.prefix[0].role == MessageRole::System);
+        assert!(!plan.shadowed.contains(&EventSeq::new(0)));
+        assert!(!plan.shadowed.contains(&EventSeq::new(5)));
     }
 }

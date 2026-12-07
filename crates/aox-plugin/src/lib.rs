@@ -4,6 +4,7 @@
 mod host;
 mod manifest;
 mod market;
+mod signature;
 mod trust;
 
 pub use host::PluginHost;
@@ -18,9 +19,13 @@ pub use market::{
     digest_bytes, Market, MarketDependency, MarketIndex, MarketPlugin, MarketPolicy,
     MarketUserConfig, MarketVersion, MARKET_FILE, MARKET_FORMAT,
 };
+pub use signature::{
+    canonical_index_bytes, canonical_version_bytes, sign_market_index, sign_market_version,
+    verify_ed25519, Ed25519Signer, TrustedPublisherKey,
+};
 pub use trust::{
-    default_plugin_registry, InstalledPlugin, InstalledPluginInfo, PluginGrant, PluginRegistry,
-    TrustedPlugin,
+    default_plugin_registry, project_plugin_registry, InstalledPlugin, InstalledPluginInfo,
+    PluginGrant, PluginRegistry, TrustedPlugin,
 };
 
 /// Compatibility name for the API-only installer surface.

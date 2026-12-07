@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -311,6 +313,11 @@ pub fn resolve_catalog(config: &AoxConfig) -> Result<CatalogPlan, ConfigError> {
     }
 
     let (default, legacy) = if let Some(default) = &config.provider.default {
+        if !providers.contains_key(&default.provider)
+            && default.provider == format!("legacy-{}", config.provider.name.trim())
+        {
+            let _ = synthesize_legacy_route(config, &mut providers)?;
+        }
         validate_route(&providers, default, "provider.default")?;
         (default.clone(), false)
     } else if config.providers.is_empty() || config.provider.explicit {
@@ -423,13 +430,18 @@ fn legacy_provider(
     let definition = ProviderDefinition {
         kind: kind.to_string(),
         display_name: Some(display_name),
-        auth: if keyless {
+        auth: if kind == "anthropic-oauth" {
+            ProviderAuth::Oauth
+        } else if keyless {
             ProviderAuth::None
         } else {
             ProviderAuth::Credential
         },
         credential: api_key_env.filter(|value| !value.is_empty()),
         base_url,
+        region: None,
+        project_id: None,
+        oauth: None,
         headers: BTreeMap::new(),
         request_timeout_ms: None,
         models: BTreeMap::from([(
@@ -470,7 +482,10 @@ fn validate_provider(
     }
     if provider.auth == ProviderAuth::Credential
         && provider.credential.is_none()
-        && provider.kind != "mock"
+        && !matches!(
+            provider.kind.as_str(),
+            "mock" | "bedrock" | "vertex" | "anthropic-oauth"
+        )
         && !legacy
     {
         return Err(catalog_error(
@@ -507,11 +522,6 @@ fn validate_model(provider: &str, key: &str, model: &ModelDefinition) -> Result<
                 "context window must be positive",
             ));
         }
-    } else if aox_types::model_info(&model.model).is_none() {
-        return Err(catalog_error(
-            format!("providers.{provider}.models.{key}.context_window"),
-            "custom models must declare context_window",
-        ));
     }
     if model.max_output_tokens == Some(0) {
         return Err(catalog_error(
@@ -597,7 +607,16 @@ fn unique_provider_id(providers: &BTreeMap<String, ProviderDefinition>, base: &s
 }
 
 fn supported_kind(kind: &str) -> bool {
-    matches!(kind, "mock" | "openai" | "openai-compatible" | "anthropic")
+    matches!(
+        kind,
+        "mock"
+            | "openai"
+            | "openai-compatible"
+            | "anthropic"
+            | "anthropic-oauth"
+            | "bedrock"
+            | "vertex"
+    )
 }
 
 fn validate_key(value: &str, field: impl Into<String>) -> Result<(), ConfigError> {
@@ -626,15 +645,40 @@ fn catalog_error(key: impl Into<String>, message: impl Into<String>) -> ConfigEr
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginSettings {
-    /// Local plugin market index. Relative paths resolve against the working directory.
+    /// Local plugin market index path or remote HTTP(S) URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_index: Option<String>,
     /// Require declared digests and confine sources to the index directory.
     #[serde(default)]
     pub market_strict: bool,
+    /// Require valid Ed25519 publisher signatures on market indexes and packages.
+    #[serde(default)]
+    pub market_require_signature: bool,
+    /// Allow plain `http://` remote market URLs (off by default).
+    #[serde(default)]
+    pub market_allow_http: bool,
+    /// Allow private/loopback remote market URLs (intended for local tests).
+    #[serde(default)]
+    pub market_allow_private_urls: bool,
+    /// Trusted Ed25519 publisher keys used to verify market indexes and releases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_keys: Vec<PluginPublisherKeySettings>,
+    /// Optional allowlist of accepted publisher names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_publishers: Vec<String>,
     /// Versions kept per plugin by orphan collection, including the active one.
     #[serde(default = "default_plugin_versions")]
     pub keep_versions: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginPublisherKeySettings {
+    pub key_id: String,
+    pub publisher: String,
+    pub public_key: String,
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 fn default_plugin_versions() -> usize {
@@ -646,6 +690,11 @@ impl Default for PluginSettings {
         Self {
             market_index: None,
             market_strict: false,
+            market_require_signature: false,
+            market_allow_http: false,
+            market_allow_private_urls: false,
+            trusted_keys: Vec::new(),
+            allowed_publishers: Vec::new(),
             keep_versions: default_plugin_versions(),
         }
     }
@@ -813,13 +862,27 @@ pub enum ProviderAuth {
     Credential,
     /// Explicitly keyless; never inherit a provider-kind environment key.
     None,
+    /// OAuth bearer grant (`CredentialKey("aox-oauth", <provider_id>)` or refresh config).
+    Oauth,
+}
+
+/// Optional OAuth2 token refresh configuration for a named provider.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthProviderConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 /// One named provider route, stored in `[providers.<id>]`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderDefinition {
-    /// Adapter kind: mock, openai, openai-compatible, or anthropic.
+    /// Adapter kind: mock, openai, openai-compatible, anthropic, anthropic-oauth, bedrock, or vertex.
     #[serde(default = "default_provider")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -830,6 +893,15 @@ pub struct ProviderDefinition {
     pub credential: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// Cloud region for `bedrock` or `vertex` providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Cloud project id for `vertex` providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Optional OAuth token refresh settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthProviderConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -881,7 +953,11 @@ pub struct ModelPriceConfig {
 pub struct RouteSelectionConfig {
     pub provider: String,
     pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_reasoning_effort"
+    )]
     pub reasoning_effort: Option<String>,
 }
 
@@ -903,6 +979,7 @@ pub struct AgentSettings {
     /// Turns one submitted activity may run; 0 means unlimited.
     #[serde(default)]
     pub max_turns: u32,
+    /// Steps per turn; 0 means unlimited.
     #[serde(default = "default_max_steps")]
     pub max_steps: u32,
     #[serde(default = "default_max_retries")]
@@ -933,6 +1010,10 @@ pub struct AgentSettings {
     /// Complete replacement for the default sectioned system prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// Filesystem confinement mode for shell and tool execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub sandbox_mode: Option<aox_types::SandboxMode>,
 }
 
 impl Default for AgentSettings {
@@ -950,6 +1031,7 @@ impl Default for AgentSettings {
             fallback_base_url: None,
             fallback_api_key_env: None,
             system_prompt: None,
+            sandbox_mode: None,
         }
     }
 }
@@ -966,6 +1048,8 @@ pub struct PermissionSettings {
     pub deny: Vec<String>,
     #[serde(default)]
     pub auto: AutoSettings,
+    #[serde(default)]
+    pub bypass: BypassSettings,
 }
 
 impl Default for PermissionSettings {
@@ -975,8 +1059,29 @@ impl Default for PermissionSettings {
             allow: Vec::new(),
             deny: Vec::new(),
             auto: AutoSettings::default(),
+            bypass: BypassSettings::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BypassSettings {
+    /// Explicit user acknowledgement required before `mode = "bypass_permissions"` activates.
+    #[serde(default)]
+    pub acknowledged: bool,
+}
+
+/// `AOX_ALLOW_BYPASS=1|true|yes|on` acknowledges bypass mode for automated deployments.
+#[must_use]
+pub fn bypass_mode_acknowledged(settings: &BypassSettings) -> bool {
+    settings.acknowledged
+        || std::env::var("AOX_ALLOW_BYPASS").is_ok_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -1011,6 +1116,7 @@ pub struct ToolSettings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CompactionSettings {
     #[serde(default = "default_compaction_enabled")]
     pub enabled: bool,
@@ -1054,6 +1160,7 @@ impl Default for SessionSettings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct UiSettings {
     #[serde(default = "default_locale")]
     pub locale: String,
@@ -1116,6 +1223,31 @@ pub struct McpSettings {
     pub default_sandbox: McpSandboxMode,
     #[serde(default)]
     pub servers: BTreeMap<String, McpServerSettings>,
+    #[serde(default)]
+    pub sampling: McpSamplingSettings,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSamplingMode {
+    /// Prompt the host user via the question gate before executing sampling.
+    #[default]
+    Ask,
+    /// Allow MCP `sampling/createMessage` within configured model and token bounds.
+    Allow,
+    /// Reject all MCP `sampling/createMessage` requests.
+    Deny,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpSamplingSettings {
+    #[serde(default)]
+    pub mode: McpSamplingMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1204,7 +1336,7 @@ fn default_model() -> String {
 }
 
 fn default_max_steps() -> u32 {
-    8
+    100
 }
 
 fn default_max_retries() -> u32 {
@@ -1221,12 +1353,17 @@ where
         return Ok(None);
     };
     let normalized = value.trim().to_ascii_lowercase();
+    let normalized = if normalized == "extra" {
+        "xhigh".to_string()
+    } else {
+        normalized
+    };
     if !matches!(
         normalized.as_str(),
-        "off" | "low" | "medium" | "high" | "max"
+        "off" | "low" | "medium" | "high" | "xhigh" | "max"
     ) {
         return Err(serde::de::Error::custom(
-            "reasoning_effort must be off, low, medium, high, or max",
+            "reasoning_effort must be off, low, medium, high, xhigh, or max",
         ));
     }
     Ok(Some(normalized))
@@ -1311,6 +1448,32 @@ pub struct ManagedPolicy {
     pub permissions: ManagedPermissions,
     #[serde(default)]
     pub modes: ManagedModes,
+    #[serde(default)]
+    pub hooks: ManagedHooks,
+}
+
+/// Managed HTTP hook restrictions. When `allow_http` is false, HTTP hooks are
+/// blocked; when allowlists are non-empty, URLs and environment variable
+/// expansions must match them.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedHooks {
+    #[serde(default = "default_true")]
+    pub allow_http: bool,
+    #[serde(default)]
+    pub allowed_http_urls: Vec<String>,
+    #[serde(default)]
+    pub allowed_http_env_vars: Vec<String>,
+}
+
+impl Default for ManagedHooks {
+    fn default() -> Self {
+        Self {
+            allow_http: true,
+            allowed_http_urls: Vec::new(),
+            allowed_http_env_vars: Vec::new(),
+        }
+    }
 }
 
 /// Managed mode locks. A policy file may disable a mode; the core refuses to
@@ -1364,12 +1527,19 @@ pub const POLICY_FILE_ENV: &str = "AOX_POLICY_FILE";
 
 #[must_use]
 pub fn managed_policy_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(POLICY_FILE_ENV) {
+    if let Some(path) = std::env::var_os(POLICY_FILE_ENV).filter(|path| !path.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    std::env::var_os("PROGRAMDATA")
-        .map(PathBuf::from)
-        .map(|root| root.join("AOX").join("policy.toml"))
+    #[cfg(unix)]
+    {
+        Some(PathBuf::from("/etc/aox/policy.toml"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var_os("PROGRAMDATA")
+            .map(PathBuf::from)
+            .map(|root| root.join("AOX").join("policy.toml"))
+    }
 }
 
 pub fn load_managed_policy() -> Result<(ManagedPolicy, Option<PathBuf>), ConfigError> {
@@ -1406,7 +1576,7 @@ pub struct ProviderConfigPatch {
     pub base_url: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ModelConfigPatch {
     pub provider: String,
     pub key: String,
@@ -1414,6 +1584,9 @@ pub struct ModelConfigPatch {
     pub display_name: Option<String>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
+    pub image_input: Option<bool>,
+    pub reasoning_efforts: Option<Vec<String>>,
+    pub default_reasoning: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1423,6 +1596,7 @@ pub struct UserSettingsPatch {
     /// Empty string removes the configured variable name.
     pub api_key_env: Option<String>,
     pub permission_mode: Option<PermissionMode>,
+    pub bypass_acknowledged: Option<bool>,
     pub locale: Option<String>,
     pub notifications: Option<NotificationMode>,
     /// `Some(Some(route))` writes `[provider.default]`; `Some(None)` removes it.
@@ -1431,6 +1605,8 @@ pub struct UserSettingsPatch {
     pub provider_upsert: Option<ProviderConfigPatch>,
     pub provider_remove: Option<String>,
     pub model_upsert: Option<ModelConfigPatch>,
+    pub models_upsert: Vec<ModelConfigPatch>,
+    pub model_remove: Option<(String, String)>,
     pub theme: Option<UiTheme>,
     pub plain: Option<bool>,
 }
@@ -1503,6 +1679,13 @@ pub fn update_user_config(
             toml_edit::value(mode.as_str()),
         );
     }
+    if let Some(acknowledged) = patch.bypass_acknowledged {
+        set_item(
+            table,
+            &["permissions", "bypass", "acknowledged"],
+            toml_edit::value(acknowledged),
+        );
+    }
     if let Some(locale) = &patch.locale {
         set_item(table, &["ui", "locale"], toml_edit::value(locale.clone()));
     }
@@ -1554,6 +1737,12 @@ pub fn update_user_config(
     }
     if let Some(id) = &patch.provider_remove {
         remove_item(table, &["providers", id]);
+        if patch.default_route.is_none() && route_targets_provider(table, "default", id) {
+            remove_item(table, &["provider", "default"]);
+        }
+        if patch.fallback_route.is_none() && route_targets_provider(table, "fallback", id) {
+            remove_item(table, &["provider", "fallback"]);
+        }
     }
     if let Some(provider) = &patch.provider_upsert {
         set_item(
@@ -1571,6 +1760,7 @@ pub fn update_user_config(
         let auth = match provider.auth {
             ProviderAuth::None => "none",
             ProviderAuth::Credential => "credential",
+            ProviderAuth::Oauth => "oauth",
         };
         set_item(
             table,
@@ -1596,51 +1786,20 @@ pub fn update_user_config(
             remove_item(table, &["providers", &provider.id, "base_url"]);
         }
     }
+    if let Some((provider, key)) = &patch.model_remove {
+        remove_item(table, &["providers", provider, "models", key]);
+        if patch.default_route.is_none() && route_targets_model(table, "default", provider, key) {
+            remove_item(table, &["provider", "default"]);
+        }
+        if patch.fallback_route.is_none() && route_targets_model(table, "fallback", provider, key) {
+            remove_item(table, &["provider", "fallback"]);
+        }
+    }
     if let Some(model) = &patch.model_upsert {
-        set_item(
-            table,
-            &["providers", &model.provider, "models", &model.key, "model"],
-            toml_edit::value(model.model.clone()),
-        );
-        if let Some(display_name) = &model.display_name {
-            set_item(
-                table,
-                &[
-                    "providers",
-                    &model.provider,
-                    "models",
-                    &model.key,
-                    "display_name",
-                ],
-                toml_edit::value(display_name.clone()),
-            );
-        }
-        if let Some(context_window) = model.context_window {
-            set_item(
-                table,
-                &[
-                    "providers",
-                    &model.provider,
-                    "models",
-                    &model.key,
-                    "context_window",
-                ],
-                toml_edit::value(i64::try_from(context_window).unwrap_or(i64::MAX)),
-            );
-        }
-        if let Some(max_output_tokens) = model.max_output_tokens {
-            set_item(
-                table,
-                &[
-                    "providers",
-                    &model.provider,
-                    "models",
-                    &model.key,
-                    "max_output_tokens",
-                ],
-                toml_edit::value(i64::from(max_output_tokens)),
-            );
-        }
+        apply_model_patch(table, model);
+    }
+    for model in &patch.models_upsert {
+        apply_model_patch(table, model);
     }
     if let Some(theme) = patch.theme {
         set_item(table, &["ui", "theme"], toml_edit::value(theme_name(theme)));
@@ -1658,6 +1817,208 @@ pub fn update_user_config(
     }
     let temporary = path.with_extension("toml.tmp");
     fs::write(&temporary, text).map_err(|error| ConfigError {
+        origin: ConfigSource::User,
+        key: "config".to_string(),
+        message: error.to_string(),
+    })?;
+    fs::rename(&temporary, path).or_else(|_| {
+        fs::copy(&temporary, path).map_err(|error| ConfigError {
+            origin: ConfigSource::User,
+            key: "config".to_string(),
+            message: error.to_string(),
+        })?;
+        let _ = fs::remove_file(&temporary);
+        Ok(())
+    })
+}
+
+/// Runtime agent/compaction values promoted to user-config defaults.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentDefaultsPatch {
+    pub max_steps: u32,
+    pub max_retries: u32,
+    pub idle_timeout_ms: u64,
+    pub system_prompt: Option<String>,
+    pub compaction_enabled: bool,
+    pub compaction_trigger_tokens: Option<u64>,
+    pub compaction_retain_percent: u8,
+    pub compaction_max_summary_tokens: u32,
+}
+
+/// Writes agent/compaction defaults into the user config while preserving
+/// comments and unknown keys. The running session is unchanged.
+pub fn update_agent_defaults(
+    path: &std::path::Path,
+    patch: &AgentDefaultsPatch,
+) -> Result<(), ConfigError> {
+    let mut document = if path.exists() {
+        let text = fs::read_to_string(path).map_err(|error| ConfigError {
+            origin: ConfigSource::User,
+            key: "config".to_string(),
+            message: error.to_string(),
+        })?;
+        text.parse::<toml_edit::DocumentMut>()
+            .map_err(|error| ConfigError {
+                origin: ConfigSource::User,
+                key: "config".to_string(),
+                message: error.to_string(),
+            })?
+    } else {
+        toml_edit::DocumentMut::new()
+    };
+    let table = document.as_table_mut();
+    set_item(
+        table,
+        &["agent", "max_steps"],
+        toml_edit::value(i64::from(patch.max_steps)),
+    );
+    set_item(
+        table,
+        &["agent", "max_retries"],
+        toml_edit::value(i64::from(patch.max_retries)),
+    );
+    set_item(
+        table,
+        &["agent", "idle_timeout_ms"],
+        toml_edit::value(patch.idle_timeout_ms.min(i64::MAX as u64) as i64),
+    );
+    match patch.system_prompt.as_deref().map(str::trim) {
+        Some(prompt) if !prompt.is_empty() => {
+            set_item(table, &["agent", "system_prompt"], toml_edit::value(prompt))
+        }
+        _ => remove_item(table, &["agent", "system_prompt"]),
+    }
+    set_item(
+        table,
+        &["compaction", "enabled"],
+        toml_edit::value(patch.compaction_enabled),
+    );
+    if let Some(tokens) = patch.compaction_trigger_tokens {
+        set_item(
+            table,
+            &["compaction", "trigger_tokens"],
+            toml_edit::value(tokens.min(i64::MAX as u64) as i64),
+        );
+    } else {
+        remove_item(table, &["compaction", "trigger_tokens"]);
+    }
+    set_item(
+        table,
+        &["compaction", "retain_percent"],
+        toml_edit::value(i64::from(patch.compaction_retain_percent)),
+    );
+    set_item(
+        table,
+        &["compaction", "max_summary_tokens"],
+        toml_edit::value(i64::from(patch.compaction_max_summary_tokens)),
+    );
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| ConfigError {
+            origin: ConfigSource::User,
+            key: "config".to_string(),
+            message: error.to_string(),
+        })?;
+    }
+    let text = document.to_string();
+    let temporary = path.with_extension("toml.tmp");
+    fs::write(&temporary, text).map_err(|error| ConfigError {
+        origin: ConfigSource::User,
+        key: "config".to_string(),
+        message: error.to_string(),
+    })?;
+    fs::rename(&temporary, path).or_else(|_| {
+        fs::copy(&temporary, path).map_err(|error| ConfigError {
+            origin: ConfigSource::User,
+            key: "config".to_string(),
+            message: error.to_string(),
+        })?;
+        let _ = fs::remove_file(&temporary);
+        Ok(())
+    })
+}
+
+/// Writes one `[mcp.servers.<name>]` table, preserving comments and unknown
+/// keys. The running session is unchanged.
+pub fn update_mcp_server(
+    path: &std::path::Path,
+    name: &str,
+    server: &McpServerSettings,
+) -> Result<(), ConfigError> {
+    let mut document = read_or_new_document(path)?;
+    let encoded = toml::to_string(server).map_err(|error| ConfigError {
+        origin: ConfigSource::User,
+        key: "mcp.servers".to_string(),
+        message: error.to_string(),
+    })?;
+    let table = encoded
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| ConfigError {
+            origin: ConfigSource::User,
+            key: "mcp.servers".to_string(),
+            message: error.to_string(),
+        })?
+        .as_table()
+        .clone();
+    set_item(
+        document.as_table_mut(),
+        &["mcp", "servers", name],
+        toml_edit::Item::Table(table),
+    );
+    write_document(path, &document)
+}
+
+/// Toggles one server without rewriting its other keys (headers, OAuth,
+/// environment, timeouts).
+pub fn set_mcp_server_enabled(
+    path: &std::path::Path,
+    name: &str,
+    enabled: bool,
+) -> Result<(), ConfigError> {
+    let mut document = read_or_new_document(path)?;
+    set_item(
+        document.as_table_mut(),
+        &["mcp", "servers", name, "enabled"],
+        toml_edit::value(enabled),
+    );
+    write_document(path, &document)
+}
+
+pub fn remove_mcp_server(path: &std::path::Path, name: &str) -> Result<(), ConfigError> {
+    let mut document = read_or_new_document(path)?;
+    remove_item(document.as_table_mut(), &["mcp", "servers", name]);
+    write_document(path, &document)
+}
+
+fn read_or_new_document(path: &std::path::Path) -> Result<toml_edit::DocumentMut, ConfigError> {
+    if !path.exists() {
+        return Ok(toml_edit::DocumentMut::new());
+    }
+    let text = fs::read_to_string(path).map_err(|error| ConfigError {
+        origin: ConfigSource::User,
+        key: "config".to_string(),
+        message: error.to_string(),
+    })?;
+    text.parse::<toml_edit::DocumentMut>()
+        .map_err(|error| ConfigError {
+            origin: ConfigSource::User,
+            key: "config".to_string(),
+            message: error.to_string(),
+        })
+}
+
+fn write_document(
+    path: &std::path::Path,
+    document: &toml_edit::DocumentMut,
+) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| ConfigError {
+            origin: ConfigSource::User,
+            key: "config".to_string(),
+            message: error.to_string(),
+        })?;
+    }
+    let temporary = path.with_extension("toml.tmp");
+    fs::write(&temporary, document.to_string()).map_err(|error| ConfigError {
         origin: ConfigSource::User,
         key: "config".to_string(),
         message: error.to_string(),
@@ -1700,6 +2061,137 @@ fn set_item(table: &mut toml_edit::Table, path: &[&str], item: toml_edit::Item) 
     if let Some(next) = table.get_mut(key).and_then(toml_edit::Item::as_table_mut) {
         set_item(next, &path[1..], item);
     }
+}
+
+fn apply_model_patch(table: &mut toml_edit::Table, model: &ModelConfigPatch) {
+    set_item(
+        table,
+        &["providers", &model.provider, "models", &model.key, "model"],
+        toml_edit::value(model.model.clone()),
+    );
+    if let Some(display_name) = &model.display_name {
+        set_item(
+            table,
+            &[
+                "providers",
+                &model.provider,
+                "models",
+                &model.key,
+                "display_name",
+            ],
+            toml_edit::value(display_name.clone()),
+        );
+    }
+    if let Some(context_window) = model.context_window {
+        set_item(
+            table,
+            &[
+                "providers",
+                &model.provider,
+                "models",
+                &model.key,
+                "context_window",
+            ],
+            toml_edit::value(i64::try_from(context_window).unwrap_or(i64::MAX)),
+        );
+    }
+    if let Some(max_output_tokens) = model.max_output_tokens {
+        set_item(
+            table,
+            &[
+                "providers",
+                &model.provider,
+                "models",
+                &model.key,
+                "max_output_tokens",
+            ],
+            toml_edit::value(i64::from(max_output_tokens)),
+        );
+    }
+    if let Some(image_input) = model.image_input {
+        set_item(
+            table,
+            &[
+                "providers",
+                &model.provider,
+                "models",
+                &model.key,
+                "image_input",
+            ],
+            toml_edit::value(image_input),
+        );
+    }
+    if let Some(efforts) = &model.reasoning_efforts {
+        let mut array = toml_edit::Array::new();
+        for effort in efforts {
+            array.push(effort.as_str());
+        }
+        set_item(
+            table,
+            &[
+                "providers",
+                &model.provider,
+                "models",
+                &model.key,
+                "reasoning_efforts",
+            ],
+            toml_edit::Value::Array(array).into(),
+        );
+    }
+    if let Some(default_reasoning) = &model.default_reasoning {
+        match default_reasoning {
+            Some(effort) => set_item(
+                table,
+                &[
+                    "providers",
+                    &model.provider,
+                    "models",
+                    &model.key,
+                    "default_reasoning",
+                ],
+                toml_edit::value(effort.clone()),
+            ),
+            None => remove_item(
+                table,
+                &[
+                    "providers",
+                    &model.provider,
+                    "models",
+                    &model.key,
+                    "default_reasoning",
+                ],
+            ),
+        }
+    }
+}
+
+fn route_targets_provider(table: &toml_edit::Table, route_key: &str, provider: &str) -> bool {
+    table
+        .get("provider")
+        .and_then(toml_edit::Item::as_table)
+        .and_then(|section| section.get(route_key))
+        .and_then(toml_edit::Item::as_table)
+        .and_then(|route| route.get("provider"))
+        .and_then(toml_edit::Item::as_str)
+        == Some(provider)
+}
+
+fn route_targets_model(
+    table: &toml_edit::Table,
+    route_key: &str,
+    provider: &str,
+    model: &str,
+) -> bool {
+    let Some(route) = table
+        .get("provider")
+        .and_then(toml_edit::Item::as_table)
+        .and_then(|section| section.get(route_key))
+        .and_then(toml_edit::Item::as_table)
+    else {
+        return false;
+    };
+    route.get("provider").and_then(toml_edit::Item::as_str) == Some(provider)
+        && route.get("model").and_then(toml_edit::Item::as_str) == Some(model)
 }
 
 fn remove_item(table: &mut toml_edit::Table, path: &[&str]) {
@@ -1995,6 +2487,18 @@ fn reject_project_widening(table: &toml::Table, path: &Path) -> Result<(), Confi
                 ));
             }
         }
+        if agent.contains_key("system_prompt") {
+            return Err(project_error(
+                "agent.system_prompt",
+                "project config cannot override system_prompt; move it to user config or --config",
+            ));
+        }
+        if agent.contains_key("sandbox_mode") {
+            return Err(project_error(
+                "agent.sandbox_mode",
+                "project config cannot configure sandbox_mode; move it to user config or --config",
+            ));
+        }
     }
     if table
         .get("profiles")
@@ -2025,26 +2529,74 @@ fn reject_project_widening(table: &toml::Table, path: &Path) -> Result<(), Confi
             "project config cannot grant tool permissions; move allow rules to user config or --config",
         ));
     }
+    if permissions
+        .and_then(|permissions| permissions.get("bypass"))
+        .is_some()
+    {
+        return Err(project_error(
+            "permissions.bypass",
+            "project config cannot configure bypass permissions; move it to user config or --config",
+        ));
+    }
+    if permissions
+        .and_then(|permissions| permissions.get("auto"))
+        .is_some()
+    {
+        return Err(project_error(
+            "permissions.auto",
+            "project config cannot configure auto mode policy; move it to user config or --config",
+        ));
+    }
     if let Some(mode) = permissions
         .and_then(|permissions| permissions.get("mode"))
         .and_then(toml::Value::as_str)
     {
-        if matches!(mode, "bypass_permissions" | "accept_edits" | "auto") {
+        if PermissionMode::parse(mode).is_some_and(|parsed| {
+            matches!(
+                parsed,
+                PermissionMode::BypassPermissions
+                    | PermissionMode::AcceptEdits
+                    | PermissionMode::Auto
+            )
+        }) {
             return Err(project_error(
                 "permissions.mode",
                 "project config cannot relax the permission mode",
             ));
         }
     }
+    if let Some(session) = table.get("session").and_then(toml::Value::as_table) {
+        if session.contains_key("retention_days") {
+            return Err(project_error(
+                "session.retention_days",
+                "project config cannot set session retention; move it to user config or --config",
+            ));
+        }
+        if session.contains_key("root") {
+            return Err(project_error(
+                "session.root",
+                "project config cannot redirect session storage; move it to user config or --config",
+            ));
+        }
+    }
     if table
-        .get("session")
+        .get("ui")
         .and_then(toml::Value::as_table)
-        .and_then(|session| session.get("retention_days"))
+        .and_then(|ui| ui.get("approval_arming_ms"))
         .is_some()
     {
         return Err(project_error(
-            "session.retention_days",
-            "project config cannot set session retention; move it to user config or --config",
+            "ui.approval_arming_ms",
+            "project config cannot alter approval arming delay; move it to user config or --config",
+        ));
+    }
+    if table
+        .get("web")
+        .is_some_and(|web| !web.as_table().is_some_and(toml::Table::is_empty))
+    {
+        return Err(project_error(
+            "web",
+            "project config cannot configure web access; move it to user config or --config",
         ));
     }
     if table
@@ -2078,6 +2630,18 @@ fn reject_project_widening(table: &toml::Table, path: &Path) -> Result<(), Confi
         return Err(project_error(
             "mcp.servers",
             "project config cannot define MCP servers; move them to user config or --config",
+        ));
+    }
+    if mcp.and_then(|mcp| mcp.get("default_sandbox")).is_some() {
+        return Err(project_error(
+            "mcp.default_sandbox",
+            "project config cannot configure MCP sandbox defaults; move them to user config or --config",
+        ));
+    }
+    if mcp.and_then(|mcp| mcp.get("sampling")).is_some() {
+        return Err(project_error(
+            "mcp.sampling",
+            "project config cannot configure MCP sampling; move them to user config or --config",
         ));
     }
     if table
@@ -2116,16 +2680,23 @@ fn reject_project_widening(table: &toml::Table, path: &Path) -> Result<(), Confi
             "project config cannot define an ACP subagent; move it to user config or --config",
         ));
     }
-    if table
-        .get("plugins")
-        .and_then(toml::Value::as_table)
-        .and_then(|plugins| plugins.get("market_index"))
-        .is_some()
-    {
-        return Err(project_error(
-            "plugins.market_index",
-            "project config cannot select a plugin market; move it to user config or --config",
-        ));
+    if let Some(plugins) = table.get("plugins").and_then(toml::Value::as_table) {
+        for key in [
+            "market_index",
+            "market_strict",
+            "market_require_signature",
+            "market_allow_http",
+            "market_allow_private_urls",
+            "trusted_keys",
+            "allowed_publishers",
+        ] {
+            if plugins.contains_key(key) {
+                return Err(project_error(
+                    &format!("plugins.{key}"),
+                    "project config cannot configure plugin market or trust policy; move it to user config or --config",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2348,6 +2919,15 @@ fn interpolate(
         };
         let name = &tail[..end];
         if let Some(reference) = name.strip_prefix("credential:") {
+            if source == ConfigSource::Project {
+                return Err(ConfigError {
+                    origin: source,
+                    key: path.display().to_string(),
+                    message:
+                        "credential references are not allowed in project config; use user config or --config"
+                            .to_string(),
+                });
+            }
             // Credential references stay in the value until a consumer
             // resolves them, so a config file never holds the secret.
             if aox_credentials::CredentialRef::new(reference.to_string()).is_err() {

@@ -66,6 +66,12 @@ impl Skill {
     pub fn model_invocable(&self) -> bool {
         !self.disable_model_invocation
     }
+
+    /// Parses a `SKILL.md` document from its path and raw markdown content.
+    #[must_use]
+    pub fn from_markdown(path: &Path, text: &str) -> Option<Self> {
+        parse_skill(path, text)
+    }
 }
 
 #[derive(Default)]
@@ -322,10 +328,14 @@ impl SkillRegistry {
 
 /// Runs a forked skill and returns the child's final report. The host wires
 /// this to its subagent provider; without one, `context: fork` fails closed.
+#[derive(Clone, Debug, Default)]
 pub struct SkillForkRequest {
     pub skill: String,
     pub prompt: String,
     pub agent: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub allowed_tools: Vec<String>,
     pub cancel: CancellationToken,
 }
 
@@ -457,6 +467,9 @@ impl Tool for SkillTool {
                         skill: name.to_string(),
                         prompt: prompt.clone(),
                         agent: skill.agent.clone(),
+                        model: skill.model.clone(),
+                        effort: skill.effort.clone(),
+                        allowed_tools: skill.allowed_tools.clone(),
                         cancel: context.cancel.clone(),
                     })
                     .await
@@ -474,6 +487,8 @@ impl Tool for SkillTool {
                         "name": name,
                         "forked": true,
                         "allowed_tools": skill.allowed_tools,
+                        "model": skill.model,
+                        "effort": skill.effort,
                         "agent": skill.agent,
                     }
                 }));
@@ -490,6 +505,8 @@ impl Tool for SkillTool {
                     "forked": false,
                     "body": prompt,
                     "allowed_tools": skill.allowed_tools,
+                    "model": skill.model,
+                    "effort": skill.effort,
                     "agent": skill.agent,
                 }
             }));
@@ -543,20 +560,71 @@ fn collect_with_roots(
     extra_roots: &[PathBuf],
     selection: Option<&[String]>,
 ) -> BTreeMap<String, Skill> {
-    let mut by_name = BTreeMap::new();
+    let mut extra_map = BTreeMap::new();
     for root in extra_roots {
-        collect_root(root, &mut by_name);
+        collect_root(root, &mut extra_map);
     }
+    let mut user_map = BTreeMap::new();
     if let Some(root) = user_skills_root() {
-        collect_root(&root, &mut by_name);
+        collect_root(&root, &mut user_map);
     }
+    let mut project_map = BTreeMap::new();
     if include_project {
-        collect_root(&workspace.join(".aox").join("skills"), &mut by_name);
+        collect_root(&workspace.join(".aox").join("skills"), &mut project_map);
     }
-    if selection.is_none() && by_name.len() > MAX_SKILLS {
-        by_name = by_name.into_iter().take(MAX_SKILLS).collect();
+
+    // Deduplicate across tiers: project > user > extra.
+    for name in project_map.keys() {
+        user_map.remove(name);
+        extra_map.remove(name);
+    }
+    for name in user_map.keys() {
+        extra_map.remove(name);
+    }
+
+    let mut by_name = BTreeMap::new();
+    let limit = if selection.is_none() {
+        MAX_SKILLS
+    } else {
+        usize::MAX
+    };
+    for tier in [project_map, user_map, extra_map] {
+        for (name, skill) in tier {
+            if by_name.len() >= limit {
+                return by_name;
+            }
+            by_name.insert(name, skill);
+        }
     }
     by_name
+}
+
+fn skill_subdirectories(root: &Path) -> Vec<PathBuf> {
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut directories = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            let path = entry.path();
+            if file_type.is_dir() {
+                return Some(path);
+            }
+            if file_type.is_symlink() && path.is_dir() {
+                let target = fs::canonicalize(&path).ok()?;
+                if target.starts_with(&canonical_root) {
+                    return Some(path);
+                }
+            }
+            None
+        })
+        .collect::<Vec<_>>();
+    directories.sort();
+    directories
 }
 
 fn collect_root(root: &Path, by_name: &mut BTreeMap<String, Skill>) {
@@ -568,16 +636,7 @@ fn collect_root(root: &Path, by_name: &mut BTreeMap<String, Skill>) {
             by_name.insert(skill.name.clone(), skill);
         }
     }
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    let mut directories = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
-    directories.sort();
-    for directory in directories {
+    for directory in skill_subdirectories(root) {
         let path = directory.join("SKILL.md");
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
@@ -591,10 +650,15 @@ fn collect_root(root: &Path, by_name: &mut BTreeMap<String, Skill>) {
 
 fn parse_skill(path: &Path, text: &str) -> Option<Skill> {
     let (frontmatter, _) = split_frontmatter(text);
-    let name = frontmatter_value(frontmatter, &["name"])?;
-    let description = frontmatter_value(frontmatter, &["description"])?;
+    let name = frontmatter_field(frontmatter, &["name"])?;
+    let description = frontmatter_field(frontmatter, &["description"])?;
     let name = name.trim().to_string();
-    let description = description.trim().to_string();
+    let description = description
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if name.is_empty()
         || name.chars().count() > MAX_NAME_CHARS
         || name.chars().any(char::is_control)
@@ -607,48 +671,45 @@ fn parse_skill(path: &Path, text: &str) -> Option<Skill> {
         .chars()
         .take(MAX_DESCRIPTION_CHARS)
         .collect::<String>();
-    let allowed_tools = frontmatter_value(
+    let allowed_tools = frontmatter_list_field(
         frontmatter,
         &["allowed-tools", "allowed_tools", "allowedTools"],
     )
-    .map(|value| {
-        parse_list(value)
+    .map(|items| {
+        items
             .into_iter()
             .filter(|tool| valid_tool(tool))
             .take(MAX_ALLOWED_TOOLS)
             .collect::<Vec<_>>()
     })
     .unwrap_or_default();
-    let model = frontmatter_value(frontmatter, &["model"])
-        .map(str::trim)
-        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"))
-        .map(ToString::to_string);
-    let effort = frontmatter_value(frontmatter, &["effort"])
-        .map(str::trim)
-        .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "max"))
-        .map(ToString::to_string);
-    let disable_model_invocation = frontmatter_value(
+    let model = frontmatter_field(frontmatter, &["model"])
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"));
+    let effort = frontmatter_field(frontmatter, &["effort"])
+        .map(|effort| effort.trim().to_string())
+        .filter(|effort| matches!(effort.as_str(), "low" | "medium" | "high" | "max"));
+    let disable_model_invocation = frontmatter_field(
         frontmatter,
         &["disable-model-invocation", "disable_model_invocation"],
     )
-    .is_some_and(parse_bool);
-    let user_invocable = frontmatter_value(frontmatter, &["user-invocable", "user_invocable"])
-        .is_none_or(parse_bool);
-    let context = if frontmatter_value(frontmatter, &["context"])
+    .is_some_and(|value| parse_bool(&value));
+    let user_invocable = frontmatter_field(frontmatter, &["user-invocable", "user_invocable"])
+        .is_none_or(|value| parse_bool(&value));
+    let context = if frontmatter_field(frontmatter, &["context"])
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("fork"))
     {
         SkillContext::Fork
     } else {
         SkillContext::Inline
     };
-    let agent = frontmatter_value(frontmatter, &["agent"])
-        .map(str::trim)
+    let agent = frontmatter_field(frontmatter, &["agent"])
+        .map(|agent| agent.trim().to_string())
         .filter(|agent| {
             !agent.is_empty() && agent.chars().count() <= 64 && !agent.chars().any(char::is_control)
-        })
-        .map(ToString::to_string);
-    let paths = frontmatter_value(frontmatter, &["paths"])
-        .map(parse_paths)
+        });
+    let paths = frontmatter_list_field(frontmatter, &["paths"])
+        .map(parse_paths_list)
         .unwrap_or_default();
     Some(Skill {
         name,
@@ -669,8 +730,8 @@ fn valid_tool(tool: &str) -> bool {
     !tool.is_empty() && tool.chars().count() <= 128 && !tool.chars().any(char::is_control)
 }
 
-fn parse_paths(value: &str) -> Vec<String> {
-    let patterns = parse_list(value)
+fn parse_paths_list(items: Vec<String>) -> Vec<String> {
+    items
         .into_iter()
         .map(|pattern| {
             pattern
@@ -684,11 +745,7 @@ fn parse_paths(value: &str) -> Vec<String> {
                 && !pattern.chars().any(char::is_control)
         })
         .take(MAX_SKILL_PATHS)
-        .collect::<Vec<_>>();
-    if patterns.is_empty() {
-        return Vec::new();
-    }
-    patterns
+        .collect::<Vec<_>>()
 }
 
 fn skill_matches_paths(skill: &Skill, workspace: &Path, paths: &[PathBuf]) -> bool {
@@ -723,11 +780,116 @@ fn skill_matches_paths(skill: &Skill, workspace: &Path, paths: &[PathBuf]) -> bo
     })
 }
 
-fn frontmatter_value<'a>(frontmatter: &'a str, keys: &[&str]) -> Option<&'a str> {
-    frontmatter.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        keys.contains(&key.trim()).then(|| unquote(value))
-    })
+fn frontmatter_field(frontmatter: &str, keys: &[&str]) -> Option<String> {
+    let lines = frontmatter.lines().collect::<Vec<_>>();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || line.starts_with([' ', '\t', '-']) {
+            continue;
+        }
+        let Some((key, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        if !keys.contains(&key.trim()) {
+            continue;
+        }
+        let value = raw_value.trim();
+        if matches!(value, "|" | "|-" | ">" | ">-") {
+            let folded = value.starts_with('>');
+            let mut block = Vec::new();
+            for next in &lines[idx + 1..] {
+                if !next.trim().is_empty() && !next.starts_with([' ', '\t']) {
+                    break;
+                }
+                block.push(next.trim());
+            }
+            while block.last().is_some_and(|line| line.is_empty()) {
+                block.pop();
+            }
+            let joined = if folded {
+                block.join(" ")
+            } else {
+                block.join("\n")
+            };
+            return Some(joined);
+        }
+        if value.is_empty() {
+            let mut items = Vec::new();
+            for next in &lines[idx + 1..] {
+                let next_trimmed = next.trim();
+                if next_trimmed.is_empty() {
+                    continue;
+                }
+                if !next.starts_with([' ', '\t']) && !next_trimmed.starts_with('-') {
+                    break;
+                }
+                if let Some(item) = next_trimmed.strip_prefix('-') {
+                    let item = unquote(item);
+                    if !item.is_empty() {
+                        items.push(item.to_string());
+                    }
+                } else {
+                    items.push(unquote(next_trimmed).to_string());
+                }
+            }
+            return if items.is_empty() {
+                None
+            } else {
+                Some(items.join(", "))
+            };
+        }
+        let mut parts = vec![unquote(value).to_string()];
+        for next in &lines[idx + 1..] {
+            let next_trimmed = next.trim();
+            if next_trimmed.is_empty() || !next.starts_with([' ', '\t']) {
+                break;
+            }
+            if next_trimmed.starts_with('-') {
+                break;
+            }
+            parts.push(next_trimmed.to_string());
+        }
+        return Some(parts.join(" "));
+    }
+    None
+}
+
+fn frontmatter_list_field(frontmatter: &str, keys: &[&str]) -> Option<Vec<String>> {
+    let lines = frontmatter.lines().collect::<Vec<_>>();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || line.starts_with([' ', '\t', '-']) {
+            continue;
+        }
+        let Some((key, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        if !keys.contains(&key.trim()) {
+            continue;
+        }
+        let value = raw_value.trim();
+        if value.is_empty() {
+            let mut items = Vec::new();
+            for next in &lines[idx + 1..] {
+                let next_trimmed = next.trim();
+                if next_trimmed.is_empty() {
+                    continue;
+                }
+                if !next.starts_with([' ', '\t']) && !next_trimmed.starts_with('-') {
+                    break;
+                }
+                if let Some(item) = next_trimmed.strip_prefix('-') {
+                    let item = unquote(item);
+                    if !item.is_empty() {
+                        items.push(item.to_string());
+                    }
+                }
+            }
+            return Some(items);
+        }
+        return Some(parse_list(value));
+    }
+    None
 }
 
 fn unquote(value: &str) -> &str {
@@ -766,15 +928,42 @@ fn parse_list(value: &str) -> Vec<String> {
 }
 
 fn split_frontmatter(text: &str) -> (&str, &str) {
-    let Some(rest) = text.strip_prefix("---\n") else {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let rest = if let Some(rest) = text.strip_prefix("---\r\n") {
+        rest
+    } else if let Some(rest) = text.strip_prefix("---\n") {
+        rest
+    } else {
         return ("", text);
     };
-    let Some(end) = rest.find("\n---") else {
-        return ("", text);
-    };
-    let frontmatter = &rest[..end];
-    let body = rest[end + 4..].trim_start_matches('\n');
-    (frontmatter, body)
+    if let Some(after) = strip_closing_fence(rest) {
+        return ("", after);
+    }
+    let mut offset = 0;
+    while let Some(pos) = rest[offset..].find("\n---") {
+        let fence_start = offset + pos + 1;
+        if let Some(after) = strip_closing_fence(&rest[fence_start..]) {
+            let fm = rest[..offset + pos].trim_end_matches('\r');
+            return (fm, after);
+        }
+        offset = fence_start + 3;
+    }
+    ("", text)
+}
+
+fn strip_closing_fence(rest: &str) -> Option<&str> {
+    let after_dashes = rest.strip_prefix("---")?;
+    let trimmed = after_dashes.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return Some("");
+    }
+    if let Some(body) = trimmed.strip_prefix("\r\n") {
+        return Some(body.trim_start_matches(['\r', '\n']));
+    }
+    if let Some(body) = trimmed.strip_prefix('\n') {
+        return Some(body.trim_start_matches(['\r', '\n']));
+    }
+    None
 }
 
 fn user_skills_root() -> Option<PathBuf> {
@@ -784,31 +973,30 @@ fn user_skills_root() -> Option<PathBuf> {
     Some(home.join(".config").join("aox").join("skills"))
 }
 
+const MAX_WATCH_SKILLS: usize = 256;
+
 fn watch_stamps_with_roots(
     workspace: &Path,
     include_project: bool,
     extra_roots: &[PathBuf],
 ) -> Vec<FileStamp> {
-    let mut roots = extra_roots.to_vec();
-    if let Some(root) = user_skills_root() {
-        roots.push(root);
-    }
+    let mut roots = Vec::new();
     if include_project {
         roots.push(workspace.join(".aox").join("skills"));
     }
+    if let Some(root) = user_skills_root() {
+        roots.push(root);
+    }
+    roots.extend(extra_roots.iter().cloned());
     let mut stamps = Vec::new();
+    let mut watched_dirs = 0usize;
     for root in roots {
         stamps.push(stamp(&root));
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        let mut directories = entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
-        directories.sort();
-        for directory in directories.into_iter().take(MAX_SKILLS) {
+        for directory in skill_subdirectories(&root) {
+            if watched_dirs >= MAX_WATCH_SKILLS {
+                break;
+            }
+            watched_dirs += 1;
             stamps.push(stamp(&directory.join("SKILL.md")));
         }
     }
@@ -1138,5 +1326,42 @@ mod selection_tests {
             Err(error) => error,
         };
         assert!(error.contains("at most"), "{error}");
+    }
+
+    #[test]
+    fn crlf_and_multiline_yaml_frontmatter_parse_cleanly() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path().join(".aox/skills/win-skill");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\r\nname: win-skill\r\ndescription: |\r\n  First line\r\n  Second line\r\nallowed-tools:\r\n  - read_file\r\n  - grep\r\n---\r\n\r\nBody line.\r\n",
+        )
+        .unwrap();
+        let registry = SkillRegistry::discover(temp.path(), true);
+        let skills = registry.skills();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "win-skill");
+        assert_eq!(skills[0].description, "First line Second line");
+        assert_eq!(skills[0].allowed_tools, ["read_file", "grep"]);
+        assert_eq!(registry.body("win-skill").as_deref(), Some("Body line."));
+    }
+
+    #[test]
+    fn precedence_ordered_cap_keeps_project_skills_over_excess_extra_skills() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let extra = temp.path().join("extra-skills");
+        for i in 0..(MAX_SKILLS + 10) {
+            write_skill(&extra, &format!("a-{i:03}"), &format!("a-{i:03}"));
+        }
+        write_skill(&temp.path().join(".aox/skills"), "z-project", "z-project");
+        let registry = SkillRegistry::discover_with_roots(temp.path(), true, &[extra]);
+        let names = registry
+            .skills()
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names.len(), MAX_SKILLS);
+        assert!(names.contains(&"z-project".to_string()));
     }
 }

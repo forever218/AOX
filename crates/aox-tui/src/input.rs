@@ -94,14 +94,20 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     (matched == query.chars().count()).then_some(score)
 }
 
-/// Ranked workspace files for an `@query`.
+/// Collects workspace-relative file paths for `@mention` completion.
 #[must_use]
-pub fn mention_candidates(root: &Path, query: &str) -> Vec<String> {
+pub fn collect_workspace_files(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     collect_files(root, root, 0, &mut files);
+    files
+}
+
+/// Ranks pre-collected workspace files for an `@query`.
+#[must_use]
+pub fn rank_mention_candidates(files: &[String], query: &str) -> Vec<String> {
     let mut matches = files
-        .into_iter()
-        .filter_map(|path| fuzzy_score(query, &path).map(|score| (path, score)))
+        .iter()
+        .filter_map(|path| fuzzy_score(query, path).map(|score| (path.clone(), score)))
         .collect::<Vec<_>>();
     matches.sort_by(|left, right| {
         right
@@ -115,6 +121,13 @@ pub fn mention_candidates(root: &Path, query: &str) -> Vec<String> {
         .take(MAX_MENTION_CANDIDATES)
         .map(|(path, _)| path)
         .collect()
+}
+
+/// Ranked workspace files for an `@query`.
+#[must_use]
+pub fn mention_candidates(root: &Path, query: &str) -> Vec<String> {
+    let files = collect_workspace_files(root);
+    rank_mention_candidates(&files, query)
 }
 
 fn collect_files(root: &Path, directory: &Path, depth: usize, files: &mut Vec<String>) {

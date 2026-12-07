@@ -155,14 +155,48 @@ pub fn load(registry: &PluginRegistry) -> LoadedContributions {
     out
 }
 
-/// Applies all enabled plugin contributions, stripping any previously applied
-/// plugin hooks first so a reapplication cannot duplicate them.
+/// Applies all enabled plugin contributions from user and optional trusted
+/// project registries, stripping any previously applied plugin items first.
 pub(crate) fn apply(
     settings: &mut crate::CoreSettings,
     registry: &PluginRegistry,
     include_mcp: bool,
 ) {
-    let mut loaded = load(registry);
+    let loaded = load(registry);
+    apply_loaded(settings, loaded, include_mcp);
+}
+
+/// Applies user-level plugin contributions. Workspace-local plugin registries
+/// (`<workspace>/.aox/plugins/installed.json`) are never auto-activated, even in
+/// trusted workspaces, matching the user-only plugin activation contract.
+pub(crate) fn apply_scoped(
+    settings: &mut crate::CoreSettings,
+    user: Option<&PluginRegistry>,
+    workspace: Option<&Path>,
+    _trust_project: bool,
+    include_mcp: bool,
+) {
+    let mut combined = LoadedContributions::default();
+    if let Some(user_registry) = user {
+        combined = load(user_registry);
+    }
+    if let Some(workspace) = workspace {
+        let project_registry = aox_plugin::project_plugin_registry(workspace);
+        if project_registry.path().exists() {
+            combined.errors.push(format!(
+                "ignored project-scoped plugin registry in {} (only user-level plugins are active)",
+                project_registry.root().display()
+            ));
+        }
+    }
+    apply_loaded(settings, combined, include_mcp);
+}
+
+fn apply_loaded(
+    settings: &mut crate::CoreSettings,
+    mut loaded: LoadedContributions,
+    include_mcp: bool,
+) {
     strip_plugin_items(settings);
     let mut appended = Vec::new();
     for mut contribution in std::mem::take(&mut loaded.plugins) {
@@ -300,7 +334,7 @@ fn read_lsp(path: &Path) -> Result<aox_lsp::LspServerConfig, String> {
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     let mut env = BTreeMap::new();
     for (key, value) in settings.env {
-        if value.contains("${{") {
+        if value.contains("${") {
             return Err("plugin LSP env cannot reference credentials".to_string());
         }
         env.insert(key, value);
@@ -449,5 +483,64 @@ mod tests {
         apply(&mut settings, &registry, true);
         assert_eq!(settings.hooks.len(), 1);
         assert_eq!(settings.lsp_servers.len(), 1);
+    }
+
+    #[test]
+    fn project_plugins_are_never_auto_loaded_even_when_trusted() {
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let pkg = workspace.join("local-plugin");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("context.md"), "PROJECT PLUGIN RULE").unwrap();
+        std::fs::write(
+            pkg.join("plugin.json"),
+            r#"{
+  "schema_version": 2,
+  "id": "proj_plugin",
+  "name": "Project Plugin",
+  "version": "1.0.0",
+  "api_version": 1,
+  "capabilities": {"prompt_sections": true},
+  "contributions": {"prompt_sections": ["context.md"]}
+}"#,
+        )
+        .unwrap();
+        let project_registry = aox_plugin::project_plugin_registry(&workspace);
+        let installed = project_registry.install(&pkg.join("plugin.json")).unwrap();
+        let grant = aox_plugin::PluginGrant::all_for(&installed.loaded().manifest);
+        assert!(project_registry.enable("proj_plugin", grant).is_err());
+        assert!(workspace.join(".aox/plugins/installed.json").exists());
+
+        let mut untrusted = crate::CoreSettings::default();
+        apply_scoped(&mut untrusted, None, Some(&workspace), false, true);
+        assert!(untrusted.enabled_plugin_ids.is_empty());
+        assert!(untrusted.plugin_prompt_sections.is_empty());
+        assert!(untrusted
+            .plugin_errors
+            .iter()
+            .any(|err| err.contains("ignored project-scoped plugin registry")));
+
+        let mut trusted = crate::CoreSettings::default();
+        apply_scoped(&mut trusted, None, Some(&workspace), true, true);
+        assert!(trusted.enabled_plugin_ids.is_empty());
+        assert!(trusted.plugin_prompt_sections.is_empty());
+        assert!(trusted
+            .plugin_errors
+            .iter()
+            .any(|err| err.contains("ignored project-scoped plugin registry")));
+    }
+
+    #[test]
+    fn plugin_lsp_rejects_credential_interpolation() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("rust.json");
+        std::fs::write(
+            &path,
+            r#"{"command":"rust-analyzer","env":{"TOKEN":"${credential:API_KEY}"}}"#,
+        )
+        .unwrap();
+        let error = read_lsp(&path).unwrap_err();
+        assert!(error.contains("credentials"));
     }
 }

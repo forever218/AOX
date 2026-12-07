@@ -21,7 +21,7 @@ import { IconButton } from '../../components/ui/Button'
 import { Menu, MenuItem } from '../../components/ui/Overlay'
 import { SplitPane } from '../../components/ui/SplitPane'
 import { cn } from '../../lib/cn'
-import { t } from '../../i18n/en'
+import { t, tr } from '../../i18n'
 import { usePrefsStore } from '../../stores/prefsStore'
 import { FilePreviewPanel } from './FilePreview'
 
@@ -176,6 +176,11 @@ export function FilesPane({ project }: { project: string }) {
   }, [project, selected, previewNonce])
 
   const selectFile = (path: string) => {
+    if (path === selected) {
+      setPreviewLoading(true)
+      setPreviewNonce((value) => value + 1)
+      return
+    }
     setPreview(null)
     setPreviewError(null)
     setPreviewLoading(true)
@@ -278,22 +283,22 @@ export function FilesPane({ project }: { project: string }) {
     <div className="files-tree flex h-full min-h-0 flex-col" data-ui="files-tree">
       <div className="flex h-[var(--toolbar-h)] shrink-0 items-center gap-[calc(var(--space)*0.5)] px-[var(--gap-1)]">
         <IconButton
-          label="Collapse all"
-          tooltip="Collapse all"
+          label={tr("Collapse all")}
+          tooltip={tr("Collapse all")}
           onClick={() => setExpanded(new Set())}
         >
           <ChevronRight size={15} />
         </IconButton>
         <span
           role="group"
-          aria-label="File view"
+          aria-label={tr("File view")}
           className="files-tree-view flex items-center gap-[calc(var(--space)*0.5)] rounded-[var(--r-sm)] bg-selected p-[calc(var(--space)*0.5)]"
         >
           <button
             type="button"
-            aria-label="Tree view"
+            aria-label={tr("Tree view")}
             aria-pressed={view === 'tree'}
-            title="Tree view"
+            title={tr("Tree view")}
             onClick={() => setView('tree')}
             className={cn(
               'grid h-[calc(var(--icon-btn)-4px)] w-[calc(var(--icon-btn)-4px)] place-items-center rounded-[var(--r-sm)]',
@@ -304,9 +309,9 @@ export function FilesPane({ project }: { project: string }) {
           </button>
           <button
             type="button"
-            aria-label="List view"
+            aria-label={tr("List view")}
             aria-pressed={view === 'list'}
-            title="List view"
+            title={tr("List view")}
             onClick={() => setView('list')}
             className={cn(
               'grid h-[calc(var(--icon-btn)-4px)] w-[calc(var(--icon-btn)-4px)] place-items-center rounded-[var(--r-sm)]',
@@ -332,7 +337,7 @@ export function FilesPane({ project }: { project: string }) {
               if (selected) void navigator.clipboard.writeText(selected)
             }}
           >
-            {t.copy} path
+            {t.copy} {tr("path")}
           </MenuItem>
         </Menu>
       </div>
@@ -356,7 +361,7 @@ export function FilesPane({ project }: { project: string }) {
       ) : null}
       <div
         role={!filter.startsWith('?') && view === 'tree' ? 'tree' : undefined}
-        aria-label="Files"
+        aria-label={tr("Files")}
         className="min-h-0 flex-1 overflow-y-auto pb-[var(--gap-2)]"
       >
         {filter.startsWith('?') ? (

@@ -6,6 +6,110 @@ follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The Tauri GUI now covers session rename/archive/pin/search/prune, message-level
+  fork, read-only open, rewind, manual compaction, queue editing, and provider
+  model editing, with durable sidecar metadata that leaves the session log as
+  the only message store.
+- Runtime agent and compaction values can be saved as user-config defaults
+  without rewriting comments or unknown keys; the live session keeps its values.
+- The GUI exposes MCP OAuth and approval controls, plugin install/market/config
+  actions, permission-rule editing, additional directories, resumable
+  interrupted turns, diagnostics export, a team board, and a localhost browser
+  pane with dev-server detection.
+- Desktop notifications use the Tauri notification plugin, the shell gains a
+  tray menu and single-instance focus handling, and the terminal pane gains
+  tabs, shell selection, scrollback, and honest exit codes.
+- The GUI ships an English and Simplified Chinese dictionary with a persisted
+  locale selector; the session transcript view can be overridden per session,
+  and the composer has slash-command and `@` file completion.
+- Settings gain updater endpoint/public-key configuration with verified
+  check/install, Skills and Commands catalogs, and the sidebar supports custom
+  session sections with drag-and-drop membership.
+- Providers, Agent defaults, and MCP connectors are now session-free global
+  settings; provider CRUD, credentials, default model, permission default, and
+  MCP server configuration write the user config directly.
+- Sidebar sessions, projects, sections, and dock tabs expose context menus;
+  projects support rename, pin, archive, and confirmed removal, with project
+  labels and archived-project filtering shared across the shell.
+- Destructive actions use in-app confirmation dialogs instead of native
+  prompts, and session deletion/removal confirm before the mutation runs.
+- Appearance font rows now use a searchable system font picker backed by a
+  Tauri system-font command (DirectWrite via `font-kit` on Windows, so the
+  list matches the WebView's font collection): localized family names, bundled
+  families, monospaced families first for code, a live sample in the highlighted
+  family, refresh, and a preserved entry for a stored family that is no longer
+  installed.
+
+### Fixed
+
+- The custom titlebar Close button now exits the app. The close-requested
+  handler always prevents the default and explicitly destroys the window, and
+  the capability grants `core:window:allow-destroy`; previously the destroy call
+  was denied, so both Close and "Close anyway" did nothing.
+- Assistant prose now resolves Chinese glyphs through the UI font's CJK
+  fallbacks (Microsoft YaHei UI and peers) instead of Noto Serif SC or SimSun,
+  so Chinese replies match the Chinese interface while Latin prose keeps its
+  serif family.
+- The Simplified Chinese GUI no longer falls back to English in settings,
+  routines, diagnostics, worktree/terminal messages, provider effort labels,
+  or dockview screen-reader announcements; JSX text, display props, dynamic
+  templates, and enum values are localized consistently.
+- A provider route that rejects `document`, `image`, or `thinking` blocks with
+  an invalid-request error now degrades that block type and retries instead of
+  ending the turn; the learned limit is durable, so a reopened session does not
+  replay the same 400.
+- Windows verbatim paths (`\\?\C:\...`) from canonicalization are accepted by
+  the path policy and stripped from model-visible prompts, tool cwd, and
+  working-directory notices.
+- The Windows sandbox helper is discovered in sibling cargo
+  `target/{debug,release}` directories, so GUI builds that use their own target
+  directory can execute shell commands.
+- Empty text blocks and empty tool results are filtered before provider
+  requests; read-only tools (`read_pdf`, `read_notebook`, `present`,
+  `memory_recall`) no longer require approval in Auto mode.
+- A failed shell command no longer suppresses later shell calls in the same
+  step; each tool call runs independently, as in the reference harnesses.
+- Hosts without structured-question support no longer advertise `ask_user` or
+  `exit_plan_mode`; the SDK maps `userQuestions` onto the new runtime seam.
+- The example configuration raises `max_steps` and `max_output_tokens` to
+  values that do not stop long coding turns, and startup warns when an explicit
+  configuration is below the safe range.
+- Subagent notifications break down processed tokens into uncached input,
+  cache read, cache write, and output so cache re-reads are not mistaken for
+  new consumption.
+- OpenAI-compatible history no longer replays another model's reasoning field;
+  DeepSeek thinking tool turns still receive it on the same route.
+- Current Claude models use adaptive thinking; legacy models keep the budget
+  shape; non-Claude gateway routes send no thinking block.
+- PDF page/invalid/password/size failures degrade the document instead of
+  poisoning the session; image-incapable routes degrade images before dispatch.
+- Verbatim volume/device paths are rejected, `read_pdf`/`read_notebook` obey
+  the read path policy, and CR-separated PowerShell statements no longer
+  bypass shell classification.
+- A sandbox helper inside the workspace is refused; a full background-job
+  budget no longer blocks foreground shell execution.
+- Child-agent and MCP questions publish a projected question event that every
+  frontend can answer.
+- The GUI exposes the model, reasoning-effort, and permission-mode selectors
+  before a conversation starts; the draft is applied when the session opens,
+  and all three stay selectable whenever the agent is idle.
+- The GUI's permission switch now sends an explicit acknowledgement, so
+  `bypass_permissions` is reachable after a confirmation dialog instead of
+  failing with `invalid input`.
+- Live session diagnostics report the current permission mode, and Auto mode
+  remains the default, so switching modes is visible immediately instead of
+  leaving the start-of-session label in place.
+- The GUI no longer prints a redundant completed-turn notice, answers pending
+  questions as skipped instead of aborting them, preserves question selections
+  across snapshots, and clears live reasoning/tool indicators when a step ends.
+- Rewind is limited to the latest turn, confirmed before restoring files, and
+  disabled for read-only or running sessions; fork is blocked while a turn is
+  active; worktree switching, Windows path handling, and current-worktree
+  detection were repaired.
+
+
 ## [0.2.0] - TBD (proposed)
 
 The V2 line. `0.2.0` adds the V2 feature set and changes two defaults, while

@@ -337,3 +337,90 @@ async fn cancellation_returns_an_interrupted_prefix() {
     let collected = task.await.unwrap().unwrap();
     assert_eq!(collected.output.finish, FinishReason::Interrupted);
 }
+
+#[test]
+fn reasoning_signature_deltas_append_across_chunks() {
+    let mut assembler = Assembler::new();
+    assembler
+        .push(StreamChunk::BlockStart {
+            index: 0,
+            block_type: BlockType::Reasoning,
+        })
+        .unwrap();
+    assembler
+        .push(StreamChunk::ReasoningDelta {
+            index: 0,
+            text: "thinking".to_string(),
+        })
+        .unwrap();
+    assembler
+        .push(StreamChunk::ReasoningSignatureDelta {
+            index: 0,
+            signature: "sig-part-1-".to_string(),
+        })
+        .unwrap();
+    assembler
+        .push(StreamChunk::ReasoningSignatureDelta {
+            index: 0,
+            signature: "sig-part-2".to_string(),
+        })
+        .unwrap();
+    let output = assembler.finish();
+    assert_eq!(
+        output.content,
+        vec![ContentBlock::Reasoning {
+            text: "thinking".to_string(),
+            signature: Some("sig-part-1-sig-part-2".to_string()),
+        }]
+    );
+}
+
+#[test]
+fn pause_turn_finish_reason_displays_wire_value() {
+    assert_eq!(FinishReason::PauseTurn.to_string(), "pause_turn");
+}
+
+#[test]
+fn empty_tool_call_arguments_materialize_as_empty_object() {
+    let mut assembler = Assembler::new();
+    assembler
+        .push(StreamChunk::ToolCallDelta {
+            index: 0,
+            id: Some(ToolCallId::new("call-1").unwrap()),
+            name: Some("ping".to_string()),
+            arguments_delta: String::new(),
+        })
+        .unwrap();
+    assembler
+        .push(StreamChunk::Finish {
+            reason: FinishReason::ToolCalls,
+            replay_state: None,
+        })
+        .unwrap();
+    let output = assembler.finish();
+    assert_eq!(output.tool_calls()[0].arguments, "{}");
+}
+
+#[tokio::test]
+async fn whitespace_only_stop_response_is_retryable_empty_response() {
+    let adapter = MockAdapter::new(vec![MockResponse::from_chunks(vec![
+        StreamChunk::BlockStart {
+            index: 0,
+            block_type: BlockType::Text,
+        },
+        StreamChunk::TextDelta {
+            index: 0,
+            text: "  \n\t ".to_string(),
+        },
+        StreamChunk::Finish {
+            reason: FinishReason::Stop,
+            replay_state: None,
+        },
+    ])]);
+    let cancel = CancellationToken::new();
+    let request = request();
+    let stream = adapter.stream(&request, cancel.clone());
+    let failure = collect_stream(stream, &cancel).await.unwrap_err();
+    assert_eq!(failure.error.class, ApiErrorClass::Retryable);
+    assert_eq!(failure.error.code, ErrorCode::EmptyResponse);
+}

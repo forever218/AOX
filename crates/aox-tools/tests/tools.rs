@@ -618,3 +618,170 @@ fn a_context_without_a_progress_observer_ignores_reports() {
     let context = ToolContext::new(ToolCallId::new("call-1").unwrap(), ".").with_tool_name("shell");
     context.report_progress("no observer");
 }
+
+#[test]
+fn file_state_rejects_overwrite_after_partial_read_and_bounds_entries() {
+    use aox_tools::{FileStateError, MAX_FILE_STATE_ENTRIES};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("big.txt");
+    std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
+    let digest = digest_bytes(b"line1\nline2\nline3\n");
+    let mut state = FileState::new();
+
+    state.record_read_window(&path, digest.clone(), 18, 1, 1);
+    assert_eq!(
+        state.check_write(&path, Some(&digest)),
+        Err(FileStateError::PartialRead)
+    );
+    assert!(state.check_edit(&path, Some(&digest)).is_ok());
+
+    state.record_read(&path, digest.clone(), 18);
+    assert!(state.check_write(&path, Some(&digest)).is_ok());
+
+    // Subsequent partial read of the same unchanged digest preserves full_read.
+    state.record_read_window(&path, digest.clone(), 18, 2, 1);
+    assert!(state.check_write(&path, Some(&digest)).is_ok());
+
+    for index in 0..(MAX_FILE_STATE_ENTRIES + 64) {
+        let entry = dir.path().join(format!("file-{index}.txt"));
+        state.record_read(&entry, digest.clone(), 10);
+    }
+    assert_eq!(state.len(), MAX_FILE_STATE_ENTRIES);
+}
+
+#[test]
+fn schema_validation_enforces_min_max_items_and_standalone_additional_properties() {
+    let items_spec = ToolSpec::new(
+        ToolSchema::new(
+            "items",
+            "items",
+            json!({
+                "type": "object",
+                "properties": {
+                    "list": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 2,
+                        "items": {"type": "string"}
+                    }
+                }
+            }),
+        ),
+        true,
+    );
+    assert!(ToolPipeline::validate_input(&items_spec, &json!({"list": []})).is_err());
+    assert!(ToolPipeline::validate_input(&items_spec, &json!({"list": ["a"]})).is_ok());
+    assert!(ToolPipeline::validate_input(&items_spec, &json!({"list": ["a", "b", "c"]})).is_err());
+
+    let no_props_spec = ToolSpec::new(
+        ToolSchema::new(
+            "empty",
+            "empty",
+            json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+        ),
+        true,
+    );
+    assert!(ToolPipeline::validate_input(&no_props_spec, &json!({})).is_ok());
+    assert_eq!(
+        ToolPipeline::validate_input(&no_props_spec, &json!({"unexpected": 1}))
+            .unwrap_err()
+            .code,
+        aox_types::ErrorCode::InvalidArguments
+    );
+}
+
+#[tokio::test]
+async fn tool_search_supports_multi_term_and_or_and_schema_properties() {
+    use aox_tools::{ToolAdmission, ToolSearchTool};
+
+    let pdf_spec = ToolSpec::new(
+        ToolSchema::new(
+            "read_pdf",
+            "Extract text from a PDF document.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pages": {"type": "string", "description": "Page range to extract"}
+                }
+            }),
+        ),
+        true,
+    )
+    .deferred();
+    let nb_spec = ToolSpec::new(
+        ToolSchema::new(
+            "read_notebook",
+            "Inspect Jupyter cells.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "cell_id": {"type": "string", "description": "Target cell identifier"}
+                }
+            }),
+        ),
+        true,
+    )
+    .deferred();
+    let read_spec = ToolSpec::new(
+        ToolSchema::new(
+            "read_file",
+            "Read a UTF-8 text file.",
+            json!({"type": "object", "properties": {"offset": {"type": "integer"}}}),
+        ),
+        true,
+    )
+    .deferred();
+
+    let admission = Arc::new(ToolAdmission::new());
+    let search = ToolSearchTool::new(vec![pdf_spec, nb_spec, read_spec], admission.clone());
+
+    let and_res = search
+        .execute(json!({"query": "read pdf"}), context("s-1"))
+        .await
+        .unwrap();
+    assert_eq!(and_res.meta.unwrap()["tools"], json!(["read_pdf"]));
+
+    let or_res = search
+        .execute(json!({"query": "pdf OR notebook"}), context("s-2"))
+        .await
+        .unwrap();
+    let or_tools = or_res.meta.unwrap()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    assert!(or_tools.contains(&"read_pdf".to_string()));
+    assert!(or_tools.contains(&"read_notebook".to_string()));
+    assert!(!or_tools.contains(&"read_file".to_string()));
+
+    let prop_res = search
+        .execute(json!({"query": "cell_id jupyter"}), context("s-3"))
+        .await
+        .unwrap();
+    assert_eq!(prop_res.meta.unwrap()["tools"], json!(["read_notebook"]));
+}
+
+#[test]
+fn file_state_merges_covered_windows_into_full_read() {
+    use aox_tools::FileStateError;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("paginated.txt");
+    std::fs::write(&path, "a\nb\nc\nd\n").unwrap();
+    let digest = digest_bytes(b"a\nb\nc\nd\n");
+    let mut state = FileState::new();
+
+    state.record_read_coverage(&path, digest.clone(), 8, 1, 2, Some((1, 2)), 4, false);
+    assert_eq!(
+        state.check_write(&path, Some(&digest)),
+        Err(FileStateError::PartialRead)
+    );
+    state.record_read_coverage(&path, digest.clone(), 8, 3, 2, Some((3, 4)), 4, false);
+    assert!(state.check_write(&path, Some(&digest)).is_ok());
+}

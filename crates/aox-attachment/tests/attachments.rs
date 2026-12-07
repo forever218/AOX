@@ -170,3 +170,61 @@ fn file_and_image_limits_are_enforced() {
         ErrorCode::AttachmentTooLarge
     );
 }
+
+#[test]
+fn media_type_parameters_are_normalized_and_concurrent_publish_is_safe() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let store = std::sync::Arc::new(AttachmentStore::new(temp.path()));
+    let source = png(32, 32);
+
+    let normalized = store
+        .save_image(&source, Some("IMAGE/PNG; charset=utf-8"), None)
+        .unwrap();
+    assert_eq!(normalized.media_type, "image/png");
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        let data = source.clone();
+        handles.push(std::thread::spawn(move || {
+            store.save_image(&data, Some("image/png"), None).unwrap()
+        }));
+    }
+    let refs: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    for item in &refs {
+        assert_eq!(item.attachment_id, normalized.attachment_id);
+    }
+}
+
+#[test]
+fn noisy_alpha_png_over_limit_downscales_within_budget() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let store = AttachmentStore::with_limits(
+        temp.path(),
+        AttachmentLimits {
+            normalized_max_bytes: 120_000,
+            ..AttachmentLimits::default()
+        },
+    );
+    // Deterministic pseudo-random RGBA pixels that resist PNG compression.
+    let mut seed: u32 = 0x1234_5678;
+    let image = RgbaImage::from_fn(420, 420, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let r = (seed >> 24) as u8;
+        let g = (seed >> 16) as u8;
+        let b = (seed >> 8) as u8;
+        let a = if (seed & 1) == 0 { 200 } else { 255 };
+        image::Rgba([r, g, b, a])
+    });
+    let mut source = Vec::new();
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut Cursor::new(&mut source), ImageFormat::Png)
+        .unwrap();
+    assert!(source.len() > 120_000);
+    let saved = store.save_image(&source, Some("image/png"), None).unwrap();
+    assert!(saved.bytes <= 120_000);
+    assert_eq!(saved.media_type, "image/png");
+}

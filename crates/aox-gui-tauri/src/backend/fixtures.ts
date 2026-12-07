@@ -4,10 +4,12 @@ import type {
   ConversationView,
   DiagnosticsView,
   FilePreview,
+  FontFamilyView,
   FsEntry,
   GitSummary,
   GuiSnapshot,
   Message,
+  MetricsView,
   ModelSelectionRecord,
   ProjectInfo,
   ProviderCatalogView,
@@ -34,6 +36,25 @@ const route: ModelSelectionRecord = {
   upstream_model: 'deepseek-v4-1-flash-1017',
   reasoning_effort: 'max',
 }
+
+export const fontFamilies: FontFamilyView[] = [
+  { family: 'Microsoft YaHei UI', display: '微软雅黑 UI', monospaced: false },
+  { family: 'Microsoft YaHei', display: '微软雅黑', monospaced: false },
+  { family: 'SimSun', display: '宋体', monospaced: false },
+  { family: 'SimHei', display: '黑体', monospaced: false },
+  { family: 'DengXian', display: '等线', monospaced: false },
+  { family: 'KaiTi', display: '楷体', monospaced: false },
+  { family: 'FangSong', display: '仿宋', monospaced: false },
+  { family: 'Segoe UI', display: 'Segoe UI', monospaced: false },
+  { family: 'Segoe UI Variable', display: 'Segoe UI Variable', monospaced: false },
+  { family: 'Arial', display: 'Arial', monospaced: false },
+  { family: 'Calibri', display: 'Calibri', monospaced: false },
+  { family: 'Georgia', display: 'Georgia', monospaced: false },
+  { family: 'Cascadia Code', display: 'Cascadia Code', monospaced: true },
+  { family: 'Cascadia Mono', display: 'Cascadia Mono', monospaced: true },
+  { family: 'Consolas', display: 'Consolas', monospaced: true },
+  { family: 'Courier New', display: 'Courier New', monospaced: true },
+]
 
 export const catalog: ProviderCatalogView = {
   default: { provider: 'deepseek', model: 'flash', reasoning_effort: 'max' },
@@ -132,6 +153,57 @@ export const catalog: ProviderCatalogView = {
     },
   ],
   failures: [],
+}
+
+export function metrics(overrides: Partial<MetricsView> = {}): MetricsView {
+  return {
+    turns_started: 3,
+    turns_completed: 3,
+    turns_failed: 0,
+    turns_aborted: 0,
+    steps: 9,
+    tool_calls: 7,
+    tool_failures: 0,
+    approvals_asked: 1,
+    approvals_allowed: 1,
+    approvals_denied: 0,
+    input_tokens: 48_210,
+    output_tokens: 6_430,
+    cache_tokens: 31_500,
+    cache_creation_tokens: 12_400,
+    cache_read_tokens: 19_100,
+    cost_usd: 0.18,
+    cost_known: true,
+    cache_breaks: 0,
+    cache_break_reasons: {},
+    auto_decisions: 2,
+    auto_allowed: 2,
+    auto_asked: 0,
+    auto_denied: 0,
+    token_histogram: { '8k-32k': 3 },
+    compactions: 0,
+    errors: 0,
+    llm_ms: 4_200,
+    tool_ms: 1_100,
+    turn_ms: 5_900,
+    turns_timed: 3,
+    context_tokens: 54_640,
+    context_window: 786_432,
+    context_percent: 6.94,
+    context_breakdown: {
+      input: 48_210,
+      output: 6_430,
+      cache_read: 19_100,
+      cache_creation: 12_400,
+    },
+    ttft_ms: 620,
+    ttft_samples: 3,
+    last_ttft_ms: 210,
+    decode_ms: 3_580,
+    last_decode_ms: 1_200,
+    tool_metrics: {},
+    ...overrides,
+  }
 }
 
 export function selection(): SelectionView {
@@ -520,10 +592,44 @@ export function demoSnapshot(options: {
     status: conversation.status,
     conversation,
     diagnostics: diagnostics(),
+    metrics: metrics(),
+    working_directory: diagnostics().workspace,
+    resume_state: 'balanced',
+    additional_directories: [],
     queue: options.running ? queue() : { next_turn: [], next_step: [] },
     selection: selection(),
     catalog,
     notices: [],
+    subagents: [
+      {
+        id: 'subagent-review',
+        name: 'probe-review',
+        prompt:
+          'Review the AOX desktop shell for layout regressions and report the highest-impact issues.',
+        status: 'completed',
+        output:
+          '**Probe result**\n\nThe file read returned successfully. No errors. Nothing modified.',
+        tool_uses: 4,
+        duration_ms: 8200,
+        tokens: 7589,
+        last_activity: null,
+        recent_tools: ['read_file', 'grep', 'glob'],
+        interrupted: false,
+      },
+      {
+        id: 'subagent-explore',
+        name: 'probe-explore',
+        prompt: 'Map the docs tree and list every markdown file.',
+        status: 'running',
+        output: 'Top-level contents of `E:\\AICD\\v1\\docs` are being collected…',
+        tool_uses: 2,
+        duration_ms: 3400,
+        tokens: 1240,
+        last_activity: 'Reading docs/index.md',
+        recent_tools: ['list_dir', 'read_file'],
+        interrupted: false,
+      },
+    ],
   }
 }
 
@@ -588,6 +694,8 @@ export function bootstrap(): Bootstrap {
     version: '0.1.1',
     session_root: 'E:\\AOX\\.aox\\sessions',
     default_model: { provider: 'deepseek', model: 'flash', reasoning_effort: 'max' },
+    default_mode: 'auto',
+    catalog,
   }
 }
 
@@ -905,6 +1013,10 @@ export function emptySnapshot(sessionId: string): GuiSnapshot {
     status: 'idle',
     conversation: emptyConversation(sessionId),
     diagnostics: diagnostics({ session_id: sessionId }),
+    metrics: metrics({ turns_started: 0, turns_completed: 0, steps: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, cache_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, cost_usd: 0, cost_known: false, context_tokens: 0, context_percent: 0, context_breakdown: {}, ttft_ms: 0, ttft_samples: 0, decode_ms: 0, turns_timed: 0 }),
+    working_directory: diagnostics({ session_id: sessionId }).workspace,
+    resume_state: 'balanced',
+    additional_directories: [],
     queue: { next_turn: [], next_step: [] },
     selection: selection(),
     catalog,

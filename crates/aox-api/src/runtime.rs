@@ -7,21 +7,26 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use aox_agent::Agent;
+use aox_agent::{Agent, AgentSession, ApprovalGate};
 use aox_compact::{CompactionProvider, StandardCompaction};
 use aox_llm::LlmAdapter;
 use aox_mcp::McpManager;
 use aox_memory::{LocalMemory, MemoryProvider};
-use aox_policy::{ApprovalPolicy, ApprovalService, PolicyEngine};
+use aox_policy::{ApprovalPolicy, ApprovalService, Policy, PolicyEngine};
 use aox_prompt::{ContextSource, PromptProvider, StandardPrompt};
 use aox_sandbox::SandboxProvider;
+use aox_session::{SessionEvent, SessionHeader};
+use aox_session_jsonl::RecoveryReport;
 use aox_skills::{SkillForkFuture, SkillForkRequest, SkillForker, SkillRegistry, SkillTool};
+use aox_subagent::SubagentProvider;
 use aox_tools::ToolRegistry;
 use aox_tools_builtin::{register_builtins, MemoryRecallTool, MemoryWriteTool};
+use aox_types::SessionId;
 
 use crate::{
-    agent_config, local_rules, provider_adapter, CoreError, CoreSettings, ProjectContextSource,
-    SessionContextSource,
+    agent_config, local_rules, provider_adapter_and_catalog_with_telemetry, CoreError, CoreEvent,
+    CoreSettings, OtlpTelemetry, ProjectContextSource, ResolvedAdapterPair, SessionContextSource,
+    TelemetrySink, TraceSink,
 };
 
 /// Resolves the project root for a new session. The resolved root is written
@@ -42,6 +47,75 @@ impl WorkspaceProvider for SessionWorkspace {
     }
 }
 
+/// Host seam for contributing or filtering tools during runtime assembly.
+pub trait ToolContributor: Send + Sync {
+    fn contribute(&self, registry: &mut ToolRegistry);
+}
+
+/// Target descriptor passed to a host-supplied [`SessionProvider`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionOpenTarget {
+    New,
+    Open(SessionId),
+    Create(SessionId),
+}
+
+/// Result of opening or creating a session through [`SessionProvider`].
+pub struct OpenedSession {
+    pub session: Box<dyn AgentSession>,
+    pub recovery: RecoveryReport,
+    pub file_history_path: Option<PathBuf>,
+    pub team_path: Option<PathBuf>,
+}
+
+/// Host seam for opening, creating, and inspecting durable sessions.
+pub trait SessionProvider: Send + Sync {
+    fn header(&self, _session_root: &Path, _id: SessionId) -> Option<SessionHeader> {
+        None
+    }
+
+    fn open(
+        &self,
+        session_root: &Path,
+        target: &SessionOpenTarget,
+        cwd: &str,
+        profile: Option<&str>,
+        read_only: bool,
+    ) -> Result<OpenedSession, CoreError>;
+}
+
+/// Host seam for observing runtime events and rendered session outputs.
+pub trait PresenterSink: Send + Sync {
+    fn on_core_event(&self, event: &CoreEvent);
+
+    fn on_session_event(&self, _event: &SessionEvent) {}
+}
+
+/// Host seam for constructing an optional session telemetry sink.
+pub trait TelemetryProvider: Send + Sync {
+    fn build(&self) -> Option<Arc<dyn TelemetrySink>>;
+
+    fn build_with_trace(&self, _trace: TraceSink) -> Option<Arc<dyn TelemetrySink>> {
+        self.build()
+    }
+}
+
+/// Default telemetry provider: builds [`OtlpTelemetry`] when
+/// `AOX_OTLP_ENDPOINT` is configured.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultTelemetryProvider;
+
+impl TelemetryProvider for DefaultTelemetryProvider {
+    fn build(&self) -> Option<Arc<dyn TelemetrySink>> {
+        OtlpTelemetry::from_env().map(|sink| Arc::new(sink) as Arc<dyn TelemetrySink>)
+    }
+
+    fn build_with_trace(&self, trace: TraceSink) -> Option<Arc<dyn TelemetrySink>> {
+        OtlpTelemetry::from_env_with_trace(trace)
+            .map(|sink| Arc::new(sink) as Arc<dyn TelemetrySink>)
+    }
+}
+
 /// The capability providers a runtime is assembled from.
 #[derive(Clone)]
 pub struct RuntimeProviders {
@@ -50,8 +124,24 @@ pub struct RuntimeProviders {
     pub memory: Arc<dyn MemoryProvider>,
     pub prompt: Arc<dyn PromptProvider>,
     pub workspace: Arc<dyn WorkspaceProvider>,
+    pub telemetry: Arc<dyn TelemetryProvider>,
     /// A host-supplied adapter. When absent, the settings build one.
     pub adapter: Option<Arc<dyn LlmAdapter>>,
+    /// Host-supplied policy engine. When absent, the default rule engine is built.
+    pub policy: Option<Arc<dyn Policy>>,
+    /// Host-supplied tool contributor invoked after built-in, MCP, and skill tools are registered.
+    pub tools: Option<Arc<dyn ToolContributor>>,
+    /// Host-supplied interactive approval gate. When absent, `CoreHandle`'s gate is used.
+    pub approval: Option<Arc<dyn ApprovalGate>>,
+    /// Whether the host answers structured questions. When false, question
+    /// tools such as `ask_user` and `exit_plan_mode` are not advertised.
+    pub questions: bool,
+    /// Host-supplied session storage provider. When absent, `JsonlSessionStore` is used.
+    pub session: Option<Arc<dyn SessionProvider>>,
+    /// Host-supplied subagent execution provider. When absent, the in-process provider is built.
+    pub subagent: Option<Arc<dyn SubagentProvider>>,
+    /// Host-supplied presenter sink observing `CoreEvent` and `SessionEvent`.
+    pub presenter: Option<Arc<dyn PresenterSink>>,
 }
 
 impl Default for RuntimeProviders {
@@ -62,7 +152,15 @@ impl Default for RuntimeProviders {
             memory: Arc::new(LocalMemory),
             prompt: Arc::new(StandardPrompt),
             workspace: Arc::new(SessionWorkspace),
+            telemetry: Arc::new(DefaultTelemetryProvider),
             adapter: None,
+            policy: None,
+            tools: None,
+            approval: None,
+            questions: true,
+            session: None,
+            subagent: None,
+            presenter: None,
         }
     }
 }
@@ -83,6 +181,13 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn with_sandbox(mut self, sandbox: Arc<dyn SandboxProvider>) -> Self {
         self.providers.sandbox = sandbox;
+        self
+    }
+
+    /// Declares whether the host can answer structured questions.
+    #[must_use]
+    pub fn with_questions(mut self, questions: bool) -> Self {
+        self.providers.questions = questions;
         self
     }
 
@@ -124,6 +229,53 @@ impl RuntimeBuilder {
         self
     }
 
+    #[must_use]
+    pub fn with_policy(mut self, policy: Arc<dyn Policy>) -> Self {
+        self.providers.policy = Some(policy);
+        self
+    }
+
+    #[must_use]
+    pub fn with_tools(mut self, tools: Arc<dyn ToolContributor>) -> Self {
+        self.providers.tools = Some(tools);
+        self
+    }
+
+    #[must_use]
+    pub fn with_approval(mut self, approval: Arc<dyn ApprovalGate>) -> Self {
+        self.providers.approval = Some(approval);
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_store(mut self, session: Arc<dyn SessionProvider>) -> Self {
+        self.providers.session = Some(session);
+        self
+    }
+
+    #[must_use]
+    pub fn with_subagent(mut self, subagent: Arc<dyn SubagentProvider>) -> Self {
+        self.providers.subagent = Some(subagent);
+        self
+    }
+
+    #[must_use]
+    pub fn with_presenter(mut self, presenter: Arc<dyn PresenterSink>) -> Self {
+        self.providers.presenter = Some(presenter);
+        self
+    }
+
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Arc<dyn TelemetryProvider>) -> Self {
+        self.providers.telemetry = telemetry;
+        self
+    }
+
+    #[must_use]
+    pub fn providers(&self) -> &RuntimeProviders {
+        &self.providers
+    }
+
     pub(crate) fn profile(&self) -> Option<&str> {
         self.profile.as_deref()
     }
@@ -136,9 +288,18 @@ impl RuntimeBuilder {
         &self,
         settings: &CoreSettings,
     ) -> Result<Arc<dyn LlmAdapter>, CoreError> {
+        self.resolve_adapter_and_catalog(settings, None)
+            .map(|(adapter, _)| adapter)
+    }
+
+    pub(crate) fn resolve_adapter_and_catalog(
+        &self,
+        settings: &CoreSettings,
+        telemetry: Option<Arc<dyn aox_llm::LlmTelemetryObserver>>,
+    ) -> Result<ResolvedAdapterPair, CoreError> {
         match &self.providers.adapter {
-            Some(adapter) => Ok(adapter.clone()),
-            None => provider_adapter(settings),
+            Some(adapter) => Ok((adapter.clone(), None)),
+            None => provider_adapter_and_catalog_with_telemetry(settings, telemetry),
         }
     }
 
@@ -184,6 +345,7 @@ impl RuntimeBuilder {
         if settings.trust_project {
             registry.register(Arc::new(MemoryWriteTool));
             registry.register(Arc::new(MemoryRecallTool));
+            registry.register(Arc::new(aox_tools_builtin::MemoryDeleteTool));
         }
         let mcp = if start_mcp && !settings.mcp_servers.is_empty() {
             let manager = McpManager::start_with_sandbox_and_session(
@@ -209,7 +371,13 @@ impl RuntimeBuilder {
             None
         };
         let rules = local_rules(settings)?;
-        let policy = PolicyEngine::new(settings.permission_mode, rules, workspace.clone());
+        let policy: Arc<dyn Policy> = self.providers.policy.clone().unwrap_or_else(|| {
+            Arc::new(PolicyEngine::new(
+                settings.permission_mode,
+                rules,
+                workspace.clone(),
+            ))
+        });
         let approval = ApprovalService::new(ApprovalPolicy::Ask, None);
         if let Some(team) = &settings.team {
             registry.register(Arc::new(aox_team::TeamTool::new(team.clone(), "parent")));
@@ -237,22 +405,28 @@ impl RuntimeBuilder {
                 SkillTool::new(skills.clone()).with_forker(skill_forks.clone()),
             ));
         }
+        if let Some(contributor) = &self.providers.tools {
+            contributor.contribute(&mut registry);
+        }
         let specs = registry.all_specs();
-        let admission = specs.iter().any(|spec| spec.deferred).then(|| {
+        let has_deferred = specs.iter().any(|spec| spec.deferred);
+        let admission = (has_deferred || mcp.is_some()).then(|| {
             let admission = Arc::new(aox_tools::ToolAdmission::new());
-            let deferred = specs
-                .iter()
-                .filter(|spec| spec.deferred)
-                .map(|spec| spec.schema.name.clone())
-                .collect::<Vec<_>>();
-            registry.register(Arc::new(aox_tools::ToolSearchTool::new(
-                specs,
-                admission.clone(),
-            )));
-            registry.register(Arc::new(aox_tools::LoadToolsTool::new(
-                deferred,
-                admission.clone(),
-            )));
+            if has_deferred {
+                let deferred = specs
+                    .iter()
+                    .filter(|spec| spec.deferred)
+                    .map(|spec| spec.schema.name.clone())
+                    .collect::<Vec<_>>();
+                registry.register(Arc::new(aox_tools::ToolSearchTool::new(
+                    specs,
+                    admission.clone(),
+                )));
+                registry.register(Arc::new(aox_tools::LoadToolsTool::new(
+                    deferred,
+                    admission.clone(),
+                )));
+            }
             admission
         });
         let project_source = settings.trust_project.then(|| ProjectContextSource {
@@ -265,7 +439,7 @@ impl RuntimeBuilder {
             mcp: mcp.clone(),
             plugin_sections: settings.plugin_prompt_sections.clone(),
         };
-        let mut agent = Agent::new(adapter.clone(), registry, Arc::new(policy), config)
+        let mut agent = Agent::new(adapter.clone(), registry, policy, config)
             .with_approval(Arc::new(approval))
             .with_context_source(Arc::new(context_source) as Arc<dyn ContextSource>)
             .with_context_providers(self.providers.prompt.context_registry())
@@ -275,8 +449,8 @@ impl RuntimeBuilder {
             .with_skill_activator(Arc::new(SkillActivation {
                 registry: skills.clone(),
             }));
-        if let Some(admission) = admission {
-            agent = agent.with_tool_admission(admission);
+        if let Some(admission) = &admission {
+            agent = agent.with_tool_admission(admission.clone());
         }
         Ok(Runtime {
             agent,
@@ -285,6 +459,7 @@ impl RuntimeBuilder {
             workspace,
             skills,
             skill_forks,
+            admission,
             providers: self.providers.clone(),
         })
     }
@@ -351,6 +526,7 @@ pub struct Runtime {
     pub workspace: PathBuf,
     pub skills: Arc<SkillRegistry>,
     pub skill_forks: Arc<SkillForkSlot>,
+    pub admission: Option<Arc<aox_tools::ToolAdmission>>,
     pub providers: RuntimeProviders,
 }
 

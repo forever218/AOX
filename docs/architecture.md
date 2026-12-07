@@ -43,8 +43,8 @@ aox-types
 The append-only JSONL event log is the only message store. A session directory
 contains `header.json`, the current event generation (`events.jsonl` for the
 released v1 generation; a generation at vN where N > 1 uses `events.vN.jsonl`,
-so a v1 -> v2 migration targets `events.v2.jsonl`, and the current v4 targets
-`events.v4.jsonl`), `artifacts/tool-results/`,
+so a v1 -> v2 migration targets `events.v2.jsonl`, and the current v5 targets
+`events.v5.jsonl`), `artifacts/tool-results/`,
 and `memory/summary.md`. `session-index.json` at the session root caches each
 header and summary keyed by file length and modification time; list and header
 reads use a matching entry and refresh it on a miss. The index is advisory and
@@ -60,7 +60,8 @@ carry no model content and never enter the surface, plus `ToolResultReplaced`,
 which carries a model-visible replacement and a surface replacement of the
 original result event. Format v3 adds `ContextSnapshot`, the durable meta user
 message and its item ledger. Format v4 adds the client-only
-`DeliverablePresented` and `WorkspaceChanges` events. Older logs migrate
+`DeliverablePresented` and `WorkspaceChanges` events. Format v5 (`CURRENT_FORMAT_VERSION = 5`)
+adds `ModelSelectionChanged` (`ModelSelection` via `v4_to_v5`). Older logs migrate
 through identity steps that preserve every event and sequence, so the folded
 directory falls back to the
 header origin and the permission mode to the configured value. An older binary
@@ -334,9 +335,10 @@ keeps 16 KiB plus the bytes the model has not consumed, and the complete stdout
 and stderr streams spill to files under the session's `jobs` directory. Reads
 through `job_output` consume the cursor; `job_list` and status projections do
 not. A foreground shell also runs through the registry; when it is still
-running at the tool timeout, the call returns a successful "still running as
-job <id>" result and the job continues instead of being killed. `wait_agent`
-detaches the same way, leaving the child running until its settlement notice.
+running at the tool timeout, the job is killed (`control.kill`) and the call
+returns `ErrorCode::Timeout` (`is_error: true`). Use `run_in_background` to
+start a detached background job. `wait_agent` detaches on timeout, leaving the
+child running until its settlement notice.
 
 A command's exit code is reported as completed, not failed; killed and failed
 are terminal outcomes of their own. A settlement releases waiters first; only a
@@ -357,10 +359,14 @@ session, one reserved-and-reused new session, or a fresh session per delivery),
 one committed occurrence, a status, and bounded delivery history. Opening the
 service delivers every overdue task once, the latest missed occurrence, before
 the timer starts; recurring delivery keeps the rule anchor and enforces a
-60-second floor. A target is a durable session inbox: the current session is
-queued through the live inbox and woken, while another existing or newly
-created session receives the same reminder as an inbox splice and runs it when
-that session is next opened. Reminders are `Schedule`-sourced user messages.
+60-second floor. A target is a durable session inbox (`ScheduleTarget::Session`,
+`ScheduleTarget::NewOnce`, or `ScheduleTarget::New`): the current session is
+queued through the live inbox and woken, while another existing session, a
+`NewOnce` target (which reserves one session ID and rewrites itself to
+`ScheduleTarget::Session` after its first successful delivery), or a `New`
+target (which allocates a fresh session ID per delivery) receives the reminder
+as a durable `InboxSpliced` entry on disk and remains dormant until that
+session is next opened. Reminders are `Schedule`-sourced user messages.
 `schedule_create`, `schedule_list`, and `schedule_edit` are active only while
 the service is attached; F7 opens the roster with pause/resume, run-now, and
 delete (D-90).
@@ -527,11 +533,14 @@ estimates, and step recovery scans only the current step. `max_turns` caps how m
 queued next-turn inputs one activity may run; 0 is unlimited. When the cap is
 reached the core does not claim another turn, retains the queue, reports a
 `TURN_LIMIT` notice, and a new submit starts a fresh budget. `max_steps` bounds
-model requests within one turn; hitting it ends the turn with `MaxSteps`. When
-`[agent] token_budget` is set, a finished no-tool-call response below 90% of
-the budget appends a `aox.budget` user nudge and continues, stopping after ten
-continuations or when the last two continuations added fewer than 500 tokens
-each; the decision and usage are recorded as an ignorable `aox.budget` event.
+model requests within one turn (default `100`, `0` = unlimited); hitting it ends
+the turn with `MaxSteps`. When `[agent] token_budget` is set, a finished
+no-tool-call response below 90% of the budget appends an `aox.budget` user
+nudge and continues, stopping once output reaches `>= 90%` of the budget or on
+diminishing returns (`continuations >= 3 && low_deltas >= 2`, i.e., consecutive
+continuations adding fewer than 500 output tokens each, with no fixed
+10-continuation cap); the decision and usage are recorded as an ignorable
+`aox.budget` event.
 `cancel(reason, keep_inbox)` durably cancels queued next-turn and next-step
 input unless kept, then aborts the active turn; the first cancel cause wins.
 Session-memory writes run under `Maintenance`. Shutdown, a core panic, or a
@@ -649,14 +658,17 @@ protected paths. Shell rules distinguish exact, prefix, and wildcard forms and
 reject known dangerous patterns; unparsable or compound commands stay
 conservative.
 
-On Windows the shell runs through `aox-sandbox-win.exe`, which must sit next to
-`aox.exe`. The helper derives a per-workspace write SID and a per-run temp SID,
-grants inheritable write ACEs on the workspace and a disjoint temp directory,
-denies `FILE_DELETE_CHILD`, creates a `WRITE_RESTRICTED` token, starts
-PowerShell with `CreateProcessAsUserW`, and owns the process tree with a
-kill-on-close Job Object. The helper resolves the absolute System32 PowerShell
-path and sets `NoDefaultCurrentDirectoryInExePath` so the workspace cannot
-shadow the executable; shell children receive an allowlisted environment.
+On Windows the shell runs through `aox-sandbox-win.exe`, which sits next to
+`aox.exe` (or via `AOX_SANDBOX_WIN`). The helper derives a per-workspace write
+SID and a per-run temp SID, grants inheritable write ACEs on the workspace and
+a disjoint `--temp` directory, denies `FILE_DELETE_CHILD`, creates a
+`WRITE_RESTRICTED` token, starts `pwsh.exe` (preferred) or System32
+`powershell.exe` with `CreateProcessAsUserW`, forwards stdio pipes in streaming
+chunks, and owns the process tree with a kill-on-close Job Object. The helper
+resolves an absolute PowerShell path and sets
+`NoDefaultCurrentDirectoryInExePath` so the workspace cannot shadow the
+executable; shell children receive a filtered environment (excluding internal
+`AOX_*` and sensitive variables) rather than a minimal allowlist.
 `aox-lsp` adds an optional read-only `lsp` tool for definition, references,
 implementation, and hover. `[lsp]` is disabled by default; enabled servers are
 trusted configs (`command`, `args`, `env`, `extensions`, `root`,

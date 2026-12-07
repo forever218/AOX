@@ -1451,6 +1451,7 @@ fn tasks_panel_renders_the_registry() {
     app.tasks = vec![SubagentTaskView {
         id: SessionId::new(),
         name: "scout".to_string(),
+        run_seq: 1,
         prompt: "inspect the parser".to_string(),
         status: SubagentTaskStatus::Running,
         output: String::new(),
@@ -2562,6 +2563,8 @@ fn session_rows_show_the_model_badge_and_open_on_click() {
                 upstream_model: "claude-sonnet-5-5".to_string(),
                 reasoning_effort: None,
             }),
+            archived: false,
+            pinned: false,
         },
         aox_api::SessionSummary {
             id: second,
@@ -2577,6 +2580,8 @@ fn session_rows_show_the_model_badge_and_open_on_click() {
             delegation_depth: 0,
             interpretable: true,
             model: None,
+            archived: false,
+            pinned: false,
         },
     ];
     app.picker = Some(aox_tui::app::SessionPicker::default());
@@ -2663,6 +2668,7 @@ fn model_picker_and_provider_panel_handle_keyboard_navigation() {
             id: "work".to_string(),
             display_name: "Work".to_string(),
             kind: "anthropic".to_string(),
+            base_url: None,
             auth: ProviderAuth::Credential,
             status: ProviderStatus::Ready,
             credential: CredentialInfo {
@@ -2823,6 +2829,7 @@ fn overlay_catalog() -> aox_api::ProviderCatalogView {
             id: "work".to_string(),
             display_name: "Work".to_string(),
             kind: "anthropic".to_string(),
+            base_url: None,
             auth: ProviderAuth::Credential,
             status: ProviderStatus::Ready,
             credential: CredentialInfo::default(),
@@ -3328,4 +3335,652 @@ fn every_surface_renders_in_both_locales_and_all_themes() {
             }
         }
     }
+}
+
+#[test]
+fn activity_timeline_tab_syncs_and_renders_lifecycle_entries() {
+    let mut app = app();
+    let mut values = std::collections::BTreeMap::new();
+    values.insert(
+        "lifecycle".to_string(),
+        serde_json::json!({
+            "total": 2,
+            "entries": [
+                {
+                    "seq": 3,
+                    "time": 1_700_000_000_000i64,
+                    "source": "job",
+                    "action": "started",
+                    "subject": "cargo check",
+                    "status": "running",
+                    "detail": "shell"
+                },
+                {
+                    "seq": 4,
+                    "time": 1_700_000_001_000i64,
+                    "source": "team",
+                    "action": "task_claimed",
+                    "subject": "t1",
+                    "status": null,
+                    "detail": "owner=worker · v2"
+                }
+            ]
+        }),
+    );
+    app.apply_event(CoreEvent::Projections(aox_api::ProjectionSnapshot {
+        as_of_seq: aox_types::EventSeq::new(4),
+        values,
+    }));
+    app.handle_action(Action::Char('5'));
+    // Without Activity open, '5' goes to composer; open Activity and switch with '5'.
+    app.input.clear();
+    app.cursor = 0;
+    app.open_activity(ActivityTab::Tasks);
+    app.handle_action(Action::Char('5'));
+    assert_eq!(app.activity_tab, ActivityTab::Timeline);
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("[job] started cargo check"), "{text}");
+    assert!(text.contains("[team] task_claimed t1"), "{text}");
+    app.handle_action(Action::Down);
+    assert_eq!(app.timeline_selected, 1);
+    app.handle_action(Action::Up);
+    assert_eq!(app.timeline_selected, 0);
+}
+
+#[test]
+fn cancel_turn_clears_later_queue_before_idle() {
+    let core = CoreHandle::mock().unwrap();
+    let mut app = app().with_core(core.clone());
+    app.status = AgentStatus::Running;
+    app.input = "queued for later".to_string();
+    app.cursor = app.input.len();
+    app.handle_action(Action::SubmitLater);
+    assert_eq!(app.later_count, 1);
+    assert!(app.input.is_empty());
+
+    app.handle_action(Action::Cancel);
+    assert_eq!(app.later_count, 0);
+
+    app.apply_event(CoreEvent::Status(AgentStatus::Idle));
+    assert_eq!(core.queue().map_or(0, |queue| queue.len()), 0);
+    core.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn plan_and_permissions_commands_check_policy_and_sync_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut settings = aox_api::CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: workspace.clone(),
+        permission_mode: PermissionMode::Default,
+        ..aox_api::CoreSettings::default()
+    };
+    settings.managed_policy.modes = aox_config::ManagedModes {
+        allow_bypass: false,
+        allow_auto: false,
+    };
+    let core = CoreHandle::open_local(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let mut events = core.subscribe();
+    let mut app = app().with_core(core.clone());
+    assert_eq!(app.diagnostics.permission_mode, "default");
+
+    async fn wait_for_mode_event(
+        events: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+        expected: PermissionMode,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match events.recv().await {
+                    Ok(CoreEvent::Session(event))
+                        if matches!(
+                            event.data,
+                            SessionEventData::PermissionModeChanged { mode, .. } if mode == expected
+                        ) =>
+                    {
+                        break;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("core event stream closed before mode {expected:?}")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for PermissionModeChanged event");
+    }
+
+    // Refused mode via /permissions does not mutate diagnostics optimistically.
+    app.input = "/permissions auto".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert_eq!(app.diagnostics.permission_mode, "default");
+    assert!(app.error.is_some());
+
+    // /plan calls try_set_permission_mode and syncs on Ok; /plan off restores default.
+    app.input = "/plan".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.diagnostics.permission_mode, "plan");
+    wait_for_mode_event(&mut events, PermissionMode::Plan).await;
+    assert_eq!(core.permission_mode(), PermissionMode::Plan);
+
+    app.input = "/plan off".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    wait_for_mode_event(&mut events, PermissionMode::Default).await;
+    while app.drain_events() {}
+    assert_eq!(app.diagnostics.permission_mode, "default");
+    assert_eq!(core.permission_mode(), PermissionMode::Default);
+
+    // /plan without core reports an error and does not mutate diagnostics.
+    let mut detached = self::app();
+    detached.diagnostics.permission_mode = "default".to_string();
+    detached.input = "/plan write a test".to_string();
+    detached.cursor = detached.input.len();
+    detached.submit();
+    assert_eq!(detached.diagnostics.permission_mode, "default");
+    assert_eq!(
+        detached.error.as_ref().map(Notice::code),
+        Some(ErrorCode::CoreUnavailable)
+    );
+    assert_eq!(detached.input, "/plan write a test");
+
+    // Shift+Tab cycles allowed modes, skipping locked auto/bypass_permissions.
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(app.diagnostics.permission_mode, "accept_edits");
+    assert_eq!(core.permission_mode(), PermissionMode::AcceptEdits);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn inline_model_and_compact_commands_forward_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let user = temp.path().join("user.toml");
+    std::fs::write(
+        &user,
+        r#"
+[provider.default]
+provider = "alpha"
+model = "first"
+
+[providers.alpha]
+kind = "mock"
+auth = "none"
+
+[providers.alpha.models.first]
+model = "mock-1"
+context_window = 200000
+max_output_tokens = 8192
+
+[providers.beta]
+kind = "mock"
+auth = "none"
+
+[providers.beta.models.second]
+model = "mock-2"
+context_window = 200000
+max_output_tokens = 8192
+"#,
+    )
+    .unwrap();
+    let (config, _) = AoxConfig::load(&aox_config::ConfigSources {
+        user: Some(user),
+        ..aox_config::ConfigSources::default()
+    })
+    .unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let settings = aox_api::CoreSettings::from_config(&config, workspace.clone());
+    let core = CoreHandle::open_local(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let mut app = app().with_core(core.clone());
+
+    app.input = "/model beta/second".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(
+        app.model_selection
+            .selected
+            .as_ref()
+            .map(|sel| sel.model_key.as_str()),
+        Some("second")
+    );
+
+    app.input = "/compact focus on parser tests".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert!(app
+        .notices
+        .items()
+        .iter()
+        .any(|notice| notice.message.contains("focus on parser tests")));
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn sequential_pending_approvals_reset_choice_and_arming() {
+    let mut app = app();
+    app.set_approval_arm_ms(5_000);
+    let mut first_view = conversation(Vec::new());
+    first_view.status = AgentStatus::Running;
+    first_view.pending_approval = Some(ApprovalView {
+        id: ApprovalId::new(),
+        call_id: ToolCallId::new("call-1").unwrap(),
+        tool_name: "shell".to_string(),
+        reason: "first".to_string(),
+        input: serde_json::json!({"command": "echo 1"}),
+        rule_preview: "shell(echo:*)".to_string(),
+    });
+    app.apply_event(CoreEvent::Conversation(first_view));
+    app.handle_action(Action::ApprovalNext);
+    assert_eq!(app.approval_choice, 1);
+
+    let mut second_view = conversation(Vec::new());
+    second_view.status = AgentStatus::Running;
+    second_view.pending_approval = Some(ApprovalView {
+        id: ApprovalId::new(),
+        call_id: ToolCallId::new("call-2").unwrap(),
+        tool_name: "shell".to_string(),
+        reason: "second".to_string(),
+        input: serde_json::json!({"command": "echo 2"}),
+        rule_preview: "shell(echo:*)".to_string(),
+    });
+    app.apply_event(CoreEvent::Conversation(second_view));
+    assert_eq!(app.approval_choice, 0);
+    app.handle_action(Action::ApprovalAllowOnce);
+    assert!(
+        app.pending_approval.is_some(),
+        "sequential approval must re-arm before allow keys unlock"
+    );
+}
+
+#[test]
+fn esc_resets_provider_edit_kind_to_credential() {
+    let mut app = app();
+    app.open_surface(aox_ui::Surface::Providers);
+    app.handle_action(Action::Char('a'));
+    assert_eq!(
+        app.provider_edit_kind,
+        aox_tui::app::ProviderEditKind::Provider
+    );
+    app.handle_action(Action::Escape);
+    assert!(app.provider_edit.is_none());
+    assert_eq!(
+        app.provider_edit_kind,
+        aox_tui::app::ProviderEditKind::Credential
+    );
+}
+
+#[tokio::test]
+async fn prompt_fork_and_skill_turn_tools_honor_turn_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let cmd_dir = workspace.join(".aox").join("commands");
+    std::fs::create_dir_all(&cmd_dir).unwrap();
+    std::fs::write(
+        cmd_dir.join("scoped.md"),
+        "---\ndescription: Turn scoped tool command\nallowed-tools: shell(echo:*)\n---\nRun $ARGUMENTS\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cmd_dir.join("forked.md"),
+        "---\ndescription: Forked command\ncontext: fork\n---\nInvestigate $ARGUMENTS\n",
+    )
+    .unwrap();
+
+    let mut settings = aox_api::CoreSettings {
+        provider: "mock".to_string(),
+        model: "mock-1".to_string(),
+        workspace: workspace.clone(),
+        trust_project: true,
+        ..aox_api::CoreSettings::default()
+    };
+    let core = CoreHandle::open_local(
+        temp.path().join("sessions"),
+        None,
+        workspace.to_string_lossy(),
+        &settings,
+    )
+    .unwrap();
+    let mut app = app().with_core(core.clone());
+
+    // /scoped grants SkillTurn tools rather than permanent Session rules, and submits prompt text.
+    app.input = "/scoped hello".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert!(app.error.is_none(), "{:?}", app.error);
+    core.when_idle().await.unwrap();
+    while app.drain_events() {}
+
+    // /forked runs in a child session via fork_skill_with_options instead of parent turn.
+    let messages_before = app.messages.len();
+    app.input = "/forked bug".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert!(app
+        .notices
+        .items()
+        .iter()
+        .any(|notice| notice.message.contains("forked")));
+    core.when_idle().await.unwrap();
+    while app.drain_events() {}
+    assert!(app
+        .messages
+        .iter()
+        .skip(messages_before)
+        .all(|msg| !msg.text().contains("Investigate bug")));
+    let _ = &mut settings;
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn tool_cards_expand_output_and_diff_without_hiding() {
+    let call_id = ToolCallId::new("call-expand").unwrap();
+    let mut assistant = Message::assistant("Done.", "mock", "mock-1");
+    assistant.content.push(ContentBlock::ToolCall {
+        id: call_id.clone(),
+        name: "edit_file".to_string(),
+        arguments: "{}".to_string(),
+    });
+    let long_output = (1..=10)
+        .map(|i| format!("output line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut view = conversation(vec![assistant]);
+    view.tool_cards = std::sync::Arc::new(vec![ToolCardView {
+        call_id: call_id.clone(),
+        name: "edit_file".to_string(),
+        turn: TurnId::new(1),
+        step: StepId::new(1),
+        status: ToolCardStatus::Succeeded,
+        input: serde_json::json!({"file_path": "src/lib.rs"}),
+        output: long_output,
+        output_truncated: false,
+        error: None,
+        diff: Some(DiffView {
+            path: "src/lib.rs".to_string(),
+            lines: vec![DiffLine {
+                kind: DiffKind::Add,
+                text: "added".to_string(),
+                old_line: None,
+                new_line: Some(1),
+            }],
+            truncated: false,
+        }),
+    }]);
+    let mut app = app();
+    app.apply_event(CoreEvent::Conversation(view));
+
+    let backend = TestBackend::new(90, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let collapsed = buffer_text(terminal.backend().buffer());
+    assert!(!collapsed.contains("output line 10"));
+
+    // Click the tool card header HitRegion to toggle expansion.
+    let toggle = app
+        .hits
+        .regions()
+        .iter()
+        .find(|hit| hit.action == HitAction::ToggleToolCard(call_id.clone()))
+        .cloned()
+        .expect("tool card hit region");
+    app.mouse_down(toggle.rect.x + 1, toggle.rect.y);
+    app.mouse_up(toggle.rect.x + 1, toggle.rect.y);
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let expanded = buffer_text(terminal.backend().buffer());
+    assert!(expanded.contains("output line 1"), "{expanded}");
+    assert!(expanded.contains("output line 10"), "{expanded}");
+}
+
+#[test]
+fn info_panel_wraps_and_scrolls_logical_lines() {
+    let mut app = app();
+    let long_first = format!("{} WRAP_TAIL", "A".repeat(45));
+    app.info_panel = Some(aox_tui::app::InfoPanel::new(
+        "Info",
+        vec![
+            long_first,
+            "SECOND_LINE".to_string(),
+            "THIRD_LINE".to_string(),
+            "FOURTH_LINE".to_string(),
+            "FIFTH_LINE".to_string(),
+            "SIXTH_LINE".to_string(),
+        ],
+    ));
+    let backend = TestBackend::new(60, 12);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains(&"A".repeat(43)), "{text}");
+    assert!(text.contains("WRAP_TAIL"), "{text}");
+    assert!(text.contains("SECOND_LINE"), "{text}");
+    assert!(!text.contains("SIXTH_LINE"), "{text}");
+
+    // Scrolling down by 1 skips only the first visual wrapped line, keeping WRAP_TAIL.
+    app.handle_action(Action::Down);
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let scrolled = buffer_text(terminal.backend().buffer());
+    assert!(!scrolled.contains(&"A".repeat(43)), "{scrolled}");
+    assert!(scrolled.contains("WRAP_TAIL"), "{scrolled}");
+    assert!(scrolled.contains("SECOND_LINE"), "{scrolled}");
+    assert!(scrolled.contains("SIXTH_LINE"), "{scrolled}");
+}
+
+#[test]
+fn modals_have_hit_regions_and_gate_background_selection() {
+    let mut app = app();
+    let mut view = conversation(vec![Message::user("background transcript text")]);
+    view.status = AgentStatus::Running;
+    view.pending_approval = Some(overlay_approval());
+    app.apply_event(CoreEvent::Conversation(view));
+    let backend = TestBackend::new(90, 26);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+
+    // Background selection must not start while modal is open.
+    app.mouse_down(2, 2);
+    app.mouse_drag(10, 2);
+    assert!(app.selection.is_empty());
+    assert!(app.mouse_up(10, 2).is_none());
+
+    let allow_hit = app
+        .hits
+        .regions()
+        .iter()
+        .find(|hit| hit.action == HitAction::ChooseApproval(1))
+        .cloned()
+        .expect("approval choice hit");
+    app.mouse_down(allow_hit.rect.x + 1, allow_hit.rect.y);
+    app.mouse_up(allow_hit.rect.x + 1, allow_hit.rect.y);
+    assert_eq!(app.approval_choice, 1);
+
+    let mut q_view = conversation(vec![Message::user("background transcript text")]);
+    q_view.status = AgentStatus::Running;
+    q_view.pending_question = Some(overlay_question());
+    app.apply_event(CoreEvent::Conversation(q_view));
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    app.mouse_down(2, 2);
+    app.mouse_drag(10, 2);
+    assert!(app.selection.is_empty());
+    let option_hit = app
+        .hits
+        .regions()
+        .iter()
+        .find(|hit| hit.action == HitAction::SelectQuestionOption(0))
+        .cloned()
+        .expect("question option hit");
+    app.mouse_down(option_hit.rect.x + 1, option_hit.rect.y);
+    app.mouse_up(option_hit.rect.x + 1, option_hit.rect.y);
+    assert!(app.question_selected[0].contains("A"));
+}
+
+#[test]
+fn help_panel_keeps_composer_active_and_dismisses_in_vim_mode() {
+    let mut app = app();
+    app.vim_enabled = true;
+    app.vim_mode = VimMode::Insert;
+    app.open_surface(aox_ui::Surface::Help);
+    assert!(app.composer_active());
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.surface_open(aox_ui::Surface::Help));
+}
+
+#[test]
+fn tasks_view_supports_inspect_scroll_recent_tools_and_steer() {
+    let core = CoreHandle::mock().unwrap();
+    let mut app = app().with_core(core.clone());
+    app.open_activity(ActivityTab::Tasks);
+    app.tasks = vec![SubagentTaskView {
+        id: SessionId::new(),
+        name: "worker".to_string(),
+        run_seq: 1,
+        prompt: "fix bugs".to_string(),
+        status: SubagentTaskStatus::Running,
+        output: (1..=30)
+            .map(|i| format!("task output line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        usage: TokenUsage::default(),
+        tool_uses: 3,
+        duration_ms: 420,
+        last_activity: Some("running cargo test".to_string()),
+        recent_tools: vec!["read_file".to_string(), "shell".to_string()],
+        interrupted: false,
+    }];
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("read_file, shell"), "{text}");
+
+    // Enter opens inspect mode and Up/Down scroll.
+    app.handle_action(Action::Submit);
+    assert!(app.task_inspect);
+    app.handle_action(Action::Down);
+    assert_eq!(app.task_scroll, 1);
+
+    // 'm' enters steer input and submits a steer instruction.
+    app.handle_action(Action::Char('m'));
+    assert!(app.task_steer_edit.is_some());
+    for character in "focus on tests".chars() {
+        app.handle_action(Action::Char(character));
+    }
+    app.handle_action(Action::Submit);
+    assert!(app.task_steer_edit.is_none());
+    assert!(app
+        .task_notice
+        .as_deref()
+        .is_some_and(|notice| notice.contains("worker")));
+
+    // Esc exits inspect back to task list, then second Esc closes Activity.
+    app.handle_action(Action::Escape);
+    assert!(!app.task_inspect);
+    assert!(app.surface_open(aox_ui::Surface::Activity));
+    app.handle_action(Action::Escape);
+    assert!(!app.surface_open(aox_ui::Surface::Activity));
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn plugins_panel_uses_live_mcp_servers_over_stale_diagnostics() {
+    let core = CoreHandle::mock().unwrap();
+    let mut app = app().with_core(core.clone());
+    app.diagnostics.mcp_servers = vec![aox_api::McpServerView {
+        name: "stale-server".to_string(),
+        connected: false,
+        state: "failed".to_string(),
+        enabled: true,
+        needs_auth: false,
+        tools: 0,
+        sandbox: "read-only".to_string(),
+        error: Some("stale".to_string()),
+        auth_url: None,
+        oauth_phase: None,
+    }];
+    app.open_extensions(ExtensionTab::Plugins);
+    app.mcp_servers = vec![aox_api::McpServerView {
+        name: "live-server".to_string(),
+        connected: true,
+        state: "ready".to_string(),
+        enabled: true,
+        needs_auth: false,
+        tools: 5,
+        sandbox: "read-only".to_string(),
+        error: None,
+        auth_url: None,
+        oauth_phase: None,
+    }];
+    let backend = TestBackend::new(100, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| screens::render(frame, &mut app))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("live-server: 5 tools"), "{text}");
+    assert!(!text.contains("stale-server"), "{text}");
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn mention_cache_avoids_rescanning_deleted_files_within_ttl() {
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join("src")).unwrap();
+    let file = temp.path().join("src/cached.rs");
+    std::fs::write(&file, "").unwrap();
+    let mut app = app();
+    app.working_directory = temp.path().display().to_string();
+    app.diagnostics.workspace = temp.path().display().to_string();
+
+    // First keystroke populates cache; removing the file afterwards proves subsequent
+    // keystrokes read from cache instead of walking the filesystem synchronously.
+    app.handle_key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+    std::fs::remove_file(&file).unwrap();
+    for character in "cach".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+    }
+    let mention = app.mention.as_ref().expect("cached mention popup");
+    assert!(mention
+        .candidates
+        .iter()
+        .any(|path| path == "src/cached.rs"));
 }

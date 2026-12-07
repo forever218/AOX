@@ -6,13 +6,16 @@
 //! requests are answered by configuration, never by a human.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aox_agent::Inbox;
 use aox_config::{AcpPermission, AcpSettings};
+use aox_sandbox::{SandboxExecutionPolicy, SandboxMode, SandboxProvider};
 use aox_session::SessionHeader;
 use aox_subagent::{
     Delivery, SubagentCapabilities, SubagentContinueRequest, SubagentError, SubagentFuture,
@@ -20,7 +23,7 @@ use aox_subagent::{
     SubagentTaskStatus, SubagentTaskView,
 };
 use aox_types::{
-    ContentBlock, ErrorCode, Message, MessageRole, MessageSource, SessionId, TokenUsage,
+    ContentBlock, ErrorCode, Message, MessageId, MessageRole, MessageSource, SessionId, TokenUsage,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -29,34 +32,153 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 const MAX_PROMPT_CHARS: usize = 16_000;
+const MAX_RECORDS: usize = 64;
+const MAX_RECENT_TOOLS: usize = 5;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 
+const SAFE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USERPROFILE",
+    "HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "USERNAME",
+    "USERDOMAIN",
+    "LOGONSERVER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+];
+
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>;
+
+#[derive(Default)]
+struct AcpStreamStats {
+    text: String,
+    tool_uses: usize,
+    recent_tools: Vec<String>,
+    last_activity: Option<String>,
+    usage: TokenUsage,
+}
 
 struct AcpProcess {
     child: Child,
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     pending: PendingMap,
     next_id: AtomicU64,
-    text: Arc<Mutex<String>>,
+    stats: Arc<Mutex<AcpStreamStats>>,
     reader: tokio::task::JoinHandle<()>,
     stderr: tokio::task::JoinHandle<()>,
 }
 
+fn resolve_command(command: &str, cwd: &Path) -> Result<PathBuf, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("ACP command is empty".to_string());
+    }
+    let path = Path::new(trimmed);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else if path.components().count() > 1 {
+        cwd.join(path)
+    } else if let Some(found) = find_on_path(trimmed) {
+        found
+    } else {
+        return Err(format!("ACP command not found on PATH: {trimmed}"));
+    };
+    #[cfg(windows)]
+    if candidate
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    {
+        return Err("batch launchers cannot be used as ACP agents".to_string());
+    }
+    if !candidate.is_file() {
+        return Err(format!(
+            "ACP command does not exist: {}",
+            candidate.display()
+        ));
+    }
+    Ok(candidate)
+}
+
+fn find_on_path(command: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let direct = dir.join(command);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        #[cfg(windows)]
+        {
+            if Path::new(command).extension().is_none() {
+                let exe = dir.join(format!("{command}.exe"));
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
 impl AcpProcess {
-    fn spawn(config: &AcpSettings, cwd: &Path) -> Result<Self, String> {
-        let mut command = tokio::process::Command::new(&config.command);
+    fn spawn(
+        config: &AcpSettings,
+        workspace: &Path,
+        cwd: &Path,
+        session_id: SessionId,
+        sandbox: &dyn SandboxProvider,
+        sandbox_mode: SandboxMode,
+    ) -> Result<Self, String> {
+        let resolved = resolve_command(&config.command, cwd)?;
+        let mut argv = vec![resolved.to_string_lossy().to_string()];
+        argv.extend(config.args.iter().cloned());
+        let launch_argv = if sandbox_mode == SandboxMode::DangerFullAccess {
+            argv
+        } else {
+            let policy =
+                SandboxExecutionPolicy::new(sandbox_mode, workspace).with_session(Some(session_id));
+            sandbox
+                .confine_stdio(&argv, &policy)
+                .map_err(|error| format!("ACP sandbox is unavailable: {error}"))?
+                .argv
+        };
+        let mut command = tokio::process::Command::new(&launch_argv[0]);
         command
-            .args(&config.args)
+            .args(&launch_argv[1..])
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        for (name, _) in std::env::vars_os() {
-            if credential_shaped(&name.to_string_lossy()) {
-                command.env_remove(&name);
+            .kill_on_drop(true)
+            .env_clear();
+        for (name, value) in std::env::vars_os() {
+            let key = name.to_string_lossy();
+            if SAFE_ENV_ALLOWLIST
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&key))
+            {
+                command.env(&name, value);
             }
         }
         let credentials = aox_credentials::default_provider();
@@ -81,11 +203,11 @@ impl AcpProcess {
         let stderr_pipe = child.stderr.take();
         let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let text = Arc::new(Mutex::new(String::new()));
+        let stats = Arc::new(Mutex::new(AcpStreamStats::default()));
         let permission = config.permission;
         let reader_stdin = stdin.clone();
         let reader_pending = pending.clone();
-        let reader_text = text.clone();
+        let reader_stats = stats.clone();
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -104,7 +226,7 @@ impl AcpProcess {
                                         options.iter().find(|option| {
                                             matches!(
                                                 option.get("kind").and_then(Value::as_str),
-                                                Some("allow_once" | "allow_always")
+                                                Some("allow_once")
                                             )
                                         })
                                     })
@@ -158,24 +280,62 @@ impl AcpProcess {
                     }
                     (None, Some("session/update")) => {
                         let update = value.pointer("/params/update");
-                        if update
+                        let update_kind = update
                             .and_then(|update| update.get("sessionUpdate"))
-                            .and_then(Value::as_str)
-                            == Some("agent_message_chunk")
-                        {
-                            if let Some(text) = update
-                                .and_then(|update| update.pointer("/content/text"))
-                                .and_then(Value::as_str)
-                            {
-                                let mut collected = reader_text
+                            .and_then(Value::as_str);
+                        match update_kind {
+                            Some("agent_message_chunk") => {
+                                if let Some(text) = update
+                                    .and_then(|update| update.pointer("/content/text"))
+                                    .and_then(Value::as_str)
+                                {
+                                    let mut collected = reader_stats
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    collected.text.push_str(text);
+                                }
+                            }
+                            Some("tool_call") => {
+                                let tool = update
+                                    .and_then(|update| {
+                                        update
+                                            .get("title")
+                                            .or_else(|| update.get("name"))
+                                            .and_then(Value::as_str)
+                                    })
+                                    .unwrap_or("tool");
+                                let mut collected = reader_stats
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                collected.push_str(text);
+                                collected.tool_uses = collected.tool_uses.saturating_add(1);
+                                collected.last_activity = Some(format!("tool {tool}"));
+                                collected.recent_tools.push(tool.to_string());
+                                if collected.recent_tools.len() > MAX_RECENT_TOOLS {
+                                    let overflow = collected.recent_tools.len() - MAX_RECENT_TOOLS;
+                                    collected.recent_tools.drain(..overflow);
+                                }
                             }
+                            Some("usage_update") => {
+                                if let Some(usage) = update.and_then(parse_acp_usage) {
+                                    let mut collected = reader_stats
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    collected.usage = usage;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}
                 }
+            }
+            let pending = std::mem::take(
+                &mut *reader_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            for (_, sender) in pending {
+                let _ = sender.send(Err(json!({"message": "ACP process exited"})));
             }
         });
         let stderr = tokio::spawn(async move {
@@ -198,7 +358,7 @@ impl AcpProcess {
             stdin,
             pending,
             next_id: AtomicU64::new(1),
-            text,
+            stats,
             reader,
             stderr,
         })
@@ -256,20 +416,43 @@ impl AcpProcess {
     }
 }
 
+fn parse_acp_usage(value: &Value) -> Option<TokenUsage> {
+    let usage = value.get("usage").unwrap_or(value);
+    let input = usage
+        .get("inputTokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = usage
+        .get("outputTokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cacheReadTokens")
+        .or_else(|| usage.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cacheWriteTokens")
+        .or_else(|| usage.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (input > 0 || output > 0 || cache_read > 0 || cache_write > 0).then_some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_input_tokens: cache_read,
+        cache_creation_input_tokens: cache_write,
+        reasoning_tokens: 0,
+    })
+}
+
 async fn send_line(stdin: &Arc<tokio::sync::Mutex<ChildStdin>>, value: &Value) {
     let Ok(mut line) = serde_json::to_vec(value) else {
         return;
     };
     line.push(b'\n');
     let _ = stdin.lock().await.write_all(&line).await;
-}
-
-fn credential_shaped(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    ["TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "API_KEY"]
-        .iter()
-        .any(|marker| upper.contains(marker))
-        || upper.ends_with("_KEY")
 }
 
 #[derive(Clone)]
@@ -281,11 +464,83 @@ struct AcpSessionRecord {
 
 struct AcpTaskRecord {
     name: String,
+    run_seq: u64,
     prompt: String,
     status: SubagentTaskStatus,
     output: String,
+    usage: TokenUsage,
+    tool_uses: usize,
+    recent_tools: Vec<String>,
+    last_activity: Option<String>,
     started: Instant,
     duration: Option<Duration>,
+}
+
+struct AcpActiveSlot {
+    active: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl AcpActiveSlot {
+    fn acquire(active: &Arc<AtomicUsize>, max_active: usize) -> Result<Self, SubagentError> {
+        let previous = active.fetch_add(1, Ordering::SeqCst);
+        if previous >= max_active {
+            active.fetch_sub(1, Ordering::SeqCst);
+            return Err(SubagentError::Capacity);
+        }
+        Ok(Self {
+            active: active.clone(),
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AcpActiveSlot {
+    fn drop(&mut self) {
+        if self.armed {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+struct AcpTaskGuard {
+    active: Arc<AtomicUsize>,
+    tasks: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
+    id: SessionId,
+}
+
+impl Drop for AcpTaskGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        self.tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+    }
+}
+
+fn prune_acp_records(
+    records: &mut HashMap<SessionId, AcpTaskRecord>,
+    sessions: &mut HashMap<SessionId, AcpSessionRecord>,
+) {
+    if records.len() <= MAX_RECORDS {
+        return;
+    }
+    let mut finished = records
+        .iter()
+        .filter(|(_, record)| record.status != SubagentTaskStatus::Running)
+        .map(|(id, record)| (*id, record.started))
+        .collect::<Vec<_>>();
+    finished.sort_by_key(|(_, started)| *started);
+    let remove_count = records.len().saturating_sub(MAX_RECORDS);
+    for (id, _) in finished.into_iter().take(remove_count) {
+        records.remove(&id);
+        sessions.remove(&id);
+    }
 }
 
 /// Registry provider named `acp`.
@@ -293,9 +548,15 @@ pub struct AcpSubagentProvider {
     config: AcpSettings,
     parent: SessionHeader,
     inbox: Arc<Mutex<Inbox>>,
-    sessions: Mutex<HashMap<SessionId, AcpSessionRecord>>,
-    tasks: Mutex<HashMap<SessionId, CancellationToken>>,
+    sandbox: Arc<dyn SandboxProvider>,
+    sandbox_mode: SandboxMode,
+    max_active: usize,
+    active: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
+    sessions: Arc<Mutex<HashMap<SessionId, AcpSessionRecord>>>,
+    tasks: Arc<Mutex<HashMap<SessionId, CancellationToken>>>,
     records: Arc<Mutex<HashMap<SessionId, AcpTaskRecord>>>,
+    handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl AcpSubagentProvider {
@@ -305,10 +566,29 @@ impl AcpSubagentProvider {
             config,
             parent,
             inbox,
-            sessions: Mutex::new(HashMap::new()),
-            tasks: Mutex::new(HashMap::new()),
+            sandbox: aox_sandbox::default_provider(),
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            max_active: 8,
+            active: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
             records: Arc::new(Mutex::new(HashMap::new())),
+            handles: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn SandboxProvider>, mode: SandboxMode) -> Self {
+        self.sandbox = sandbox;
+        self.sandbox_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_active(mut self, max_active: usize) -> Self {
+        self.max_active = max_active.clamp(1, 32);
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -321,40 +601,59 @@ impl AcpSubagentProvider {
         process: AcpProcess,
         delivery: Delivery,
         cancel: CancellationToken,
+        mut slot: AcpActiveSlot,
     ) -> SubagentRun {
         let (sender, receiver) = oneshot::channel();
         let run_cancel = cancel.clone();
-        {
+        let run_seq = {
             self.tasks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(child_id, cancel.clone());
-            self.records
+            let mut records = self
+                .records
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(
-                    child_id,
-                    AcpTaskRecord {
-                        name: name.clone(),
-                        prompt: truncate(&prompt, 2_000),
-                        status: SubagentTaskStatus::Running,
-                        output: String::new(),
-                        started: Instant::now(),
-                        duration: None,
-                    },
-                );
-        }
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next_seq = records
+                .get(&child_id)
+                .map_or(1, |existing| existing.run_seq.saturating_add(1));
+            records.insert(
+                child_id,
+                AcpTaskRecord {
+                    name: name.clone(),
+                    run_seq: next_seq,
+                    prompt: truncate(&prompt, 2_000),
+                    status: SubagentTaskStatus::Running,
+                    output: String::new(),
+                    usage: TokenUsage::default(),
+                    tool_uses: 0,
+                    recent_tools: Vec::new(),
+                    last_activity: None,
+                    started: Instant::now(),
+                    duration: None,
+                },
+            );
+            next_seq
+        };
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(child_id, record.clone());
         let inbox = self.inbox.clone();
         let records = self.records.clone();
-        let text = process.text.clone();
+        let sessions = self.sessions.clone();
+        let guard = AcpTaskGuard {
+            active: self.active.clone(),
+            tasks: self.tasks.clone(),
+            id: child_id,
+        };
+        slot.disarm();
+        let stats = process.stats.clone();
         let record_name = name.clone();
         let acp_session = record.acp_session_id.clone();
         let task_cancel = cancel;
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
             let started = Instant::now();
             let response = tokio::select! {
                 _ = task_cancel.cancelled() => {
@@ -371,41 +670,61 @@ impl AcpSubagentProvider {
                 ) => Some(response),
             };
             process.finish().await;
-            let output = text
+            let collected = stats
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let output = collected.text.clone();
+            let tool_uses = collected.tool_uses;
+            let recent_tools = collected.recent_tools.clone();
+            let last_activity = collected.last_activity.clone();
+            let mut usage = collected.usage;
+            drop(collected);
             let stop_reason = match response {
                 None => SubagentStopReason::Aborted,
                 Some(Err(error)) => SubagentStopReason::Error {
                     code: ErrorCode::SubagentFailed,
                     message: truncate(&error, 1_000),
                 },
-                Some(Ok(value)) => map_stop_reason(
-                    value
-                        .get("stopReason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("error"),
-                ),
+                Some(Ok(value)) => {
+                    if let Some(parsed) = parse_acp_usage(&value) {
+                        usage = parsed;
+                    }
+                    map_stop_reason(
+                        value
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("error"),
+                    )
+                }
             };
             let result = SubagentResult {
                 child_id,
                 name: record_name,
                 output,
                 structured: None,
-                usage: TokenUsage::default(),
-                tool_uses: 0,
+                usage,
+                tool_uses,
                 stop_reason,
                 duration: started.elapsed(),
+                run_seq,
             };
-            if let Some(record) = records
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get_mut(&child_id)
             {
-                record.status = status_for(&result.stop_reason);
-                record.output = truncate(&result.output, 2_000);
-                record.duration = Some(result.duration);
+                let mut records_guard = records
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut sessions_guard = sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(record) = records_guard.get_mut(&child_id) {
+                    record.status = status_for(&result.stop_reason);
+                    record.output = truncate(&result.output, 8_000);
+                    record.usage = result.usage;
+                    record.tool_uses = result.tool_uses;
+                    record.recent_tools = recent_tools;
+                    record.last_activity = last_activity;
+                    record.duration = Some(result.duration);
+                }
+                prune_acp_records(&mut records_guard, &mut sessions_guard);
             }
             if delivery == Delivery::Parent {
                 inbox
@@ -415,6 +734,12 @@ impl AcpSubagentProvider {
             }
             let _ = sender.send(result);
         });
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handles.retain(|existing| !existing.is_finished());
+        handles.push(handle);
         SubagentRun {
             child_id,
             name,
@@ -430,11 +755,15 @@ impl SubagentProvider for AcpSubagentProvider {
             agent_preset: false,
             output_schema: false,
             depth_limit: false,
+            isolation: false,
         }
     }
 
     fn start<'a>(&'a self, request: SubagentStartRequest) -> SubagentFuture<'a> {
         Box::pin(async move {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(SubagentError::Cancelled);
+            }
             self.capabilities().check(&request)?;
             if request.prompt.trim().is_empty() || request.prompt.chars().count() > MAX_PROMPT_CHARS
             {
@@ -442,6 +771,7 @@ impl SubagentProvider for AcpSubagentProvider {
                     "prompt must be 1-{MAX_PROMPT_CHARS} characters"
                 )));
             }
+            let slot = AcpActiveSlot::acquire(&self.active, self.max_active)?;
             let cwd = match &request.cwd {
                 Some(cwd) if cwd.is_absolute() => cwd.clone(),
                 Some(cwd) => Path::new(&self.parent.cwd).join(cwd),
@@ -450,7 +780,16 @@ impl SubagentProvider for AcpSubagentProvider {
             let name = request
                 .name
                 .unwrap_or_else(|| format!("acp-{}", &uuid_like()[..8]));
-            let process = AcpProcess::spawn(&self.config, &cwd).map_err(SubagentError::Agent)?;
+            let child_id = SessionId::new();
+            let process = AcpProcess::spawn(
+                &self.config,
+                Path::new(&self.parent.cwd),
+                &cwd,
+                child_id,
+                self.sandbox.as_ref(),
+                self.sandbox_mode,
+            )
+            .map_err(SubagentError::Agent)?;
             let _ = process
                 .request(
                     "initialize",
@@ -481,7 +820,6 @@ impl SubagentProvider for AcpSubagentProvider {
                     SubagentError::Agent("the ACP agent returned no session id".to_string())
                 })?
                 .to_string();
-            let child_id = SessionId::new();
             let record = AcpSessionRecord {
                 acp_session_id,
                 cwd,
@@ -495,12 +833,16 @@ impl SubagentProvider for AcpSubagentProvider {
                 process,
                 request.delivery,
                 request.cancel,
+                slot,
             ))
         })
     }
 
     fn continue_session<'a>(&'a self, request: SubagentContinueRequest) -> SubagentFuture<'a> {
         Box::pin(async move {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(SubagentError::Cancelled);
+            }
             if request.fork {
                 return Err(SubagentError::Invalid(
                     "the ACP subagent provider cannot fork a child".to_string(),
@@ -512,6 +854,7 @@ impl SubagentProvider for AcpSubagentProvider {
                     "prompt must be 1-{MAX_PROMPT_CHARS} characters"
                 )));
             }
+            let slot = AcpActiveSlot::acquire(&self.active, self.max_active)?;
             let record = self
                 .sessions
                 .lock()
@@ -524,8 +867,15 @@ impl SubagentProvider for AcpSubagentProvider {
                         request.child_id
                     ))
                 })?;
-            let process =
-                AcpProcess::spawn(&self.config, &record.cwd).map_err(SubagentError::Agent)?;
+            let process = AcpProcess::spawn(
+                &self.config,
+                Path::new(&self.parent.cwd),
+                &record.cwd,
+                request.child_id,
+                self.sandbox.as_ref(),
+                self.sandbox_mode,
+            )
+            .map_err(SubagentError::Agent)?;
             process
                 .request(
                     "initialize",
@@ -561,6 +911,7 @@ impl SubagentProvider for AcpSubagentProvider {
                 process,
                 request.delivery,
                 request.cancel,
+                slot,
             ))
         })
     }
@@ -575,17 +926,18 @@ impl SubagentProvider for AcpSubagentProvider {
             .map(|(id, record)| SubagentTaskView {
                 id: *id,
                 name: record.name.clone(),
+                run_seq: record.run_seq,
                 prompt: record.prompt.clone(),
                 status: record.status,
                 output: record.output.clone(),
-                usage: TokenUsage::default(),
-                tool_uses: 0,
+                usage: record.usage,
+                tool_uses: record.tool_uses,
                 duration_ms: record
                     .duration
                     .unwrap_or_else(|| record.started.elapsed())
                     .as_millis(),
-                last_activity: None,
-                recent_tools: Vec::new(),
+                last_activity: record.last_activity.clone(),
+                recent_tools: record.recent_tools.clone(),
                 interrupted: false,
             })
             .collect()
@@ -600,6 +952,40 @@ impl SubagentProvider for AcpSubagentProvider {
                 token.cancel();
                 true
             })
+    }
+
+    fn shutdown_provider(
+        &self,
+        timeout: Duration,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.closed.store(true, Ordering::Release);
+            let tokens: Vec<CancellationToken> = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for token in tokens {
+                token.cancel();
+            }
+            let handles = std::mem::take(
+                &mut *self
+                    .handles
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            let deadline = tokio::time::Instant::now() + timeout;
+            for handle in handles {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    handle.abort();
+                } else if tokio::time::timeout(remaining, handle).await.is_err() {
+                    break;
+                }
+            }
+        })
     }
 }
 
@@ -643,15 +1029,32 @@ fn uuid_like() -> String {
 }
 
 fn notification(result: &SubagentResult) -> Message {
-    Message::new(
+    let summary = truncate(result.output.trim(), 4_000);
+    let body = if summary.is_empty() {
+        format!(
+            "Subagent \"{}\" {}.",
+            result.name,
+            result.stop_reason.label()
+        )
+    } else {
+        format!(
+            "Subagent \"{}\" {}.\n\n{}",
+            result.name,
+            result.stop_reason.label(),
+            summary
+        )
+    };
+    let mut message = Message::new(
         MessageRole::User,
         MessageSource::Plugin {
             name: aox_subagent::NOTIFICATION_SOURCE.to_string(),
         },
-        vec![ContentBlock::text(format!(
-            "Subagent \"{}\" {}.",
-            result.name,
-            result.stop_reason.label()
-        ))],
-    )
+        vec![ContentBlock::text(body)],
+    );
+    message.id = MessageId::from_seed(format!(
+        "subagent-notice:{}:{}",
+        result.child_id, result.run_seq
+    ));
+    message.is_error = !result.stop_reason.is_completed();
+    message
 }

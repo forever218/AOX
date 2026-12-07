@@ -11,7 +11,8 @@ ADR-011 chooses out-of-process JSON-RPC as the only dynamic plugin mechanism.
 A general plugin manifest must not become a second execution model: it names a
 native executable and a set of declared surfaces, then the existing
 `aox-mcp` supervisor owns startup, timeouts, process-tree shutdown, protocol
-bounds, and policy integration. A plugin tool is an MCP tool named
+bounds, `sampling`/`roots`/`elicitation` server-request gates, and policy
+integration. A plugin tool is an MCP tool named
 `mcp__<plugin-id>__<tool>` and enters the normal deny-first approval pipeline.
 
 Manifest data is never an authority grant. Installation, enablement, and the
@@ -141,10 +142,11 @@ TUI starts without plugin configs; a plugin whose process starts but fails its
 handshake is listed in the MCP diagnostics line. The `PluginHost` API remains
 fail-closed and refuses to start if any requested plugin fails. Installation
 and enablement are available through the Rust API and the TUI panels. The
-`[plugins]` section selects a local market index, strict mode, and the orphan
-version bound; `/discover` installs exact versions. There is deliberately no
-`--plugin-install` flag, remote registry protocol, project-scoped enablement, or
-model-facing install tool.
+`[plugins]` section selects a local or HTTPS marketplace index, Ed25519
+signature verification (`trusted_keys`, `allowed_publishers`, `require_signature`),
+strict mode, and the orphan version bound; `/discover` installs exact versions.
+There is deliberately no `--plugin-install` flag, project-scoped enablement,
+or model-facing install tool.
 
 `PluginHost::start` starts trusted plugins through `McpManager`, injects
 `AOX_PLUGIN_ID` and `AOX_PLUGIN_ROOT`, filters tools/resources/instructions by
@@ -153,7 +155,13 @@ the grant, and uses the same sandbox helper and no-fallback rules as MCP.
 ## Security properties
 
 - A repository cannot install, enable, or grant a plugin; plugin state is
-  user-level and is not read from `.aox/config.toml`.
+  user-level only. `aox-api` (`plugin_contrib::apply_scoped`) never loads
+  `<workspace>/.aox/plugins/installed.json` even when `trust_project == true`
+  (emitting a diagnostic notice if a project-scoped registry exists), and
+  `.aox/config.toml` cannot set `plugins` security/trust keys
+  (`market_index`, `market_strict`, `market_require_signature`,
+  `market_allow_http`, `market_allow_private_urls`, `trusted_keys`,
+  `allowed_publishers`).
 - A plugin cannot expand its own capabilities: the grant is checked against the
   manifest, and the host exposes only granted surfaces.
 - `read-only` is the default; a grant cannot be looser than the manifest, and
@@ -178,12 +186,13 @@ instructions, with plugin content below user/project precedence. Claude Code has
 project/local scopes and managed policy; AOX is user-level only. DSH plugins run in-process under Cordis and can carry build
 scripts; AOX rejects in-process execution and uses out-of-process JSON-RPC.
 
-A local market index with exact-version install, rollback, and orphan
-collection is implemented. Signatures, publisher trust, remote registries,
-automatic updates, and version ranges remain deferred (DEFER-03). They are not
-absent from the references: Claude Code ships plugin marketplaces with an update
-flow, and DeepSeek Harness has `plugin-market` and `plugin-manager` packages
-with install/update operations.
+A local or HTTPS marketplace index with exact-version install, Ed25519
+signature verification (`trusted_keys`, `allowed_publishers`,
+`require_signature`), rollback, and orphan collection is implemented.
+Automatic background updates and version-range resolution remain deferred
+(DEFER-03), whereas Claude Code ships plugin marketplaces with an update flow
+and DeepSeek Harness has `plugin-market` and `plugin-manager` packages with
+install/update operations.
 
 ## Tests
 
@@ -200,8 +209,9 @@ offline manifest corpus. The `aox-plugin-fixture` binary is test-only.
 - The registry is same-user state. A process with the user's file permissions
   can replace the source tree and race startup; digest checks detect drift but
   are not a same-user boundary.
-- There is no signature or publisher identity; SHA-256 proves consistency with
-  the install decision, not who authored the plugin.
+- Detached Ed25519 manifest signatures (`publisher_key`, `signature`) prove
+  publisher authenticity when paired with `trusted_keys` / `allowed_publishers`;
+  SHA-256 tree digests continue to bind entrypoint and asset contents.
 - Direct `install` remains install-by-reference and leaves the source directory
   mutable. The L4 market path copies each version into a registry-owned
   package directory and verifies declared digests before replacing the active
@@ -211,6 +221,7 @@ offline manifest corpus. The `aox-plugin-fixture` binary is test-only.
   the workspace and its own manifest env values.
 - A registry edit while a session is running affects the next startup, not the
   already-running process. Disable does not kill a live plugin.
-- There is no per-workspace grant or signature. The market path provides
-  digest-bound updates and rollback; grants are all-or-nothing per plugin, and a
-  per-surface grant editor remains deferred.
+- There is no per-workspace grant. The market path provides digest-bound and
+  signature-verified installs, updates, and rollback, and the TUI `/plugin`
+  panel exposes a per-surface grant editor (`e` grants all declared surfaces;
+  unsandboxed plugins still require explicit acknowledgement).

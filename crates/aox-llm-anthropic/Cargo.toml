@@ -7,13 +7,17 @@ license.workspace = true
 description = "Anthropic Messages adapter (P3)"
 
 [dependencies]
+aox-credentials.workspace = true
 aox-llm.workspace = true
 aox-types.workspace = true
 async-stream.workspace = true
+aws-lc-rs = "1"
+base64.workspace = true
 eventsource-stream.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
 httpdate.workspace = true
+jiff.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

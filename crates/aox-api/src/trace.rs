@@ -6,13 +6,15 @@
 //! defense in depth. New callers must keep this metadata-only contract. A
 //! missing or unwritable file disables tracing instead of failing the session.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use aox_types::redact_value;
+use aox_session::{SessionEvent, SessionEventData};
+use aox_types::{redact_value, TokenUsage};
 use serde_json::{json, Value};
 
 pub const TRACE_FILE_ENV: &str = "AOX_DIAGNOSTICS_FILE";
@@ -29,6 +31,15 @@ struct TraceInner {
     file: Mutex<Option<File>>,
     min_level: u8,
     max_bytes: u64,
+    spans: Mutex<TraceSpans>,
+}
+
+#[derive(Default)]
+struct TraceSpans {
+    llm_steps: BTreeMap<(u32, u32), Instant>,
+    tool_names: BTreeMap<String, String>,
+    tool_calls: BTreeMap<String, (String, Instant)>,
+    compactions: BTreeMap<u32, Instant>,
 }
 
 impl std::fmt::Debug for TraceSink {
@@ -77,6 +88,7 @@ impl TraceSink {
                 file: Mutex::new(Some(file)),
                 min_level: level_rank(level),
                 max_bytes,
+                spans: Mutex::new(TraceSpans::default()),
             })),
         }
     }
@@ -128,6 +140,143 @@ impl TraceSink {
             fields,
             start: Instant::now(),
             closed: false,
+        }
+    }
+
+    /// Observes committed session events and emits metadata-only span events
+    /// (`llm.step`, `tool.call`, `compaction`) without prompts, paths, or
+    /// tool arguments.
+    pub fn observe_session_event(&self, event: &SessionEvent) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        match &event.data {
+            SessionEventData::StepStart { turn, step } => {
+                inner
+                    .spans
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .llm_steps
+                    .insert((turn.get(), step.get()), Instant::now());
+            }
+            SessionEventData::Custom { type_name, payload } if type_name == "llm_timing" => {
+                let turn = payload
+                    .get("turn")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or(0);
+                let step = payload
+                    .get("step")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or(0);
+                let started = inner
+                    .spans
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .llm_steps
+                    .remove(&(turn, step));
+                let duration_ms = payload
+                    .get("total_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| {
+                        started.map_or(0, |instant| {
+                            u64::try_from(instant.elapsed().as_millis()).unwrap_or(u64::MAX)
+                        })
+                    });
+                self.record(
+                    "info",
+                    "llm.step",
+                    json!({
+                        "turn": turn,
+                        "step": step,
+                        "ttft_ms": payload.get("ttft_ms").and_then(Value::as_u64).unwrap_or(0),
+                        "decode_ms": payload.get("decode_ms").and_then(Value::as_u64).unwrap_or(0),
+                        "duration_ms": duration_ms,
+                    }),
+                );
+            }
+            SessionEventData::ToolCall { call_id, name, .. } => {
+                inner
+                    .spans
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .tool_names
+                    .insert(call_id.as_str().to_string(), name.clone());
+            }
+            SessionEventData::ToolStarted { call_id, .. } => {
+                let mut spans = inner
+                    .spans
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let name = spans
+                    .tool_names
+                    .get(call_id.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                spans
+                    .tool_calls
+                    .insert(call_id.as_str().to_string(), (name, Instant::now()));
+            }
+            SessionEventData::ToolResult { turn, step, result } => {
+                let mut spans = inner
+                    .spans
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let tracked = spans.tool_calls.remove(result.call_id.as_str());
+                let known_name = spans.tool_names.remove(result.call_id.as_str());
+                drop(spans);
+                let (name, duration_ms) = match tracked {
+                    Some((name, started)) => (
+                        name,
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    ),
+                    None => (known_name.unwrap_or_default(), 0),
+                };
+                self.record(
+                    if result.is_error { "warn" } else { "info" },
+                    "tool.call",
+                    json!({
+                        "turn": turn.get(),
+                        "step": step.get(),
+                        "call_id": result.call_id.as_str(),
+                        "name": name,
+                        "ok": !result.is_error,
+                        "code": result.error.as_ref().map(|error| error.code.as_str()).unwrap_or(""),
+                        "duration_ms": duration_ms,
+                    }),
+                );
+            }
+            SessionEventData::CompactionStart { turn } => {
+                inner
+                    .spans
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .compactions
+                    .insert(turn.get(), Instant::now());
+            }
+            SessionEventData::CompactionEnd { turn, error, usage } => {
+                let started = inner
+                    .spans
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .compactions
+                    .remove(&turn.get());
+                let duration_ms = started.map_or(0, |instant| {
+                    u64::try_from(instant.elapsed().as_millis()).unwrap_or(u64::MAX)
+                });
+                self.record(
+                    if error.is_some() { "warn" } else { "info" },
+                    "compaction",
+                    json!({
+                        "turn": turn.get(),
+                        "ok": error.is_none(),
+                        "tokens": usage.as_ref().map_or(0, TokenUsage::total_tokens),
+                        "duration_ms": duration_ms,
+                    }),
+                );
+            }
+            _ => {}
         }
     }
 }
@@ -270,5 +419,91 @@ mod tests {
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("\"event\":\"tick\""));
+    }
+
+    #[test]
+    fn d8_trace_observes_llm_tool_and_compaction_spans_without_payload_leaks() {
+        use aox_session::NewSessionEvent;
+        use aox_types::{ErrorCode, EventSeq, StepId, ToolCallId, ToolResult, TurnId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let sink = TraceSink::open(&path);
+
+        let events = vec![
+            SessionEvent::materialize(
+                NewSessionEvent::new(SessionEventData::StepStart {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                }),
+                EventSeq::new(1),
+            ),
+            SessionEvent::materialize(
+                NewSessionEvent::new(SessionEventData::Custom {
+                    type_name: "llm_timing".to_string(),
+                    payload: json!({"turn": 1, "step": 1, "ttft_ms": 12, "decode_ms": 18, "total_ms": 30}),
+                }),
+                EventSeq::new(2),
+            ),
+            SessionEvent::materialize(
+                NewSessionEvent::new(SessionEventData::ToolCall {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    call_id: ToolCallId::new("c1").unwrap(),
+                    name: "read_file".to_string(),
+                    arguments: r#"{"file_path":"/secret/prompt/path.txt"}"#.to_string(),
+                }),
+                EventSeq::new(3),
+            ),
+            SessionEvent::materialize(
+                NewSessionEvent::new(SessionEventData::ToolStarted {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    call_id: ToolCallId::new("c1").unwrap(),
+                }),
+                EventSeq::new(4),
+            ),
+            SessionEvent::materialize(
+                NewSessionEvent::new(SessionEventData::ToolResult {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    result: ToolResult::error(
+                        ToolCallId::new("c1").unwrap(),
+                        ErrorCode::ToolError,
+                        "secret/path failure",
+                    ),
+                }),
+                EventSeq::new(5),
+            ),
+            SessionEvent::materialize(
+                NewSessionEvent::new(SessionEventData::CompactionStart {
+                    turn: TurnId::new(1),
+                }),
+                EventSeq::new(6),
+            ),
+            SessionEvent::materialize(
+                NewSessionEvent::new(SessionEventData::CompactionEnd {
+                    turn: TurnId::new(1),
+                    error: None,
+                    usage: Some(TokenUsage {
+                        input_tokens: 120,
+                        output_tokens: 30,
+                        ..TokenUsage::default()
+                    }),
+                }),
+                EventSeq::new(7),
+            ),
+        ];
+        for event in &events {
+            sink.observe_session_event(event);
+        }
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"event\":\"llm.step\""));
+        assert!(text.contains("\"event\":\"tool.call\""));
+        assert!(text.contains("\"event\":\"compaction\""));
+        assert!(text.contains("\"duration_ms\":30"));
+        assert!(!text.contains("/secret/prompt/path.txt"));
+        assert!(!text.contains("secret/path failure"));
     }
 }

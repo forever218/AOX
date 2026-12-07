@@ -35,16 +35,27 @@ Reason: the core must fail closed when no frontend can answer. The TUI approval
 modal is a P4 surface. Read-only tools are allowed by default, so the product
 remains usable for inspection in the meantime.
 
-## D-04 Safety checks precede allow rules
+## D-04 Policy evaluation ordering separates hard safety from explicit allows and Auto
 
-The policy engine evaluates path and shell safety before tool-level allow
-rules. An explicit allow rule therefore does not suppress a safety `ask` or a
-protected-path `ask`; only bypass mode skips ordinary safety asks, and protected
-paths remain ask/deny.
+`PolicyEngine::decide` (`crates/aox-policy/src/engine.rs`) evaluates in order:
+explicit `Deny` rules (all sources, highest priority wins), `Plan` mutation
+blocks, tool-level `Ask` rules (bypassed in `BypassPermissions` unless
+`PermissionRuleSource::Policy`), hard safety blocks (`SafetyVerdict::Deny`),
+`self_check` / `requires_interaction`, content-scoped `Ask` rules (gated on
+non-Bypass or `Policy`), write-only `SafetyVerdict::AskProtected` (signaled as
+`"safety.protected"`, bypass-immune), `memory_write`, `BypassPermissions`,
+`AcceptEdits` for in-workspace writes, explicit non-default `Allow` rules
+(including `SkillTurn` and `AllowedAlways`, with Windows case-insensitive shell
+prefix matching), read-only `SafetyVerdict::AskProtected`, default safe rules,
+`PermissionMode::Auto` (`RiskClassifier`), generic `SafetyVerdict::Ask`, and
+finally the mode fallback.
 
-Reason: this is the safety-first composition chosen in POL-09. It is stricter
-than a reference path that treats an allow rule as sufficient. The behavior is
-covered by the policy tests.
+Reason: hard safety denials and writes to protected paths must stay guarded even
+under `Allow` rules or `BypassPermissions`, while explicit `Allow` rules,
+`AcceptEdits`, and `Auto` must be reachable for ordinary workspace shell
+commands and outside-workspace paths rather than short-circuiting on generic
+`SafetyVerdict::Ask`. `PermissionRequest` hooks cannot override `AskProtected`
+or `Policy` `ask` rules.
 
 ## D-05 Mock remains the default provider
 
@@ -90,24 +101,22 @@ Reason: AOX has one durable assistant message per step, so there are no
 per-block tombstones to remove. Failed attempts remain durable as attempts and
 never enter the next request.
 
-## D-09 Compaction mixes CC thresholds with DSH checkpoint framing
+## D-09 Compaction omits `snipCompact` and time-based microcompact
 
 AOX uses the Claude Code threshold arithmetic (`effective = context -
 min(max_output, 20k)`, trigger = effective - 13k, blocking = effective - 3k,
-three consecutive failures), but writes a DeepSeek Harness-style user
-checkpoint with a `<compacted-summary>` frame and surface replacement. It
-retains a tool-paired tail using a fixed-character estimator. It does not
-implement manual `/compact`, partial compaction, session-memory compaction,
-microcompaction, tool-result pruning, image offload, route-priced shadow
-prices, or a persistent compaction lock/ID.
+clamped proportionally for small windows, three consecutive failures), paired
+with DeepSeek Harness-style user checkpoints (`<compacted-summary>`), API-round
+grouping, single giant-round fallback in `plan_compaction`, byte-identical
+pre-prune summary prefixes (`assemble_rows`), manual `/compact`,
+`prefer_session_memory`, reactive context collapse, and deterministic
+threshold-triggered `ToolResultPruned` microcompaction. It intentionally omits
+Claude Code's `snipCompact` and wall-clock/time-based microcompaction.
 
-Reason: This is a deliberate small, replayable baseline. The session log
-remains the only message store; compaction is an ordinary surface replace and
-is closed by recovery if the process dies mid-bracket. Compaction may run
-repeatedly: replacements are addressed by surface position, so a checkpoint can
-precede older retained rows, and a later plan may span both. Summary requests
-start from the model that produced the latest answer and follow the same
-fallback policy as foreground requests.
+Reason: keeping microcompaction strictly threshold-triggered and avoiding
+time-based or heuristic snipping preserves deterministic session replay and
+prompt-cache prefix stability without introducing wall-clock dependencies into
+surface derivation.
 
 ## D-10 Token measurement is heuristic
 
@@ -122,21 +131,28 @@ Reason: The DSH token-meter is a large projection subsystem. AOX's baseline
 keeps a single usage projection and a deterministic estimator sufficient for
 compaction decisions and the TUI header; the divergence is explicit.
 
-## D-11 Provider adapters intentionally cover the baseline wire surface
+## D-11 Adapter wire parity and single prompt `cache_boundary`
 
-The Anthropic adapter sends system text blocks, messages, tools, and streaming;
-it does not implement OAuth, custom headers, betas, metadata.user_id, thinking
-budgets, server tools, citations, prompt-cache breakpoints, or a non-streaming
-fallback. The OpenAI-compatible adapter uses `max_tokens` and
-`stream_options.include_usage`; it does not send reasoning content back or
-guarantee compatibility with providers that reject `stream_options`. Both
-adapters surface contentless transport events as `Heartbeat` chunks so the idle
-watchdog measures model silence, not socket activity; Anthropic `ping` events
-and OpenAI empty-choice or empty-delta chunks reset it. SSE comment lines are
-consumed by the SSE parser and are not visible to the watchdog.
+Both adapters now cover full wire parity for their respective transports:
+Anthropic (`aox-llm-anthropic`) supports OAuth (`OAuthTokenManager`), AWS Bedrock
+SigV4 + EventStream, Google Vertex AI `:streamRawPredict`, thinking budgets with
+appended `ReasoningSignatureDelta` chunks, `redacted_thinking`, server tool
+blocks, `pause_turn -> FinishReason::PauseTurn`, and `CachePolicy` beta headers
+(`extended-cache-ttl-2025-04-11` / global scope); OpenAI-compatible
+(`aox-llm-openai`) supports `reasoning_content` history serialization for
+DeepSeek tool turns, `"{}"` zero-argument tool materialization, model-gated
+`max_completion_tokens`/`stream_options`, and `529 -> Overloaded`. Both emit
+`StreamChunk::Heartbeat` on SSE `:` comment lines, apply per-chunk read
+timeouts rather than total stream-lifetime timeouts, treat premature SSE EOF
+(`StreamClosed`) and truncated SSE JSON frames as `Retryable`, and report
+`AdapterTelemetryEvent`s through `LlmTelemetryObserver`.
 
-Reason: P3 targets a usable, testable baseline for the two wire protocols.
-Unsupported advanced fields are additive future work, not silently emulated.
+Intentional divergence (`aox-prompt`): `PromptBuilder` keeps a single
+`cache_boundary` split (`Stable`/`Dynamic` system prefix plus message-level
+breakpoint) instead of Claude Code's per-block/multi-TTL system-prompt rewrite.
+
+Reason: single `cache_boundary` splitting keeps prompt prefix digests simple and
+deterministic while preserving provider prompt caching across turns.
 
 ## D-12 Streaming UI is transient
 
@@ -163,50 +179,33 @@ records, compaction errors, request header parameters, approval
 reasons/previews, approval decision rules, and custom plugin payloads.
 
 Reason: CC stores its transcripts raw and redacts debug/telemetry output, not
-the conversation. Share/export redaction, at-rest encryption, and a secret
-scanner for explicit exports remain future work; the local session directory is
-the trust boundary.
+the conversation. Separately, in `aox-credentials`, Windows encrypts the local
+`AOXCRED1` (`credentials.bin`) document with user-scoped DPAPI, whereas
+non-Windows hosts intentionally store `AOXCRED1` in an owner-only `0o600` file
+(rejecting symlinks and verifying `0o600` before `fs::read`) rather than
+integrating OS-specific Keychain/libsecret daemons; `SecretString` zeroizes on
+drop, and project `.env` loading is gated on explicit workspace trust.
 
-## D-14 P4 uses a pragmatic client protocol
+## D-14 TUI uses direct `CoreHandle` calls alongside aligned `aox-ui` contracts
 
-The P4 TUI consumes a full `ConversationView` (messages, tool cards, pending
-approval, usage, recovery) and per-delta `CoreEvent::Stream` deltas. It does not implement
-the full client protocol studied in the references: revisioned Arc-backed
-snapshots, a FIFO approval queue with 1-of-N, coalesced `StreamingView` frames
-with attempt ids, `derive_transcript` row keys, async session workers,
-read-only open, or a full error-details protocol; F2-10 adds a local read-only
-overlay (F6) over the current notice. The approval modal appears
-immediately rather than after a 750 ms typing-idle gate, and duplicate
-approval responses return `NoPendingApproval` rather than an idempotent result.
+`aox-tui` keeps direct `CoreHandle` interactions (consuming `ConversationView`,
+`CoreEvent::Stream` deltas, and `ProjectionSnapshot`) rather than rewriting the
+TUI onto `UiController::dispatch`, while `aox-ui` keeps shared controller/model
+contracts aligned (including `UiIntent::CancelTurn` passing `keep_inbox = false`
+to match `App::cancel_turn` and `aox-sdk`). Implemented runtime/UX alignment
+covers `ui.approval_arming_ms` with per-`approval.id` arming reset, `spawn_blocking`
+for file/notebook/PDF tools and async `@mention` caching, expandable tool cards
+and diffs, modal `HitRegion`s with `mouse_down` gating, `Surface::Help` composer
+focus/dismissal, `/plan` policy refusal checks, `SkillTurn` rules + `prompt.fork`,
+`Shift+Tab` mode cycling, `/tasks` inspection/steering/`recent_tools`, and
+`aox-i18n` Fluent localization (`en-US` / `zh-CN`).
 
-The composer keeps submitted-input history on Ctrl+P/N instead of deriving
-history from transcript user prompts, wraps at grapheme boundaries rather than
-word boundaries so the hardware cursor mapping stays exact, and does not
-implement atomic large-paste tokens or a steer gesture. Built-in filesystem tools run synchronously on
-the core's current-thread runtime; a large `grep`/`glob` walk can therefore
-delay the unbounded shutdown join and quit until it returns. Moving tool bodies
-to `spawn_blocking` remains future work. The command palette is Ctrl+K because Ctrl+P/N
-remain history. Session listing, fork, and prune run synchronously through
-`aox-api`; fork copies the model-visible surface at the last ended turn without
-carrying usage, or copies the visible prefix and closes unresolved calls with
-an `ABORTED` result when no turn has ended; a source with a torn tail is
-refused rather than silently truncated. Shell deny/ask rules normalize quoting,
-environment prefixes and flags, common wrappers, and command substitutions
-before matching, but this is not a complete shell parser; the OS sandbox (P7)
-remains the enforcement boundary. Prune applies exactly the previewed
-session ids, skipping locked and already-missing ids, so sessions created after
-the preview are untouched. Tool diffs are prefix/suffix line hunks
-without line numbers, and cards are not expandable. Settings are read-only apart
-from the locale switch, `NO_COLOR`/themes are not implemented, the 100-column
-sidebar is absent, terminals below 80x24 are not given a dedicated minimum-size
-notice, quitting is immediate (there is no confirm-quit overlay), and the
-locale switch is process-local rather than persisted.
+AOX still omits DSH's revisioned `StreamingView` frame coalescing,
+`derive_transcript` row keys, and a confirm-quit overlay.
 
-Reason: P4 delivers the product loop and reference-observable safety/behavior
-(deny-first approval, exactly one audited decision, session rules, recovery,
-keyboard-only picker, immediate locale switch) without a premature rewrite of
-the API before the P6 GUI needs the same view models. The full protocol v2 and
-row-level transcript projection remain future work.
+Reason: keeps the responsive ratatui TUI and shared `aox-ui` headless state
+models consistent without forcing an unrequested full TUI rewrite onto
+`UiController::dispatch`.
 
 ## D-15 Project instructions require an explicit workspace trust grant
 
@@ -243,46 +242,52 @@ machine-level instructions from entering the prompt, at the cost of not loading
 truncated at 40,000 characters and each chain at 65,536 UTF-8 bytes, dropping
 broader files before truncating the most specific one.
 
-## D-17 Memory is durable context plus a deterministic session projection
+## D-17 Memory uses deterministic TF-IDF recall and extractive session digests
 
 Instructions, rules, the memory index, and recalled memory are durable user-role
 `MessageSource::Plugin` messages in the session log, never system-prompt text.
 The core dedupes them by source and exact text and re-injects a missing snapshot
-after compaction. Project memory uses `.aox/memory/MEMORY.md` as an index and
-topic files with `name`/`description`/`type` frontmatter; recall is lexical
-(ASCII terms plus CJK bigrams), returning at most five files, 4,000 bytes each,
-20,000 bytes per injection, sorted by score then relative path. Writes inside a
-canonical `.aox/memory` root are auto-allowed for `.md` files after a heuristic
-secret scan; other writes follow normal policy.
+after compaction. `MemoryStore` (`aox-memory`) merges managed, user, and
+trust-gated project `.aox/memory` roots with symlink containment; recall
+(`recall_excluding`) uses deterministic TF-IDF/IDF lexical scoring (ASCII terms
+plus CJK bigrams), metadata/freshness weighting, level precedence, and
+already-surfaced exclusion, returning at most five files, 4,000 bytes each,
+20,000 bytes per injection. Writes inside a canonical `.aox/memory` root are
+auto-allowed for `.md` files after a heuristic secret scan.
 
-Session memory is a deterministic ten-section digest of the session log written
-to `<session_dir>/memory/summary.md`, with caps, per-section redaction, atomic
-replacement, digest-based skip, and an ignorable `session_memory_updated`
-Custom event recording coverage. It is derived state, not a second message store,
-and it does not feed compaction in P5. Claude Code uses an LLM-maintained
-session-memory file and a Sonnet selector for cross-session memories; AOX avoids
-both to keep retrieval reproducible and the log authoritative.
+Session memory is a deterministic ten-section extractive digest of the session
+log written atomically to `<session_dir>/memory/summary.md` with coverage and
+digest markers, per-section redaction, and an ignorable `session_memory_updated`
+event. Both manual `/compact` and automatic compaction (`prefer_session_memory =
+true`) use a fresh session-memory digest before falling back to an LLM summary.
+Claude Code uses an LLM-maintained session-memory file and a Sonnet selector
+(`findRelevantMemories`) for recall; AOX keeps lexical recall and extractive
+digests to guarantee deterministic, zero-cost, offline-testable retrieval while
+preserving the `MemoryProvider` trait seam for embedders.
 
-## D-18 Subagents are one-shot, read-only, and in-process
+## D-18 Subagents use isolated child logs, presets, team approvals, and inbox steering
 
-`task` spawns a fresh in-process child with its own JSONL session, the parent id,
-origin `subagent`, depth+1, and only read/search/todo tools. The child has no
-`task`, file-mutation, or shell tool, no approval gate, and no inherited parent
-conversation; asks fail closed. Limits are depth 1 and eight active children,
-and child work runs on a dedicated multi-worker Tokio runtime so blocking tools
-cannot stall the parent current-thread runtime. `wait=true` returns the child's
-final text, usage, and stop reason as a tool result; `wait=false` delivers one
-deterministic Plugin user-role notification that the core runs at a turn
-boundary. Children are hidden from the session picker, skipped by prune, and
-refused as root sessions. Parent usage accounting excludes descendant tokens.
+`aox-subagent` spawns in-process children with their own JSONL session
+(`SessionOrigin::Subagent`), parent id, `DEFAULT_MAX_DEPTH = 2`,
+`DEFAULT_CHILD_STEPS = 50` (`MAX_PRESET_STEPS = 200`), and `DEFAULT_MAX_ACTIVE =
+8` on a dedicated multi-worker Tokio runtime. Built-in presets include
+`explore`, `review`, `plan`, `coordinator`, and read+write+shell
+`general-purpose`, plus `model`, `cwd`, and `isolation: "worktree"` options on
+`TaskTool`, alongside `list_agents`, `wait_agent` (notify-based, cancellable),
+`interrupt_agent`, and `send_message` (which supports steering `Running`
+children and resuming idle children). Child agents drain `Agent::inbox()` at
+each step boundary so `TeamHandle` wakeups and nested background notices deliver
+mid-turn, escalate `Ask` decisions non-blockingly through `TeamHandle` /
+`CoreApprovalGate` -> parent `ApprovalProjection` (and questions via
+`CoreChildQuestionGate`), preserve partial output on `SubagentLimit`,
+deduplicate notices via `(child_id, run_seq)`, and emit real-time
+`CoreEvent::Subagent` lifecycle events.
 
-Task stop/output and the TUI task panel are implemented: `F5` lists live and
-recent tasks, shows the selected output, and stops a running child. Deferred:
-fork/continuable children, send-message, cold resume, worktrees, remote
-providers, agent teams, per-agent model/prompt profiles, child recall or session
-memory, and notification crash recovery. A crashed parent therefore does not reconstruct a missing notice until a
-future implementation adds recovery. Shutdown cancels and joins children with a
-five-second bound; a torn child tail is closed by JSONL recovery on next open.
+Intentional divergences: child transcripts stay isolated in child JSONL files
+(the parent model receives only bounded settlement notices), `AcpSubagentProvider`
+remains flat/capability-restricted, and `TeamHandle` coordinates tasks and
+mailboxes through a file-locked `team.json` + `team.journal.jsonl` sidecar
+rather than tmux/iTerm2 teammate panes.
 
 ## D-19 Session origin is additive and selects visibility
 
@@ -295,34 +300,29 @@ identified by `delegation_depth > 0` when deciding whether a session may be
 opened as a root. This is a small product divergence from treating every JSONL
 session as an equal top-level entry.
 
-## D-20 Windows shell uses a partial restricted-token write sandbox
+## D-20 Windows shell uses `pwsh` preference, `--temp`, streaming pipes, and restricted-token confinement
 
-On Windows, `shell` runs through the separate `aox-sandbox-win` helper under a
-write-restricted token. The helper derives a deterministic write SID from the
-canonical workspace and a per-run temp SID, grants them inheritable write access
-on the workspace and private temp directory, denies the world SID the ambient
-`FILE_DELETE_CHILD` right, and owns the child tree with a kill-on-close Job
-Object. The temp directory must be disjoint from the workspace, and the token
-default DACL names only the per-run temp SID so objects created by the child do
-not acquire the workspace capability. The shell itself runs through PowerShell,
-because the helper passes the exact argv without `cmd /C` quoting rules.
+On Windows, `ShellTool` resolves `pwsh.exe` (PowerShell 7) before falling back
+to System32 `powershell.exe` and runs confined commands through `aox-sandbox-win`
+under a write-restricted token. `WindowsSandbox::confine` passes an explicit
+non-workspace `--temp <dir>` (avoiding workspace `TEMP`/`TMP` overrides such as
+`.cargo/config.toml`), and `aox-sandbox-win` supports both `pwsh.exe` and
+`powershell.exe`, creates a writable private `--temp` directory even in
+`ReadOnly` mode, validates `cwd` across `workspace` and all `--root` paths,
+serializes ACL mutations with per-path `LockFileEx` (checking `INHERIT_ONLY_ACE`
+and avoiding `.aox/` creation in non-AOX workspaces), uses aligned Win32 buffers
+with RAII handle/SID guards, owns the process tree with a kill-on-close Job
+Object, and forwards stdout/stderr pipes in streaming chunks (`forward_pipe`)
+instead of buffering full output in RAM.
 
-This is a partial boundary. The helper applies a Low no-write-up mandatory
-label to each granted root and adds a standing owner `WRITE_OWNER` ACE when the
-workspace DACL does not already grant it. It lowers the restricted token to Low
-only when a probe token can open the workspace; a workspace below a parent that
-blocks low-integrity traversal keeps the token at medium integrity, where the
-write restriction and protected-path denies still apply. Reads and network
-access are not confined, and a standing workspace ACL grant remains after the
-helper exits. The sandbox runs as the same user, so a workspace ACL that
-grants the user delete still lets the child exercise that right; the
-protected-path deny closes the capability-SID path, not the user's own path.
-The provider reports `Partial` enforcement. This differs from the
-reference, which requires a caller-owned root that already grants `WRITE_OWNER`
-and has no medium fallback. Claude Code and DSH use
-platform-specific runners with stronger read/network policy; AOX defers those to
-the Linux/macOS backends. `crates/aox-sandbox-win` is the only crate allowed to
-use `unsafe`; every other crate still forbids it.
+This remains a partial boundary (`Partial` enforcement). The helper applies a
+Low no-write-up mandatory label to granted roots and lowers the token to Low
+only when a Low probe can open the workspace and every `--root`; otherwise it
+keeps medium integrity with the write restriction and protected-path denies.
+Reads and network access remain unconfined (and requests for `ReadPolicy::Workspace`
+or `NetworkPolicy::Deny` fail closed); non-Windows platforms remain fail-closed
+(`UnavailableSandbox`) for confined modes. `crates/aox-sandbox-win` is the only
+crate allowed to use `unsafe`; every other crate enforces `#![forbid(unsafe_code)]`.
 
 ## D-21 P7 reduces ambient authority beyond the reference defaults
 
@@ -3537,3 +3537,282 @@ profiles data-only and the Rust patch registry closed, but exposes the same
 selection/ordering freedom over the already-authorized set, with fail-closed
 validation instead of warn-and-skip. There are no bundle packages, config
 expressions, groups/includes, or live recomposition.
+
+## D-119 Job, team, and schedule lifecycle log events (2026-12-04)
+
+- Job, team, and schedule observers write custom lifecycle records (`aox.job`,
+  `aox.team`, `aox.schedule`) directly to the session JSONL log instead of
+  maintaining a separate timeline database. `LifecycleProjection` folds those
+  records into a bounded 128-entry timeline exposed via
+  `CoreHandle::lifecycle_timeline()` and rendered in the TUI Activity modal's
+  `Timeline` tab.
+- Unlike DSH's multi-stream UI trajectory timeline, AOX keeps a single session
+  log as the only mutable store and derives a uniform read-only projection from
+  `SessionEventData::Custom` entries.
+
+Reason: preserve single-store session replay across restarts while giving both
+programmatic callers and the ratatui TUI unified operational visibility.
+
+## D-120 Durable team journal, write scopes, and mailbox wake (2026-12-04)
+
+- Shared team boards under `team.json` now write append-only
+  `BoardJournalRecord` deltas to a sibling `team.journal.jsonl` file and
+  catch up or reconstruct the board on open when `team.json` is absent or behind
+  the journal sequence. `TeamHandle::replay_journal` projects any journal path
+  directly without mutating live handles.
+- Tasks support workspace-relative `write_scopes`, active-task overlap warnings
+  in `BoardProjection`, lead `reassign`, and owner/lead `edit` and `reopen`
+  actions. `MailboxWake` notifies matching parent (`Command::Notice`) or
+  child (`Weak<Mutex<Inbox>>`) recipients when `team.send` delivers a message.
+- Divergences from `claude-code` teammate mailboxes and `deepseek-harness`
+  `@deepseek-ai/dsh-agent-team`: AOX retains a single file-locked JSON snapshot
+  paired with its append-only delta journal rather than splitting per-agent JSON
+  inboxes under `~/.claude/teams`, and wakes in-process parent/subagent inboxes
+  synchronously rather than spawning tmux/iTerm2 teammate processes.
+
+Reason: allow multi-handle crash recovery, conflict visibility, and idle
+parent/worker wakeups without adding OS-specific terminal backends.
+
+## D-121 Notebook edit/read and PDF document block path (2026-12-04)
+
+- `ContentBlock::Document` carries base64-encoded PDF payloads (up to 4 MiB)
+  for native Anthropic `{"type": "document", "source": ...}` requests, falls
+  back to `[document: ...]` text summaries on OpenAI-compatible adapters,
+  participates in media slot estimation and `MediaTooLarge` stripping, and lets
+  `PdfReadTool` inspect image-only `%PDF-` files that lack extractable text.
+- `NotebookReadTool` tracks reads via `crate::record_read`, resolves cells by
+  explicit `cell_id`, and extracts `image/png`/`image/jpeg` cell outputs;
+  `NotebookEditTool` adds structured `replace`/`insert`/`delete` operations by
+  `cell_id` or `cell_index` (instead of whole-notebook string replacement) while
+  preserving `nbformat >= 4` / `nbformat_minor` metadata and tracking read/write
+  staleness.
+- Divergence from `claude-code`: AOX relies on native Anthropic document blocks
+  and extracted text rather than shelling out to external PDF rasterizers for
+  page-by-page PNG rendering.
+
+Reason: support visual PDFs and structured Jupyter notebook workflows cleanly
+inside AOX's single-binary Rust tool runtime without new host binary deps.
+
+## D-122 Managed job journal, purge, and kill semantics (2026-12-04)
+
+- Background shell/monitor jobs persist lifecycle records (`aox.job`) into the
+  session JSONL log and maintain a bounded on-disk job journal for crash-safe
+  reload and `purge`/`kill` transitions (`crates/aox-jobs`).
+- Unlike `claude-code`'s in-memory `TaskState` map and `deepseek-harness` SQLite
+  job rows, AOX keeps job state single-owner per workspace directory without an
+  embedded database.
+
+Reason: keep job state recoverable across restarts without introducing SQLite.
+
+## D-123 Durable delegation policy, nested recovery, and preset intersection (2026-12-04)
+
+- Parent sessions persist delegation-policy and active preset constraints in the
+  session log so resume enforces `allowed_agent_presets` and depth bounds rather
+  than falling back to launch defaults (`crates/aox-subagent`, `crates/aox-api`).
+- Nested child agents emit live progress notices, recover incomplete runs, and
+  derive effective skills/hooks/prompt sections as strict intersections with
+  their parent capability envelope (`crates/aox-api/src/subagents.rs`).
+
+Reason: prevent privilege amplification at depth >= 2 on resume or nested spawn.
+
+## D-124 Schedule passive inspection, lock takeover, and fault harnesses (2026-12-04)
+
+- `aox-schedule` exposes passive read inspection when read-only or locked by an
+  active owner and records explicit takeover metadata when reclaiming a stale
+  owner lock.
+- Deterministic chaos/fault-injection tests (`crates/aox-api/tests/fault_matrix.rs`)
+  exercise torn schedules, unwritable team journals, and crash-mid-tool recovery.
+
+Reason: match CC/DSH schedule durability without background daemon coordination.
+
+## D-125 Turn-scoped skill overrides and fork child isolation (2026-12-04)
+
+- Active skill `allowed-tools` and `model`/`effort` overrides are tracked per
+  turn and expire at `TurnEnd` rather than leaking into subsequent turns, while
+  `context: fork` skills pass their declared tools/model strictly to the forked
+  child (`crates/aox-skills`, `crates/aox-agent`, `crates/aox-api`).
+
+Reason: avoid mutating parent turn state during forked or single-turn skills.
+
+## D-126 Managed HTTP-hook allowlists and Stop decision enforcement (2026-12-04)
+
+- `aox-hooks` enforces managed policy allowlists for HTTP hook URLs/hosts and
+  forwarded environment keys, preserving SSRF address-pinning guards.
+- Recorded `Stop`/`SubagentStop` hook verdicts (`block`, `preventContinuation`)
+  take precedence at no-tool completion boundaries, matching CC hook semantics.
+
+Reason: allow strict enterprise HTTP-hook governance alongside pinned DNS checks.
+
+## D-127 MCP sampling consent, accounting, and live roots (2026-12-04)
+
+- `aox-mcp` implements `sampling/createMessage` gated behind an explicit human
+  consent prompt, model/token bounds, and turn token accounting instead of auto-
+  answering server sampling requests, and emits `notifications/roots/list_changed`
+  when workspace roots update (`crates/aox-api/src/mcp.rs`).
+
+Reason: allow interactive sampling workflows safely without giving MCP servers
+unbounded model spend or silent workspace discovery.
+
+## D-128 Ed25519 plugin signatures and remote marketplace index (2026-12-04)
+
+- `aox-plugin` and `aox-config` verify detached Ed25519 manifest signatures
+  (`publisher_key`, `signature`) against `trusted_keys`/`allowed_publishers` and
+  `require_signature`, and support SSRF-/size-bounded `http://`/`https://`
+  marketplace indexes alongside local/file catalogs (`crates/aox-plugin/src/market.rs`).
+- Divergence from `claude-code` / `deepseek-harness`: AOX verifies detached
+  hex/base64 Ed25519 signatures over canonical manifest JSON and rejects private/
+  non-HTTPS remote market URLs unless explicitly opted in.
+
+Reason: support verifiable third-party marketplace distribution without running
+external package managers or unsigned install scripts.
+
+## D-129 RuntimeProviders and TelemetryProvider composition seams (2026-12-04)
+
+- `RuntimeProviders` exposes typed trait slots (`SandboxProvider`,
+  `CompactionProvider`, `MemoryProvider`, `PromptProvider`, `WorkspaceProvider`,
+  `TelemetryProvider`, plus optional `adapter`, `policy`, `tools`, `approval`,
+  `session`, `subagent`, `presenter`) via `RuntimeBuilder` (`crates/aox-api/src/runtime.rs`).
+- Unlike `deepseek-harness`'s runtime Cordis plugin graph, AOX keeps assembly
+  static, typed, and `#![forbid(unsafe_code)]`.
+
+Reason: preserve embeddability for host integrations and tests with a single
+immutable assembly boundary.
+
+## D-130 Explicit bypass-permission acknowledgement across all entry points (2026-12-04)
+
+- Entering `BypassPermissions` via config, `CoreHandle::try_set_permission_mode`,
+  SDK (`initialize`/`session/resume`), ACP (`session/new`/`load`/`set_mode`),
+  TUI double confirmation, or session resume requires explicit acknowledgement
+  (`permissions.bypass.acknowledged`, `AOX_ALLOW_BYPASS`, or RPC
+  `bypassAcknowledged`/`allowDangerouslySkipPermissions`), downgrading
+  unacknowledged sessions safely to `Default` (`crates/aox-api`, `crates/aox-sdk`,
+  `crates/aox-acp`, `crates/aox-config`).
+
+Reason: prevent config poisoning or stale session logs from silently bypassing
+approval prompts.
+
+## D-131 OAuth refresh, AWS Bedrock SigV4, and Google Vertex AI (2026-12-04)
+
+- `aox-llm-anthropic` supports `AnthropicAuth::Bearer` backed by single-flight
+  `OAuthTokenManager` token refresh and 401 refresh-retry, `AnthropicAuth::Bedrock`
+  using AWS SigV4 HMAC-SHA256 signing (`aws-lc-rs`) and binary AWS EventStream
+  decoding, and `AnthropicAuth::Vertex` using `:streamRawPredict` endpoints with
+  literal `@` model preservation (`crates/aox-llm-anthropic/src/{oauth.rs,cloud.rs}`).
+- Divergences from `claude-code`: AOX implements SigV4 signing and progressive
+  EventStream decoding directly in pure Rust (`#![forbid(unsafe_code)]`) without
+  pulling in the heavyweight AWS SDK crate tree, and reads credentials from
+  `aox-credentials` / env profiles rather than an OS browser flow alone.
+
+Reason: keep the single binary compact and zero-unsafe while supporting all
+three Anthropic deployment transports.
+
+## D-132 Compaction prefix/budget fidelity, memory recall, and observability depth (2026-12-04)
+
+- Compaction groups rows by assistant `MessageId` API rounds, captures
+  `pre_prune_rows` via `aox_session::assemble_rows` before `ToolResultPruned`
+  runs so summarization shares a byte-identical prefix with the prior turn, and
+  invalidates `read_file` unchanged-window markers on compaction (`aox-compact`,
+  `aox-agent`, `aox-tools-builtin`).
+- `enforce_result_budget` budgets each `(turn, step)` tool-result group
+  independently and skips `read_file` outputs via `plan_batch_filtered`.
+- `CacheBreakTracker` attributes fine-grained tool additions/removals/schema
+  diffs, stable system-prefix digests/boundaries, model/provider/effort/param
+  changes, and `cache_read_input_tokens` drops (`ttl_or_prefix_eviction`).
+- `MemoryStore` applies trust-gated project roots (keeping managed/user roots
+  when untrusted), symlink containment, TF-IDF/IDF term/metadata/freshness
+  ranking, and excludes already-surfaced paths per conversation (`aox-memory`).
+- `Metrics` / `TraceSink` / `OtlpTelemetry` / `SessionQuery` / `PolicyAuditProjection`
+  complete D1/D3/D4/D5/D6/D8: `llm_timing` (`ttft_ms`, `decode_ms`) + per-tool/
+  turn-outcome counters; off-runtime `OtlpConfig` worker + retry + redaction;
+  time/provider/title/tool/origin/error `SessionQuery` filters + SDK wiring;
+  opt-in `AOX_LOG_REQUESTS` request/compaction envelopes alongside
+  content-addressed `request_system`; `(call_id, turn, step, source)` identity
+  on `PolicyDecided` and a 128-entry `PolicyAuditProjection` ledger; and
+  metadata-only `llm.step`, `tool.call`, and `compaction` trace spans.
+
+Reason: achieve full semantic parity with `claude-code` / `deepseek-harness`
+prompt caching, context budgets, memory ranking, and observability while keeping
+the session JSONL log as the single source of truth.
+
+## D-133 Runtime healing for provider content limits, Windows paths, and host questions (2026-12-05)
+
+- A provider route that rejects a content block type (`document`, `image`,
+  `thinking`) with an `invalid_request_error` is retried once with that block
+  degraded to text; the learned limit is recorded as a durable `content_limit`
+  event and restored on session reopen so a poisoned history never replays the
+  same 400 (`crates/aox-agent`). This covers Anthropic-compatible gateways that
+  route to providers without document support; first-party Anthropic keeps
+  sending documents.
+- Windows verbatim paths from `canonicalize` (`\?\C:\...`) are accepted by the
+  path policy and stripped at the model-visible boundary (turn cwd, prompt,
+  working-directory notice, context snapshot). Durable session headers and
+  ACP/SDK `cwd` responses keep their canonical spelling.
+- Question-dependent tools (`ask_user`, `exit_plan_mode`) are advertised only
+  when the host supplied an answerer. The SDK passes `userQuestions` through a
+  `RuntimeBuilder::with_questions` seam; an SDK session without question
+  handling no longer offers plan review or asks into a void.
+- Read-only builtins (`read_pdf`, `read_notebook`, `present`, `memory_recall`)
+  join the default allowlist and the read-only classifier category. An
+  env-only `Remove-Item Env:...` is not classified as a destructive filesystem
+  command.
+- The Windows sandbox helper is discovered next to the executable, in its
+  parent, and in sibling cargo `target/{debug,release}` directories so a GUI
+  built into its own target directory still finds `aox-sandbox-win.exe`.
+- Subagent result notifications report tokens processed as uncached input,
+  cache read, cache write, and output instead of a single total that makes
+  cache re-reads look like new consumption.
+
+Reason: a provider-level content rejection and a missing helper must not turn
+into a permanently failing session or silently unusable shell, and hosts must
+not advertise interaction tools they cannot answer.
+
+## D-134 Adversarial-audit hardening (2026-12-05)
+
+- OpenAI-compatible history replays `reasoning_content` only when the producing
+  message came from the same provider and model and that model is a DeepSeek
+  reasoning model; cross-route or non-DeepSeek history drops the field. This
+  mirrors pi-ai's same-model signature gate while keeping DeepSeek thinking
+  tool turns valid (`crates/aox-llm-openai`).
+- Anthropic thinking follows the model: Claude 4.6+/5.x/Fable routes send
+  `thinking: {type: adaptive}`, known pre-4.6 Claude routes keep
+  `enabled + budget_tokens`, and non-Claude gateway routes send no thinking
+  block (`crates/aox-llm-anthropic`).
+- Provider document failures (page limit, invalid/password-protected PDF,
+  document size) degrade the document like an unsupported block; media-size
+  classification includes PDF/document so the existing media-offload path can
+  strip them.
+- `plain_path` strips `\?\` only for drive-letter paths; verbatim volume,
+  GLOBALROOT, PIPE, and device prefixes are rejected by the path policy instead
+  of being resolved as relative paths. `read_pdf` and `read_notebook` now run
+  through the same `PathPolicy` read check as `read_file`.
+- CR is treated as a compound-command separator everywhere a command is split
+  (policy, rule matching, command base, classifier), closing a PowerShell
+  statement-smuggling path.
+- A sandbox helper inside a workspace-write root is refused: the helper runs
+  with the parent token, so a model-writable helper is a privilege boundary.
+  Developers must point `AOX_SANDBOX_WIN` at an install outside the workspace
+  or use `danger_full_access` deliberately.
+- A foreground shell call falls back to direct execution when the background
+  job budget refuses registration, instead of failing every foreground command
+  once ten jobs are live.
+- Child-agent, MCP elicitation, and MCP sampling questions share a projected
+  question gate: it inserts into `QuestionProjection`, publishes `Projections`
+  and a `CoreEvent::Question`, and therefore becomes answerable through
+  `CoreHandle::respond_question` and every frontend (TUI, SDK, ACP, GUI).
+- Images rejected by the route's capability model are degraded before
+  dispatch and recorded as a durable content limit, matching the provider-400
+  recovery path.
+
+Reason: close the remaining persistent-400, path-escape, command-smuggling,
+and unreachable-consent paths found by the independent adversarial audit.
+
+## D-135 Fusion deep audit and parity hardening (2026-12-06)
+
+- **Session data plane, compaction, and attachments (`aox-session`, `aox-session-jsonl`, `aox-compact`, `aox-prompt`, `aox-agent`, `aox-api`)**: `SurfaceCache::sync` tracks `last_seq` watermarks and `rebuild_generation` so out-of-order or replaced events rebuild cleanly (`Assembler` validates row boundaries). Synthetic missing-tool-result repairs carry `.with_error(true)`. Compaction slices rows by sequence boundary, clamps `max_output_tokens` to route limits, passes provider kind into media accounting (`excess_media` FIFO order, accurate `File`/`Document`/`ToolCall` estimates), excludes budget-omitted items from `RenderedContextSnapshot`, and enforces `SUMMARY_SYSTEM` with empty tool schemas and zero-tool-use rules. `SessionView` inserts out-of-order events monotonically, and `SessionQuery` defaults `limit == 0` to `20`.
+- **Windows sandbox, PowerShell 5.1 semantics, file/search tools, and jobs (`aox-types`, `aox-sandbox`, `aox-jobs`, `aox-tools`, `aox-tools-builtin`)**: Separated typed `ErrorCode::SandboxDenied` and `ErrorCode::SandboxRunnerFailure` with Low-IL `S-1-15-2-*` diagnostics and `ensure_install_outside_roots` checks over additional roots and canonical helper paths. Windows shell wrapping uses a three-branch `$LASTEXITCODE`-first wrapper preserving external executable exit codes (plus `findstr`/`robocopy` nuances), supports partial output recovery on timeout/cancel via `JobControl::start_foreground`, caps file edits at 16 MiB, tracks merged paginated `read_file` ranges, and runs `ListDir`/`Grep` via cancellable `spawn_blocking`.
+- **Policy, hooks, and skills (`aox-policy`, `aox-hooks`, `aox-skills`, `aox-agent`, `aox-api`)**: Shell wildcard `Allow` rules fail closed across compound separators, while `Deny`/`Ask` strip redirections to match `restricted_shell_rules`. `Policy::shared_rules()` serves as the single live rule authority across `Agent` and `CoreHandle`; `PendingTool.hook_ask_reason` preserves `PreToolUse` `ask` decisions across sibling rule refreshes; conditional rules trigger on both `file_path` and `path` under atomic `project_trusted`; and `HookRegistry` supports `hookSpecificOutput.permissionDecision` and object-form `decision`.
+- **Subagents and team control plane (`aox-team`, `aox-subagent`, `aox-api`, `aox-sdk`)**: `TeamHandle::edit` restricts `write_scopes` modifications to the team lead (`parent`), `TeamWriteScopeGuard` guards `edit_notebook` too, all delegated child approvals route through `"parent"` with synchronous `CoreApprovalGate` registration, per-child `ProviderSkillForker` preserves preset/depth caps, inactivity-resettable child timeouts apply a 6x hard cap, and early `Command::Shutdown` / panic exits invoke `shutdown_provider`.
+- **Runtime, schedule, MCP, LSP, and Anthropic (`aox-api`, `aox-schedule`, `aox-mcp`, `aox-lsp`, `aox-llm-anthropic`)**: `CatalogAdapter` rebuilds live on `reload_catalog` and credential mutations; `revoke_workspace_trust` clears session project trust/rules immediately; resumed sessions reload workspace-scoped `.aox/config.toml`; and non-read-only file-backed sessions share a reference-counted in-process `ScheduleService` lease (`SharedScheduleDelivery`) instead of tripping single-process store locks. `CronSpec` parses steps in `i32`, `ScheduleService` honors `retry_ms` single delivery retries, `RRuleSpec` expands `MONTHLY`/`YEARLY` ordinal `BYDAY` + `BYMONTH`, MCP `HttpTransport` surfaces empty POST-SSE EOFs as `Closed`, `McpClient` cleans up failed handshakes, `McpManager` supervises dynamically added servers and auto-reconnects disconnects with backoff, LSP subprocesses filter secret-shaped env vars, and `AnthropicAdapter` emits `output_config.effort` on adaptive thinking plus SHA-256 `thinking_digest` `replay_state` and typed Bedrock `:exception-type` mapping.
+- **ACP, SDK, and agent loop (`aox-acp`, `aox-sdk`, `aox-agent`, `aox-api`)**: `session/load` replays prior messages/cards as `session/update`s before returning; `configOptions` includes `type: "select"` alongside backward-compatible `set_config_option` fields; `prompt_blocks` supports embedded `"resource"` blocks; `PlanReview`/`Approval` questions fall back to `session/request_permission` when `session/request_user_question` fails; `session/list` filters by explicit `cwd`; `usage_update` tracks latest step occupancy; and both ACP and SDK reconcile/replay on broadcast lag. SDK `session/query` reads strictly after the submitted `message.id` and accepts `allowed_always`/`allow_always`; `Agent` gates `Stop`/`SubagentStop` on `Completed`, clears skill turn rules via RAII drop guard, resets `compaction_failures` per turn, passes active route metadata to `prompt_facts`, and supports cancellable manual compaction.
+
+Reason: close audit gaps across all core subsystems while keeping Windows PowerShell 5.1 ergonomics, single-log JSONL truth, and backward-compatible ACP/SDK wire contracts.

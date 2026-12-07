@@ -17,10 +17,24 @@ const TOKEN_BUCKETS: &[(&str, u64)] = &[
     ("128k+", u64::MAX),
 ];
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolMetric {
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub failures: u64,
+    #[serde(default)]
+    pub total_ms: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MetricsView {
     pub turns_started: u64,
     pub turns_completed: u64,
+    #[serde(default)]
+    pub turns_failed: u64,
+    #[serde(default)]
+    pub turns_aborted: u64,
     pub steps: u64,
     pub tool_calls: u64,
     pub tool_failures: u64,
@@ -87,6 +101,24 @@ pub struct MetricsView {
     /// Latest usage split into input/output/cache buckets.
     #[serde(default)]
     pub context_breakdown: BTreeMap<String, u64>,
+    /// Cumulative time-to-first-token across timed LLM steps.
+    #[serde(default)]
+    pub ttft_ms: u64,
+    /// Number of LLM steps that recorded TTFT/decode timing.
+    #[serde(default)]
+    pub ttft_samples: u64,
+    /// Time-to-first-token of the most recent timed LLM step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ttft_ms: Option<u64>,
+    /// Cumulative stream decode duration (`total_ms - ttft_ms`).
+    #[serde(default)]
+    pub decode_ms: u64,
+    /// Stream decode duration of the most recent timed LLM step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_decode_ms: Option<u64>,
+    /// Per-tool call, failure, and duration counters.
+    #[serde(default)]
+    pub tool_metrics: BTreeMap<String, ToolMetric>,
 }
 
 #[derive(Clone)]
@@ -100,12 +132,14 @@ struct MetricsInner {
     turn_started_at: Option<i64>,
     step_started_at: Option<i64>,
     tool_started_at: BTreeMap<aox_types::ToolCallId, i64>,
+    tool_names: BTreeMap<aox_types::ToolCallId, String>,
     /// Provider-reported prompt pressure at the latest usage sample.
     pressure_tokens: u64,
     /// Estimated tokens added to the model-visible surface so far.
     surface_tokens: u64,
     /// `surface_tokens` when the latest usage sample was taken.
     sampled_surface_tokens: u64,
+    pending_usage: BTreeMap<(aox_types::TurnId, aox_types::StepId), TokenUsage>,
 }
 
 impl Default for Metrics {
@@ -117,9 +151,11 @@ impl Default for Metrics {
                 turn_started_at: None,
                 step_started_at: None,
                 tool_started_at: BTreeMap::new(),
+                tool_names: BTreeMap::new(),
                 pressure_tokens: 0,
                 surface_tokens: 0,
                 sampled_surface_tokens: 0,
+                pending_usage: BTreeMap::new(),
             })),
         }
     }
@@ -152,8 +188,25 @@ impl Metrics {
                 inner.view.turns_started = inner.view.turns_started.saturating_add(1);
                 inner.turn_started_at = Some(event.time);
             }
-            SessionEventData::TurnEnd { .. } => {
+            SessionEventData::TurnEnd { reason, .. } => {
+                let pending = std::mem::take(&mut inner.pending_usage);
+                for (_, usage) in pending {
+                    let price = inner.price;
+                    add_usage(&mut inner.view, price, &usage);
+                }
                 inner.view.turns_completed = inner.view.turns_completed.saturating_add(1);
+                match reason {
+                    aox_session::TurnEndReason::Error { .. }
+                    | aox_session::TurnEndReason::Blocked { .. }
+                    | aox_session::TurnEndReason::MaxSteps => {
+                        inner.view.turns_failed = inner.view.turns_failed.saturating_add(1);
+                    }
+                    aox_session::TurnEndReason::Aborted { .. }
+                    | aox_session::TurnEndReason::Interrupted => {
+                        inner.view.turns_aborted = inner.view.turns_aborted.saturating_add(1);
+                    }
+                    _ => {}
+                }
                 if let Some(start) = inner.turn_started_at.take() {
                     inner.view.turn_ms = inner
                         .view
@@ -166,21 +219,35 @@ impl Metrics {
                 inner.view.steps = inner.view.steps.saturating_add(1);
                 inner.step_started_at = Some(event.time);
             }
-            SessionEventData::ToolCall { .. } => {
+            SessionEventData::ToolCall { call_id, name, .. } => {
                 inner.view.tool_calls = inner.view.tool_calls.saturating_add(1);
+                inner.tool_names.insert(call_id.clone(), name.clone());
+                let entry = inner.view.tool_metrics.entry(name.clone()).or_default();
+                entry.calls = entry.calls.saturating_add(1);
             }
             SessionEventData::ToolStarted { call_id, .. } => {
                 inner.tool_started_at.insert(call_id.clone(), event.time);
             }
             SessionEventData::ToolResult { result, .. } => {
+                let tool_name = inner.tool_names.remove(&result.call_id);
                 if result.is_error {
                     inner.view.tool_failures = inner.view.tool_failures.saturating_add(1);
                 }
-                if let Some(start) = inner.tool_started_at.remove(&result.call_id) {
-                    inner.view.tool_ms = inner
-                        .view
-                        .tool_ms
-                        .saturating_add(elapsed_ms(start, event.time));
+                let elapsed = inner
+                    .tool_started_at
+                    .remove(&result.call_id)
+                    .map(|start| elapsed_ms(start, event.time));
+                if let Some(duration) = elapsed {
+                    inner.view.tool_ms = inner.view.tool_ms.saturating_add(duration);
+                }
+                if let Some(name) = tool_name {
+                    let entry = inner.view.tool_metrics.entry(name).or_default();
+                    if result.is_error {
+                        entry.failures = entry.failures.saturating_add(1);
+                    }
+                    if let Some(duration) = elapsed {
+                        entry.total_ms = entry.total_ms.saturating_add(duration);
+                    }
                 }
                 let tokens = result
                     .content
@@ -249,7 +316,26 @@ impl Metrics {
                     .saturating_add(aox_compact::estimate_message(message));
                 refresh_context(&mut inner);
             }
-            SessionEventData::AssistantMessage { message, usage, .. } => {
+            SessionEventData::AssistantAttempt { turn, step, stream } => {
+                if let Some(previous) = inner.pending_usage.remove(&(*turn, *step)) {
+                    let price = inner.price;
+                    add_usage(&mut inner.view, price, &previous);
+                }
+                if let Some(usage) = stream.iter().rev().find_map(|record| {
+                    (record.kind == aox_session::StreamRecordKind::Usage)
+                        .then(|| serde_json::from_value::<TokenUsage>(record.data.clone()).ok())
+                        .flatten()
+                }) {
+                    inner.pending_usage.insert((*turn, *step), usage);
+                }
+            }
+            SessionEventData::AssistantMessage {
+                turn,
+                step,
+                message,
+                usage,
+                ..
+            } => {
                 inner.view.provider_reachable = Some(true);
                 if let Some(start) = inner.step_started_at.take() {
                     inner.view.llm_ms = inner
@@ -258,6 +344,7 @@ impl Metrics {
                         .saturating_add(elapsed_ms(start, event.time));
                 }
                 if let Some(usage) = usage {
+                    inner.pending_usage.remove(&(*turn, *step));
                     let price = inner.price;
                     add_usage(&mut inner.view, price, usage);
                     // The prompt pressure excludes this response; sample the
@@ -290,14 +377,68 @@ impl Metrics {
                 inner.surface_tokens = inner.surface_tokens.saturating_add(output);
                 refresh_context(&mut inner);
             }
-            SessionEventData::CompactionSummary { tokens, .. } => {
-                inner.pressure_tokens = *tokens;
+            SessionEventData::CompactionSummary { summary, .. } => {
+                // The summarized span is not the new context: it is replaced
+                // by the summary plus the retained tail and static prompt.
+                // Estimate the summary now; the next usage sample corrects it.
+                let summary_tokens = summary
+                    .iter()
+                    .filter_map(aox_types::ContentBlock::as_text)
+                    .map(|text| (text.chars().count() as u64).saturating_add(3) / 4)
+                    .sum::<u64>();
+                inner.pressure_tokens = summary_tokens.max(1);
                 inner.surface_tokens = 0;
                 inner.sampled_surface_tokens = 0;
+                inner.view.context_breakdown.clear();
                 refresh_context(&mut inner);
             }
-            SessionEventData::CompactionEnd { .. } => {
+            SessionEventData::CompactionEnd { usage, .. } => {
                 inner.view.compactions = inner.view.compactions.saturating_add(1);
+                if let Some(usage) = usage {
+                    let price = inner.price;
+                    add_usage(&mut inner.view, price, usage);
+                }
+            }
+            SessionEventData::Custom { type_name, payload } if type_name == "cache_break" => {
+                if let Some(reason) = payload.get("reason").and_then(serde_json::Value::as_str) {
+                    // The request header and the response can report the same
+                    // break. Count it once, but keep response-only breaks.
+                    if inner.view.last_cache_break.as_deref() != Some(reason) {
+                        inner.view.cache_breaks = inner.view.cache_breaks.saturating_add(1);
+                        *inner
+                            .view
+                            .cache_break_reasons
+                            .entry(reason.to_string())
+                            .or_default() += 1;
+                        inner.view.last_cache_break = Some(reason.to_string());
+                    }
+                }
+            }
+            SessionEventData::Custom { type_name, payload }
+                if type_name == "aox.mcp.sampling"
+                    && payload.get("status").and_then(serde_json::Value::as_str)
+                        == Some("completed") =>
+            {
+                if let Some(usage) = payload
+                    .get("usage")
+                    .and_then(|value| serde_json::from_value::<TokenUsage>(value.clone()).ok())
+                {
+                    let price = inner.price;
+                    add_usage(&mut inner.view, price, &usage);
+                }
+            }
+            SessionEventData::Custom { type_name, payload } if type_name == "llm_timing" => {
+                let ttft = payload.get("ttft_ms").and_then(serde_json::Value::as_u64);
+                let decode = payload.get("decode_ms").and_then(serde_json::Value::as_u64);
+                if let Some(ttft) = ttft {
+                    inner.view.ttft_ms = inner.view.ttft_ms.saturating_add(ttft);
+                    inner.view.ttft_samples = inner.view.ttft_samples.saturating_add(1);
+                    inner.view.last_ttft_ms = Some(ttft);
+                }
+                if let Some(decode) = decode {
+                    inner.view.decode_ms = inner.view.decode_ms.saturating_add(decode);
+                    inner.view.last_decode_ms = Some(decode);
+                }
             }
             _ => {}
         }
@@ -313,6 +454,14 @@ impl Metrics {
         if code == ErrorCode::LlmError {
             inner.view.provider_reachable = Some(false);
         }
+    }
+
+    pub(crate) fn set_provider_reachable(&self, reachable: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .view
+            .provider_reachable = Some(reachable);
     }
 }
 
@@ -352,6 +501,9 @@ fn add_usage(view: &mut MetricsView, price: Option<ModelPrice>, usage: &TokenUsa
     if let Some(price) = price {
         view.cost_usd += price.cost(usage);
         view.cost_known = true;
+    } else {
+        // A usage sample without a price makes the session total incomplete.
+        view.cost_known = false;
     }
     let bucket = token_bucket(usage.total_tokens());
     *view.token_histogram.entry(bucket.to_string()).or_default() += 1;
@@ -438,6 +590,10 @@ mod tests {
                 mode: PermissionMode::Auto,
                 rule: None,
                 signals: Vec::new(),
+                call_id: None,
+                turn: None,
+                step: None,
+                source: None,
             },
         ));
         let view = metrics.view();
@@ -595,5 +751,138 @@ mod tests {
         ));
         assert!(!metrics.view().cost_known);
         assert_eq!(metrics.view().cost_usd, 0.0);
+    }
+
+    #[test]
+    fn d1_metrics_fold_ttft_decode_turn_outcomes_and_per_tool_stats() {
+        use aox_types::{StepId, ToolCallId, ToolResult, TurnId};
+        let metrics = Metrics::default();
+        let events = vec![
+            SessionEvent {
+                seq: EventSeq::new(1),
+                time: 100,
+                data: SessionEventData::TurnStart {
+                    turn: TurnId::new(1),
+                },
+                surface: None,
+                ignorable: false,
+            },
+            SessionEvent {
+                seq: EventSeq::new(2),
+                time: 145,
+                data: SessionEventData::Custom {
+                    type_name: "llm_timing".to_string(),
+                    payload: serde_json::json!({
+                        "turn": 1,
+                        "step": 1,
+                        "ttft_ms": 18,
+                        "decode_ms": 27,
+                        "total_ms": 45,
+                    }),
+                },
+                surface: None,
+                ignorable: true,
+            },
+            SessionEvent {
+                seq: EventSeq::new(3),
+                time: 150,
+                data: SessionEventData::ToolCall {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    call_id: ToolCallId::new("c1").unwrap(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                },
+                surface: None,
+                ignorable: false,
+            },
+            SessionEvent {
+                seq: EventSeq::new(4),
+                time: 155,
+                data: SessionEventData::ToolStarted {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    call_id: ToolCallId::new("c1").unwrap(),
+                },
+                surface: None,
+                ignorable: false,
+            },
+            SessionEvent {
+                seq: EventSeq::new(5),
+                time: 175,
+                data: SessionEventData::ToolResult {
+                    turn: TurnId::new(1),
+                    step: StepId::new(1),
+                    result: ToolResult::error(
+                        ToolCallId::new("c1").unwrap(),
+                        ErrorCode::ToolError,
+                        "failed",
+                    ),
+                },
+                surface: None,
+                ignorable: false,
+            },
+            SessionEvent {
+                seq: EventSeq::new(6),
+                time: 180,
+                data: SessionEventData::TurnEnd {
+                    turn: TurnId::new(1),
+                    reason: aox_session::TurnEndReason::Error {
+                        code: "io_error".to_string(),
+                        message: "failed".to_string(),
+                    },
+                },
+                surface: None,
+                ignorable: false,
+            },
+            SessionEvent {
+                seq: EventSeq::new(7),
+                time: 200,
+                data: SessionEventData::TurnEnd {
+                    turn: TurnId::new(2),
+                    reason: aox_session::TurnEndReason::Interrupted,
+                },
+                surface: None,
+                ignorable: false,
+            },
+        ];
+        metrics.replay(&events);
+        let view = metrics.view();
+        assert_eq!(view.ttft_ms, 18);
+        assert_eq!(view.ttft_samples, 1);
+        assert_eq!(view.last_ttft_ms, Some(18));
+        assert_eq!(view.decode_ms, 27);
+        assert_eq!(view.last_decode_ms, Some(27));
+        assert_eq!(view.turns_failed, 1);
+        assert_eq!(view.turns_aborted, 1);
+        let read_stats = view.tool_metrics.get("read_file").expect("tool metric");
+        assert_eq!(read_stats.calls, 1);
+        assert_eq!(read_stats.failures, 1);
+        assert_eq!(read_stats.total_ms, 20);
+    }
+
+    #[test]
+    fn max_steps_turn_end_counts_as_turns_failed() {
+        use aox_types::TurnId;
+        let metrics = Metrics::default();
+        metrics.apply(&event_at(
+            1,
+            100,
+            SessionEventData::TurnStart {
+                turn: TurnId::new(1),
+            },
+        ));
+        metrics.apply(&event_at(
+            2,
+            200,
+            SessionEventData::TurnEnd {
+                turn: TurnId::new(1),
+                reason: aox_session::TurnEndReason::MaxSteps,
+            },
+        ));
+        let view = metrics.view();
+        assert_eq!(view.turns_completed, 1);
+        assert_eq!(view.turns_failed, 1);
+        assert_eq!(view.turns_aborted, 0);
     }
 }
