@@ -111,6 +111,20 @@ writing the ZIP.
 must not be used for a release. `-SkipBuild` reuses existing release binaries
 and still runs the checks.
 
+To produce the combined Windows desktop + CLI installer, run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-installer.ps1
+```
+
+`package-installer.ps1` stages the four product binaries plus
+`aox-gui-tauri.exe`, verifies the exact executable set, and compiles
+`scripts/aox-setup.iss` with Inno Setup 7 (`ISCC.exe`), then silently installs,
+verifies, and uninstalls the result. The installer and desktop ZIP land in
+`dist/`. Tauri's own bundler is disabled in `tauri.conf.json`
+(`bundle.active = false`); build the GUI with `--no-bundle` and let Inno own
+the installer so that the CLI, ACP, SDK, and sandbox helper are always included.
+
 ## 4. Tag checks
 
 Create an annotated tag only after the release commit is pushed and CI is
@@ -170,7 +184,8 @@ including coverage, fuzz, the third-party MCP job, and all Windows jobs.
 
 ## 6. Artifact
 
-A release is a Windows ZIP produced by `scripts/package.ps1`:
+A release is a Windows ZIP produced by `scripts/package.ps1`, with an optional
+combined desktop installer produced by `scripts/package-installer.ps1`:
 
 - `aox.exe`, `aox-acp.exe`, `aox-sdk.exe`, and `aox-sandbox-win.exe`;
 - `BUILD-INFO.txt` with version, target, commit, build time, helper/ACP/SDK
@@ -178,6 +193,10 @@ A release is a Windows ZIP produced by `scripts/package.ps1`:
 - `aox-sbom.cdx.json` (CycloneDX 1.5) and `THIRD-PARTY-NOTICES.txt`;
 - `README.md`, `CHANGELOG.md`, `LICENSE`, `AGENTS.md`, `SECURITY.md`,
   `config.example.toml`, and `docs/`.
+
+The desktop installer adds `aox-gui-tauri.exe` and ships the same files under
+`dist/aox-<version>-<host>-setup.exe`; its desktop ZIP is
+`dist/aox-<version>-<host>-desktop.zip`.
 
 The script builds with `--locked` and reads the commit from
 `AOX_BUILD_COMMIT` or `git rev-parse --short=12 HEAD`; it passes the value
@@ -306,8 +325,8 @@ After publication:
 
 User rollback:
 
-- Keep the previous ZIP and its `SHA256SUMS`; there is no installer, so a
-  rollback is replacing the unpacked directory.
+- Keep the previous ZIP, setup executable, and their `SHA256SUMS`; a rollback
+  is reinstalling the previous setup or replacing the unpacked directory.
 - A 0.2.0 write open migrates a session header to v4. An older binary then
   refuses that session as a future format. Back up session directories before
   opening them with 0.2.0 if a downgrade may be needed; restoring the session
