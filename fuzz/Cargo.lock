@@ -89,6 +89,7 @@ dependencies = [
  "fs2",
  "futures-core",
  "futures-util",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -136,6 +137,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -178,6 +180,7 @@ dependencies = [
 name = "aox-hooks"
 version = "0.1.1"
 dependencies = [
+ "aox-types",
  "reqwest",
  "schemars",
  "serde",
@@ -202,6 +205,8 @@ version = "0.1.1"
 dependencies = [
  "aox-tools",
  "aox-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -222,13 +227,17 @@ dependencies = [
 name = "aox-llm-anthropic"
 version = "0.1.1"
 dependencies = [
+ "aox-credentials",
  "aox-llm",
  "aox-types",
  "async-stream",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "eventsource-stream",
  "futures-core",
  "futures-util",
  "httpdate",
+ "jiff",
  "reqwest",
  "serde_json",
  "tokio",
@@ -307,7 +316,11 @@ dependencies = [
  "aox-mcp",
  "aox-sandbox",
  "aox-tools",
+ "aox-types",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "fs2",
+ "reqwest",
  "semver",
  "serde",
  "serde_json",
@@ -348,6 +361,7 @@ version = "0.1.1"
 dependencies = [
  "aox-tools",
  "aox-types",
+ "fs2",
  "jiff",
  "serde",
  "serde_json",
@@ -437,13 +451,17 @@ dependencies = [
 name = "aox-tools-builtin"
 version = "0.1.1"
 dependencies = [
+ "aox-memory",
  "aox-sandbox",
  "aox-tools",
  "aox-types",
+ "base64 0.22.1",
+ "flate2",
  "futures-util",
  "globset",
  "ignore",
  "regex",
+ "reqwest",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
@@ -462,6 +480,7 @@ dependencies = [
  "aox-i18n",
  "aox-skills",
  "aox-types",
+ "aox-ui",
  "base64 0.22.1",
  "crossterm",
  "lexopt",
@@ -483,6 +502,20 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "uuid",
+]
+
+[[package]]
+name = "aox-ui"
+version = "0.1.1"
+dependencies = [
+ "aox-api",
+ "aox-commands",
+ "aox-config",
+ "aox-i18n",
+ "aox-types",
+ "serde",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
@@ -532,6 +565,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -2197,7 +2231,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -2320,7 +2354,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -2483,11 +2517,11 @@ dependencies = [
 
 [[package]]
 name = "serde_spanned"
-version = "0.6.9"
+version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -2854,14 +2888,17 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "0.8.23"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
- "serde",
+ "indexmap",
+ "serde_core",
  "serde_spanned",
- "toml_datetime",
- "toml_edit",
+ "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_parser",
+ "toml_writer",
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -2869,8 +2906,14 @@ name = "toml_datetime"
 version = "0.6.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -2880,11 +2923,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
 dependencies = [
  "indexmap",
- "serde",
- "serde_spanned",
- "toml_datetime",
+ "toml_datetime 0.6.11",
  "toml_write",
- "winnow",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -2892,6 +2942,12 @@ name = "toml_write"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"
@@ -3049,6 +3105,12 @@ name = "unicode-width"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fc81956842c57dac11422a97c3b8195a1ff727f06e85c84ed2e8aa277c9a0fd"
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"
@@ -3439,6 +3501,12 @@ checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "wit-bindgen"
