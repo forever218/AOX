@@ -89,6 +89,7 @@ dependencies = [
  "fs2",
  "futures-core",
  "futures-util",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -136,6 +137,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -178,6 +180,7 @@ dependencies = [
 name = "aox-hooks"
 version = "0.1.1"
 dependencies = [
+ "aox-types",
  "reqwest",
  "schemars",
  "serde",
@@ -190,7 +193,7 @@ name = "aox-i18n"
 version = "0.1.1"
 dependencies = [
  "fluent-bundle",
- "fluent-syntax",
+ "fluent-syntax 0.12.0",
  "tempfile",
  "thiserror 1.0.69",
  "unic-langid",
@@ -202,6 +205,8 @@ version = "0.1.1"
 dependencies = [
  "aox-tools",
  "aox-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -222,13 +227,17 @@ dependencies = [
 name = "aox-llm-anthropic"
 version = "0.1.1"
 dependencies = [
+ "aox-credentials",
  "aox-llm",
  "aox-types",
  "async-stream",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "eventsource-stream",
  "futures-core",
  "futures-util",
  "httpdate",
+ "jiff",
  "reqwest",
  "serde_json",
  "tokio",
@@ -307,7 +316,11 @@ dependencies = [
  "aox-mcp",
  "aox-sandbox",
  "aox-tools",
+ "aox-types",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "fs2",
+ "reqwest",
  "semver",
  "serde",
  "serde_json",
@@ -348,6 +361,7 @@ version = "0.1.1"
 dependencies = [
  "aox-tools",
  "aox-types",
+ "fs2",
  "jiff",
  "serde",
  "serde_json",
@@ -437,13 +451,17 @@ dependencies = [
 name = "aox-tools-builtin"
 version = "0.1.1"
 dependencies = [
+ "aox-memory",
  "aox-sandbox",
  "aox-tools",
  "aox-types",
+ "base64 0.22.1",
+ "flate2",
  "futures-util",
  "globset",
  "ignore",
  "regex",
+ "reqwest",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
@@ -462,6 +480,7 @@ dependencies = [
  "aox-i18n",
  "aox-skills",
  "aox-types",
+ "aox-ui",
  "base64 0.22.1",
  "crossterm",
  "lexopt",
@@ -483,6 +502,20 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "uuid",
+]
+
+[[package]]
+name = "aox-ui"
+version = "0.1.1"
+dependencies = [
+ "aox-api",
+ "aox-commands",
+ "aox-config",
+ "aox-i18n",
+ "aox-types",
+ "serde",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
@@ -532,6 +565,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -976,7 +1010,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7fe0a21ee80050c678013f82edf4b705fe2f26f1f9877593d13198612503f493"
 dependencies = [
  "fluent-langneg",
- "fluent-syntax",
+ "fluent-syntax 0.11.1",
  "intl-memoizer",
  "intl_pluralrules",
  "rustc-hash 1.1.0",
@@ -1001,6 +1035,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a530c4694a6a8d528794ee9bbd8ba0122e779629ac908d15ad5a7ae7763a33d"
 dependencies = [
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "fluent-syntax"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54f0d287c53ffd184d04d8677f590f4ac5379785529e5e08b1c8083acdd5c198"
+dependencies = [
+ "memchr",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2197,7 +2241,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -2320,7 +2364,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -3049,6 +3093,12 @@ name = "unicode-width"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fc81956842c57dac11422a97c3b8195a1ff727f06e85c84ed2e8aa277c9a0fd"
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"
