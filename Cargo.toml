@@ -60,7 +60,7 @@ fluent-bundle = "0.15"
 fluent-syntax = "0.11"
 unic-langid = "0.9"
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
-crossterm = "0.28"
+crossterm = "0.29"
 lexopt = "0.3"
 anyhow = "1"
 insta = "1"
